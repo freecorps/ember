@@ -205,7 +205,7 @@ const leaving: { groups: ColdGroup[]; setup: NonNullable<Turn["setup"]> } = {
     leaving.groups = oldGroups(i);
     expect(leaving.groups.length).toBe(3);
     const file = claims(i);
-    moverOf(i).host.transaction(() => moverOf(i).store.written(file, leaving.groups, 1, Date.now()));
+    moverOf(i).host.transaction(() => moverOf(i).store.written(file, leaving.groups, { bytes: 1, size: 1 }, Date.now()));
     moves(i, leaving.groups);
   },
 };
@@ -213,9 +213,9 @@ const leaving: { groups: ColdGroup[]; setup: NonNullable<Turn["setup"]> } = {
 export const oldRowsWhole = (d: string): boolean => {
   const count = (table: string) => rowsOf(d, table).length;
   const [file] = rowsOf(d, "_ember_cold");
-  const upto = Number(file?.[10] ?? 0);
+  const upto = Number(file?.[11] ?? 0);
   const refs = rowsOf(d, "_ember_cold_refs").reduce((n, r) => n + Number(r[3]), 0);
-  return count("old") + count("oldParts") + upto === 6 && count("_ember_cold_ids") === upto && refs === upto / 2 && (file?.[13] ?? null) === null;
+  return count("old") + count("oldParts") + upto === 6 && count("_ember_cold_ids") === upto && refs === upto / 2 && (file?.[14] ?? null) === null;
 };
 /** Fills this shard's copies, as their sources do. */
 export const fillCopies = async (i: Inst, shard: string, role: unknown, value: unknown): Promise<void> => {

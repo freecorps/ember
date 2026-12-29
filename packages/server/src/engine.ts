@@ -91,8 +91,9 @@ import {
 import { isGroupApplier, isReplicaApplier, readReplicaStatus, receivesReplicated, REPLICA_FLUSH, REPLICA_FOREIGN, REPLICA_ID_INDEX, REPLICA_INSERT, REPLICA_PART, REPLICA_SQL, type ReplicaStatus, REPLICATED_SOURCE, replicatedTablesOf, shardKindOf } from "./replica.ts";
 import { idMicros } from "./ids.ts";
 import { childrenOf, groupRoot, type WithinManifest } from "./groups.ts";
-import { retainRules, WRITE_RETAINED, type RetainRule } from "./retain.ts";
+import { READ_SHARD, retainRules, WRITE_RETAINED, type RetainRule } from "./retain.ts";
 import { ColdStore, type GroupRow } from "./cold.ts";
+import { ColdRun, withinValue, type ColdReader } from "./cold-read.ts";
 import { checkPlace } from "./shard-key.ts";
 
 import { addUsage, checkLimits, DEFAULT_LIMITS, newUsage, uncounted, readBytes, transactionMetrics, wroteBytes, wroteDocument, type Limits, type QueryMeta, type Usage } from "./limits.ts";
@@ -224,7 +225,7 @@ export type MutationResult = { value: unknown; changes: RowChange[]; scheduled: 
  * `asGiven` (`runQueryAsGiven`): an answer of `null` is `undefined` when the handler, or that of any query nested in the run,
  * returned nothing. The nested callers get `null`, as always.
  */
-export type RunQueryOptions = { touched?: Set<string>; identity?: IdentityTrack; phase?: "authorize" | "handler"; readSet?: ReadSet; profile?: QueryProfile; nested?: NestedQueryMemo; asGiven?: true };
+export type RunQueryOptions = { touched?: Set<string>; identity?: IdentityTrack; phase?: "authorize" | "handler"; readSet?: ReadSet; profile?: QueryProfile; nested?: NestedQueryMemo; asGiven?: true; cold?: ColdReader };
 
 /** Default byte budget of a `NestedQueryMemo` (estimated: `copyValue`'s meter): a bounded share of a 128 MB isolate. */
 export const NESTED_MEMO_MAX_BYTES = 12 * 1024 * 1024;
@@ -433,8 +434,10 @@ type TxState = ReturnType<EngineImpl["tx"]>;
  * transaction is over, so a write would be stored by itself, with no version and no change record. Every SQL statement
  * of a ctx passes here (`tx`), and so does each member that may do its work without one.
  */
-const alive = (tx: { ended: string | null }): void => {
+const alive = (tx: { ended: string | null; cold: ColdRun | undefined }): void => {
   if (tx.ended !== null) throw new EmberError("AsyncHandler", `ctx was used after its function, ${tx.ended}, ended (after an await, in a timer or in a promise): nothing was read or written. Queries and mutations must be synchronous`);
+  // The handler caught it, and goes on for nothing.
+  if (tx.cold?.miss) throw tx.cold.miss;
 };
 
 type FnArg = string | AnyFunctionReference | AnyRegisteredFunction;
@@ -1075,6 +1078,7 @@ class EngineImpl implements Engine {
     ensureDdl(this.driver, snap, OWN_DDL);
     if (snap.meta) this.noticeOlder(snap.meta, snap.objects.has(BLOBS_KEPT));
     ensureDdl(this.driver, snap, this.privateSql?.ddl ?? []);
+    this.cold.opened(snap.objects);
     const from = snap.meta?.get("version") ?? null;
     if (from === this.manifest.version && !(this.compact && !storageConverted(stored))) {
       // The common wake: nothing to change, everything read from the snapshot (and `_ember_indexes`, when present).
@@ -1477,7 +1481,7 @@ class EngineImpl implements Engine {
     const meta: QueryMeta = { getTransactionMetrics: () => transactionMetrics(usage) };
     // `ended`: the top-level function's name, once it is over. Shared by every ctx of the transaction (nested calls, triggers):
     // they are synchronous too, so none of them runs late while it is still open.
-    const tx = { exec, execRaw, docs, readSet, rows, usage, limits, meta, ended: null as string | null, unwatched: false, writesRetained: false, numbers: undefined as Set<number> | undefined, blobs: of ? of.blobs : newBlobTx() };
+    const tx = { exec, execRaw, docs, readSet, rows, usage, limits, meta, ended: null as string | null, cold: undefined as ColdRun | undefined, unwatched: false, writesRetained: false, shardOnly: false, numbers: undefined as Set<number> | undefined, blobs: of ? of.blobs : newBlobTx() };
     return tx;
   }
 
@@ -1574,20 +1578,36 @@ class EngineImpl implements Engine {
       return getRaw(id)?.doc ?? absent(table, id);
     };
     /** No row has this id. Nobody may take one that went to the archive for a deleted one. */
-    const absent = (table: string, id: string): null => {
+    const absent = (table: string, id: string): Doc | null => {
       if (!this.cold.archived(id, tx.exec)) return null;
-      throw new EmberError("ArchivedDocument", `${id} is in the archive of its shard (.retain()), and is not read here`, { table, id });
+      if (!tx.cold) throw notHere(table, id);
+      const found = tx.cold.document(coldDeps, id);
+      if (!found) return null;
+      tx.docs(1);
+      readBytes(tx.usage, found.size);
+      return found.doc;
     };
+    const notHere = (table: string, id: string) => new EmberError("ArchivedDocument", `${id} is in the archive of its shard (.retain()): a query reads it, a mutation or a projection does not`, { table, id });
+    const scan: QueryEnv["scan"] = (t, index, lo, hi, asc, limit, filter) => {
+      // A query keeps no rows (it never writes): only the columns its documents need, read as arrays when the driver
+      // can. The `.filter()` goes to SQLite where it can be decided there exactly (pushdown.ts): the same rows.
+      const pushed = filter && this.filterPushdown ? this.pushed(t, filter) : undefined;
+      const rows = sqlScan(tx.exec, t, index, lo, hi, asc, limit, cache ? "row" : true, { raw: cache ? undefined : tx.execRaw, filter: pushed });
+      tx.docs(rows.length);
+      // Raw rows, decoded again on use: the handler may mutate the documents it got.
+      if (cache && rows.length <= CACHED_SCAN_ROWS) for (const r of rows) if (r.row) remember(cache, String(r.row._id), cloneBytes(r.row, t.layout.bytesColumns));
+      return rows;
+    };
+    const coldDeps = { store: this.cold, exec: tx.exec, docs: tx.docs, scan };
     const env: QueryEnv = {
-      scan: (t, index, lo, hi, asc, limit, filter) => {
-        // A query keeps no rows (it never writes): only the columns its documents need, read as arrays when the driver
-        // can. The `.filter()` goes to SQLite where it can be decided there exactly (pushdown.ts): the same rows.
-        const pushed = filter && this.filterPushdown ? this.pushed(t, filter) : undefined;
-        const rows = sqlScan(tx.exec, t, index, lo, hi, asc, limit, cache ? "row" : true, { raw: cache ? undefined : tx.execRaw, filter: pushed });
-        tx.docs(rows.length);
-        // Raw rows, decoded again on use: the handler may mutate the documents it got.
-        if (cache && rows.length <= CACHED_SCAN_ROWS) for (const r of rows) if (r.row) remember(cache, String(r.row._id), cloneBytes(r.row, t.layout.bytesColumns));
-        return rows;
+      scan,
+      archive: (t, index, eqs, asc, start) => {
+        if (!this.cold.hasTables()) return undefined;
+        if (tx.cold) return tx.cold.source(coldDeps, t, index, eqs, asc, start);
+        const parent = withinValue(t, index, eqs);
+        // Its rows are not here, and what adds them up would store a total without them.
+        if (parent !== undefined && this.cold.archived(parent, tx.exec)) throw notHere(t.manifest.within!.table, parent);
+        return undefined;
       },
       pluginQuery: (kind, t, spec, arg, limit) => {
         // The bytes of the documents the kind returns (the rows it decoded and dropped are not).
@@ -1691,6 +1711,16 @@ class EngineImpl implements Engine {
         scoped.sql,
         scoped.returns,
       ),
+      /** `readShardRows` (retain.ts). */
+      [READ_SHARD]<T>(f: () => T): T {
+        const { cold, shardOnly } = tx;
+        [tx.cold, tx.shardOnly] = [undefined, true];
+        try {
+          return syncValue(f()) as T;
+        } finally {
+          [tx.cold, tx.shardOnly] = [cold, shardOnly];
+        }
+      },
     };
     return { db, getRaw };
   }
@@ -2574,6 +2604,7 @@ class EngineImpl implements Engine {
     const { name: fnName, fn } = this.resolve(name, "query");
     const readSet: ReadSet = opts?.readSet ?? [];
     const tx = this.tx(readSet, this.limitsOf(fn));
+    const cold = opts?.cold && (tx.cold = new ColdRun(opts.cold));
     const phase = opts?.phase;
     if (phase && !gated(fn)) throw new EmberError("InvalidFunction", `${fnName} has no authorize`);
     const memo = opts?.asGiven ? undefined : opts?.nested; // (what it holds no longer says that nothing was returned)
@@ -2581,9 +2612,13 @@ class EngineImpl implements Engine {
     try {
       // (A copy: the caller runs a subscription again with these, and they are the memo's key below.)
       value = this.query(fnName, fn, handOver(args), { tx, now: this.now(), auth: ctx, touched: opts?.touched, depth: 0, track: opts?.identity, profile: opts?.profile, memo, asGiven: opts?.asGiven ? { isNothing: false } : undefined }, phase);
+    } catch (e) {
+      throw cold?.miss ?? e;
     } finally {
       tx.ended = fnName;
     }
+    // Whatever the handler made of it without the rows it asked for.
+    if (cold?.miss) throw cold.miss;
     // A run that did not read the identity serves the nested calls of the runs after it (the same list for everyone).
     // Only for functions some query calls with ctx.runQuery (a copy of every result would be wasted otherwise).
     if (memo && this.nestedNames.has(fnName) && opts?.identity && !opts.identity.read && phase !== "authorize" && (phase === "handler" || !gated(fn))) {
@@ -2678,7 +2713,8 @@ class EngineImpl implements Engine {
       const from = claim === undefined || vouched ? st : { ...st, vouched: [...(st.vouched ?? []), claim] };
       const memo = st.memo;
       return nestedCall(() => {
-        if (memo) return this.nestedQuery(target.name, target.fn, a ?? {}, from, memo);
+        // (In `readShardRows` it may see less than the runs that the memo is of.)
+        if (memo && !st.tx.shardOnly) return this.nestedQuery(target.name, target.fn, a ?? {}, from, memo);
         const value = this.query(target.name, target.fn, handOver(a ?? {}), { ...from, depth: st.depth + 1 });
         return handOver(value, st.track?.read); // (after the run, which may be what read it)
       });
@@ -2746,7 +2782,7 @@ class EngineImpl implements Engine {
       if (own !== undefined) for (const c of relied) if (covered(c, [own])) relied.delete(c);
       for (const c of relied) st.relied?.add(c);
     }
-    if (!track.read && st.tx.readSet) memo.set(key, value, st.tx.readSet.slice(from), touched, [...relied]);
+    if (!track.read && st.tx.readSet && !st.tx.cold?.miss) memo.set(key, value, st.tx.readSet.slice(from), touched, [...relied]);
     return value;
   }
 

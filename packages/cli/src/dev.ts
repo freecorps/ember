@@ -4,7 +4,7 @@
 
 import { mkdirSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { buildWorker, createWorkerBuildContext, dueRuntimeProblem, globalRuntimeProblem, projectionRuntimeProblem, projectionsOf, type WorkerBuild } from "./build.ts";
+import { buildWorker, createWorkerBuildContext, dueRuntimeProblem, globalRuntimeProblem, projectionRuntimeProblem, projectionsOf, retainRuntimeProblem, type WorkerBuild } from "./build.ts";
 import { codegen, type CodegenResult } from "./codegen/index.ts";
 import { authTodosLeftWarning } from "./auth-todo.ts";
 import { CONFIG_FILE, DirectoryLayoutError, loadProject, SESSION_LOOKUP_SECRET_DEFAULT, type Project } from "./config.ts";
@@ -102,9 +102,9 @@ async function devSession(project: Project, opts: DevOptions, log: (line: string
     const build = await buildWorker(p, { outDir, loaded: gen.loaded, context: buildContext });
     // (With one codegen did reach, its warnings already say that nothing deploys.)
     if (build.authTodosLeft && !build.authTodos) log(`warning: ${authTodosLeftWarning(build.authTodosLeft)}`);
-    // `.due()` (#247), `{ global: true }` (#248) or projections (#249) on a runtime without support for it: refused, like the deploy.
+    // `.due()` (#247), `{ global: true }` (#248), projections (#249) or `.retain()` (#222) on a runtime without support for it: refused, like the deploy.
     const schema = gen.schema as { tables?: Record<string, unknown> };
-    const problem = dueRuntimeProblem(schema, build.dueIndexes) ?? globalRuntimeProblem(schema, build.globalIndexes) ?? projectionRuntimeProblem(projectionsOf(gen.loaded), build.projections);
+    const problem = dueRuntimeProblem(schema, build.dueIndexes) ?? globalRuntimeProblem(schema, build.globalIndexes) ?? projectionRuntimeProblem(projectionsOf(gen.loaded), build.projections) ?? retainRuntimeProblem(schema, build.coldRows);
     if (problem) throw new Error(problem);
     log(`built in ${Date.now() - t} ms (${gen.manifest.functions.length} functions, ${(build.bytes / 1024).toFixed(0)} KiB)`);
     return {

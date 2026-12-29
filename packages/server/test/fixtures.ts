@@ -36,7 +36,7 @@ export const schema = defineSchema({
 
 /** A fresh in-memory shard plus helpers: each `tx` is one committed mutation, each `run` one query. */
 export function fresh(opts: Partial<CreateEngineOptions> & { schema?: SchemaDefinition<any, any> } = {}) {
-  const driver = createNodeSqliteDriver();
+  const driver = (opts.driver as ReturnType<typeof createNodeSqliteDriver> | undefined) ?? createNodeSqliteDriver();
   let clock = 1_700_000_000_000;
   const engine = createEngine({ schema, driver, now: () => (clock += 1), ...opts });
   engine.migrate();

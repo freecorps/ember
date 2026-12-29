@@ -98,6 +98,8 @@ export type EmberErrorCode =
   | "RetainedRowImmutable"
   /** `ctx.db.get(id)` of a row that is in the archive (`.retain()`), where it cannot be read. `data`: `{ table, id }`. */
   | "ArchivedDocument"
+  /** A query that needs more files of the archive (`.retain()`) than one run may open. `data`: `{ files, bytes }`, the limits. */
+  | "ArchiveTooWide"
   /** `ctx.db.insert(table, doc, { id })` with an id a document already has (an insert never overwrites). */
   | "DocumentExists"
   /**
@@ -353,6 +355,7 @@ export const REFUSAL_CODES: ReadonlySet<string> = new Set([
   "ChildrenExist",
   "RetainedRowImmutable",
   "ArchivedDocument",
+  "ArchiveTooWide",
   "bad_shard",
 ]);
 

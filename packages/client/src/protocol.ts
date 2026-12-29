@@ -108,6 +108,8 @@ export type ErrorCode =
   | "RetainedRowImmutable"
   /** A read of a row that is in the archive, where it cannot be read */
   | "ArchivedDocument"
+  /** A query over more files of the archive than one run may open */
+  | "ArchiveTooWide"
   | "SchemaError"
   | "MigrationRefused"
   | "StorageFormatTooNew"

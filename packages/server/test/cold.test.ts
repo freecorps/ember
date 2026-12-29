@@ -1,35 +1,21 @@
 // The archive's side in the shard (`src/cold.ts`, #222, docs/design/cold-tier.md §7): which groups go, that a row is on one side at any
 // moment, and what is said of a row that has left. The files are strings here; R2 and the turns are the runtime's (runtime `test/cold.test.ts`).
 import { describe, expect, test } from "vitest";
-import { countRefs, createEngine, defineSchema, defineShard, defineTable, defineTriggers, docDigest, DocSetHash, fileText, groupsOfLines, makeIdMicros, readLine, retainRules, seededRandom, v, writeRetained, type ColdGroup, type RowChange, type SchemaDefinition } from "../src/index.ts";
+import { countRefs, createEngine, defineSchema, defineTable, defineTriggers, docDigest, DocSetHash, groupsOfLines, makeIdMicros, planMigration, readLine, seededRandom, v, writeRetained } from "../src/index.ts";
 import { decodeJson } from "@freecorps/ember-values";
 import { COLD_LIMITS } from "../src/cold.ts";
 import { recountFiles } from "../src/rebuild.ts";
-import { addFile, fresh, prng } from "./fixtures.ts";
+import { archive, at, DAY, error, FORMATS, groupsNow, NOW, shards, shop, type T } from "./cold-shard.ts";
+import { addFile, prng } from "./fixtures.ts";
 
-const DAY = 86_400_000;
-const NOW = 1_700_000_000_000;
-const shards = { org: defineShard({ key: v.string() }) };
-const shop = defineSchema({
-  shards,
-  tables: {
-    orders: defineTable({ org: v.string(), status: v.string(), closedAt: v.optional(v.number()), n: v.optional(v.number()), scan: v.optional(v.file()), text: v.optional(v.string()) })
-      .shard("org", "org").index("by_status_closed", ["status", "closedAt"]).index("by_n", ["n"])
-      .retain({ hot: "30d", by: "closedAt", where: { status: "closed" } }),
-    lines: defineTable({ org: v.string(), order: v.id("orders"), qty: v.any() }).shard("org", "org").within("orders", "order"),
-    notes: defineTable({ org: v.string(), line: v.id("lines"), file: v.optional(v.file()) }).shard("org", "org").within("lines", "line"),
-    carts: defineTable({ org: v.string(), order: v.optional(v.id("orders")) }).shard("org", "org"),
-  },
-});
 const TABLES = ["orders", "lines", "notes", "carts"];
-const at = (schema: SchemaDefinition<any, any> = shop, opts: object = {}) => {
-  const clock = { now: NOW };
-  const t = fresh({ schema, shardName: () => "org:a", now: () => clock.now, ...opts });
-  const rule = retainRules(schema.manifest).get("orders")!;
-  return Object.assign(t, { clock, rule, cold: t.engine.cold });
+
+const ORDER = { org: v.string(), status: v.string(), closedAt: v.optional(v.number()), n: v.optional(v.number()), scan: v.optional(v.file()), text: v.optional(v.string()) };
+/** The orders of `shop` with other fields; `retain`: with its rule too. */
+const orders = (extra: object = {}, retain = false) => {
+  const t = defineTable({ ...ORDER, ...extra }).shard("org", "org").index("by_status_closed", ["status", "closedAt"]);
+  return retain ? t.retain({ hot: "30d", by: "closedAt", where: { status: "closed" } } as any) : t;
 };
-type T = ReturnType<typeof at>;
-const FORMATS = [["classic", { tableStorage: "classic" }], ["compact 3", { compactFormat: 3 }], ["compact 4", {}]] as const;
 
 function order(t: T, age: number, lines = 2, more: object = {}) {
   return t.tx((db: any) => {
@@ -46,35 +32,8 @@ const hash = (all: Iterable<Record<string, unknown>>) => {
   for (const d of all) h.add(d);
   return { count: h.count, sum: h.sum };
 };
-const groupsNow = (t: T, rows = COLD_LIMITS.rows): ColdGroup[] => t.cold.read(t.rule, t.clock.now, null, { rows, chars: Infinity }, () => {}).groups;
-/** Moves what is old, `turn` groups at a time; `stop`: only so many turns, as if the shard had died. Gives the changes and the file's text. */
-function archive(t: T, o: { turn?: number; stop?: number; groups?: ColdGroup[] } = {}) {
-  const groups = o.groups ?? groupsNow(t);
-  const text = fileText(groups);
-  const tx = <R>(f: () => R): R => t.driver.transaction(f);
-  const file = tx(() => t.cold.claim(t.rule, "cold/x", t.clock.now));
-  tx(() => t.cold.written(file, groups, text.length, t.clock.now));
-  const changes: RowChange[] = [];
-  let ended = false;
-  for (let i = 0, n = 0; i < groups.length && !ended && n !== o.stop; n++) {
-    const part = groups.slice(i, (i += o.turn ?? 100));
-    const r = tx(() => t.cold.move(file, part, part.flatMap((g) => g.lines.map((l) => docDigest(readLine(l).doc))), t.clock.now));
-    changes.push(...r.changes);
-    ended = r.ended;
-  }
-  if (o.stop === undefined) tx(() => t.cold.end(file, t.clock.now));
-  return { file: t.cold.files("writing", "moving", "done", "gone").find((f) => f.id === file.id)!, text, changes, ended };
-}
 /** The documents of a file that count. */
 const inFile = (a: { file: { upto: number }; text: string }) => a.text.split("\n").slice(0, a.file.upto).map((l) => readLine(l));
-const error = (f: () => unknown) => {
-  try {
-    f();
-  } catch (e) {
-    return { code: (e as { code?: string }).code, data: (e as { data?: unknown }).data };
-  }
-  return "written";
-};
 
 describe.each(FORMATS)("%s", (_, opts) => {
   test("whole groups leave in the order of `by`, and shard and file together hold what the shard held", () => {
@@ -159,7 +118,7 @@ test("an engine that was just made finds the rows, whichever way its first call 
   const { groups } = woken().read(t.rule, NOW, null, { rows: 100, chars: Infinity }, () => {});
   expect(groups.map((g) => [g.id, g.lines.length])).toEqual([[id, 5]]);
   const file = t.driver.transaction(() => woken().claim(t.rule, "c/x", NOW));
-  t.driver.transaction(() => woken().written(file, groups, 1, NOW));
+  t.driver.transaction(() => woken().written(file, groups, { bytes: 1, size: 1 }, NOW));
   expect(t.driver.transaction(() => woken().move(file, groups, groups[0]!.lines.map((l) => docDigest(readLine(l).doc)), NOW))).toMatchObject({ moved: 5, ended: false });
 });
 
@@ -173,7 +132,11 @@ test("each file says which shapes its documents had, written once", () => {
   expect(shapes.length).toBe(2);
   expect(t.sql(`SELECT id FROM _ember_cold_shapes`).length).toBe(1);
   const { orders, lines, notes } = shop.manifest.tables;
-  expect(decodeJson(String(shapes[0]!.shape))).toEqual({ orders: orders!.document, lines: lines!.document, notes: notes!.document });
+  expect(decodeJson(String(shapes[0]!.shape))).toEqual({
+    orders: { document: orders!.document },
+    lines: { document: lines!.document, within: ["orders", "order"] },
+    notes: { document: notes!.document, within: ["lines", "line"] },
+  });
 });
 
 test("the values of a document are the same in the file, also the odd ones", () => {
@@ -239,8 +202,15 @@ describe("a group that is not as its lines say ends the file there", () => {
     const a = archive(t, { groups });
     expect([a.ended, a.file.state, a.file.upto]).toEqual([true, "gone", 0]);
     expect(t.cold.holds("orders")).toBe(false);
+    const times = (file: typeof a.file) => [...t.cold.times(file, (s, ...p) => t.sql(s, ...p))];
+    expect(times(a.file)).toEqual([NOW - 40 * DAY]);
     t.cold.forget([a.file.id]);
     expect(t.cold.files("gone")).toEqual([]);
+    // Another file may get its number, and has times of its own.
+    expect(t.sql("SELECT * FROM _ember_cold_times")).toEqual([]);
+    order(t, 50 * DAY);
+    const b = archive(t);
+    expect([b.file.id, times(b.file)]).toEqual([a.file.id, [NOW - 50 * DAY]]);
   });
 });
 
@@ -393,10 +363,78 @@ test("nothing is imported into a table that has an archive", () => {
   archive(t);
   for (const table of ["orders", "notes"]) expect(error(() => t.engine.importer.begin({ tables: [table] }))).toMatchObject({ code: "ImportConflict" });
   expect(error(() => t.engine.importer.begin({ tables: ["carts"] }))).toBe("written");
-  // Also once the schema no longer has them as a group, or has another one above it.
-  const { orders, lines, notes, ...rest } = shop.tables as Record<string, any>;
-  const plain = (extra: object = {}) => defineTable({ org: v.string(), order: v.id("orders"), qty: v.any(), ...extra }).shard("org", "org");
-  const loose = defineSchema({ shards, tables: { ...rest, orders: defineTable({ org: v.string(), status: v.string(), closedAt: v.optional(v.number()), n: v.optional(v.number()), scan: v.optional(v.file()), text: v.optional(v.string()) }).shard("org", "org"), lines: plain(), notes } });
-  const later = at(loose, { driver: t.driver });
+  // Also once the schema has no `.retain()`.
+  const { orders: _, ...rest } = shop.tables as Record<string, any>;
+  const later = at(defineSchema({ shards, tables: { ...rest, orders: orders() } }), { driver: t.driver });
   for (const table of ["orders", "lines", "notes"]) expect([table, error(() => later.engine.importer.begin({ tables: [table] }))]).toMatchObject([table, { code: "ImportConflict" }]);
+});
+
+describe("a schema that archived documents may not fit", () => {
+  const { orders: _, lines, notes, ...rest } = shop.tables as Record<string, any>;
+  const line = (extra: object = {}) => defineTable({ org: v.string(), order: v.id("orders"), qty: v.any(), ...extra }).shard("org", "org");
+  const refused = (t: T, tables: Record<string, any>) => {
+    const schema = defineSchema({ shards, tables: { ...rest, orders: orders(), lines, notes, ...tables } });
+    return planMigration(t.driver, schema.manifest, schema.indexKinds, { shard: "org:a", compact: true }).steps.flatMap((s: any) => (s.op === "refuse" ? [`${s.table}.${s.field ?? ""}`] : []));
+  };
+  /** A shard whose only orders have left it, so nothing but the archive can refuse. */
+  const gone = (schema: any = shop) => {
+    const t = at(schema);
+    order(t, 40 * DAY);
+    archive(t);
+    expect(docs(t, "orders")).toEqual([]);
+    return t;
+  };
+
+  test("is refused, whatever the shard itself has", () => {
+    const t = gone();
+    const says = (tables: Record<string, any>) => refused(t, tables);
+    expect(says({ orders: orders() })).toEqual([]);
+    expect(says({ orders: orders({ more: v.optional(v.string()), status: v.union(v.string(), v.null()) }) })).toEqual([]);
+    expect(says({ orders: orders({ more: v.string(), closedAt: v.number(), n: v.optional(v.string()) }) })).toEqual(["orders.closedAt", "orders.n", "orders.more"]);
+    expect(says({ lines: line({ qty: v.number() }).within("orders", "order") })).toEqual(["lines.qty"]);
+    expect(says({ orders: defineTable(v.union(v.object({ org: v.string(), status: v.literal("open") }), v.object({ org: v.string(), status: v.literal("closed"), closedAt: v.number() }))).shard("org", "org") })).toEqual(["orders."]);
+    expect(says({ orders: orders({ constructor: v.string() }) })).toEqual(["orders.constructor"]);
+    // Another table of the shard is as before, and so is one that this schema does not have.
+    expect(says({ carts: defineTable({ org: v.string(), more: v.string() }).shard("org", "org") })).toEqual([]);
+    // Refused at boot too, with the reason.
+    const next = defineSchema({ shards, tables: { ...rest, lines, notes, orders: orders({ more: v.string() }) } });
+    expect(() => at(next, { driver: t.driver })).toThrow(/orders: archived documents may not have more/);
+  });
+
+  test("a table of the group stays where its archived rows are found", () => {
+    const t = gone();
+    expect(refused(t, { lines: line() })).toEqual(["lines."]);
+    expect(refused(t, { lines: line({ other: v.optional(v.id("orders")) }).within("orders", "order", { onDelete: "restrict" }) })).toEqual([]);
+    expect(refused(t, { orders: orders({ cart: v.id("carts") }).within("carts", "cart" as never) })).toEqual(["orders.", "orders.cart"]);
+  });
+
+  test("a field and a table that went come back as they were, or not at all", () => {
+    const t = gone();
+    const { text: _text, ...fields } = ORDER;
+    const without = defineSchema({ shards, tables: { ...rest, notes, lines, orders: defineTable(fields).shard("org", "org") } });
+    const later = at(without, { driver: t.driver });
+    expect(refused(later, { orders: orders({ text: v.optional(v.number()) }) })).toEqual(["orders.text"]);
+    expect(refused(later, { orders: orders() })).toEqual([]);
+    const none = at(defineSchema({ shards, tables: { orders: orders() } }), { driver: t.driver });
+    expect(refused(none, { lines: line({ order: v.string() }) })).toEqual(["lines.", "lines.order"]);
+    expect(refused(none, {})).toEqual([]);
+  });
+
+  test("every shape is compared, also those of files that a later schema made, and none of a file that nothing left with", () => {
+    const t = gone();
+    const wider = defineSchema({ shards, tables: { ...rest, notes, lines, orders: orders({ status: v.union(v.string(), v.null()) }, true) } });
+    const later = at(wider, { driver: t.driver });
+    later.driver.transaction(() => later.cold.claim(later.rule, "cold/y", NOW));
+    expect(refused(later, { orders: orders() })).toEqual([]);
+    order(later, 50 * DAY);
+    archive(later);
+    expect(refused(later, { orders: orders() })).toEqual(["orders.status"]);
+  });
+
+  test("encrypted documents are compared as they are stored", () => {
+    const sealed = (mode: "optional" | "required") => defineTable(ORDER).shard("org", "org").e2ee({ fields: ["text"], scope: "org", mode } as any);
+    const t = gone();
+    expect(refused(t, { orders: sealed("optional") })).toEqual([]);
+    expect(refused(t, { orders: sealed("required") })).toEqual(["orders._e2ee"]);
+  });
 });

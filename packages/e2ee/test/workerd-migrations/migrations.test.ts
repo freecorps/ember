@@ -8,17 +8,22 @@
  * - the deploy guard of `ember deploy` (the CLI's `e2eeDeployGuard`) asking this shard: "required" -> "optional" over
  *   encrypted documents is refused with the count (`E2eeDowngradeError`) unless --allow-e2ee-downgrade.
  */
-import { runInDurableObject, SELF } from "cloudflare:test";
+import { runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
 import { E2EE_PLANNER_VERSION, makeIdMicros } from "@freecorps/ember-server";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { openEnvelope, sealEnvelope } from "../../src/envelope-crypto.ts";
 import type { E2eeEnvelope } from "../../src/envelope.ts";
 import { deriveScopeKeys } from "../../src/keys.ts";
 import { openFileBlob, runClientMigration } from "../../src/migrations.ts";
 import { fileRef, openFileBytes, sealedFileFormat, sealFileBytes, type E2eeFileRef } from "../../src/files.ts";
+import { COLD_MOVER } from "../../../runtime/src/cold.ts";
 import { e2eeDeployGuard, throwE2eeRefusals, E2eeDowngradeError } from "../../../cli/src/deploy/preflight.ts";
 import { BASE, clearNotes, keyring, poll, ref, run, secret, serverOrg, setup, SHARD, shardStub, sql, status, transport } from "./world.ts";
-import { manifest, schema } from "./worker.ts";
+import { manifest, schema, trigger } from "./worker.ts";
+
+const mover = { ...COLD_MOVER };
+beforeEach(() => void (COLD_MOVER.on = false));
+afterEach(() => void Object.assign(COLD_MOVER, mover));
 
 type Note = { _id: string; n: number; title?: string; body?: string; attachments?: string[]; _e2ee?: E2eeEnvelope };
 
@@ -196,6 +201,66 @@ describe("encrypt on the server: 500 documents + R2 files", () => {
     const plain = (await run("notes:all", {})) as Note[];
     expect(plain.every((n) => n._e2ee === undefined && n.title === `title ${n.n}`)).toBe(true);
     for (const n of plain) if (originals.has(n.n)) expect(await run("mig:readFile", { id: n.attachments![0]! })).toEqual(originals.get(n.n));
+  });
+});
+
+describe("a table with .retain()", () => {
+  const sealed = async () => (await sql<{ _id: string; e: unknown }>(`SELECT "_id", "_e2ee" IS NOT NULL AS e FROM "refs"`)).map((r) => [r._id, r.e]);
+  /** Every document of `refs` leaves for the archive. */
+  const leave = async () => {
+    COLD_MOVER.on = true;
+    await expect.poll(async () => {
+      await runInDurableObject(shardStub(), (i) => (i as unknown as { armAlarm(): void }).armAlarm());
+      await runDurableObjectAlarm(shardStub());
+      return sealed();
+    }, { timeout: 20_000 }).toEqual([]);
+    COLD_MOVER.on = false;
+  };
+
+  it("a migration goes over the documents that are in the shard, and one that leaves under way does not hold it up", async () => {
+    await setup();
+    await run("refs:insert", { doc: { title: "archived in clear" } });
+    await leave();
+    const here = await run("refs:insert", { doc: { title: "here" } });
+    await run("mig:start", { table: "refs", direction: "encrypt" });
+    await poll(async () => (await status("encrypt", "refs")).state !== "running");
+    expect(await status("encrypt", "refs")).toMatchObject({ state: "done", changed: 1 });
+    expect(await sealed()).toEqual([[here, 1]]);
+
+    await clearNotes();
+    const batches: unknown[] = [];
+    const org = await serverOrg();
+    const st = await runClientMigration({
+      transport: {
+        ...transport,
+        query: async (fn, a) => {
+          const r = await transport.query(fn, a);
+          if (fn !== "mig:batch") return r;
+          batches.push((r as { page: Array<{ id: string }> }).page.map((d) => d.id));
+          if (batches.length === 1) await leave();
+          return r;
+        },
+      },
+      module: "mig", manifest, table: "refs", direction: "decrypt", shard: SHARD, keyring: keyring(), org, refreshOrg: serverOrg, minHead: { chainGen: org.state.chainGen, seq: org.state.seq },
+    });
+    expect(batches[0]).toEqual([here]);
+    expect(st).toMatchObject({ state: "done", changed: 0, conflicts: 0 });
+  });
+
+  it("a document whose trigger asks for an archived one is refused, and the job does not end as if it were sealed", async () => {
+    await setup();
+    const old = await run("refs:insert", { doc: { title: "archived" } });
+    await leave();
+    await run("notes:insertMany", { docs: [{ n: 1000, title: "clear title", body: "clear body" }] });
+    trigger.reads = old;
+    try {
+      await run("mig:start", { table: "notes", direction: "encrypt" });
+      await poll(async () => (await status("encrypt")).state !== "running");
+    } finally {
+      delete trigger.reads;
+    }
+    expect(await status("encrypt")).toMatchObject({ state: "failed", lastError: expect.stringContaining("ArchivedDocument") });
+    await sql(`DELETE FROM "notes"`);
   });
 });
 

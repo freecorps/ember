@@ -17,7 +17,7 @@ import type { AuthTableDescriptor } from "@freecorps/ember-auth";
 import { composeApp, e2eeEnvelopeValidator, e2eeFunctionProblem, e2eeQueryOverlaps, type E2eeClientManifest, envDeclarationOf, type EnvDeclaration, isAppDefinition, isProjectionTable, isTriggersDefinition, resolveTriggers, shapeHasBlobs, schemaInService, splitFunctionName, type AppDefinition, type DashboardManifest, type E2eeManifest, type HttpRouter, type ReplicaTableSpec, type SchemaDefinition, type SchemaManifest, type TableManifest, type TypedRouteSpec } from "@freecorps/ember-server";
 import { authTodoWarning, explainAuthTodos } from "../auth-todo.ts";
 import { notMigratedWarning } from "../not-migrated.ts";
-import { authModeOf, dueRuntimeProblem, globalRuntimeProblem, loadProjectCode, projectionRuntimeProblem, projectionsOf, runtimeDueIndexes, runtimeGlobalIndexes, runtimeProjections, type LoadedProject } from "../build.ts";
+import { authModeOf, dueRuntimeProblem, globalRuntimeProblem, loadProjectCode, projectionRuntimeProblem, projectionsOf, retainRuntimeProblem, runtimeColdRows, runtimeDueIndexes, runtimeGlobalIndexes, runtimeProjections, type LoadedProject } from "../build.ts";
 import type { Project } from "../config.ts";
 import { discover } from "../modules.ts";
 import { aiGuidelines } from "./ai.ts";
@@ -341,8 +341,8 @@ export async function codegen(project: Project, opts: CodegenOptions = {}): Prom
   // An `.e2ee()` table (scope other than `user`) whose triggers lack the epoch guard (`E2ee.epochTriggers`, marked with
   // Symbol.for("ember.e2ee.epochGuard")): the server then ACCEPTS a write sealed under a superseded epoch (contracts.md).
   for (const w of epochGuardWarnings(manifest.schema.tables, loaded.triggers)) warnings.push(w);
-  // `.due()` (#247), `{ global: true }` (#248) or projections (#249) on a runtime without support for it: `ember deploy` and `ember dev` refuse it.
-  for (const problem of [dueRuntimeProblem(manifest.schema, runtimeDueIndexes(project.dir)), globalRuntimeProblem(manifest.schema, runtimeGlobalIndexes(project.dir)), projectionRuntimeProblem(projectionsOf(loaded), runtimeProjections(project.dir))]) {
+  // `.due()` (#247), `{ global: true }` (#248), projections (#249) or `.retain()` (#222) on a runtime without support for it: `ember deploy` and `ember dev` refuse it.
+  for (const problem of [dueRuntimeProblem(manifest.schema, runtimeDueIndexes(project.dir)), globalRuntimeProblem(manifest.schema, runtimeGlobalIndexes(project.dir)), projectionRuntimeProblem(projectionsOf(loaded), runtimeProjections(project.dir)), retainRuntimeProblem(manifest.schema, runtimeColdRows(project.dir))]) {
     if (problem) warnings.push(problem);
   }
   for (const o of overlaps.values()) {

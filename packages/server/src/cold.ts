@@ -5,7 +5,7 @@
 // The rule that keeps a row from being lost or doubled: its lines leave the shard only in the transaction that also writes their place in
 // the archive, and that transaction compares the rows as they are now with the lines of a file that R2 is known to have.
 
-import { decodeJson, encodeJson, encodeJsonStable, fromJSONValue, keySuccessor, rangeFor } from "@freecorps/ember-values";
+import { decodeJson, encodeJson, encodeJsonStable, fromJSONValue, keySuccessor, rangeFor, type Shape } from "@freecorps/ember-values";
 import { refsOf } from "./blobs.ts";
 import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import { childrenOf, type WithinManifest } from "./groups.ts";
@@ -15,15 +15,20 @@ import { fieldOf } from "./layout.ts";
 import type { PushedFilter } from "./pushdown.ts";
 import { sqlScan, type TableRuntime } from "./query.ts";
 import type { RetainRule } from "./retain.ts";
-import type { SchemaManifest } from "./schema.ts";
+import { storedDocument } from "./e2ee.ts";
+import { shapeAccepts } from "./migrate.ts";
+import type { SchemaManifest, TableManifest } from "./schema.ts";
 import type { Doc, RowChange } from "./types.ts";
 import { sum } from "./upgrade.ts";
+import { writeShapeOf } from "./variants.ts";
 
 export const COLD_FILES = "_ember_cold";
 export const COLD_IDS = "_ember_cold_ids";
 export const COLD_HELD = "_ember_cold_held";
 export const COLD_REFS = "_ember_cold_refs";
 export const COLD_SHAPES = "_ember_cold_shapes";
+export const COLD_TIMES = "_ember_cold_times";
+const NAMED_SHAPES = `FROM ${COLD_FILES} AS f JOIN ${COLD_SHAPES} AS s ON s.id = f.shape WHERE f.upto > 0 AND f.state != 'gone'`;
 
 /** Made by the first file of a shard: one without old rows has none of them. */
 export const COLD_DDL: readonly string[] = [
@@ -33,6 +38,8 @@ export const COLD_DDL: readonly string[] = [
   // (`at`: the lines of the file that counted before the rows left that name it.)
   `CREATE TABLE IF NOT EXISTS ${COLD_REFS} (id TEXT NOT NULL, file INTEGER NOT NULL, at INTEGER NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (id, file, at)) WITHOUT ROWID`,
   `CREATE TABLE IF NOT EXISTS ${COLD_SHAPES} (id INTEGER PRIMARY KEY, shape TEXT NOT NULL)`,
+  // (The values of `by` in a file, each once and in order, as 64-bit floats: `ColdStore.times`.)
+  `CREATE TABLE IF NOT EXISTS ${COLD_TIMES} (file INTEGER PRIMARY KEY, times BLOB NOT NULL)`,
   // Last: where it is, the others are (`hasTables`), also when an operator accepted a transaction that was saved halfway.
   `CREATE TABLE IF NOT EXISTS ${COLD_FILES} (
     id INTEGER PRIMARY KEY,
@@ -45,6 +52,7 @@ export const COLD_DDL: readonly string[] = [
     hi REAL,
     rows INTEGER NOT NULL DEFAULT 0,
     bytes INTEGER NOT NULL DEFAULT 0,
+    size INTEGER NOT NULL DEFAULT 0,
     upto INTEGER NOT NULL DEFAULT 0,
     sum TEXT NOT NULL DEFAULT '0',
     at REAL NOT NULL,
@@ -59,6 +67,8 @@ export const COLD_LIMITS = {
   /** Of one group, which leaves in one transaction: its rows are in memory, their lines, and what subscribers and the change log hear. */
   group: 4_000_000,
 };
+/** Values of `by` in memory: 4 MB. */
+const KNOWN_TIMES = 500_000;
 /** Rows read at a time, and bytes of one above which it is read by itself: how much one statement gives is then known. */
 const SCAN = { rows: 50, bytes: 20_000 };
 
@@ -83,7 +93,9 @@ export type ColdFile = {
   hi: number | null;
   /** Lines of the file. Only the first `upto` count. */
   rows: number;
+  /** Of the object in R2, and of its text in memory. */
   bytes: number;
+  size: number;
   upto: number;
   /** `DocSetHash` of the first `upto` lines. */
   sum: string;
@@ -160,8 +172,50 @@ export type ColdDeps = {
 };
 export type GroupRow = { table: string; row: SqlRow; doc: Doc };
 
+/** What a table's documents are as they leave: as they are stored, and where they are found by their parent. */
+type ArchivedShape = { document: Shape; within?: [table: string, field: string] };
+const archivedShape = (t: TableManifest): ArchivedShape => ({ document: storedShape(t), ...(t.within ? { within: [t.within.table, t.within.field] } : {}) });
+const storedShape = (t: TableManifest): Shape => (t.e2ee ? storedDocument(t.document, t.e2ee) : writeShapeOf(t));
+
+/**
+ * Why `next` cannot be the schema of a shard with an archive, whose documents are given as they were when they left: what they may be has to be
+ * something that `next` allows. Compared with the shape of each file and not with the schema before, since a field or a table may have gone and
+ * come back as something else. A field that `next` does not have is no reason: a document may still have it, as a query's answer may.
+ */
+export function archiveRefusals(driver: SqlDriver, next: SchemaManifest): Array<{ table: string; field?: string; reason: string }> {
+  // (The last of the tables to be made: a shard that was stopped among them has nothing in the archive.)
+  if (!driver.exec(`SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = '${COLD_FILES}'`).rows.length) return [];
+  const out = new Map<string, { table: string; field?: string; reason: string }>();
+  const refuse = (table: string, field: string | undefined, reason: string) => out.set(`${table}.${field ?? ""}`, { table, ...(field === undefined ? {} : { field }), reason });
+  const until = "as long as the archive of .retain() has documents of this table";
+  for (const r of driver.exec(`SELECT DISTINCT s.shape AS shape ${NAMED_SHAPES}`).rows) {
+    for (const [table, was] of Object.entries(JSON.parse(String(r.shape)) as Record<string, ArchivedShape>)) {
+      const t = Object.hasOwn(next.tables, table) ? next.tables[table]! : undefined;
+      if (!t) continue;
+      const [from, to] = [was.document, storedShape(t)];
+      const { within } = archivedShape(t);
+      if (encodeJson(within ?? null) !== encodeJson(was.within ?? null)) refuse(table, undefined, `${was.within ? `it was .within("${was.within.join('", "')}")` : "it was .within() no table"}, by which its archived documents are found: that cannot change ${until}`);
+      if (from.kind !== "object" || to.kind !== "object") {
+        if (!shapeAccepts(from, to)) refuse(table, undefined, `archived documents may match none of its variants: each that they had has to stay ${until}`);
+        continue;
+      }
+      for (const [field, f] of Object.entries(to.fields)) {
+        const had = Object.hasOwn(from.fields, field) ? from.fields[field]! : undefined;
+        if (!had ? !f.optional : had.optional && !f.optional) refuse(table, field, `archived documents may not have ${field}: it has to be v.optional(...) ${until}`);
+        else if (had && !shapeAccepts(had.shape, f.shape)) refuse(table, field, `archived documents may have a value in ${field} that its new type does not allow: it has to allow those of before ${until} (or add another field)`);
+      }
+    }
+  }
+  return [...out.values()];
+}
+
 export class ColdStore {
   private exists: boolean | undefined;
+  /** Of `readable`; undefined: read it again. */
+  private list: readonly ColdFile[] | undefined;
+  /** Of `times`, by file, and how many numbers they are. */
+  private readonly known = new Map<number, Float64Array>();
+  private knownTimes = 0;
   /** By table, every table within it. */
   private readonly below: ReadonlyMap<string, Array<WithinManifest & { child: string }>>;
 
@@ -171,6 +225,10 @@ export class ColdStore {
 
   private readonly rows = (sql: string, ...p: SqlValue[]): SqlRow[] => this.d.driver.exec(sql, ...p).rows;
 
+  /** What the engine read at boot says it, or else the first who asks. */
+  opened(objects: ReadonlySet<string> | ReadonlyMap<string, unknown>): void {
+    this.exists = objects.has(COLD_FILES);
+  }
   /** Whether the shard has ever had a file (probed once). */
   hasTables(): boolean {
     this.exists ??= this.rows(`SELECT 1 AS x FROM pragma_table_info('${COLD_FILES}') LIMIT 1`).length > 0;
@@ -188,19 +246,52 @@ export class ColdStore {
   private fileOf(r: SqlRow): ColdFile {
     const { by, where } = decodeJson(String(r.spec)) as { by: string; where?: Record<string, unknown> };
     const num = (x: SqlValue | undefined) => (x === null || x === undefined ? null : Number(x));
-    return { id: Number(r.id), table: String(r.tbl), by, ...(where ? { where } : {}), key: String(r.key), state: String(r.state) as ColdState, lo: num(r.lo), hi: num(r.hi), rows: Number(r.rows), bytes: Number(r.bytes), upto: Number(r.upto), sum: String(r.sum), at: Number(r.at) };
+    return { id: Number(r.id), table: String(r.tbl), by, ...(where ? { where } : {}), key: String(r.key), state: String(r.state) as ColdState, lo: num(r.lo), hi: num(r.hi), rows: Number(r.rows), bytes: Number(r.bytes), size: Number(r.size), upto: Number(r.upto), sum: String(r.sum), at: Number(r.at) };
   }
   /** The files in these states, oldest first. */
   files(...states: ColdState[]): ColdFile[] {
     if (!this.hasTables()) return [];
     return this.rows(`SELECT * FROM ${COLD_FILES} WHERE state IN (${states.map(() => "?").join(", ")}) ORDER BY id`, ...states).map((r) => this.fileOf(r));
   }
+  /** The files that a query reads, whose list a shard with years of old rows does not read from its tables each time. */
+  readable(): readonly ColdFile[] {
+    return (this.list ??= this.files("moving", "done").filter((f) => f.upto > 0));
+  }
+  /**
+   * The values of `by` that the file has, in order: a file with one late row reaches over years that it has nothing of. In memory while they
+   * are few, since each run of a query asks again.
+   */
+  times(f: ColdFile, exec: (sql: string, ...p: SqlValue[]) => SqlRow[]): Float64Array {
+    let known = this.known.get(f.id);
+    if (!known) {
+      const blob = exec(`SELECT times FROM ${COLD_TIMES} WHERE file = ?`, f.id)[0]?.times as Uint8Array | ArrayBuffer | undefined;
+      // (A copy: a view of 64-bit floats has to begin at a multiple of 8.)
+      known = new Float64Array(blob instanceof Uint8Array ? blob.slice().buffer : (blob ?? new ArrayBuffer(0)));
+      if ((this.knownTimes += known.length) > KNOWN_TIMES) {
+        this.known.clear();
+        this.knownTimes = known.length;
+      }
+      this.known.set(f.id, known);
+    }
+    return known;
+  }
+  /** Those that may have the document: by a hash of its id. */
+  filesOf(id: string, exec: (sql: string, ...p: SqlValue[]) => SqlRow[]): ColdFile[] {
+    if (!this.hasTables()) return [];
+    const ids = new Set(exec(`SELECT file FROM ${COLD_IDS} WHERE h = ?`, idHash(id)).map((r) => Number(r.file)));
+    return ids.size ? this.readable().filter((f) => ids.has(f.id)) : [];
+  }
+  /** Which of these documents count, of those that the file has a line of: one may be back in the shard, or erased. */
+  counted(file: ColdFile, ids: readonly string[], exec: (sql: string, ...p: SqlValue[]) => SqlRow[]): (id: string) => boolean {
+    if (!ids.length) return () => false;
+    const there = new Set(exec(`SELECT h FROM ${COLD_IDS} WHERE h IN (SELECT value FROM json_each(?)) AND file = ?`, JSON.stringify(ids.map(idHash)), file.id).map((r) => Number(r.h)));
+    return (id) => there.has(idHash(id));
+  }
   /** Whether rows of `table`, or of its group, are in the archive: of the group as it is now, or as it was when they left. */
   holds(table: string): boolean {
     if (!this.hasTables()) return false;
     const top = this.d.rules.get(table)?.table ?? table;
-    const files = `FROM ${COLD_FILES} AS f JOIN ${COLD_SHAPES} AS s ON s.id = f.shape WHERE f.upto > 0 AND f.state != 'gone'`;
-    return this.rows(`SELECT 1 AS x ${files} AND (f.tbl = ? OR EXISTS (SELECT 1 FROM json_each(s.shape) AS t WHERE t.key = ?)) LIMIT 1`, top, table).length > 0;
+    return this.rows(`SELECT 1 AS x ${NAMED_SHAPES} AND (f.tbl = ? OR EXISTS (SELECT 1 FROM json_each(s.shape) AS t WHERE t.key = ?)) LIMIT 1`, top, table).length > 0;
   }
   /** Whether a document with this id was archived. (One in 10^9 that never was may be taken for one: the file says.) */
   archived(id: string, exec: (sql: string, ...p: SqlValue[]) => SqlRow[] = this.rows): boolean {
@@ -318,16 +409,18 @@ export class ColdStore {
     return this.files("writing").at(-1)!;
   }
 
-  /** The shapes that the documents of the group of `top` have now, each written once: what a later schema is compared with. */
+  /** What the documents of the group of `top` are now, each written once: what a later schema is compared with (`archiveRefusals`). */
   private shapeId(top: string): number {
-    const shape = encodeJsonStable(Object.fromEntries([...this.d.rules].filter(([, r]) => r.table === top).map(([table]) => [table, this.d.manifest.tables[table]!.document])));
+    const shape = encodeJsonStable(Object.fromEntries([...this.d.rules].filter(([, r]) => r.table === top).map(([table]) => [table, archivedShape(this.d.manifest.tables[table]!)])));
     const known = this.rows(`SELECT id FROM ${COLD_SHAPES} WHERE shape = ?`, shape)[0] ?? this.rows(`INSERT INTO ${COLD_SHAPES} (shape) VALUES (?) RETURNING id`, shape)[0]!;
     return Number(known.id);
   }
 
   /** R2 has the file, and gave it back as it was written. */
-  written(file: ColdFile, groups: readonly ColdGroup[], bytes: number, now: number): void {
-    this.rows(`UPDATE ${COLD_FILES} SET state = 'moving', lo = ?, rows = ?, bytes = ?, at = ? WHERE id = ? AND state = 'writing'`, groups[0]!.by, groups.reduce((n, g) => n + g.lines.length, 0), bytes, now, file.id);
+  written(file: ColdFile, groups: readonly ColdGroup[], { bytes, size }: { bytes: number; size: number }, now: number): void {
+    this.known.delete(file.id);
+    this.rows(`INSERT OR REPLACE INTO ${COLD_TIMES} (file, times) VALUES (?, ?)`, file.id, new Uint8Array(Float64Array.from(new Set(groups.map((g) => g.by))).buffer));
+    this.rows(`UPDATE ${COLD_FILES} SET state = 'moving', lo = ?, rows = ?, bytes = ?, size = ?, at = ? WHERE id = ? AND state = 'writing'`, groups[0]!.by, groups.reduce((n, g) => n + g.lines.length, 0), bytes, size, now, file.id);
   }
 
   /**
@@ -353,6 +446,7 @@ export class ColdStore {
       hi = g.by;
     }
     if (!out.length) return { changes: [], moved: 0, ended };
+    this.list = undefined;
     const refs = new Map<string, number>();
     for (const x of out) for (const id of refsOf(this.d.table(x.table).layout.document)(x.doc)) refs.set(id, (refs.get(id) ?? 0) + 1);
     const taking: Taking = { from: file.upto, out: {} };
@@ -374,11 +468,12 @@ export class ColdStore {
 
   /** Nothing more leaves by this file. */
   end(file: ColdFile, now: number): void {
+    this.list = undefined;
     this.rows(`UPDATE ${COLD_FILES} SET state = CASE WHEN upto > 0 THEN 'done' ELSE 'gone' END, at = ? WHERE id = ?`, now, file.id);
   }
   /** The row goes too: its object was deleted. */
   forget(ids: readonly number[]): void {
-    this.rows(`DELETE FROM ${COLD_FILES} WHERE state = 'gone' AND id IN (SELECT value FROM json_each(?))`, JSON.stringify(ids));
+    for (const id of ids) if (this.rows(`DELETE FROM ${COLD_FILES} WHERE state = 'gone' AND id = ? RETURNING id`, id).length) this.rows(`DELETE FROM ${COLD_TIMES} WHERE file = ?`, id);
   }
   /** Until then the group stays in the shard. */
   hold(id: string, until: number, why: "size" | "restored"): void {
