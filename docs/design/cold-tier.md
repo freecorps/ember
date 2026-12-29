@@ -180,7 +180,7 @@ One file at a time for each shard. Every step is safe to be cut, and to be done 
 
 **When it runs.** Not at the ms at which a row is old: that would make a file for each row. It wakes when the oldest row that is not held is `linger` older than it has to be (a tenth of `hot`, at most 30 days), and then moves everything that is old. A held group counts from the end of its hold.
 
-**When it waits:** for an import; while the shard is not in the catalog; while the index it finds the rows by, or that of a `.within()` in the group, is being built, since it would leave rows behind; during an export of the shard, but for the file that is open, which it finishes (step 4); and with a growing pause after a failure. An import holds it until one day after its end, since `ember import verify` reads the rows of the shard, or for 7 days after its last call when nobody ends it. What it waits for, and why it last failed, is `oldRows` in the shard's status.
+**When it waits:** for an import; while the shard is not in the catalog; while the index it finds the rows by, or that of a `.within()` in the group, is being built, since it would leave rows behind; while an export or `ember import verify` reads the shard, also in the middle of a file; and with a growing pause after a failure. An import holds it until one day after its end, since `ember import verify` reads the rows of the shard, or for 7 days after its last call when nobody ends it. What it waits for, and why it last failed, is `oldRows` in the shard's status.
 
 **What it costs** (rows of 0.5 KB, two indexes each and the creation index, SQLite in memory on a laptop): the transaction that takes 250 rows out runs for 2 to 5 ms, and that of one group of 2,000 rows, the largest there is, for 13 ms at most. Reading 250 rows takes 1 to 6 ms. The bytes of a real disk are not in these numbers. Its changes are often over the change log's 128 KiB for one commit, so a client that was away during a move gets whole answers when it comes back, and not only what changed.
 
@@ -205,7 +205,12 @@ One file at a time for each shard. Every step is safe to be cut, and to be done 
   - **The object of before stays for 30 days**, and there is no way to delete it at once (this note had a `--now`). Every other delete in Ember is like that: a restore to a point in time brings back any row of the last 30 days, and the platform has no way to forget one. An erased row is no worse off.
   - **No trigger runs**, and the aggregates lost the rows when they left. Rows that are still in the shard are not touched, old ones included.
   - **To erase a tenant:** delete the rows of its shard with a function of the app (`writeRetained` for the old ones), and then `ember cold erase <kind:key> --all`. In that order, since a row may leave in between.
-- **`ember export`** includes the archive. The mover waits while an export of the shard runs, and an export that finds an open file waits for it, so no row is missed or given twice. What holds the mover is each page of the export, for 10 minutes: one that died holds nothing for longer. A page that comes later than that, when a file has left meanwhile, is refused, and the export of that shard starts again.
+- **`ember export`** includes the archive. ✅, as lines of each table after those of the shard, so `ember import ember` takes it as any other. No row leaves while the shard is read, so none is missed or given twice; a file that is open stays open.
+  - **What holds the mover** is each page of the export, for 10 minutes: one that died holds nothing for longer. Each page also says what the archive was at the page before (`cold.mark`: the files and how many of their lines count). If it is not that any more, because of an `ember cold restore` or `erase`, or a pause of more than 10 minutes in which rows left, the page is refused (`ArchiveChanged`) and so the export fails: a ZIP cannot take back what it has. Run it again.
+  - **A file that R2 has lost** does not stop it. The export has the rest, says so, and exits 1 (`--allow-missing`).
+  - **An older CLI**, which would leave the old rows out without a word, is refused (`ArchiveNotUnderstood`).
+  - The old rows of the shard are on the disk of whoever exports for as long as that shard takes, unpacked. An import puts all of them in the shard, from where they leave again: a shard and its archive that are over 10 GB together do not come back that way (#1066).
+- **`ember import verify`** ✅ adds the `DocSetHash` of the documents in R2 to that of the shard's rows, in the same way, and asks a shard again from its start when its archive changed.
 - **An import** into any table of a group that has an archive is refused: a document could be on both sides, and a line would have an archived order above it.
 
 ### 7.7 Steps
@@ -216,5 +221,5 @@ One file at a time for each shard. Every step is safe to be cut, and to be done 
 4. Operators:
    - `status`, `verify` and `restore`. ✅
    - `erase`, the sweep of files that a recovery left without a name, and erasing a tenant. ✅
-   - `export`, and `ember import verify` of a shard with an archive.
+   - `export`, and `ember import verify` of a shard with an archive. ✅
    - The comparison of formats and the case of 1 million rows.

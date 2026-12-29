@@ -4,6 +4,7 @@ import { describe, expect, test } from "vitest";
 import { countRefs, createEngine, defineSchema, defineTable, defineTriggers, docDigest, DocSetHash, groupsOfLines, makeIdMicros, planMigration, readLine, seededRandom, v, writeRetained } from "../src/index.ts";
 import { decodeJson } from "@freecorps/ember-values";
 import { COLD_LIMITS, idHash } from "../src/cold.ts";
+import { countMoved } from "../src/fine.ts";
 import { recountFiles } from "../src/rebuild.ts";
 import { archive, at, DAY, error, FORMATS, groupsNow, NOW, shards, shop, type T } from "./cold-shard.ts";
 import { addFile, prng } from "./fixtures.ts";
@@ -756,5 +757,55 @@ describe("a schema that archived documents may not fit", () => {
     const t = gone();
     expect(refused(t, { orders: sealed("optional") })).toEqual([]);
     expect(refused(t, { orders: sealed("required") })).toEqual(["orders._e2ee"]);
+  });
+});
+
+describe("what an export and `ember import verify` read", () => {
+  const lines = (a: { text: string }) => a.text.trimEnd().split("\n").map(readLine);
+
+  test("the archive's mark is another one after each thing that changes what counts", () => {
+    const t = at();
+    const [a, b] = [order(t, 41 * DAY), order(t, 40 * DAY)];
+    const marks = [t.cold.mark()];
+    const groups = groupsNow(t);
+    const file = t.driver.transaction(() => t.cold.claim(t.rule, "cold/x", t.clock.now));
+    t.driver.transaction(() => t.cold.written(file, groups, { bytes: 1, size: 1 }, t.clock.now));
+    // No row has left yet.
+    expect(t.cold.mark()).toEqual(marks[0]);
+    const step = (f: () => unknown) => (t.driver.transaction(f), marks.push(t.cold.mark()));
+    for (const g of groups) step(() => t.cold.move(file, [g], g.lines.map((l) => docDigest(readLine(l).doc)), t.clock.now));
+    t.driver.transaction(() => t.cold.end(file, t.clock.now));
+    expect(t.cold.mark()).toEqual(marks.at(-1));
+    step(() => t.cold.restore(t.cold.file(file.id)!, groups.slice(0, 1), NOW + DAY, t.clock.now));
+    expect(marks.map((m) => [m.files, m.documents])).toEqual([[0, 0], [1, 5], [1, 10], [1, 5]]);
+    expect(new Set(marks.map((m) => m.mark)).size).toBe(4);
+    expect(t.cold.countedNow(t.cold.file(file.id)!, groups.flatMap((g) => g.lines.map(readLine))).filter((l) => l.table === "orders").map((l) => l.doc._id)).toEqual([b]);
+    expect(docs(t, "orders").map((d) => d._id)).toEqual([a]);
+  });
+
+  test("old rows come with the files that they name, and without a table that the schema has no more", () => {
+    const t = at();
+    const [kept, gone] = [addFile(t.driver, 1), addFile(t.driver, 2)];
+    order(t, 40 * DAY, 1, { scan: kept });
+    order(t, 41 * DAY, 0, { scan: gone });
+    const a = archive(t);
+    t.sql(`DELETE FROM _files WHERE id = '${gone}'`);
+    t.sql(`INSERT INTO _files_deleted (id, at) VALUES ('${gone}', 1)`);
+    const page = t.engine.importer.archivePage(lines(a));
+    expect(page).toEqual({ docs: lines(a), refs: [kept], deleted: [gone] });
+    const next = at(defineSchema({ shards, tables: { orders: orders({}, true) } }) as never, { driver: t.driver }) as T;
+    expect(next.engine.importer.archivePage(lines(a))).toMatchObject({ docs: lines(a).filter((l) => l.table === "orders"), without: ["lines", "notes"] });
+  });
+
+  test("a document whose time an import moved is compared by the one it came with, also after another import", () => {
+    const t = at();
+    const id = order(t, 40 * DAY, 0);
+    const [was] = docs(t, "orders");
+    t.sql(`CREATE TABLE _import_moved (tbl TEXT NOT NULL, id TEXT NOT NULL, time REAL NOT NULL, at REAL NOT NULL, PRIMARY KEY (tbl, id)) STRICT, WITHOUT ROWID`);
+    t.sql(`INSERT INTO _import_moved VALUES ('orders', '${id}', 5, ${was._creationTime}), ('carts', 'carts_x', 5, 6)`);
+    const a = archive(t);
+    expect(t.engine.importer.asTheyCame(lines(a)).map((l) => l.doc)).toEqual([{ ...was, _creationTime: 5 }]);
+    countMoved(t.driver, () => ({ compact: false }) as never, (table) => t.cold.holds(table));
+    expect(t.sql(`SELECT id FROM _import_moved`)).toEqual([{ id }]);
   });
 });
