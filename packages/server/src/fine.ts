@@ -47,6 +47,24 @@ export function rememberMoved(driver: SqlDriver, table: string, moved: ReadonlyM
   for (const [id, { time, at }] of moved) driver.exec(`INSERT OR REPLACE INTO "${MOVED_TABLE}" ("tbl", "id", "time", "at") VALUES (?, ?, ?, ?)`, table, id, time, at);
 }
 
+/** One that comes back from the archive (`was`: the time that it had there) to another place, `at`. The time it came with stays the first one. */
+export function movedAgain(driver: SqlDriver, table: string, id: string, was: number, at: number): void {
+  const time = movedTimes(driver, table, new Map([[id, was]])).get(id) ?? was;
+  if (time === at) forgetMoved(driver, table, [id]);
+  else rememberMoved(driver, table, new Map([[id, { time, at }]]));
+}
+
+type Moved = [id: string, time: number, at: number];
+/** What is remembered of these documents, for `putMoved` to put back. */
+export function movedOf(driver: SqlDriver, table: string, ids: readonly string[]): Moved[] {
+  if (!hasMoved(driver)) return [];
+  return [...idChunks(ids)].flatMap((chunk) => rows(driver, `SELECT "id", "time", "at" FROM "${MOVED_TABLE}" WHERE "tbl" = ? AND "id" IN (SELECT value FROM json_each(?))`, table, chunk).map((r): Moved => [String(r.id), Number(r.time), Number(r.at)]));
+}
+export function putMoved(driver: SqlDriver, table: string, ids: readonly string[], was: readonly Moved[]): void {
+  forgetMoved(driver, table, ids);
+  rememberMoved(driver, table, new Map(was.map(([id, time, at]) => [id, { time, at }])));
+}
+
 /** How many documents of the shard are remembered. An entry of one that the app deleted since goes, but not of a table that has rows in the archive (`archived`): it may be one of those. `storage`: of a table, or undefined when the schema has none of that name. */
 export function countMoved(driver: SqlDriver, storage: (table: string) => TableStorage | undefined, archived: (table: string) => boolean = () => false): number {
   if (!hasMoved(driver)) return 0;

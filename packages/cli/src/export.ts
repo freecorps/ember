@@ -86,6 +86,7 @@ export async function exportEmber(o: { project: Project; target: ImportTarget; s
     const archive = async (shard: string, entry: ShardEntry, o: { named: Set<string>; deleted: Set<string> }) => {
       const tables = new Map<string, { path: string; rows: number }>();
       const without = new Set<string>();
+      const fields = new Map<string, number>();
       for (let after: number | null = 0; after !== null; ) {
         const p: ImportColdPage & { lost: Array<{ key: string; table: string; documents: number; problem: string }>; next: number | null } = await admin.call("GET", `/api/_ember/import/cold?${new URLSearchParams({ shard, cold: cold!, after: String(after) })}`);
         const lines = new Map<string, string[]>();
@@ -101,6 +102,7 @@ export async function exportEmber(o: { project: Project; target: ImportTarget; s
         }
         names(p, o);
         for (const t of p.without ?? []) without.add(t);
+        for (const f of p.withoutFields ?? []) fields.set(`${f.table}.${f.field}`, (fields.get(`${f.table}.${f.field}`) ?? 0) + f.documents);
         for (const f of p.lost) {
           entry.archiveLost = (entry.archiveLost ?? 0) + f.documents;
           log(`warning: ${shard}: ${f.documents} old rows of ${f.table} and what is below them are not in the export: ${f.problem} (${f.key})`);
@@ -108,6 +110,7 @@ export async function exportEmber(o: { project: Project; target: ImportTarget; s
         after = p.next;
       }
       if (without.size) log(`${shard}: old rows of ${[...without].sort().join(", ")} left out: the schema has no such table any more`);
+      for (const [f, n] of [...fields].sort()) log(`warning: ${shard}: ${f} left out of ${n} old rows: the schema has no such field any more, and no import would take them with it. To have it in the export, put it back as v.optional(...) first`);
       return tables;
     };
     for (const shard of [...new Set(o.shards)].sort()) {
