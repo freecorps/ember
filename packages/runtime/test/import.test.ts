@@ -3,7 +3,7 @@
 // the local R2), the verify hash, and what live subscribers see.
 import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
-import { defineSchema, defineTable, DocSetHash, fileKey, IMPORT_IDLE_MS, makeConvexId, makeId, newStorageId, seededRandom, storageDigestDoc, v } from "@freecorps/ember-server";
+import { defineSchema, defineShard, defineTable, DocSetHash, fileKey, IMPORT_IDLE_MS, makeConvexId, makeId, mutationGeneric, newStorageId, seededRandom, storageDigestDoc, v } from "@freecorps/ember-server";
 import { decodeJson, encodeJson } from "@freecorps/ember-values";
 import { setEmberConfig } from "../src/config.ts";
 import { forgetVerifiedInIsolate } from "../src/shard.ts";
@@ -142,6 +142,28 @@ describe("import endpoints", () => {
       want.add(doc);
       expect(((await (await admin(`hash?shard=${shard}&table=docs`)).json()) as any).value).toMatchObject({ count: 1, sum: want.sum });
       expect(await files()).toEqual([{ id: kept.id, refcount: 1, state: "ready" }]);
+    } finally {
+      setEmberConfig(config);
+    }
+  });
+
+  it("a .shard() table takes the rows of its own shard only, from a mutation and from an import (#214)", async () => {
+    const shard = "org:acme";
+    const { crons: _c, triggers: _t, ...base } = config;
+    const notes = defineTable({ org: v.string(), text: v.string() }).shard("org", "org");
+    const add = mutationGeneric({ args: { org: v.string() }, handler: (ctx, { org }) => void ctx.db.insert("notes" as never, { org, text: "t" } as never) });
+    setEmberConfig({ ...base, schema: defineSchema({ shards: { org: defineShard({ key: v.string() }) }, tables: { notes } }), functions: { "notes:add": add } } as never);
+    try {
+      const send = async (org: string, to: string) => (await api("mutation", { fn: "notes:add", args: { org }, shard: to })).body;
+      expect(await send("acme", shard)).toMatchObject({ ok: true });
+      expect((await send("globex", shard)).error).toMatchObject({ code: "WrongShard", data: { table: "notes", field: "org", expected: "org:globex", shard } });
+      expect((await send("acme", "user:acme")).error).toMatchObject({ code: "WrongShard", data: { expected: "org:acme", shard: "user:acme" } });
+
+      await post("begin", { shard, tables: ["notes"] });
+      const row = (org: string) => ({ _id: makeId("notes", 1, rnd), _creationTime: 1, org, text: "imported" });
+      const docs = [row("acme"), row("globex")];
+      expect((await post("batch", { shard, table: "notes", docs })).body.value).toMatchObject({ written: 1, invalid: [{ index: 1, id: docs[1]!._id, message: expect.stringContaining("belongs in org:globex, not in org:acme") }] });
+      expect(await runInDurableObject(shardStub(shard), (_i, st) => st.storage.sql.exec(`SELECT "org", count(*) AS n FROM "notes" GROUP BY 1`).toArray())).toEqual([{ org: "acme", n: 2 }]);
     } finally {
       setEmberConfig(config);
     }
