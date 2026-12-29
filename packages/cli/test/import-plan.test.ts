@@ -2,13 +2,15 @@
 // is repeated, and what a run says and does about a plan. The import as a whole: import-model.test.ts, import-convex-stops.test.ts.
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { defineImport, defineSchema, defineShard, defineTable, makeConvexId, seededRandom, v } from "@freecorps/ember-server";
 import type { Project } from "../src/config.ts";
 import { AdminClient, hashTables, importConvex, type ConvexImportOptions } from "../src/import-convex.ts";
 import type { OutBody } from "../src/import-bodies.ts";
 import { Window } from "../src/import-load.ts";
-import { partsFor, PlanWriter, readRefs, sortPart, writeRefs, type PlannedDoc, type PlanPart } from "../src/import-plan.ts";
+import { Buffers, dropSpare, partsFor, PlanWriter, readRefs, sortCost, sortPart, writeRefs, type PlannedDoc, type PlanPart, type SortedPart } from "../src/import-plan.ts";
 import { ZipWriter } from "../src/zip.ts";
 import { TMP } from "./helpers.ts";
 
@@ -99,6 +101,105 @@ describe("the files of a plan", () => {
     for await (const _ of two[1].docs()) n++;
     two[1].close();
     expect(n).toBe(docs.length);
+  });
+
+  it("take the memory of one that was closed, which is read no more, and never that of one that is open", async () => {
+    const parts = write(4);
+    const all = (await read(parts)).map((x) => x.map((d) => d.id));
+    const ids = async (s: SortedPart) => {
+      const out: string[] = [];
+      for await (const d of s.docs()) out.push(d.id);
+      return out;
+    };
+    const [a, b] = [await sortPart(dir, 0, parts[0]!), await sortPart(dir, 1, parts[1]!)];
+    const [ra, rb] = [a.docs()[Symbol.asyncIterator](), b.docs()[Symbol.asyncIterator]()];
+    const got = [(await rb.next()).value as PlannedDoc];
+    await ra.next();
+    a.close();
+    a.close();
+    const [c, d] = [await sortPart(dir, 2, parts[2]!), await sortPart(dir, 3, parts[3]!)];
+    await expect(ra.next()).rejects.toThrow(/closed/);
+    for (let x; !(x = await rb.next()).done; ) got.push(x.value);
+    expect(got.map((x) => x.id)).toEqual(all[1]);
+    expect([await ids(c), await ids(d)]).toEqual([all[2], all[3]]);
+    c.close();
+    const made = vi.spyOn(Buffer, "allocUnsafeSlow");
+    try {
+      // (Its bodies are not looked at: that takes buffers of its own.)
+      const again = await sortPart(dir, 2, { ...parts[2]!, bodies: 0 });
+      expect(made).not.toHaveBeenCalled();
+      expect(await ids(again)).toEqual(all[2]);
+      again.close();
+    } finally {
+      made.mockRestore();
+      d.close();
+    }
+  });
+
+  it("take no more memory than is said of them before they are open, whatever their sizes", async () => {
+    const MB = 1024 * 1024;
+    for (const size of [1, MB, MB + 1, 4 * MB + 1, 16 * MB, 16 * MB + 1, 63 * MB, 64 * MB]) {
+      const room = Buffers.room(size);
+      expect([size, room >= size, room <= Math.max(size + MB, 1.25 * size), Buffers.room(room)]).toEqual([size, true, true, room]);
+    }
+    const rnd = seededRandom(5);
+    const b = new Buffers(24 * MB);
+    const open: Buffer[] = [];
+    let [taken, most, made] = [0, 0, new Set<Buffer>()];
+    for (let i = 0; i < 3000; i++) {
+      const size = Math.ceil(rnd() ** 4 * 12 * MB);
+      if (rnd() < 0.5 && taken + Buffers.room(size) <= 24 * MB) {
+        const x = b.take(size);
+        expect(open.includes(x)).toBe(false);
+        expect(x.length).toBe(Buffers.room(size));
+        open.push(x), made.add(x), (taken += x.length);
+      } else if (open.length) {
+        const [x] = open.splice(Math.floor(rnd() * open.length), 1);
+        b.give(x!), (taken -= x!.length);
+      }
+      expect(b.bytes).toBeGreaterThanOrEqual(taken);
+      most = Math.max(most, b.bytes);
+    }
+    expect([most <= 24 * MB, made.size < 700]).toEqual([true, true]);
+    const [part] = write(1);
+    const s = await sortPart(dir, 0, part!);
+    expect(s.held).toBe(sortCost(part!));
+    s.close();
+  });
+
+  it("let go of their memory when they are closed, though somebody holds them, and when they are damaged", async () => {
+    setFlagsFromString("--expose-gc");
+    const gc = runInNewContext("gc") as () => void;
+    const parts = write(1).map((p) => ({ ...p, bodies: 0 }));
+    dropSpare();
+    // (A spy keeps what it returned.)
+    const made: Array<WeakRef<ArrayBufferLike>> = [];
+    const real = Buffer.allocUnsafeSlow;
+    Buffer.allocUnsafeSlow = (size) => {
+      const b = real(size);
+      made.push(new WeakRef(b.buffer));
+      return b;
+    };
+    try {
+      const part = await sortPart(dir, 0, parts[0]!);
+      const reader = part.docs()[Symbol.asyncIterator]();
+      await reader.next();
+      part.close();
+      dropSpare();
+      await vi.waitFor(() => {
+        gc();
+        expect([made.length, made[0]!.deref() === undefined]).toEqual([1, true]);
+      });
+      await expect(reader.next()).rejects.toThrow(/closed/);
+      expect(part.held).toBe(sortCost(parts[0]!));
+      // A damaged one gives it back: the next one makes none.
+      await expect(sortPart(dir, 0, { ...parts[0]!, sha256: "0" })).rejects.toThrow(/is damaged/);
+      expect(made.length).toBe(2);
+      (await sortPart(dir, 0, parts[0]!)).close();
+      expect(made.length).toBe(2);
+    } finally {
+      Buffer.allocUnsafeSlow = real;
+    }
   });
 
   it("a piece that is gone when it is read is an error of the reader alone", async () => {
@@ -569,7 +670,34 @@ describe.each(["import/load", "an older runtime"])("ember import convex (%s)", (
       const r = await e.run(zip, { fresh });
       expect([fresh, lines(r.invalidFile)]).toEqual([fresh, 1]);
       if (fresh) expect(r.invalid).toHaveLength(1);
+      expect(JSON.parse(readFileSync(r.stateFile!, "utf8"))).not.toHaveProperty("swap");
     }
+  });
+
+  it("a --fresh that stops before its own plan is whole leaves the file of invalid documents as it was, and one that stops after it has the new one", async () => {
+    const zip = await snapshot("invalid-stop.zip", { notes: [{ org: "a", title: "x", body: 1 }, { org: "a", title: "y" }] });
+    [route, text] = [byOrg, "a"];
+    const e = environment();
+    const file = (await e.run(zip)).invalidFile!;
+    const old = `${readFileSync(file, "utf8")}the old one\n`;
+    writeFileSync(file, old);
+    let n = 0;
+    route = (t, d) => { if (++n === 2) throw new Error("stopped in the pass"); return byOrg(t, d); };
+    await expect(e.run(zip, { fresh: true })).rejects.toThrow("stopped in the pass");
+    expect(readFileSync(`${file}.tmp`, "utf8").split("\n")).toHaveLength(2);
+    route = byOrg;
+    await e.run(zip);
+    expect([readFileSync(file, "utf8"), existsSync(`${file}.tmp`)]).toEqual([old, false]);
+    // It cannot take the place of a folder: a stop just after the state file.
+    rmSync(file);
+    mkdirSync(join(file, "x"), { recursive: true });
+    await expect(e.run(zip, { fresh: true })).rejects.toThrow(/invalid\.jsonl/);
+    rmSync(file, { recursive: true });
+    writeFileSync(file, old);
+    const now = readFileSync(`${file}.tmp`, "utf8");
+    expect(now.split("\n")).toHaveLength(2);
+    await e.run(zip);
+    expect([readFileSync(file, "utf8"), existsSync(`${file}.tmp`)]).toEqual([now, false]);
   });
 
   it("a shard that the schema does not have holds up no later run, once `route` is right", async () => {

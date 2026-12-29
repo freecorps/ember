@@ -333,7 +333,7 @@ Commands:
                                           format. Exits 1, with the ZIP written, when a shard does not have the bytes
                                           of a file or body that its documents name, or has rows of a .replicated()
                                           table that global:main does not have; --allow-missing accepts that
-  import verify convex <snapshot.zip> [--env name | --url URL] [--only t1,t2]
+  import verify convex <snapshot.zip> [--env name | --url URL] [--only t1,t2] [--concurrency 64]
                                           Count and hash (order-independent) the documents per table and shard, and
                                           compare with what the shards hold; exits 1 on a difference
   migrations run <name> [--shard kind:key | --all [--kind org]] [--dry-run] [--reset] [--batch-size N]
@@ -1550,14 +1550,14 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         return exitWhole(lacks.length ? lacks.join("; ") : null, values["allow-missing"]);
       }
       if (source !== "convex" || !zip) throw new Error(`usage: ember import ${verify ? "verify " : ""}convex <snapshot.zip> [options] (see ember help)`);
+      const concurrency = values.concurrency === undefined ? undefined : Number(values.concurrency);
+      if (concurrency !== undefined && !(Number.isInteger(concurrency) && concurrency >= 1 && concurrency <= 1024)) throw new Error("--concurrency is a whole number from 1 to 1024: the requests under way at once");
       if (verify) {
-        const r = await verifyConvex({ project, zip, target: target(), ...(only ? { only } : {}), log });
+        const r = await verifyConvex({ project, zip, target: target(), ...(only ? { only } : {}), ...(concurrency ? { concurrency } : {}), log });
         if (values.json) console.log(JSON.stringify(r, null, 2));
         return r.ok ? 0 : 1;
       }
       const dryRun = !!values["dry-run"];
-      const concurrency = values.concurrency === undefined ? undefined : Number(values.concurrency);
-      if (concurrency !== undefined && !(Number.isInteger(concurrency) && concurrency >= 1 && concurrency <= 1024)) throw new Error("--concurrency is a whole number from 1 to 1024: the requests under way at once");
       const r = await importConvex({ project, zip, ...(dryRun ? { dryRun } : {}),
         // (A dry run sends nothing: its target only says which import `--fresh` starts over.)
         ...(!dryRun ? { target: target() } : values.fresh && begun() ? { target: { url: begun()!, adminToken: "" } } : {}),

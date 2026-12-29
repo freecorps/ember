@@ -12,7 +12,7 @@ import { join, resolve } from "node:path";
 import type { Project } from "./config.ts";
 import { replaceFile, syncFolder } from "./import-files.ts";
 import { ImportLog, type LogEntry } from "./import-log.ts";
-import { dropPieces, hashFile, readPlan, shardHash, sortPart, type PlanPart } from "./import-plan.ts";
+import { dropSpare, dropPieces, hashFile, readPlan, shardHash, sortPart, type PlanPart } from "./import-plan.ts";
 import { SentRecord, type Place } from "./import-record.ts";
 
 export type Left = { documents: number; shards: string[]; file: string };
@@ -32,6 +32,8 @@ export type ImportState = {
   plan?: string;
   /** Shards whose documents name files or bodies that they do not have: the next run sends those again, and no document that it has sent. */
   again?: string[];
+  /** `invalid.jsonl.tmp`, if it is there, is to take the place of `invalid.jsonl`. */
+  swap?: boolean;
   /** The documents that earlier runs sent to shards that `route` no longer names. `file` names them. */
   left?: Left | undefined;
 };
@@ -306,6 +308,7 @@ export class LivePlan {
     try {
       for (const n of touched) await each(n, scratch);
     } finally {
+      dropSpare();
       if (this.look) rmSync(scratch, { recursive: true, force: true });
     }
     return { done: done!, tried: tried! };
@@ -374,6 +377,11 @@ export async function openImport(at: ImportPaths, { look, fresh }: { look: boole
   /** The plan that the state names and cannot be read: its folder stays until `startPlan`. */
   let lost: string | undefined;
   try {
+    if (raw?.version === 2 && raw.swap && !look) {
+      swapInvalid(at);
+      delete raw.swap;
+      replaceFile(at.state, JSON.stringify(raw, null, 2));
+    }
     if (raw?.version === 2 && raw.plan !== undefined) {
       const dir = at.plan(raw.plan);
       live = await LivePlan.open(dir, look);
@@ -389,7 +397,6 @@ export async function openImport(at: ImportPaths, { look, fresh }: { look: boole
         renameSync(next, at.sent);
         syncFolder(at.dir);
         syncFolder(dir);
-        rmSync(at.invalid, { force: true });
       }
       if (look && existsSync(next)) record = await SentRecord.open(next, true);
     }
@@ -466,6 +473,10 @@ export async function openImport(at: ImportPaths, { look, fresh }: { look: boole
   }
 }
 
+/** The documents that the pass of `--fresh` found invalid take the place of the older ones. (Without the file it is done already.) */
+export function swapInvalid(at: ImportPaths): void {
+  if (existsSync(`${at.invalid}.tmp`)) renameSync(`${at.invalid}.tmp`, at.invalid);
+}
 
 /**
  * Ends the plan of `o`: what was sent of it goes to the known set and the record, and then the state file no longer names it. A stop before

@@ -26,7 +26,7 @@ export type PlannedDoc = { shard: string; table: number; ct: number | null; id: 
 export type PlanPart = { docs: number; size: number; sha256: string; bodies: number; bodiesSha256: string };
 
 const MB = 1024 * 1024;
-const BUFFERS = 256 * MB;
+const BUFFERS = 128 * MB;
 /** What a part is meant to have. Smaller ones are more shards at once in the same memory. */
 const PART_BYTES = 16 * MB;
 const MAX_PARTS = 1024;
@@ -39,7 +39,7 @@ export const partsFor = (bytes: number, each = PART_BYTES): number => Math.min(M
 /** A number that says nothing but which shard it is of, the same on every machine. */
 export const shardHash = (shard: string): number => createHash("sha256").update(shard).digest().readUInt32BE(0);
 
-const syncFile = (path: string): void => {
+export const syncFile = (path: string): void => {
   const fd = openSync(path, "r+");
   try {
     fsyncSync(fd);
@@ -248,8 +248,70 @@ export function dropPieces(dir: string): void {
   for (const f of readdirSync(dir)) if (f.includes(SORTED)) rmSync(join(dir, f), { force: true });
 }
 
+/** Of parts that are open, with what is kept for the next ones. */
+export const PART_MEMORY = 192 * MB;
+
+/**
+ * The memory of parts that were read, for the next ones. A new buffer for each part is garbage of 16 MB that nothing collects in time: the
+ * process then has twice what its parts are. A buffer goes to a part of its own size only, so what a part holds is what `room` says of it.
+ */
+export class Buffers {
+  private readonly spare: Buffer[] = [];
+  private readonly most: number;
+  /** Of all buffers, taken or spare. More than `most` only while what is taken alone is more. */
+  bytes = 0;
+  constructor(most: number) {
+    this.most = most;
+  }
+
+  /** The sizes that there are: whole MB, and four steps between a power of two and the next one. */
+  static room(size: number): number {
+    const step = Math.max(MB, 2 ** Math.floor(Math.log2(Math.max(size - 1, 1))) / 4);
+    return Math.max(1, Math.ceil(size / step)) * step;
+  }
+
+  take(size: number): Buffer {
+    const room = Buffers.room(size);
+    const at = this.spare.findIndex((b) => b.length === room);
+    if (at >= 0) return this.spare.splice(at, 1)[0]!;
+    while (this.spare.length && this.bytes + room > this.most) this.bytes -= this.spare.shift()!.length;
+    this.bytes += room;
+    return Buffer.allocUnsafeSlow(room);
+  }
+
+  give(b: Buffer): void {
+    this.spare.push(b);
+  }
+
+  /** The spare ones go. */
+  drop(): void {
+    for (const b of this.spare.splice(0)) this.bytes -= b.length;
+  }
+}
+
+const buffers = new Buffers(PART_MEMORY);
+
+/** No part is read any more. */
+export const dropSpare = (): void => buffers.drop();
+
 /** What `sortPart` takes of memory for a part while it sorts. */
-export const sortCost = (part: PlanPart, most = SORT_BYTES): number => Math.min(part.size, most);
+export const sortCost = (part: PlanPart, most = SORT_BYTES): number => (part.size > most ? most : part.docs ? Buffers.room(part.size) : 0);
+
+/** Fills `all` with the part. Where each of its lines begins and ends, in order: the keys go. */
+function readSorted(path: string, part: PlanPart, all: Buffer): Float64Array {
+  const fd = openSync(path, "r");
+  try {
+    for (let at = 0, n; at < part.size; at += n) if (!(n = readSync(fd, all, at, part.size - at, at))) throw damaged(path);
+  } finally {
+    closeSync(fd);
+  }
+  if (createHash("sha256").update(all).digest("hex") !== part.sha256) throw damaged(path);
+  const found: Array<Key & { from: number; to: number }> = [];
+  for (let from = 0, to; (to = all.indexOf(10, from)) >= 0; from = to + 1) found.push({ ...keyOf(all.subarray(from, to)), from, to });
+  const order = new Float64Array(found.length * 2);
+  for (const [i, x] of found.sort(compare).entries()) (order[2 * i] = x.from), (order[2 * i + 1] = x.to);
+  return order;
+}
 
 /**
  * Part `n` of a plan, sorted. One larger than `most` is sorted in pieces, in files in `scratch` until `close`, and merged as it is read. A
@@ -275,23 +337,32 @@ export async function sortPart(dir: string, n: number, part: PlanPart, most = SO
       bodies: (refs ?? []).map(([body, size, text, from]) => ({ id: body, size, text: text === 1, table: null, createdAt: 0, content: () => readBody(`${path}.bodies`, from, size) })),
     };
   };
-  const hash = createHash("sha256");
   if (part.size <= most) {
-    const all = readFileSync(path);
-    if (hash.update(all).digest("hex") !== part.sha256) throw damaged(path);
-    const found: Array<Key & { from: number; to: number }> = [];
-    for (let from = 0, to; (to = all.indexOf(10, from)) >= 0; from = to + 1) found.push({ ...keyOf(all.subarray(from, to)), from, to });
-    // (The keys go: only where each line is stays in memory.)
-    const order = new Float64Array(found.length * 2);
-    for (const [i, x] of found.sort(compare).entries()) (order[2 * i] = x.from), (order[2 * i + 1] = x.to);
-    return {
-      held: part.size,
-      docs: async function* () {
-        for (let i = 0; i < order.length; i += 2) yield parse(all.subarray(order[i], order[i + 1]));
-      },
-      close() {},
+    // (Its reader may hold a closed part while it waits for the next one: nothing but this names the buffer, and `close` takes it away.)
+    let memory: Buffer | null = buffers.take(part.size);
+    const held = memory.length;
+    const close = () => {
+      if (memory) buffers.give(memory);
+      memory = null;
     };
+    try {
+      const order = readSorted(path, part, memory.subarray(0, part.size));
+      return {
+        held,
+        docs: async function* () {
+          for (let i = 0; i < order.length; i += 2) {
+            if (!memory) throw new Error(`${path} was closed while it was read`);
+            yield parse(memory.subarray(order[i], order[i + 1]));
+          }
+        },
+        close,
+      };
+    } catch (e) {
+      close();
+      throw e;
+    }
   }
+  const hash = createHash("sha256");
   const pieces: string[] = [];
   // (Of this call alone.)
   const name = join(scratch, `${n}${SORTED}${randomBytes(4).toString("hex")}`);
