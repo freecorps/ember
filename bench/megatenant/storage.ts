@@ -5,7 +5,7 @@
 //
 //   (cd bench/megatenant && bun run bench:storage)      writes evidence/storage.{json,md} (storage-run.ts)
 //
-// Environment: ROWS=50000 RUNS=5 SEED=251 FORMATS=compact4,compact4tied,upgraded,upgradedtied,compact3,compact2,classic. Run it alone, under the heavy lock (AGENTS.md).
+// Environment: ROWS=50000 RUNS=5 SEED=251 FORMATS=compact4,compact4tied,upgraded,upgradedtied,compact3,compact2,imported,importedtied,classic. Run it alone, under the heavy lock (AGENTS.md).
 // The bytes are deterministic: two runs that differ in them are an error. The times are a median over RUNS, each with
 // a database of its own, the formats taking turns.
 
@@ -29,8 +29,11 @@ export const FORMATS = {
   compact3: "compact format 3 (older tables)",
   /** Tables made before format 3: the `_k_by_creation_time` column is kept. */
   compact2: "compact format 2 (older still)",
-  /** What `ember import convex` makes: classic storage and Convex's ids (#216). */
-  classic: "classic with Convex ids (imported tables)",
+  /** What `ember import convex` makes: Convex's ids, in a compact table that counts 1/4096 ms (#216), with `.shard()` and without. */
+  imported: "imported from Convex",
+  importedtied: "imported from Convex, without `.shard()`",
+  /** What it made before that. */
+  classic: "classic with Convex ids (older imports)",
 } as const;
 export type Format = keyof typeof FORMATS;
 
@@ -147,7 +150,7 @@ export function sizeOf(driver: NodeSqliteDriver, table: string): StorageSize {
 }
 
 function open(format: Format, now: number, driver = createNodeSqliteDriver()): { engine: Engine; driver: NodeSqliteDriver } {
-  const engine = createEngine({ schema: storageSchema, driver, now: () => now, random: seededRandom(1), compactFormat: format === "compact2" ? 2 : format === "compact3" ? 3 : 4, shardName: () => (format === "compact4tied" || format === "upgradedtied" ? null : `org:${ORG}`) });
+  const engine = createEngine({ schema: storageSchema, driver, now: () => now, random: seededRandom(1), compactFormat: format === "compact2" ? 2 : format === "compact3" || format === "classic" ? 3 : 4, shardName: () => (format.endsWith("tied") ? null : `org:${ORG}`) });
   engine.migrate();
   return { engine, driver };
 }
@@ -184,7 +187,8 @@ export function runStorage(format: Format, o: { rows: number; seed: number; samp
     const mutate = (fn: (ctx: Ctx) => unknown) => engine.runMutation(mutationGeneric({ handler: fn as never }) as never, {}).value;
     const query = (fn: (ctx: Ctx) => unknown) => engine.runQuery(queryGeneric({ handler: fn as never }) as never, {}).value;
 
-    if (format === "classic") {
+    const imports = format === "classic" || format === "imported" || format === "importedtied";
+    if (imports) {
       const random = seededRandom(o.seed);
       for (const d of docs) d._id = makeConvexId(10_001, random);
       engine.importer.begin({ foreignIds: { convex: { "10001": TABLE } }, tables: [TABLE] });
@@ -192,7 +196,7 @@ export function runStorage(format: Format, o: { rows: number; seed: number; samp
     const t0 = performance.now();
     for (let i = 0; i < docs.length; i += BATCH) {
       const batch = docs.slice(i, i + BATCH);
-      if (format === "classic") engine.importer.documents(TABLE, batch, { strict: true });
+      if (imports) engine.importer.documents(TABLE, batch, { strict: true });
       else
         mutate((ctx) => {
           for (const { _id, _creationTime, ...fields } of batch) ctx.db.insert(TABLE, fields, { id: _id });

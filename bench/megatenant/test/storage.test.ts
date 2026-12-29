@@ -62,6 +62,16 @@ describe("storage benchmark", () => {
     }
   });
 
+  it("an imported table holds the documents of a classic one with the keys of format 4, and one index of its ids besides", () => {
+    for (const [imported, made] of [["imported", "compact4"], ["importedtied", "compact4tied"]] as const) {
+      expect(runs[imported].hash).toBe(runs.classic.hash);
+      const { by_id, ...rest } = Object.fromEntries(columns(imported));
+      expect(by_id).toBe(0);
+      expect(rest).toEqual(Object.fromEntries(columns(made)));
+      expect(runs.classic.size.usedPerDoc - runs[imported].size.usedPerDoc).toBeGreaterThan(80);
+    }
+  });
+
   it("only classic storage has an index of ids and one of creation times", () => {
     const names = (f: Format) => runs[f].size.indexes.filter((i) => i.tree > 0).map((i) => i.name);
     expect(names("compact3")).toHaveLength(14);
