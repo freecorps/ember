@@ -21,7 +21,7 @@ import { PLATFORM_RETRY_AFTER_S } from "../src/worker.ts";
 import { api, connect, hello, is, shardStub } from "./helpers.ts";
 import { config } from "./worker.ts";
 
-type Method = "query" | "queryBatch" | "mutation" | "checkIdentity" | "inspect";
+type Method = "query" | "queryBatch" | "mutation" | "checkIdentity" | "inspect" | "fileMeta";
 type Proto = Record<Method, (...a: unknown[]) => Promise<unknown>>;
 
 const restores: Array<() => void> = [];
@@ -181,6 +181,26 @@ describe("a Shard RPC that throws (#424, 1): 503 unavailable, never an exception
       ["auth:transfer", "mutation", shard, "internal", "injected: a bug in the shard"],
       ["auth:whoami", "query", shard, "internal", "injected: a bug in the shard"],
     ]);
+  });
+
+  it("the platform's own internal error is worth a retry, though it is marked as the object's; the same words within the object's own error are not (#1062)", async () => {
+    const shard = "org:rpc-throws-platform";
+    const thrown = (message: string) => () => Object.assign(new Error(message), { remote: true });
+    const mutate = () => call("/api/mutation", { fn: "auth:transfer", args: { amount: 1 }, shard }, "good:rpc");
+    const page = (path: string) => SELF.fetch(`http://ember/api/_ember/${path}`, { headers: { authorization: "Bearer admin-secret" } });
+    const words = "internal error; reference = beeq36v4u460ca9nkjl20ub4";
+    for (const [message, status] of [[words, 503], [`could not charge: ${words}`, 500], [`${words}: gave up`, 500], ["internal error", 500]] as const) {
+      await failing(shard, "mutation", thrown(message));
+      await failing(shard, "inspect", thrown(message));
+      await failing(shard, "fileMeta", thrown(message));
+      // (The last one is a route with a catch of its own.)
+      expect([message, (await mutate()).status, (await page(`inspect?shard=${shard}`)).status, (await page(`files/content?shard=${shard}&id=x`)).status]).toEqual([message, status, status, status]);
+      restores.pop()!();
+      restores.pop()!();
+      restores.pop()!();
+    }
+    await failing(shard, "mutation", thrown(words));
+    expectRetryable(await mutate(), "unavailable");
   });
 
   it("a token in the URL (`?token=`) never reaches the log nor onError, on the socket's upgrade or anywhere else", async () => {

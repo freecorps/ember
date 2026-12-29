@@ -23,7 +23,7 @@ import { heldBack } from "./token-checks.ts";
 import { CRON_HEARTBEAT_MINUTES, cronWakeDue } from "./cron.ts";
 import { installModuleEnv, moduleEnv } from "./module-env.ts";
 import { parse, stringify } from "./wire.ts";
-import { isRefusedCommit, READ_ONLY_CODES, refusedCommit } from "./turn-guard.ts";
+import { isUnmarkedFailure, READ_ONLY_CODES, refusedCommit } from "./turn-guard.ts";
 
 // The module-level `env` of the app's `./_generated/server` reads this isolate's env (module-env.ts).
 installModuleEnv();
@@ -140,17 +140,18 @@ class PlatformFailure extends Error {
 
 /**
  * Whether what a Durable Object stub threw is worth retrying: Cloudflare marked it (`retryable` / `overloaded`), or it
- * is a commit the transaction guard had refused, which Cloudflare does not mark (turn-guard.ts, #493).
+ * is one that Cloudflare does not mark: a commit the transaction guard had refused (turn-guard.ts, #493), or its own
+ * internal error.
  */
 const retryableThrow = (e: unknown): boolean => {
-  if (isRefusedCommit(e)) return true;
+  if (isUnmarkedFailure(e)) return true;
   const x = e as { retryable?: unknown; overloaded?: unknown } | null;
   return typeof x === "object" && x !== null && (x.retryable === true || x.overloaded === true);
 };
 
 /**
  * What an exception out of a Durable Object stub's RPC is: `unavailable` (503, retry) when the platform raised it (the
- * stub marked it retryable or overloaded, it is a refused commit, or it did not come from the object's own code: no `remote`), `internal`
+ * stub marked it retryable or overloaded, it is a refused commit or the platform's own internal error, or it did not come from the object's own code: no `remote`), `internal`
  * (500) when the object's own code threw it without such a mark (a bug or a deliberate refusal: retrying cannot help).
  */
 const stubFailure = (e: unknown): "unavailable" | "internal" => (retryableThrow(e) || (e as { remote?: unknown } | null)?.remote !== true ? "unavailable" : "internal");

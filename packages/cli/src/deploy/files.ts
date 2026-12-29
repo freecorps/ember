@@ -44,6 +44,10 @@ export interface FilesState {
   created: { bucket: boolean; queue: boolean };
 }
 
+const NO_SUCH_BUCKET = 10006;
+/** How long the rules of a bucket this deploy has just made wait for Cloudflare to know the bucket: 31 s. */
+const NEW_BUCKET_WAITS_MS = [1_000, 2_000, 4_000, 8_000, 16_000];
+
 /** "Already exists" answers of the R2/Queues create endpoints (a concurrent or earlier create). */
 export const isConflict = (e: unknown) => e instanceof CloudflareApiError && (e.status === 409 || e.has(10004) || e.has(11009) || /already exists/i.test(e.message));
 
@@ -106,10 +110,19 @@ export async function ensureFilesResources(client: CfClient, project: string, en
   const fresh = created.bucket || !head.success;
   const corsSame = !fresh && !!cors?.success && sameRules(CORS_RULES.rules, cors.result?.rules);
   const lifecycleSame = !fresh && !!lifecycle?.success && sameLifecycle(LIFECYCLE_RULES.rules, lifecycle.result?.rules);
-  await Promise.all([
-    corsSame ? null : client.call("PUT", `/r2/buckets/${bucket}/cors`, CORS_RULES),
-    lifecycleSame ? null : client.call("PUT", `/r2/buckets/${bucket}/lifecycle`, LIFECYCLE_RULES),
-  ]);
+  // A bucket of this name deleted moments ago is what Cloudflare still answers for, after it took the new one (#1062).
+  const set = async (what: string, rules: unknown) => {
+    for (const wait of fresh ? NEW_BUCKET_WAITS_MS : []) {
+      try {
+        return await client.call("PUT", `/r2/buckets/${bucket}/${what}`, rules);
+      } catch (e) {
+        if (!(e instanceof CloudflareApiError && e.has(NO_SUCH_BUCKET))) throw e;
+        await client.sleep(wait);
+      }
+    }
+    return client.call("PUT", `/r2/buckets/${bucket}/${what}`, rules);
+  };
+  await Promise.all([corsSame ? null : set("cors", CORS_RULES), lifecycleSame ? null : set("lifecycle", LIFECYCLE_RULES)]);
 
   let queueId = found;
   if (!queueId) {

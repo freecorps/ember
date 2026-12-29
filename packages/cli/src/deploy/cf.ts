@@ -102,7 +102,7 @@ export class CfClient {
   private readonly fetchImpl: typeof fetch;
   private readonly ownFetch: boolean;
   private readonly retries: number;
-  private readonly sleep: (ms: number) => Promise<void>;
+  readonly sleep: (ms: number) => Promise<void>;
 
   constructor(o: CfClientOptions) {
     this.accountId = o.accountId;

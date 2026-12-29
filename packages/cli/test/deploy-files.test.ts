@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { projectFrom, type EmberConfigFile } from "../src/config.ts";
 import { CORS_RULES, deploy, EVENT_ACTIONS, LIFECYCLE_RULES, sameLifecycle, sameRules, type DeployOptions } from "../src/deploy/index.ts";
+import { CfClient } from "../src/deploy/cf.ts";
+import { ensureFilesResources } from "../src/deploy/files.ts";
 import { miniflareOptions } from "../src/local.ts";
 import { TMP } from "./helpers.ts";
 
@@ -127,6 +129,32 @@ const run = (fetchImpl: typeof fetch, extra: Partial<DeployOptions> = {}) => {
   const lines: string[] = [];
   return deploy(project, { env: "prod", token: "t", fetch: fetchImpl, prebuilt, registry: false, log: (l) => lines.push(l), ...extra }).then((r) => ({ r, lines }));
 };
+
+it("the rules of a bucket just made wait while Cloudflare still answers for the one deleted before it; those of another do not (#1062)", async () => {
+  const waits: number[] = [];
+  const attempt = async (o: { bucket: boolean; refusals: number; code?: number }) => {
+    waits.length = 0;
+    const cf = fakeCloudflare({ workerExists: true, bucket: o.bucket, queue: true, consumer: true, notification: true });
+    const refused = new Map<string, number>();
+    const fetchImpl = (async (input: string, init?: RequestInit) => {
+      const n = refused.get(input) ?? 0;
+      if (init?.method === "PUT" && n < o.refusals) {
+        refused.set(input, n + 1);
+        return Response.json({ success: false, errors: [{ code: o.code ?? 10006, message: "The specified bucket does not exist." }], result: null }, { status: 404 });
+      }
+      return cf.fetchImpl(input, init);
+    }) as typeof fetch;
+    const client = new CfClient({ accountId: "acc123", token: "t", fetch: fetchImpl, sleep: async (ms) => void waits.push(ms) });
+    return ensureFilesResources(client, "pics", "prod", () => undefined).then(() => cf.state, (e: Error) => e.message);
+  };
+  expect(await attempt({ bucket: false, refusals: 3 })).toMatchObject({ cors: CORS_RULES, lifecycle: LIFECYCLE_RULES });
+  expect(waits.sort((a, b) => a - b)).toEqual([1000, 1000, 2000, 2000, 4000, 4000]);
+  expect(await attempt({ bucket: false, refusals: 100 })).toContain("10006");
+  expect(await attempt({ bucket: false, refusals: 1, code: 10001 })).toContain("10001");
+  expect(waits).toEqual([]);
+  expect(await attempt({ bucket: true, refusals: 1 })).toContain("10006");
+  expect(waits).toEqual([]);
+});
 
 describe("ember deploy: files resources (mocked)", () => {
   it("first deploy provisions bucket, CORS, lifecycle, queue, consumer and notifications; binds them", async () => {
