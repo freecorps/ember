@@ -1,0 +1,123 @@
+# Key format 4: index keys without their tiebreakers and without the shard key (#212, #213, #214)
+
+> **Status:** proposed. Nothing here is implemented, and it needs Heitor's approval first (§9 lists the decisions). Numbers: [docs/spikes/index-storage](../spikes/index-storage/README.md).
+
+## 1. The proposal
+
+Today every index entry is `[fields…, _creationTime, _id]`, encoded, in a `_k_<index>` column of the row and again in the SQLite index over it. In format 4:
+
+1. **The key ends at the last field.** SQLite already orders equal keys by `_rowid`, and on compact tables `_rowid` is `_creationTime` in microseconds, unique per table. That is the order the two tiebreakers give.
+2. **A leading shard key is left out** where the table has `.shard(kind, field)` and every row of the shard is known to hold it ([shard-key.md §4](shard-key.md)).
+3. **The key stays in a column of the row.** The other places for it are smaller, and cost more on every page and every delete (§3).
+4. **The logical key does not change.** Everything above the scan (cursors, read sets, subscriptions, `mergeStreams`, the wire, offline stores, optimistic inserts) still sees `[fields…, _creationTime, _id]`. Only `query.ts` and the code that writes rows know what is stored.
+
+| 50k documents, 14 indexes, 12 of them led by `orgId` | Bytes per document | In 10 GB | Against today |
+|---|---:|---:|---:|
+| Today (format 3) | 3,692 | 2.71 M | 1× |
+| Format 4, table without `.shard()` | 2,161 | 4.63 M | 1.7× |
+| Format 4, table with `.shard()` | 1,134 | 8.82 M | **3.3×** |
+
+The target of #251 is about 2×. The issues propose telling clients the key format of each table; point 4 makes that unnecessary.
+
+## 2. What is stored
+
+The column's name says what is in it, so the `CREATE TABLE` text is still the only record of a table's format. It cannot disagree with the data after a half-saved transaction (#493), which a second record could. `inspect` and the admin API report it for each table.
+
+| Column | Holds | Used by |
+|---|---|---|
+| `_k_<index>` | `[fields…, _creationTime, _id]` | classic tables (Convex imports until #216, copies of `.replicated()` tables, offline SQLite), compact formats 2 and 3 |
+| `_t_<index>` | `[fields…]` | format 4 |
+| `_s_<index>` | `[fields…]` without the leading shard key | format 4, `.shard()` table, index led by that field |
+
+- A sparse index keeps `NULL` for "not in the index", and its partial SQLite index.
+- An index on the shard key alone has nothing left. It gets no column and no SQLite index: the primary key is its order. That is one row less written per insert.
+- An index added to an existing table takes the form of the table's other indexes, so an ordinary schema change never moves a shard to a new format.
+- `_ember_meta.storage` becomes `"4"` in the transaction that creates the first such column. Older runtimes then refuse the shard with `StorageFormatTooNew`, as they do for format 3.
+
+**The shard key may be left out only when all of these hold.** The key's validator takes strings alone. The engine knows its shard's name. A scan found that every row holds exactly that string (a new table has none to scan). From then on a write must hold it too, compared with `===`.
+
+## 3. Where the key lives: alternatives
+
+Bytes come from the fixture above, with the shard key left out. Billed rows and times come from workerd: 10 indexes, 20,000 rows of 300 bytes. (Format 4 reaches 1,134 in §1 because it also drops the index on the shard key alone; that index is in every line here.)
+
+| | Bytes per document | Page of 50: rows read | Delete: rows written | Insert |
+|---|---:|---:|---:|---:|
+| **Column and index (proposed)** | 1,150 | 50 | 1 | 39.7 µs |
+| A `WITHOUT ROWID` table per index | 862 | 100 | 11 | 55.9 µs |
+| One key table per table | 890 | 100 | 11 | 106.0 µs |
+| SQLite indexes on the typed columns | 862 | not measured | not measured | not measured |
+
+- **Key tables** would save another quarter of the bytes. They double the billed reads of every indexed page, and a delete writes a row per index instead of one. Storage is the limit this epic removes; this would move the cost to every read.
+- **Typed columns** take the same bytes as key tables and should be billed as today, since they are ordinary indexes. They do not hold our order, though: int64 is stored as text, NaN, -0 and the infinities are NULL in the column, and unions and nested paths are in `_json`. It could work for an index whose fields are all strings, ids or booleans. Because the logical key does not change, it can be added later as a fourth column form without touching a client. I do not propose it now: a second way to scan, for a quarter of what is left.
+- **Hashing or compressing keys** loses the order or needs a function that Durable Object SQLite cannot have.
+
+So #213 is answered rather than removed: the key is still stored twice, but the copy in the row falls from 1,665 to 288 bytes per document on this fixture.
+
+## 4. Reading
+
+**A row's logical key** is the shard key (when it was left out), then the stored bytes, then `_creationTime` and `_id` encoded from their columns. Format 3 already does this for `by_creation_time`. The stored bytes are used as they are, not computed again from the document: a string with half a surrogate pair reads back changed, and its key must not.
+
+**A logical bound** becomes a bound on the stored key and `_rowid`:
+
+1. Shard key left out: a bound that starts with the shard key loses it. One before it covers every row, one after it covers none. So `eq("orgId", other)` is empty without a read.
+2. If the rest ends inside the fields, it is compared with the stored key as it is.
+3. If it has all the fields and then a creation time or an id (a cursor, or `gt` on `_creationTime`), it is that key with a `_rowid` range. Rows at the very time of the bound are compared by their logical key, as `creationScan` does today.
+
+Every element of a key says where it ends, so no key's fields are a prefix of another's, and steps 2 and 3 keep the exact order.
+
+**A page that starts inside a group of equal keys needs its own statement.** SQLite does not seek an index by `(key, _rowid) > (?, ?)`: it reads the group from its start. In a group of 10,000 equal keys a page of 50 read 5,175 rows (289 µs). Split into `key = ? AND _rowid > ?` and then `key > ?`, it read 50 (30 µs). The second statement runs only when the first came short. A range over several keys can need a third, for the group it ends in.
+
+## 5. Writing
+
+- An insert encodes fewer fields. Encoding the keys and SQLite's part fall from 28 to 15 µs per document on the fixture (plain SQL, without the engine).
+- `keyChanged` compares the fields without the tiebreakers, which no write changes.
+- These read or write `_k_*` by name today and go through one helper (`storedKey(table, index)`: column, fields, form): `ddl.ts`, `migrate.ts`, `rebuild.ts`, `engine.ts`, `importer.ts`, `query.ts`, `due-state.ts`, `projection-target.ts`, `replica.ts`, runtime `admin.ts` and `admin-data.ts`. A lint refuses a new `"_k_` outside of it.
+- Offline stores stay on `_k_*`. They are rebuilt from the server, hold few rows, and accept ids that tie with the server's.
+
+## 6. Tables that exist
+
+New tables get format 4. An existing table stays as it is, and works, until an operator asks for the upgrade; no deploy and no boot rewrites one. The command is for one shard, a kind, or all of them, with a dry run that gives bytes now, bytes after and rows to write.
+
+For each table, while it is being read and written:
+
+1. **Add** the new columns and their SQLite indexes. Queries keep using the old ones. Writes fill both.
+2. **Fill** in batches by `_rowid`, one `UPDATE` per row for all of its indexes. The cursor moves in the batch's transaction, so a crash repeats at most a batch.
+3. **Verify** every index: the ids in the order of the new index against the order of the old one, in batches, and the row counts. For `_s_*`, the check that each row holds the shard key happens in the fill; one that does not stops the upgrade of that form, names the rows, and the table gets `_t_*`.
+4. **Switch** in one transaction: queries use the new index, the old SQLite index goes.
+5. **Empty** the old columns in batches. `DROP COLUMN` rewrites the whole table in one statement, so it runs only on small tables (at most 100,000 rows, the limit of today's storage conversion).
+
+It writes about 16 rows per document with 14 indexes, plus the old entries dropped. It needs room for both sets of indexes until step 4, about 20% more than the table holds now with the shard key left out, and about 50% without. A shard without that room is told so, and `--one-index-at-a-time` needs less room and writes more rows.
+
+Before step 4, stopping drops the new columns and leaves the table as it was. After it, going back means a restore, as with any storage format.
+
+Live subscriptions see nothing: read sets, versions and cursors are logical, and no document changes.
+
+**Taking `.shard()` off, or naming another field,** uses the same steps from `_s_*` to `_t_*` (or another `_s_*`). Until step 4, a write with another key is still refused, because the stored keys could not say it. That differs from [shard-key.md §2](shard-key.md), where taking it off is immediate; it stays immediate for tables that are not format 4 `_s_*`.
+
+## 7. Compatibility
+
+| | Why it holds |
+|---|---|
+| A cursor from before the upgrade, or from an older client | Cursors hold logical keys. No new version. |
+| An old client with a new server, a new client with an old shard | Nothing on the wire changes. |
+| Memory, IndexedDB and SQLite caches | Their keys do not change, so no cache is cleared. |
+| Optimistic inserts | Compared by logical key, also when two share a creation time. |
+| Export and import between formats | Documents only, no keys. |
+| An older runtime on an upgraded shard | Refused by the marker, nothing written. |
+
+## 8. How it will be proven
+
+- **Order and ranges:** random schemas, documents and bounds, format 4 against today's encoding on the same data, for keys, scans in both directions, pages and `matchIndex`. Values include int64, NaN, infinities, -0, absent against null, unions, nested paths, NUL, half surrogate pairs, and groups of equal keys larger than a page.
+- **Upgrade:** a model that writes, pages and stops at every transaction, with a live subscription whose result is compared with a fresh query after each step; and a kind of turn in `test/cut-turns.ts`.
+- **Old and new together:** cursors made by format 3 read on format 4 and back, and the published client of the last release against the new runtime.
+- **Reads:** `rowsRead` of a page must not exceed format 3's by more than 1 row, for each index of the fixture and inside a group of equal keys.
+- **Bytes and time:** `bench:storage` before and after. It fails under 3× with `.shard()` or 1.6× without, or if an insert, patch or page is more than 5% slower.
+- One independent review of each pull request. No other storage change merges while this one is open.
+
+Order of work: the helper with no change of format; `_t_*` for new tables; `_s_*`; the upgrade. They ship in one release, so there is one marker and one rollback line.
+
+## 9. Decisions for Heitor
+
+1. **Keep the key in the row** (§3), rather than save a quarter more bytes for twice the rows read per page. I recommend it.
+2. **New tables get format 4 at once.** From the first one in a shard, that shard refuses older runtimes, so rolling a deploy back to an earlier Ember is refused there. Format 3 did the same. The alternative is one release that reads format 4 and writes it only when asked, which gives a safe rollback and delays the gain. I recommend doing as format 3 did.
+3. **Existing tables change only when an operator asks** (§6). I recommend it: the upgrade writes about 16 rows per document, which Cloudflare bills.
