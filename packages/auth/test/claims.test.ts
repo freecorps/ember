@@ -185,11 +185,13 @@ describe.each([
     try {
       await expect(a.verify(u.token)).rejects.toThrow(/ember\.claims failed: .*must not call this app with the session it is given/);
       expect((await u.req("/token")).status).toBeGreaterThanOrEqual(500);
-      await sleep(300);
-      const before = runs;
-      expect(before).toBeLessThan(100);
-      await sleep(300);
-      expect(runs).toBe(before);
+      // Over is when no run starts for 300 ms, three times what a run has here. One look after a fixed time does not tell: a call that
+      // was on its way for longer than that finds the chain gone and starts one more, which ends too. One that goes on gets to 100.
+      for (let before = -1; before !== runs && runs < 100; ) {
+        before = runs;
+        await sleep(300); // nothing happens: no event shows it
+      }
+      expect(runs).toBeLessThan(100);
     } finally {
       line.mockRestore();
     }
