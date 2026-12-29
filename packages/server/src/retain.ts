@@ -5,7 +5,7 @@ import { compareBytes, encodeKey, fromJSONValue, shapeAtPath, toJSONValue, valid
 import { aggregatesOf } from "./aggregate.ts";
 import { shapeHasBlobs } from "./blobs.ts";
 import { isDueField, type DueFieldOf, type DueWhereValue } from "./due.ts";
-import { dueKeys, type DueKeys } from "./due-state.ts";
+import { dueAt, dueKeys, type DueKeys } from "./due-state.ts";
 import { BLIND_INDEX_PREFIX, E2EE_FIELD } from "./e2ee.ts";
 import { fieldOf } from "./layout.ts";
 import type { SchemaManifest, TableManifest } from "./schema.ts";
@@ -115,6 +115,8 @@ export type RetainRule = {
   readonly spec: RetainManifest;
   /** Whether the row is old enough to go: it has the values of `where`, and `by + hot` is at or before `now`. */
   old(doc: Record<string, unknown>, now: number): boolean;
+  /** When it will be; null: never, as it is. */
+  at(doc: Record<string, unknown>): number | null;
   /** The keys of `spec.index` that the rows old enough at `now` have. The same rows as `old`. */
   keys(now: number): DueKeys;
 };
@@ -127,13 +129,18 @@ export function retainRule(table: string, t: TableManifest): RetainRule | undefi
   const fields = declared.slice(0, names.length);
   const where = fields.map((f) => fromJSONValue(spec.where![f]!));
   const key = encodeKey(where);
+  // Compared as the index does, so that the write rule and the mover's range never differ (-0 and 0, objects, int64).
+  const finished = (doc: Record<string, unknown>): boolean => !names.length || compareBytes(encodeKey(fields.map((f) => fieldOf(doc, f))), key) === 0;
   return {
     table,
     spec,
-    // Compared as the index does, so that the write rule and the mover's range never differ (-0 and 0, objects, int64).
     old(doc, now) {
       const at = fieldOf(doc, spec.by);
-      return typeof at === "number" && at <= now - spec.hot && (!names.length || compareBytes(encodeKey(fields.map((f) => fieldOf(doc, f))), key) === 0);
+      return typeof at === "number" && at <= now - spec.hot && finished(doc);
+    },
+    at(doc) {
+      const at = fieldOf(doc, spec.by);
+      return typeof at === "number" && !Number.isNaN(at) && finished(doc) ? dueAt(at, spec.hot) : null;
     },
     keys: (now) => dueKeys({ where, after: spec.hot }, now),
   };

@@ -1,0 +1,368 @@
+// The archive of a shard's old rows (`.retain()`, #222, docs/design/cold-tier.md §7), the part that is SQL: which groups are old enough,
+// what a file holds, and the transactions that take rows out of the shard. The files, R2 and when it all runs are the runtime's (runtime
+// `cold.ts`), which calls this in turns; nothing here waits.
+//
+// The rule that keeps a row from being lost or doubled: its lines leave the shard only in the transaction that also writes their place in
+// the archive, and that transaction compares the rows as they are now with the lines of a file that R2 is known to have.
+
+import { decodeJson, encodeJson, encodeJsonStable, fromJSONValue, keySuccessor, rangeFor } from "@freecorps/ember-values";
+import { refsOf } from "./blobs.ts";
+import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
+import { childrenOf, type WithinManifest } from "./groups.ts";
+import { stableHash } from "./hash.ts";
+import { DocSetHash } from "./importer.ts";
+import { fieldOf } from "./layout.ts";
+import { sqlScan, type ScannedRow, type TableRuntime } from "./query.ts";
+import type { RetainRule } from "./retain.ts";
+import type { SchemaManifest } from "./schema.ts";
+import type { Doc, RowChange } from "./types.ts";
+
+export const COLD_FILES = "_ember_cold";
+export const COLD_IDS = "_ember_cold_ids";
+export const COLD_HELD = "_ember_cold_held";
+export const COLD_REFS = "_ember_cold_refs";
+export const COLD_SHAPES = "_ember_cold_shapes";
+
+/** Made by the first file of a shard: one without old rows has none of them. */
+export const COLD_DDL: readonly string[] = [
+  // (Hashes, not ids: 8 bytes in place of about 33.)
+  `CREATE TABLE IF NOT EXISTS ${COLD_IDS} (h INTEGER NOT NULL, file INTEGER NOT NULL, PRIMARY KEY (h, file)) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS ${COLD_HELD} (id TEXT PRIMARY KEY, until REAL NOT NULL, why TEXT NOT NULL) WITHOUT ROWID`,
+  // (`at`: the lines of the file that counted before the rows left that name it.)
+  `CREATE TABLE IF NOT EXISTS ${COLD_REFS} (id TEXT NOT NULL, file INTEGER NOT NULL, at INTEGER NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (id, file, at)) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS ${COLD_SHAPES} (id INTEGER PRIMARY KEY, shape TEXT NOT NULL)`,
+  // Last: where it is, the others are (`hasTables`), also when an operator accepted a transaction that was saved halfway.
+  `CREATE TABLE IF NOT EXISTS ${COLD_FILES} (
+    id INTEGER PRIMARY KEY,
+    tbl TEXT NOT NULL,
+    spec TEXT NOT NULL,
+    key TEXT NOT NULL,
+    state TEXT NOT NULL,
+    shape INTEGER NOT NULL,
+    lo REAL,
+    hi REAL,
+    rows INTEGER NOT NULL DEFAULT 0,
+    bytes INTEGER NOT NULL DEFAULT 0,
+    upto INTEGER NOT NULL DEFAULT 0,
+    sum TEXT NOT NULL DEFAULT '0',
+    at REAL NOT NULL,
+    taking TEXT
+  )`,
+];
+
+export const COLD_LIMITS = {
+  /** Documents in a file, and characters of their lines. A group that does not fit stays in the shard. */
+  rows: 2000,
+  chars: 8_000_000,
+};
+
+/**
+ * - `writing`: its name is taken. R2 may have it or not, and no row has left.
+ * - `moving`: R2 has it. The rows of its first `upto` lines have left.
+ * - `done`: they all have, or the file ended at `upto`.
+ * - `gone`: nothing is read from it. R2 may still have it, until it is deleted.
+ */
+export type ColdState = "writing" | "moving" | "done" | "gone";
+export type ColdFile = {
+  id: number;
+  /** The table at the top of its groups. */
+  table: string;
+  /** `.retain()` as it was: what the file is ordered by, and what its rows have in common. */
+  by: string;
+  where?: Record<string, unknown>;
+  key: string;
+  state: ColdState;
+  /** The first and last value of `by` that it holds. Null: none yet. */
+  lo: number | null;
+  hi: number | null;
+  /** Lines of the file. Only the first `upto` count. */
+  rows: number;
+  bytes: number;
+  upto: number;
+  /** `DocSetHash` of the first `upto` lines. */
+  sum: string;
+  /** Since when it has its state. */
+  at: number;
+};
+/** A top row with every row below it, parents first. `lines`: as the file has them. */
+export type ColdGroup = { id: string; by: number; lines: string[] };
+/** `cursor`: where to read on from, null at the end. */
+export type ColdPage = { groups: ColdGroup[]; cursor: Uint8Array | null };
+
+/** `[table, document]` in one line. */
+const lineOf = (table: string, doc: Doc): string => encodeJson([table, doc]);
+export const readLine = (line: string): { table: string; doc: Doc } => {
+  const [table, doc] = decodeJson(line) as [string, Doc];
+  return { table, doc };
+};
+/** 53 bits, so that a JS number holds it. */
+const idHash = (id: string): number => stableHash(id) * 2 ** 21 + (stableHash(`~${id}`) >>> 11);
+
+/**
+ * The groups of a file from its lines, added to `out`, whose last one the first lines may go on: a caller with much to parse gives them
+ * bit by bit. `top`: the file's table, whose rows begin each group.
+ */
+export function groupsOfLines(lines: readonly string[], top: string, by: string, out: ColdGroup[] = []): ColdGroup[] {
+  for (const line of lines) {
+    if (!line) continue;
+    const { table, doc } = readLine(line);
+    if (table === top) out.push({ id: doc._id, by: fieldOf(doc, by) as number, lines: [line] });
+    else if (out.length) out.at(-1)!.lines.push(line);
+    else throw new Error(`a file of ${top} begins with a row of ${table}`);
+  }
+  return out;
+}
+export const fileText = (groups: readonly ColdGroup[]): string => groups.map((g) => `${g.lines.join("\n")}\n`).join("");
+
+/**
+ * An operator accepts what a transaction left that was saved halfway (rebuild.ts), which may have been a move (`ColdStore.move`). Its file
+ * says so: the rows whose lines count by now leave the shard as well, and what was written of rows whose lines do not count goes, so that
+ * the mover does it again.
+ */
+export function finishMove(driver: SqlDriver, tables: ReadonlySet<string>): void {
+  const rows = (sql: string, ...p: SqlValue[]) => driver.exec(sql, ...p).rows;
+  if (!rows(`SELECT 1 AS x FROM pragma_table_info('${COLD_FILES}') LIMIT 1`).length) return;
+  for (const f of rows(`SELECT id, upto, taking FROM ${COLD_FILES} WHERE taking IS NOT NULL`)) {
+    const { from, out } = JSON.parse(String(f.taking)) as Taking;
+    const left = Number(f.upto) > from;
+    for (const [table, rowids] of Object.entries(out)) {
+      if (!tables.has(table)) continue;
+      const those = `FROM ${q(table)} WHERE "_rowid" IN (SELECT value FROM json_each(?))`;
+      if (left) rows(`DELETE ${those}`, JSON.stringify(rowids));
+      else for (const r of rows(`SELECT "_id" ${those}`, JSON.stringify(rowids))) rows(`DELETE FROM ${COLD_IDS} WHERE h = ? AND file = ?`, idHash(String(r._id)), f.id!);
+    }
+    if (!left) rows(`DELETE FROM ${COLD_REFS} WHERE file = ? AND at >= ?`, f.id!, from);
+    rows(`UPDATE ${COLD_FILES} SET taking = NULL WHERE id = ?`, f.id!);
+  }
+}
+/** While rows leave: how many lines of their file counted before, and the `_rowid`s of the rows by table. */
+type Taking = { from: number; out: Record<string, number[]> };
+
+export type ColdDeps = {
+  driver: SqlDriver;
+  manifest: SchemaManifest;
+  /** The rules of the tables with `.retain()`, by table. */
+  rules: ReadonlyMap<string, RetainRule>;
+  table(name: string): TableRuntime;
+  isStaged(table: string, index: string): boolean;
+  /** What a shard that woke knows of its tables is read by the first call that needs it. */
+  ensureMigrated(): void;
+  /** A row by its id, as a scan of a mutation gives it. */
+  row(table: string, id: string): GroupRow | undefined;
+  /** Deletes these rows as a commit does, but for triggers and the references to files. */
+  takeOut(rows: readonly GroupRow[], now: number): RowChange[];
+};
+export type GroupRow = { table: string; row: SqlRow; doc: Doc };
+
+export class ColdStore {
+  private exists: boolean | undefined;
+  /** By table, every table within it. */
+  private readonly below: ReadonlyMap<string, Array<WithinManifest & { child: string }>>;
+
+  constructor(private readonly d: ColdDeps) {
+    this.below = childrenOf(d.manifest);
+  }
+
+  private readonly rows = (sql: string, ...p: SqlValue[]): SqlRow[] => this.d.driver.exec(sql, ...p).rows;
+
+  /** Whether the shard has ever had a file (probed once). */
+  hasTables(): boolean {
+    this.exists ??= this.rows(`SELECT 1 AS x FROM pragma_table_info('${COLD_FILES}') LIMIT 1`).length > 0;
+    return this.exists;
+  }
+  private ensure(): void {
+    if (this.hasTables()) return;
+    for (const s of COLD_DDL) this.d.driver.exec(s);
+    this.exists = true;
+    this.d.driver.ifRolledBack?.(() => (this.exists = undefined));
+  }
+
+  // ---------------------------------------------------------------------------------------------- what is there
+
+  private fileOf(r: SqlRow): ColdFile {
+    const { by, where } = decodeJson(String(r.spec)) as { by: string; where?: Record<string, unknown> };
+    const num = (x: SqlValue | undefined) => (x === null || x === undefined ? null : Number(x));
+    return { id: Number(r.id), table: String(r.tbl), by, ...(where ? { where } : {}), key: String(r.key), state: String(r.state) as ColdState, lo: num(r.lo), hi: num(r.hi), rows: Number(r.rows), bytes: Number(r.bytes), upto: Number(r.upto), sum: String(r.sum), at: Number(r.at) };
+  }
+  /** The files in these states, oldest first. */
+  files(...states: ColdState[]): ColdFile[] {
+    if (!this.hasTables()) return [];
+    return this.rows(`SELECT * FROM ${COLD_FILES} WHERE state IN (${states.map(() => "?").join(", ")}) ORDER BY id`, ...states).map((r) => this.fileOf(r));
+  }
+  /** Whether rows of `table`, or of its group, are in the archive. */
+  holds(table: string): boolean {
+    if (!this.hasTables()) return false;
+    const rule = this.d.rules.get(table);
+    return this.rows(`SELECT 1 AS x FROM ${COLD_FILES} WHERE tbl = ? AND upto > 0 AND state != 'gone' LIMIT 1`, rule?.table ?? table).length > 0;
+  }
+  /** Whether a document with this id was archived. (One in 10^9 that never was may be taken for one: the file says.) */
+  archived(id: string, exec: (sql: string, ...p: SqlValue[]) => SqlRow[] = this.rows): boolean {
+    return this.hasTables() && exec(`SELECT 1 AS x FROM ${COLD_IDS} WHERE h = ? LIMIT 1`, idHash(id)).length > 0;
+  }
+  /** How often archived documents name the file `id`. */
+  refs(id: string): number {
+    return this.hasTables() ? Number(this.rows(`SELECT sum(n) AS n FROM ${COLD_REFS} WHERE id = ?`, id)[0]?.n ?? 0) : 0;
+  }
+
+  // ---------------------------------------------------------------------------------------------- what is old
+
+  private held(now: number): Map<string, number> {
+    if (!this.hasTables()) return new Map();
+    return new Map(this.rows(`SELECT id, until FROM ${COLD_HELD} WHERE until > ?`, now).map((r) => [String(r.id), Number(r.until)]));
+  }
+
+  /** Whether the groups of `top` can be read whole: each index that finds them is built. */
+  ready(top: string): boolean {
+    this.d.ensureMigrated();
+    const staged = (table: string): boolean => (this.below.get(table) ?? []).some((c) => this.d.isStaged(c.child, c.index) || staged(c.child));
+    const index = this.d.rules.get(top)?.spec.index;
+    return (index === undefined || !this.d.isStaged(top, index)) && !staged(top);
+  }
+
+  /** When the first row of the table is old enough, and which one it is; null: none will be, as things are. */
+  next(rule: RetainRule, now: number): { at: number; id: string } | null {
+    if (!this.ready(rule.table)) return null;
+    const { lo, hiAll } = rule.keys(now);
+    const held = this.held(now);
+    let first: { at: number; id: string } | null = null;
+    for (const [id, until] of held) if (!first || until < first.at) first = { at: until, id };
+    for (let from = lo, limit = held.size ? 100 : 1; ; ) {
+      const rows = this.scan(rule.table, rule.spec.index, from, hiAll, limit);
+      const row = rows.find((r) => !held.has(r.doc._id));
+      if (row) {
+        const at = rule.at(row.doc)!;
+        return !first || at < first.at ? { at, id: row.doc._id } : first;
+      }
+      if (rows.length < limit) return first;
+      from = keySuccessor(rows.at(-1)!.key);
+    }
+  }
+
+  private scan(table: string, index: string, lo: Uint8Array, hi: Uint8Array, limit: number): ScannedRow[] {
+    return sqlScan(this.rows, this.d.table(table), index, lo, hi, true, limit, "row");
+  }
+
+  /** The row `top` and every row below it, parents first; null: more than fits in a file. */
+  private group(table: string, top: { row: SqlRow; doc: Doc }): GroupRow[] | null {
+    const out: GroupRow[] = [{ table, ...top }];
+    // (`out` grows as it is walked, so a row's children come after all rows of its level: parents first all the same.)
+    for (let i = 0; i < out.length; i++) {
+      for (const c of this.below.get(out[i]!.table) ?? []) {
+        const { lo, hi } = rangeFor([out[i]!.doc._id]);
+        const room = COLD_LIMITS.rows - out.length;
+        const rows = this.scan(c.child, c.index, lo, hi, room + 1);
+        if (rows.length > room) return null;
+        for (const r of rows) out.push({ table: c.child, row: r.row!, doc: r.doc });
+      }
+    }
+    return out;
+  }
+
+  /**
+   * The next groups that are old enough at `until`, in the order of `by`: until they have `rows` documents. One that does not fit in a
+   * file is passed over and said to `tooBig`. Reads only, so the caller may stop between two pages: such rows cannot change.
+   */
+  read(rule: RetainRule, until: number, cursor: Uint8Array | null, rows: number, tooBig: (id: string) => void): ColdPage {
+    this.d.ensureMigrated();
+    const { lo, hiNow } = rule.keys(until);
+    const held = this.held(until);
+    const groups: ColdGroup[] = [];
+    let n = 0;
+    for (let from = cursor ?? lo; ; ) {
+      const page = this.scan(rule.table, rule.spec.index, from, hiNow, 50);
+      for (const r of page) {
+        from = keySuccessor(r.key);
+        if (held.has(r.doc._id)) continue;
+        const all = this.group(rule.table, { row: r.row!, doc: r.doc });
+        const lines = all?.map((x) => lineOf(x.table, x.doc));
+        if (!lines || lines.reduce((sum, l) => sum + l.length + 1, 0) > COLD_LIMITS.chars) {
+          tooBig(r.doc._id);
+          continue;
+        }
+        groups.push({ id: r.doc._id, by: fieldOf(r.doc, rule.spec.by) as number, lines });
+        if ((n += lines.length) >= rows) return { groups, cursor: from };
+      }
+      if (page.length < 50) return { groups, cursor: null };
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------- moving, each in the caller's transaction
+
+  /** Takes a name for a file, before R2 hears of it. */
+  claim(rule: RetainRule, key: string, now: number): ColdFile {
+    this.ensure();
+    const { by, where } = rule.spec;
+    // (`where` as the documents have it: what the file is compared with later, whatever the schema says then.)
+    const spec = encodeJson({ by, ...(where ? { where: fromJSONValue(where) } : {}) });
+    this.rows(`INSERT INTO ${COLD_FILES} (tbl, spec, key, state, shape, at) VALUES (?, ?, ?, 'writing', ?, ?)`, rule.table, spec, key, this.shapeId(rule.table), now);
+    return this.files("writing").at(-1)!;
+  }
+
+  /** The shapes that the documents of the group of `top` have now, each written once: what a later schema is compared with. */
+  private shapeId(top: string): number {
+    const shape = encodeJsonStable(Object.fromEntries([...this.d.rules].filter(([, r]) => r.table === top).map(([table]) => [table, this.d.manifest.tables[table]!.document])));
+    const known = this.rows(`SELECT id FROM ${COLD_SHAPES} WHERE shape = ?`, shape)[0] ?? this.rows(`INSERT INTO ${COLD_SHAPES} (shape) VALUES (?) RETURNING id`, shape)[0]!;
+    return Number(known.id);
+  }
+
+  /** R2 has the file, and gave it back as it was written. */
+  written(file: ColdFile, groups: readonly ColdGroup[], bytes: number, now: number): void {
+    this.rows(`UPDATE ${COLD_FILES} SET state = 'moving', lo = ?, rows = ?, bytes = ?, at = ? WHERE id = ? AND state = 'writing'`, groups[0]!.by, groups.reduce((n, g) => n + g.lines.length, 0), bytes, now, file.id);
+  }
+
+  /**
+   * Takes the next groups of the file out of the shard. `digests`: of each document (`docDigest`), in the order of the lines. Stops at a
+   * group that is not as its lines say, or not old enough any more: `ended`.
+   */
+  move(file: ColdFile, groups: readonly ColdGroup[], digests: readonly Uint8Array[], now: number): { changes: RowChange[]; moved: number; ended: boolean } {
+    this.d.ensureMigrated();
+    const rule = this.d.rules.get(file.table);
+    const held = this.held(now);
+    const out: GroupRow[] = [];
+    const sum = new DocSetHash();
+    let hi: number | null = null;
+    let ended = false;
+    for (const g of groups) {
+      const top = rule?.table === file.table && !held.has(g.id) ? this.d.row(file.table, g.id) : undefined;
+      const all = top && rule!.old(top.doc, now) ? this.group(file.table, top) : null;
+      if (!all || all.length !== g.lines.length || all.some((x, i) => lineOf(x.table, x.doc) !== g.lines[i])) {
+        ended = true;
+        break;
+      }
+      for (const x of all) sum.addDigest(digests[out.push(x) - 1]!);
+      hi = g.by;
+    }
+    if (!out.length) return { changes: [], moved: 0, ended };
+    const refs = new Map<string, number>();
+    for (const x of out) for (const id of refsOf(this.d.table(x.table).layout.document)(x.doc)) refs.set(id, (refs.get(id) ?? 0) + 1);
+    const taking: Taking = { from: file.upto, out: {} };
+    for (const x of out) (taking.out[x.table] ??= []).push(Number(x.row._rowid));
+    // In this order, so that no row is in neither place if the transaction is saved halfway (`finishMove`): what leaves, what the file
+    // gets for it, that its lines count, and only then the rows.
+    this.rows(`UPDATE ${COLD_FILES} SET taking = ? WHERE id = ?`, JSON.stringify(taking), file.id);
+    this.rows(`INSERT OR IGNORE INTO ${COLD_IDS} (h, file) SELECT value, ? FROM json_each(?)`, file.id, JSON.stringify(out.map((x) => idHash(x.doc._id))));
+    for (const [id, n] of refs) this.rows(`INSERT INTO ${COLD_REFS} (id, file, at, n) VALUES (?, ?, ?, ?)`, id, file.id, file.upto, n);
+    sum.merge({ count: 0, sum: file.sum });
+    this.rows(`UPDATE ${COLD_FILES} SET upto = upto + ?, hi = ?, sum = ? WHERE id = ? AND upto = ?`, out.length, hi, sum.sum, file.id, file.upto);
+    const changes = this.d.takeOut(out, now);
+    this.rows(`UPDATE ${COLD_FILES} SET taking = NULL WHERE id = ?`, file.id);
+    file.upto += out.length;
+    file.hi = hi;
+    file.sum = sum.sum;
+    return { changes, moved: out.length, ended };
+  }
+
+  /** Nothing more leaves by this file. */
+  end(file: ColdFile, now: number): void {
+    this.rows(`UPDATE ${COLD_FILES} SET state = CASE WHEN upto > 0 THEN 'done' ELSE 'gone' END, at = ? WHERE id = ?`, now, file.id);
+  }
+  /** The row goes too: its object was deleted. */
+  forget(ids: readonly number[]): void {
+    this.rows(`DELETE FROM ${COLD_FILES} WHERE state = 'gone' AND id IN (SELECT value FROM json_each(?))`, JSON.stringify(ids));
+  }
+  /** Until then the group stays in the shard. */
+  hold(id: string, until: number, why: "size" | "restored"): void {
+    this.ensure();
+    this.rows(`INSERT INTO ${COLD_HELD} (id, until, why) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET until = excluded.until, why = excluded.why`, id, until, why);
+  }
+}

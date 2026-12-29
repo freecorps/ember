@@ -92,6 +92,7 @@ import { isGroupApplier, isReplicaApplier, readReplicaStatus, receivesReplicated
 import { idMicros } from "./ids.ts";
 import { childrenOf, groupRoot, type WithinManifest } from "./groups.ts";
 import { retainRules, WRITE_RETAINED, type RetainRule } from "./retain.ts";
+import { ColdStore, type GroupRow } from "./cold.ts";
 import { checkPlace } from "./shard-key.ts";
 
 import { addUsage, checkLimits, DEFAULT_LIMITS, newUsage, uncounted, readBytes, transactionMetrics, wroteBytes, wroteDocument, type Limits, type QueryMeta, type Usage } from "./limits.ts";
@@ -577,6 +578,8 @@ export interface Engine {
   functionInfo(name: string): FunctionInfo | undefined;
   /** Raw import of documents with their own ids (admin, `ember import`): importer.ts. */
   readonly importer: Importer;
+  /** The archive of old rows (`.retain()`): cold.ts. */
+  readonly cold: ColdStore;
 }
 
 /**
@@ -812,6 +815,8 @@ const remember = (cache: Map<string, SqlRow>, id: string, row: SqlRow) => {
  */
 const LOSSY_TEXT = /[\u0000]|\p{Cs}/u;
 const storesAsIs = (s: string): boolean => !LOSSY_TEXT.test(s);
+/** The engine's own delete of a row that went to the archive (`takeOut`). */
+const TAKE_OUT = Symbol("ember.takeOut");
 /** How many children of a deleted parent are read at a time. */
 const CASCADE_BATCH = 100;
 /** What a lossy string (`storesAsIs`) may have read back as: its key was written from what it was before. */
@@ -910,6 +915,7 @@ class EngineImpl implements Engine {
   private readonly maxIdAgeMs: number;
   private readonly foreignOf = (id: string): string | undefined => foreignTableOf(this.foreign, id);
   readonly importer: Importer;
+  readonly cold: ColdStore;
 
   constructor(o: CreateEngineOptions) {
     this.manifest = o.schema.manifest;
@@ -974,6 +980,20 @@ class EngineImpl implements Engine {
     this.retain = retainRules(this.manifest);
     // App tables only (their logical name is the physical one).
     this.triggers = resolveTriggers(this.manifest, o.triggers);
+    this.cold = new ColdStore({
+      driver: this.driver,
+      manifest: this.manifest,
+      rules: this.retain,
+      table: (name) => this.table(name),
+      isStaged: (table, index) => this.staged.has(`${table}\u0000${index}`),
+      ensureMigrated: () => this.ensureMigrated(),
+      row: (table, id) => {
+        const t = this.table(table);
+        const row = selectById((sql, ...p) => this.driver.exec(sql, ...p).rows, table, t.storage, id, t.rowColumnsSql);
+        return row && { table, row, doc: t.decode(row) };
+      },
+      takeOut: (rows, now) => this.takeOut(rows, now),
+    });
     this.importer = new Importer({
       driver: this.driver,
       manifest: this.manifest,
@@ -987,6 +1007,7 @@ class EngineImpl implements Engine {
       ensureMigrated: () => this.ensureMigrated(),
       refresh: () => this.reread(),
       fine: () => this.compact && (this.compactFormat ?? 4) === 4 && storageConverted(storedStorageFormat(this.driver)),
+      archived: (table) => this.cold.holds(table),
       wrote: (table) => this.topRowid.delete(table),
     });
   }
@@ -1543,14 +1564,19 @@ class EngineImpl implements Engine {
       if (raw) {
         const t = this.table(table);
         const vals = selectById(raw, table, t.storage, id, t.dataColumnsSql);
-        if (!vals) return null;
+        if (!vals) return absent(table, id);
         tx.docs(1);
         let n = 0;
         for (let i = 0; i < vals.length; i++) n += sqlValueBytes(vals[i]);
         readBytes(tx.usage, n);
         return decodeValues(t.layout, vals, 0);
       }
-      return getRaw(id)?.doc ?? null;
+      return getRaw(id)?.doc ?? absent(table, id);
+    };
+    /** No row has this id. Nobody may take one that went to the archive for a deleted one. */
+    const absent = (table: string, id: string): null => {
+      if (!this.cold.archived(id, tx.exec)) return null;
+      throw new EmberError("ArchivedDocument", `${id} is in the archive of its shard (.retain()), and is not read here`, { table, id });
     };
     const env: QueryEnv = {
       scan: (t, index, lo, hi, asc, limit, filter) => {
@@ -1699,9 +1725,16 @@ class EngineImpl implements Engine {
       }
       return t;
     };
+    /** Refuses a write of a row that has left, as before it left (`checkRetained`). `within`: the table that a row was to be put in, below it. */
+    const notArchived = (id: unknown, within?: string): void => {
+      if (typeof id !== "string" || !this.cold.archived(id, tx.exec)) return;
+      const what = within === undefined ? `${id} cannot change` : `${within}: nothing can be inserted within ${id}`;
+      throw new EmberError("RetainedRowImmutable", `${what}: it is in the archive of its shard (.retain())`, { table: within ?? this.tableOfId(id)!, id: within === undefined ? id : null, root: null });
+    };
     const getRaw = (id: string) => {
       const cur = read(id);
       if (cur) writable(cur.t);
+      else notArchived(id);
       return cur;
     };
     // Built on first use: only a table with files (or the files API) needs it.
@@ -1732,8 +1765,8 @@ class EngineImpl implements Engine {
       }
       return m;
     };
-    /** `row`: the row as written (`writtenRow`), kept in the read cache; none: the cached one is dropped. */
-    const record = (table: string, id: string, before: Doc | null, after: Doc | null, rowid: number, row?: SqlRow) => {
+    /** `row`: the row as written (`writtenRow`), kept in the read cache; none: the cached one is dropped. `archived`: it is not deleted, so its files stay named. */
+    const record = (table: string, id: string, before: Doc | null, after: Doc | null, rowid: number, row?: SqlRow, archived = false) => {
       if (row && tx.rows) remember(tx.rows, id, row);
       else tx.rows?.delete(id);
       const prev = changes.get(id);
@@ -1773,13 +1806,13 @@ class EngineImpl implements Engine {
       // File refcounts move in the same transaction as the document (PLAN §7); an encrypted document's files are its
       // `_e2ee.files` (filesShape: the stored document), so they are counted the same way (invariant §2.2.5).
       const t = ta;
-      if (t?.hasFiles) {
+      if (t?.hasFiles && !archived) {
         const deltas = new Map<string, number>();
         if (before) for (const f of collectFiles(t.filesShape, before)) deltas.set(f, (deltas.get(f) ?? 0) - 1);
         if (after) for (const f of collectFiles(t.filesShape, after)) deltas.set(f, (deltas.get(f) ?? 0) + 1);
         files().adjust(deltas, now);
       }
-      if (t?.blobs) blobs().count(table, t.blobs, before, after, now, t.e2ee && ((doc, path) => bodyAt(doc, path, t.e2ee!.bodies)));
+      if (t?.blobs && !archived) blobs().count(table, t.blobs, before, after, now, t.e2ee && ((doc, path) => bodyAt(doc, path, t.e2ee!.bodies)));
       // Triggers see this one write (not the mutation's net change), with their own copies of the documents.
       if (hooks?.has(table)) {
         const oldDoc = before && triggerDoc(before);
@@ -1834,7 +1867,10 @@ class EngineImpl implements Engine {
         if (parent === before[w.field]) return;
         if (there(before[w.field])) throw new EmberError("ValidationError", `${table}.${w.field} cannot change: the row stays with its parent, ${String(before[w.field])} (.within("${w.table}", "${w.field}"))`, { path: w.field });
       }
-      if (!there(parent)) throw new EmberError("ParentNotFound", `${table}.${w.field}: ${w.table} has no document ${String(parent)} in this shard (.within("${w.table}", "${w.field}"))`, { table, field: w.field, parent });
+      if (!there(parent)) {
+        notArchived(parent, table);
+        throw new EmberError("ParentNotFound", `${table}.${w.field}: ${w.table} has no document ${String(parent)} in this shard (.within("${w.table}", "${w.field}"))`, { table, field: w.field, parent });
+      }
     };
     /**
      * `.retain()` (retain.ts): refuses a write to a row whose group is old enough to leave the shard. `fields`: a row as it is
@@ -1845,7 +1881,12 @@ class EngineImpl implements Engine {
       if (!rule || tx.writesRetained) return;
       const w = this.manifest.tables[table]!.within;
       let root: Record<string, unknown> | undefined = w ? undefined : fields;
-      if (w) groupRoot(this.manifest, table, fields, (_, parent) => (root = read(parent)?.doc));
+      let above: unknown;
+      if (w) groupRoot(this.manifest, table, fields, (_, parent) => ((above = parent), (root = read(parent)?.doc)));
+      // Its parent left before the table was put within it.
+      if (!root && id !== undefined && typeof above === "string" && this.cold.archived(above, tx.exec)) {
+        throw new EmberError("RetainedRowImmutable", `${id} cannot change: ${above}, above it, is in the archive of its shard (.retain())`, { table, id, root: above });
+      }
       // (`undefined`: a row above is gone, so nothing says when this one goes.)
       if (!root || !rule.old(root, now)) return;
       const what = id === undefined ? `${table}: nothing can be inserted within ${String(root._id)}` : `${id} cannot change`;
@@ -2134,7 +2175,7 @@ class EngineImpl implements Engine {
      * while the exact id is never retried (at-most-once, even after a restart whose dedup window expired).
      */
     const idFree = (t: ReturnType<EngineImpl["table"]>, id: string, micros: number): void => {
-      if (read(id) !== null) throw new EmberError("DocumentExists", `insert(): ${id} already exists in ${t.name}`, { table: t.name, id });
+      if (read(id) !== null || this.cold.archived(id, tx.exec)) throw new EmberError("DocumentExists", `insert(): ${id} already exists in ${t.name}`, { table: t.name, id });
       if (t.storage.compact && tx.exec(`SELECT 1 AS x FROM ${q(t.name)} WHERE "_rowid" BETWEEN ? AND ? LIMIT 1`, ...slotOf(t.storage, micros)).length > 0) {
         throw new EmberError("DocumentExists", `insert(): another document of ${t.name} holds the µs of ${id} (compact storage keeps one per µs)`, { table: t.name, id, slot: true });
       }
@@ -2199,6 +2240,10 @@ class EngineImpl implements Engine {
         } finally {
           tx.writesRetained = was;
         }
+      },
+      [TAKE_OUT]: ({ table, row, doc }: GroupRow): void => {
+        tx.exec(`DELETE FROM ${q(table)} WHERE "_rowid" = ?`, Number(row._rowid));
+        record(table, doc._id, doc, null, Number(row._rowid), undefined, true);
       },
       // `insert(table, (id) => doc)`: the document is built from its id (fields that need it, such as a job
       // scheduled for the document), so it is written once instead of an insert and a patch. What the callback
@@ -2856,7 +2901,15 @@ class EngineImpl implements Engine {
     };
   }
 
-  private changesOf(st: MutationState): RowChange[] {
+  /** Rows that go to the archive (cold.ts): gone from every index as by a delete. No trigger runs, and their files keep their references. */
+  private takeOut(rows: readonly GroupRow[], now: number): RowChange[] {
+    const changes = new ChangeMap();
+    const out = this.writer(this.tx(null, uncounted(this.limits)), now, this.random, changes)[TAKE_OUT];
+    for (const r of rows) out(r);
+    return this.changesOf({ changes });
+  }
+
+  private changesOf(st: Pick<MutationState, "changes">): RowChange[] {
     // A row inserted and deleted by the same mutation is no change at all (nor is an aggregate that came back).
     return [...st.changes.values()].filter(
       (c) => (c.before || c.after) && (this.tables.has(c.table) || !c.before || !c.after || stringifyValue(c.before) !== stringifyValue(c.after)),

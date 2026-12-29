@@ -2,10 +2,11 @@
 // (turn-guard.test.ts) and the sweep of what an operator accepts (accept-sweep.ts) run the same ones.
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { expect } from "vitest";
-import { action, createEngine, defineApp, defineSchema, defineTable, DUE_DDL, dueArgs, internalMutation, makeConvexId, mutation, newImportKey, query, seededRandom, unsafeRef, v, type ReplicaTableSpec } from "@freecorps/ember-server";
+import { action, createEngine, defineApp, defineSchema, defineTable, docDigest, DUE_DDL, dueArgs, internalMutation, makeConvexId, mutation, newImportKey, query, readLine, seededRandom, unsafeRef, v, type ColdGroup, type ReplicaTableSpec } from "@freecorps/ember-server";
 import { ADMIN_MODULE } from "../src/admin-data.ts";
 import { getEmberConfig } from "../src/config.ts";
 import type { AcceptAnswer } from "../src/accept.ts";
+import type { ColdHost } from "../src/cold.ts";
 import { cutTest } from "../src/cut-test.ts";
 import { createEmberWorker, REPLICA_APPLY_FN, type EmberConfig, type Shard } from "../src/index.ts";
 import { forgetVerifiedInIsolate } from "../src/shard.ts";
@@ -60,6 +61,19 @@ export const functions = {
         db.delete(id);
         scheduler.runAfter(later, ref("t:job"), { n: 1 });
         if (a.cancel !== undefined) scheduler.cancel(a.cancel);
+      },
+    }),
+    /** Groups that are old: a row, and one below it that names a file. */
+    age: mutation({
+      args: { files: v.array(v.string()) },
+      handler: (ctx, a) => {
+        const { db } = app(ctx);
+        a.files.forEach((file, n) => {
+          const old = db.insert("old", {});
+          db.insert("oldParts", { old, file });
+          db.patch(old, { at: n + 1 });
+        });
+        return null;
       },
     }),
     plan: mutation({ args: {}, handler: (ctx) => ([2, 3].forEach((n) => app(ctx).scheduler.runAfter(later, ref("t:job"), { n })), null) }),
@@ -162,6 +176,47 @@ const COPIED: ReplicaTableSpec = { name: "auth:member", source: "auth", idType: 
 const withCopies = (spec: ReplicaTableSpec, shared: Record<string, unknown>): EmberConfig => ({ ...withTables({ ...tables, shared: defineTable(shared as never).replicated() }), replicas: { tables: [spec] } });
 export const copies1 = withCopies(COPIED, { v: v.number() });
 export const copies2 = withCopies({ ...COPIED, fields: [{ name: "role", type: "number", optional: false }] }, { v: v.string() });
+/** Tables whose old rows go to R2 (docs/design/cold-tier.md §7). */
+const retained = withTables({
+  ...tables,
+  old: defineTable({ at: v.optional(v.number()) }).index("by_at", ["at"]).retain({ hot: "1d", by: "at" }),
+  oldParts: defineTable({ old: v.id("old"), file: v.file() }).within("old", "old"),
+});
+/** The mover's own way to the shard (src/cold.ts), without R2: the steps that write, one at a time. */
+const moverOf = (i: Inst) => {
+  const { host } = (i as unknown as { cold: { host: ColdHost } }).cold;
+  return { host, store: host.store(), rule: host.rules().get("old")! };
+};
+const oldGroups = (i: Inst) => moverOf(i).store.read(moverOf(i).rule, Date.now(), null, 100, () => undefined).groups;
+const claims = (i: Inst) => moverOf(i).host.transaction(() => moverOf(i).store.claim(moverOf(i).rule, "c/x", Date.now()));
+/** The next group of the file leaves. */
+const moves = (i: Inst, all: ColdGroup[]) => {
+  const { host, store } = moverOf(i);
+  const file = store.files("moving")[0]!;
+  const next = all.slice(file.upto / 2, file.upto / 2 + 1);
+  host.commit(() => store.move(file, next, next.flatMap((g) => g.lines.map((l) => docDigest(readLine(l).doc))), Date.now()).changes);
+};
+/** Three old groups, whose file is in R2, and the first of them has left. */
+const leaving: { groups: ColdGroup[]; setup: NonNullable<Turn["setup"]> } = {
+  groups: [],
+  setup: async (i, s, shard) => {
+    const [a, b] = await twoFiles(i, s, shard);
+    expect(await mutate(i, shard, "t:age", { files: [a, b, b] })).toMatchObject({ ok: true });
+    leaving.groups = oldGroups(i);
+    expect(leaving.groups.length).toBe(3);
+    const file = claims(i);
+    moverOf(i).host.transaction(() => moverOf(i).store.written(file, leaving.groups, 1, Date.now()));
+    moves(i, leaving.groups);
+  },
+};
+/** Each old row is in the shard or in the lines that count, and in one of them only; and so is what it says of files. */
+export const oldRowsWhole = (d: string): boolean => {
+  const count = (table: string) => rowsOf(d, table).length;
+  const [file] = rowsOf(d, "_ember_cold");
+  const upto = Number(file?.[10] ?? 0);
+  const refs = rowsOf(d, "_ember_cold_refs").reduce((n, r) => n + Number(r[3]), 0);
+  return count("old") + count("oldParts") + upto === 6 && count("_ember_cold_ids") === upto && refs === upto / 2 && (file?.[13] ?? null) === null;
+};
 /** Fills this shard's copies, as their sources do. */
 export const fillCopies = async (i: Inst, shard: string, role: unknown, value: unknown): Promise<void> => {
   for (const [source, table, id, doc] of [["auth", "auth:member", "m1", { role }], ["global:main", "shared", SHARED, { _creationTime: 1, v: value }]] as const) {
@@ -818,6 +873,18 @@ export const turns: Record<string, Turn> = {
       },
     ]),
   ),
+  "the first file of old rows": {
+    from: retained,
+    setup: (i, _s, shard) => mutate(i, shard, "t:add", { room: "a", n: 1 }),
+    run: claims,
+    keeps: true,
+  },
+  "old rows that leave for their file": {
+    from: retained,
+    setup: leaving.setup,
+    run: (i) => moves(i, leaving.groups),
+    pair: oldRowsWhole,
+  },
   "the first delivery of copies": {
     from: copies1,
     run: (i, _s, shard) => fillCopies(i, shard, ...copied()),

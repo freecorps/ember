@@ -18,7 +18,9 @@ export {
   type DueResult,
   type DueSpec,
 } from "./due.ts";
-export { writeRetained, type RetainManifest, type RetainOptions, type RetainOptionsOf, type RetainTime } from "./retain.ts";
+export { coldPrefix } from "./files.ts";
+export { COLD_LIMITS, fileText, groupsOfLines, readLine, type ColdFile, type ColdGroup, type ColdStore } from "./cold.ts";
+export { retainRules, writeRetained, type RetainManifest, type RetainOptions, type RetainOptionsOf, type RetainRule, type RetainTime } from "./retain.ts";
 export {
   GLOBAL_INDEXES_MAX,
   globalIndexId,

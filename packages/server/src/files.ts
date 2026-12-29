@@ -391,6 +391,8 @@ export function parseBlobKey(key: string): { shard: string; id: string; imported
 }
 /** Under it, an empty object for each restore of the shard (runtime blobs.ts): `<nonce>`, never the form of an id. */
 export const restoresPrefix = (shard: string): string => `b/${b64url(shard)}/_restored/`;
+/** The files of a shard's old rows are under it (`.retain()`, cold.ts): `<table>/<uuid>.ndjson.gz`. */
+export const coldPrefix = (shard: string): string => `c/${b64url(shard)}/`;
 export const tmpKey = (shard: string, storageId: string): string => `t/${b64url(shard)}/${storageId}`;
 
 /** `{ shard, kind, rest }` of an Ember object key, or null for foreign keys. */

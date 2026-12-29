@@ -5,9 +5,9 @@
 import { evictDurableObject } from "cloudflare:test";
 import { afterAll, beforeEach, expect, it, vi } from "vitest";
 import { getEmberConfig, setEmberConfig } from "../src/config.ts";
-import { cutTest } from "../src/cut-test.ts";
+import { cutTest, dumpTables } from "../src/cut-test.ts";
 import { byHand } from "./alarms.ts";
-import { accept, acceptAndCut, answers, codeOf, copied, cutAt, deploy, fillCopies, filled, forget, fresh, inside, metaOf, mutate, rowsOf, storeMark, tables, turns, v1, type Answers, type Inst, type Turn } from "./cut-turns.ts";
+import { accept, acceptAndCut, answers, codeOf, copied, cutAt, deploy, fillCopies, filled, forget, fresh, inside, metaOf, mutate, oldRowsWhole, rowsOf, storeMark, tables, turns, v1, type Answers, type Inst, type Turn } from "./cut-turns.ts";
 import { shardStub } from "./helpers.ts";
 import { config } from "./worker.ts";
 
@@ -22,11 +22,12 @@ const exists = (s: DurableObjectState, table: string) => s.storage.sql.exec("SEL
 const namedFiles = (s: DurableObjectState): Record<string, number> => {
   const out: Record<string, number> = {};
   const rows = (sql: string, ...p: string[]) => s.storage.sql.exec(sql, ...p).toArray();
-  for (const table of ["attached", "pages"].filter((t) => exists(s, t))) {
+  for (const table of ["attached", "pages", "oldParts"].filter((t) => exists(s, t))) {
     for (const f of JSON.stringify(rows(`SELECT * FROM ${table}`).map((r) => Object.values(r))).match(/_storage_\w+/g) ?? []) {
-      if (table === "attached" || rows("SELECT 1 FROM _files WHERE id = ?", f).length) out[f] = (out[f] ?? 0) + 1;
+      if (table !== "pages" || rows("SELECT 1 FROM _files WHERE id = ?", f).length) out[f] = (out[f] ?? 0) + 1;
     }
   }
+  if (exists(s, "_ember_cold_refs")) for (const r of rows("SELECT id, n FROM _ember_cold_refs")) out[String(r.id)] = (out[String(r.id)] ?? 0) + Number(r.n);
   return out;
 };
 
@@ -61,6 +62,7 @@ async function healthy(shard: string, as: string, stopped: string, kept: Record<
     for (const [how, hits] of Object.entries(by)) expect(hits, `${table} by ${how}`).toEqual(ids);
     if (kept?.[table]) expect(all, table).toEqual(kept[table].all);
   }
+  if (rowsOf(stopped, "_ember_cold").some((r) => r[4] === "moving")) expect(await inside(shard, (_i, s) => oldRowsWhole(dumpTables(s.storage.sql)))).toBe(true);
   expect(files.counted).toEqual(files.named);
   for (const f of Object.keys(files.named)) expect(files.all).toContain(f);
   // A copy is only there to be filled again by its source.

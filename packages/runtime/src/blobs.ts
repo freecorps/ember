@@ -70,7 +70,7 @@ export interface BlobHost {
 const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 /** A wait that doubles with each failure, less up to a fifth. */
-class Backoff {
+export class Backoff {
   private times = 0;
   until = 0;
   constructor(
@@ -113,8 +113,8 @@ export class BlobMover {
   /** Bodies whose objects are being deleted, until R2 has answered: nothing may write one of these objects or rows. */
   private readonly collecting = new Set<string>();
 
-  /** Until then nothing is deleted, for the restores this database knows of; undefined: read it again. */
-  private heldUntil: number | undefined = undefined;
+  /** The last restore this database knows of, for whose grace nothing is deleted; undefined: read it again. */
+  private lastRestore: number | undefined = undefined;
   /** R2 was asked for the restores since this start (only this shard writes there, and a start follows), or is being asked. */
   private listed = false;
   private listing: Promise<void> | null = null;
@@ -128,7 +128,7 @@ export class BlobMover {
 
   /** A restore was finished. Those before it are asked for now: the database may not know them, and each one's wait starts when it does. */
   restored(): void {
-    this.heldUntil = undefined;
+    this.lastRestore = undefined;
     const bucket = this.host.bucket();
     if (bucket && this.host.restores.mayHaveBlobs()) this.host.background(this.hear(bucket).catch(() => undefined));
   }
@@ -154,22 +154,20 @@ export class BlobMover {
     }
   }
 
-  private held(): number {
-    if (this.heldUntil === undefined) {
-      const last = this.host.restores.lastAt();
-      this.heldUntil = last === null ? 0 : last + this.host.bodies.graceMs;
-    }
-    return this.heldUntil;
+  private held(graceMs = this.host.bodies.graceMs): number {
+    this.lastRestore ??= this.host.restores.lastAt() ?? Number.NEGATIVE_INFINITY;
+    return Math.max(0, this.lastRestore + graceMs);
   }
 
   /**
    * Whether an object that no document holds may go now: until when not (`Infinity`: until the next start). Whoever is told 0 decides in
    * the same turn; the delete itself may land at any time after that. Rejects when R2 does not say which restores there were.
+   * `graceMs`: how long after a restore, when it is not the bodies'.
    */
-  async restoreHold(bucket: BlobBucket): Promise<number> {
+  async restoreHold(bucket: BlobBucket, graceMs?: number): Promise<number> {
     await this.hear(bucket);
     if (this.host.restores.pending()) return Number.POSITIVE_INFINITY;
-    const until = this.held();
+    const until = this.held(graceMs);
     return until > Date.now() ? until : 0;
   }
 
@@ -187,7 +185,7 @@ export class BlobMover {
         cursor = page.cursor;
       }
       if (nonces.length) this.host.transaction(() => restores.heard(nonces, Date.now()));
-      this.heldUntil = undefined;
+      this.lastRestore = undefined;
       this.listed = true;
     })().finally(() => (this.listing = null)));
   }

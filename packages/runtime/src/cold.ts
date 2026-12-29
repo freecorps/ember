@@ -1,0 +1,330 @@
+// How old rows leave a shard for R2 (`.retain()`, #222, docs/design/cold-tier.md §7.5): when, and in which steps. Which groups go, and the
+// transactions that take them out, are server `cold.ts`'s.
+//
+// Two rules keep a row from being lost. It leaves the shard only after R2 gave the file back as it was written, in a transaction that
+// compares the row with its line. And a file's object is deleted only when nothing has named it for 30 days, which is as far as a
+// restore goes back, and the shard has gone as long without one.
+//
+// The work runs behind the alarm, in slices with other work between them. All it needs to go on after a kill is in the shard.
+
+import { COLD_LIMITS, coldPrefix, fileText, groupsOfLines, readLine, type ColdFile, type ColdGroup, type ColdStore, type RetainRule, type RowChange } from "@freecorps/ember-server";
+import { encodeJsonStable } from "@freecorps/ember-values";
+import { Backoff } from "./blobs.ts";
+import { withTimeout } from "./directory-merge.ts";
+import { DUE_IMPORT_HOLD_MS } from "./due.ts";
+import { pipe } from "./replicated-publish.ts";
+
+const DAY_MS = 86_400_000;
+/** Meta: until when an import that is under way holds the mover. */
+const IMPORT = "cold_import";
+
+export const COLD_MOVER = {
+  /** Off until queries read the archive (step 3 of the design): a row that leaves before that could not be read. */
+  on: false,
+  /** Rows of one read, and of one transaction, but for a group that has more. */
+  slice: 250,
+  /** Lines parsed, or characters encoded, without other work between. */
+  lines: 250,
+  chars: 500_000,
+  /** How long R2 may take to answer. */
+  timeoutMs: 60_000,
+  /** The alarm behind the work, for a shard that dies before it is done. */
+  netMs: 60_000,
+  retryMs: 5000,
+  retryMaxMs: 3_600_000,
+  /** While an import runs, an index is built, or the shard is not in the catalog. */
+  waitMs: 60_000,
+  /** How much older than it has to be the oldest row is when the mover starts: a part of `hot`, up to this. It moves all that is old then. */
+  lingerMaxMs: 30 * DAY_MS,
+  lingerPart: 0.1,
+  /** How long a group that does not fit in a file is left alone. */
+  tooBigMs: 30 * DAY_MS,
+  /** From when nothing names a file until its object is deleted, and at least as long after a restore. */
+  graceMs: 30 * DAY_MS,
+};
+
+export type ColdBucket = {
+  put(key: string, bytes: Uint8Array, o?: { sha256: ArrayBuffer }): Promise<unknown>;
+  get(key: string): Promise<{ arrayBuffer(): Promise<ArrayBuffer> } | null>;
+  delete(keys: string[]): Promise<unknown>;
+};
+export interface ColdHost {
+  shard(): string;
+  store(): ColdStore;
+  rules(): ReadonlyMap<string, RetainRule>;
+  bucket(): ColdBucket | null;
+  /** Not in a shard whose migration was refused, or that only reads: nothing is asked of its tables. */
+  runs(): boolean;
+  getMeta(key: string): string | null;
+  setMeta(key: string, value: string): void;
+  deleteMeta(key: string): void;
+  /** Whether rows may leave now: no import is open, the shard is in the catalog, and it is not about to be restored. */
+  mayMove(): boolean;
+  transaction<T>(fn: () => T): T;
+  /** Commits what `fn` changes, as a mutation is. */
+  commit(fn: () => RowChange[]): void;
+  /** Until when no object may be deleted because of a restore, `graceMs` after it (`Infinity`: until the next start); 0: it may. */
+  restoreHold(graceMs: number): Promise<number>;
+  arm(): void;
+  /** Keeps the object for it. It never rejects. */
+  background(p: Promise<void>): void;
+  readonly stats: { coldRows: number; coldFiles: number };
+}
+
+/** Rows may not leave now. Not a failure: the mover looks again later. */
+class NotNow extends Error {}
+/** Lets the object do other work. */
+const breathe = (): Promise<void> => new Promise((next) => setTimeout(next, 0));
+const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
+export const lingerOf = (hot: number): number => Math.min(hot * COLD_MOVER.lingerPart, COLD_MOVER.lingerMaxMs);
+
+function zipped(groups: readonly ColdGroup[]): Promise<Uint8Array> {
+  const encoder = new TextEncoder();
+  let i = 0;
+  const text = new ReadableStream<Uint8Array>({
+    async pull(out) {
+      await breathe();
+      const from = i;
+      for (let n = 0; i < groups.length && n < COLD_MOVER.chars; i++) for (const l of groups[i]!.lines) n += l.length;
+      if (i > from) out.enqueue(encoder.encode(fileText(groups.slice(from, i))));
+      if (i === groups.length) out.close();
+    },
+  });
+  return pipe(text, new CompressionStream("gzip"));
+}
+
+export async function linesOfFile(body: ArrayBuffer): Promise<string[]> {
+  const lines = new TextDecoder().decode(await pipe(new Response(body).body!, new DecompressionStream("gzip"))).split("\n");
+  lines.pop();
+  return lines;
+}
+
+const sameBytes = (a: Uint8Array, b: Uint8Array): boolean => a.length === b.length && a.every((x, i) => x === b[i]);
+
+export class ColdMover {
+  private running = false;
+  /** The alarm behind a run. It stays where it is until it has fired. */
+  private net: number | null = null;
+  private readonly retry = new Backoff(() => COLD_MOVER.retryMs, () => COLD_MOVER.retryMaxMs);
+  /** Until then rows may not leave, or no object may be deleted. */
+  private notBefore = 0;
+  private notDeleting = 0;
+  /** By table, its first row to leave; undefined: read it again. */
+  private readonly heads = new Map<string, { at: number; id: string } | null>();
+  /** Whether a file is open, and when the next object is to be deleted; undefined: read it again. */
+  private files: { open: boolean; deleteAt: number | null } | undefined;
+  /** Why the last run failed, until one goes well. For whoever inspects the shard. */
+  lastError: string | null = null;
+
+  constructor(private readonly host: ColdHost) {}
+
+  /** Rows were written by something else than a commit, or an index is ready. */
+  changed(): void {
+    this.heads.clear();
+    this.files = undefined;
+  }
+
+  /** A call of an import: a group whose children are still to come would leave without them, and they could not follow. */
+  holdForImport(): void {
+    if (this.host.rules().size) this.host.setMeta(IMPORT, String(Date.now() + DUE_IMPORT_HOLD_MS));
+  }
+  releaseImport(): void {
+    if (this.host.rules().size && this.host.getMeta(IMPORT) !== null) this.host.deleteMeta(IMPORT);
+    this.notBefore = 0;
+  }
+
+  onChanges(changes: readonly RowChange[]): void {
+    if (!this.heads.size) return;
+    for (const c of changes) {
+      const head = this.heads.get(c.table);
+      if (head === undefined) continue;
+      if (head?.id === c.id) {
+        this.heads.delete(c.table);
+        continue;
+      }
+      const at = c.after && this.host.rules().get(c.table)!.at(c.after);
+      if (typeof at === "number" && (!head || at < head.at)) this.heads.set(c.table, { at, id: c.id });
+    }
+  }
+
+  private look(): { open: boolean; deleteAt: number | null } {
+    if (this.files) return this.files;
+    const store = this.host.store();
+    const gone = store.files("gone").map((f) => f.at);
+    return (this.files = { open: store.files("writing", "moving").length > 0, deleteAt: gone.length ? Math.min(...gone) + COLD_MOVER.graceMs : null });
+  }
+
+  /** When rows are to leave next; null: none, as things are. */
+  private moveAt(now: number): number | null {
+    if (this.look().open) return 0;
+    let first: number | null = null;
+    for (const rule of new Set(this.host.rules().values())) {
+      let head = this.heads.get(rule.table);
+      if (head === undefined) this.heads.set(rule.table, (head = this.host.store().next(rule, now)));
+      if (head && (first === null || head.at + lingerOf(rule.spec.hot) < first)) first = head.at + lingerOf(rule.spec.hot);
+    }
+    return first;
+  }
+
+  private get idle(): boolean {
+    return !COLD_MOVER.on || !this.host.runs() || (!this.host.rules().size && !this.host.store().hasTables()) || !this.host.bucket();
+  }
+
+  nextAt(now: number): number[] {
+    if (this.idle) return [];
+    if (this.running) return [(this.net ??= now + COLD_MOVER.netMs)];
+    const at: number[] = [];
+    const move = this.moveAt(now);
+    if (move !== null) at.push(Math.max(move, this.retry.until, this.notBefore));
+    const { deleteAt } = this.look();
+    if (deleteAt !== null) at.push(Math.max(deleteAt, this.retry.until, this.notDeleting));
+    return at;
+  }
+
+  /** In an alarm turn: starts what is due, and does not wait for it. */
+  turn(now: number): void {
+    if (this.net !== null && this.net <= now) this.net = null;
+    if (this.running || !this.nextAt(now).some((at) => at <= now)) return;
+    this.running = true;
+    this.host.background(
+      this.run(now)
+        .then(
+          () => {
+            this.retry.went();
+            this.lastError = null;
+          },
+          (e: unknown) => {
+            if (e instanceof NotNow) return void (this.notBefore = Date.now() + COLD_MOVER.waitMs);
+            console.error(`ember: ${this.host.shard()}: old rows could not go to R2 (they stay in the shard, and it is tried again)`, e);
+            this.lastError = messageOf(e);
+            this.retry.failed();
+          },
+        )
+        .finally(() => {
+          this.running = false;
+          this.net = null;
+          this.changed();
+          this.host.arm();
+        }),
+    );
+  }
+
+  /** After each wait: what stops the mover may have begun. */
+  private check(top?: string): ColdBucket {
+    const bucket = this.host.bucket();
+    if (!bucket || !this.host.runs() || !this.host.mayMove() || Number(this.host.getMeta(IMPORT) ?? 0) > Date.now() || (top !== undefined && !this.host.store().ready(top))) throw new NotNow();
+    return bucket;
+  }
+
+  /** `until`: rows that are old enough then go, so that a run ends. */
+  private async run(until: number): Promise<void> {
+    await this.deleteGone();
+    this.check();
+    const store = this.host.store();
+    // The object died before R2 was known to have them.
+    for (const f of store.files("writing")) this.host.transaction(() => store.end(f, Date.now()));
+    for (const f of store.files("moving")) {
+      const groups = await this.fetch(f);
+      await this.move(f, groups);
+    }
+    for (const rule of new Set(this.host.rules().values())) {
+      if (!store.ready(rule.table)) continue;
+      for (let groups; (groups = await this.collect(rule, until)).length; ) await this.move(await this.write(rule, groups), groups);
+    }
+  }
+
+  /** The next groups, as many as a file takes. */
+  private async collect(rule: RetainRule, until: number): Promise<ColdGroup[]> {
+    const out: ColdGroup[] = [];
+    let rows = 0;
+    let chars = 0;
+    for (let cursor: Uint8Array | null = null; ; await breathe()) {
+      this.check(rule.table);
+      const tooBig: string[] = [];
+      const page = this.host.store().read(rule, until, cursor, COLD_MOVER.slice, (id) => tooBig.push(id));
+      if (tooBig.length) this.host.transaction(() => tooBig.forEach((id) => this.host.store().hold(id, Date.now() + COLD_MOVER.tooBigMs, "size")));
+      for (const g of page.groups) {
+        rows += g.lines.length;
+        for (const l of g.lines) chars += l.length + 1;
+        if (rows > COLD_LIMITS.rows || chars > COLD_LIMITS.chars) return out;
+        out.push(g);
+      }
+      if (!page.cursor) return out;
+      cursor = page.cursor;
+    }
+  }
+
+  private async write(rule: RetainRule, groups: ColdGroup[]): Promise<ColdFile> {
+    const body = await zipped(groups);
+    const sha256 = await crypto.subtle.digest("SHA-256", body as Uint8Array<ArrayBuffer>);
+    const bucket = this.check(rule.table);
+    const store = this.host.store();
+    // A name that no other attempt has: whatever lands late in R2 is nobody's file.
+    const key = `${coldPrefix(this.host.shard())}${rule.table}/${crypto.randomUUID()}.ndjson.gz`;
+    const file = this.host.transaction(() => store.claim(rule, key, Date.now()));
+    this.files = undefined;
+    await withTimeout(bucket.put(key, body, { sha256 }), COLD_MOVER.timeoutMs, `R2 (put ${key})`);
+    const back = await this.get(bucket, key);
+    if (!back || !sameBytes(new Uint8Array(back), body)) throw new Error(`R2 ${back ? "has other bytes in" : "does not have"} ${key}, which was just written`);
+    this.check(rule.table);
+    this.host.transaction(() => store.written(file, groups, body.length, Date.now()));
+    this.host.stats.coldFiles++;
+    return file;
+  }
+
+  private get(bucket: ColdBucket, key: string): Promise<ArrayBuffer | null> {
+    return withTimeout((async () => (await bucket.get(key))?.arrayBuffer() ?? null)(), COLD_MOVER.timeoutMs, `R2 (get ${key})`);
+  }
+
+  /** A file that was left open, from R2. */
+  private async fetch(file: ColdFile): Promise<ColdGroup[]> {
+    const body = await this.get(this.check(file.table), file.key);
+    if (!body) throw new Error(`R2 does not have ${file.key}, whose first ${file.upto} rows have left the shard`);
+    const lines = await linesOfFile(body);
+    const out: ColdGroup[] = [];
+    for (let i = 0; i < lines.length; i += COLD_MOVER.lines, await breathe()) groupsOfLines(lines.slice(i, i + COLD_MOVER.lines), file.table, file.by, out);
+    return out;
+  }
+
+  /** The file's groups leave the shard, from `upto` on. */
+  private async move(file: ColdFile, groups: readonly ColdGroup[]): Promise<void> {
+    const store = this.host.store();
+    let i = 0;
+    for (let n = 0; n < file.upto; i++) n += groups[i]!.lines.length;
+    let ended = false;
+    while (i < groups.length && !ended) {
+      const from = i;
+      for (let n = 0; i < groups.length && (i === from || n + groups[i]!.lines.length <= COLD_MOVER.slice); i++) n += groups[i]!.lines.length;
+      const slice = groups.slice(from, i);
+      const digests = await Promise.all(slice.flatMap((g) => g.lines).map(async (l) => new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(encodeJsonStable(readLine(l).doc))))));
+      await breathe();
+      this.check(file.table);
+      let moved = 0;
+      this.host.commit(() => {
+        const r = store.move(file, slice, digests, Date.now());
+        ({ moved, ended } = r);
+        return r.changes;
+      });
+      this.host.stats.coldRows += moved;
+      await breathe();
+    }
+    this.host.transaction(() => store.end(file, Date.now()));
+    this.files = undefined;
+    if (!file.upto) throw new Error(`no row of ${file.key} could leave: its first group, ${groups[0]?.id}, is not as it was read`);
+  }
+
+  private async deleteGone(): Promise<void> {
+    const { deleteAt } = this.look();
+    if (deleteAt === null || deleteAt > Date.now() || this.notDeleting > Date.now()) return;
+    const until = await this.host.restoreHold(COLD_MOVER.graceMs);
+    if (until > 0) return void (this.notDeleting = Number.isFinite(until) ? until : Date.now() + COLD_MOVER.waitMs);
+    const bucket = this.host.bucket();
+    if (!bucket) return;
+    // (R2 deletes up to 1,000 objects in one call.) Killed in between, the next run deletes them again, which does nothing.
+    const due = this.host.store().files("gone").filter((f) => f.at + COLD_MOVER.graceMs <= Date.now()).slice(0, 1000);
+    await withTimeout(bucket.delete(due.map((f) => f.key)), COLD_MOVER.timeoutMs, `R2 (delete of ${due.length} files of old rows)`);
+    this.host.transaction(() => this.host.store().forget(due.map((f) => f.id)));
+    this.files = undefined;
+  }
+}
