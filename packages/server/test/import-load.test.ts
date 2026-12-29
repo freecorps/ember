@@ -195,6 +195,9 @@ describe("import/load", () => {
     s.driver.exec(`UPDATE _import_loads SET at = at - ? WHERE plan = 'recent'`, 29 * DAY);
     s.load("p", 1, { orgs: [org()] });
     expect(s.sql(`SELECT plan FROM _import_loads ORDER BY plan`).map((r) => r.plan)).toEqual(["p", "recent"]);
+    // But for the plan that is asked about, whatever the call writes.
+    s.driver.exec(`UPDATE _import_loads SET at = at - ? WHERE plan = 'p'`, 31 * DAY);
+    expect(s.importer.close({ plan: "p", number: 1, replaces: ["gone"] })).toMatchObject({ state: "applied" });
   });
 
   test("random requests, repeated, late, closed, replaced and failed, between writes of the app: the shard is that of a model that writes each once", () => {

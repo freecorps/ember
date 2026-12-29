@@ -71,9 +71,10 @@ export function preparedBy(driver: SqlDriver, plan: string): string[] {
   return row ? (JSON.parse(String(row.prepared)) as string[]) : [];
 }
 
-function write(driver: SqlDriver, r: LoadTicket & { answer: string | null; prepared: readonly string[]; replaced: boolean }, now: number): void {
+/** `own`: the plan whose request this is. What the shard knows of it stays, however old. */
+function write(driver: SqlDriver, r: LoadTicket & { answer: string | null; prepared: readonly string[]; replaced: boolean }, now: number, own = r.plan): void {
   driver.exec(LOADS_DDL);
-  driver.exec(`DELETE FROM ${LOADS} WHERE "at" < ? AND "plan" <> ?`, now - KEPT_MS, r.plan);
+  driver.exec(`DELETE FROM ${LOADS} WHERE "at" < ? AND "plan" NOT IN (?, ?)`, now - KEPT_MS, r.plan, own);
   driver.exec(
     `INSERT INTO ${LOADS} ("plan", "number", "answer", "prepared", "replaced", "at") VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT ("plan") DO UPDATE SET "number" = excluded."number", "answer" = excluded."answer", "prepared" = excluded."prepared", "replaced" = excluded."replaced", "at" = excluded."at"`,
     r.plan, r.number, r.answer, JSON.stringify(r.prepared), r.replaced ? 1 : 0, now,
@@ -83,15 +84,15 @@ function write(driver: SqlDriver, r: LoadTicket & { answer: string | null; prepa
 /** In the transaction that wrote the request. */
 export function loadApplied(driver: SqlDriver, o: ImportLoad, tables: ImportLoadTable[], prepared: readonly string[], now: number): ImportLoadAnswer {
   write(driver, { plan: o.plan, number: o.number, answer: JSON.stringify(tables), prepared, replaced: false }, now);
-  replace(driver, o.replaces, now);
+  replace(driver, o, now);
   return { state: "applied", tables };
 }
 
-function replace(driver: SqlDriver, plans: readonly string[] | undefined, now: number): void {
-  for (const plan of plans ?? []) {
+function replace(driver: SqlDriver, t: LoadClose, now: number): void {
+  for (const plan of t.replaces ?? []) {
     const row = rowOf(driver, plan);
     // (One that is not here may still have its first request on the way.)
-    if (!row || !Number(row.replaced)) write(driver, { plan, number: Number(row?.number ?? 0), answer: (row?.answer as string | null | undefined) ?? null, prepared: [], replaced: true }, now);
+    if (!row || !Number(row.replaced)) write(driver, { plan, number: Number(row?.number ?? 0), answer: (row?.answer as string | null | undefined) ?? null, prepared: [], replaced: true }, now, t.plan);
   }
 }
 
@@ -99,7 +100,7 @@ function replace(driver: SqlDriver, plans: readonly string[] | undefined, now: n
 export function closeLoad(driver: SqlDriver, t: LoadClose, now: number): ImportLoadAnswer {
   checkTicket(t);
   return driver.transaction(() => {
-    replace(driver, t.replaces, now);
+    replace(driver, t, now);
     const row = rowOf(driver, t.plan);
     if (row && Number(row.number) >= t.number) return answerOf(row, t.number);
     write(driver, { plan: t.plan, number: t.number, answer: null, prepared: preparedBy(driver, t.plan), replaced: row !== undefined && Number(row.replaced) === 1 }, now);

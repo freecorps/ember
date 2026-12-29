@@ -1023,7 +1023,7 @@ describe("an import", () => {
     await delivered(org);
     const v0 = await inside(org, (i) => i.version);
     const box = (at: number, address: string) => ({ _id: makeId("boxes", at, Math.random), _creationTime: at, address });
-    const load = () => shardStub(org).importLoad(org, { plan: "p", number: 1, tables: [{ table: "boxes", docs: [box(5, a)] }, { table: "boxes", docs: [box(6, b)] }] });
+    const load = () => shardStub(org).importLoad(org, { plan: "p", number: 1, tables: [{ table: "boxes", docs: [box(5, a), box(6, b)] }] });
     for (let i = 0; i < 2; i++) expect(await load()).toMatchObject({ ok: true, value: { state: "applied" } });
     await until(async () => expect([await claims(before), await claims(a), await claims(b)]).toEqual([[org], [org], [org]]));
     await delivered(org);

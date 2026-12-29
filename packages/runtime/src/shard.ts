@@ -10723,11 +10723,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const gated = await this.importGate(shard);
     if (gated) return gated;
     this.holdForImport();
+    const was = this.engine.importer.settles;
     const r = this.importOp(shard, true, () => {
       const out = this.engine.importer.bodies(rows, { objects, maxAgeMs: IMPORT_OBJECT_MS, ...(lost ? { lost } : {}) });
       this.blobs.imported();
       return out;
-    }, () => true);
+    }, () => (this.importOpens(was), true));
     if (!r.ok) {
       this.blobs.imported();
       if (this.due.needsArm) this.armAlarm();
