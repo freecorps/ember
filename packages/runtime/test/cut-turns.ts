@@ -287,6 +287,7 @@ const classicDocs = async (i: Inst, shard: string) => {
   expect(await i.importBatch(shard, { table: "docs", docs: tiedDocs(), deletes: [] })).toMatchObject({ ok: true, value: { written: 3 } });
   expect(await i.importFinish(shard)).toMatchObject({ ok: true });
 };
+const endsImport = async (i: Inst, shard: string) => void expect(await i.importFinish(shard)).toMatchObject({ ok: true });
 /** Of three documents of one time, two are elsewhere: exactly then their times are remembered. */
 const movedWhole = (d: string) => (rowsOf(d, "_import_moved").length === 2) === (new Set(rowsOf(d, "docs").map((r) => JSON.stringify(r.filter((x) => typeof x === "number" && Math.floor(x) === 1_700_000_000_000)))).size > 1);
 
@@ -294,6 +295,8 @@ const movedWhole = (d: string) => (rowsOf(d, "_import_moved").length === 2) === 
 export interface Turn {
   setup?: (i: Inst, s: DurableObjectState, shard: string) => unknown;
   run: (i: Inst, s: DurableObjectState, shard: string) => unknown;
+  /** The turn that ends what this one is a part of: what is computed from its documents is whole only then. */
+  ends?: (i: Inst, shard: string) => unknown;
   /** Two writes that must agree (§2 of the design), over any state the platform may keep (a dump), against the one before. */
   pair?: (found: string, before: string) => boolean;
   /** It has no transaction of several writes: nothing to cut in half. */
@@ -533,6 +536,7 @@ export const turns: Record<string, Turn> = {
       const doomed = (i as unknown as { doomed: string }).doomed;
       return i.importBatch(shard, { table: "docs", docs: [{ ...rows.value.docs[0], n: 7 }, { ...rows.value.docs[0], _id: makeConvexId(1, seededRandom(1)), n: 8 }], deletes: [doomed] });
     },
+    ends: endsImport,
     // The documents, the deletes and the epoch.
     pair: (d, before) => (JSON.stringify(rowsOf(d, "docs")) === JSON.stringify(rowsOf(before, "docs"))) === (metaOf(d, "epoch") === metaOf(before, "epoch")) && (rowsOf(d, "docs").length === 0 || JSON.stringify(rowsOf(d, "docs")) === JSON.stringify(rowsOf(before, "docs")) || rowsOf(d, "docs").length === 1),
   },
@@ -556,6 +560,7 @@ export const turns: Record<string, Turn> = {
       expect(await i.importBegin(shard, { foreignIds: { convex: { 1: "docs" } }, tables: ["docs"], blobs: true })).toMatchObject({ ok: true });
     },
     run: (i, _s, shard) => i.importBatch(shard, { table: "docs", docs: tiedDocs(), deletes: [] }),
+    ends: endsImport,
     pair: (d) => rowsOf(d, "docs").length === 3 && movedWhole(d) || rowsOf(d, "docs").length + rowsOf(d, "_import_moved").length === 0,
   },
   "an import's bodies": {

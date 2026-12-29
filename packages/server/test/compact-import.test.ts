@@ -709,8 +709,11 @@ describe("documents that moved, and are gone", () => {
     s.put([doc(T0, { _id })]);
     expect(s.sql("SELECT _legacy AS x FROM notes WHERE _id = ?", _id)).toEqual([{ x: null }]);
     expect([hashOf(s.engine), (s.engine.importer.finish() as Row).moved]).toEqual([hashed([...docs, doc(T0, { _id })]), place]);
+    // Sent again it stays where it is, and is remembered still.
+    const stored = () => [s.sql("SELECT _rowid, _id FROM notes ORDER BY _rowid"), s.sql("SELECT * FROM _import_moved ORDER BY at")];
+    const before = stored();
     s.put([doc(T0, { _id })]);
-    expect(s.sql("SELECT count(*) AS n FROM notes")).toEqual([{ n: place + 1 }]);
+    expect([stored(), (s.engine.importer.finish() as Row).moved]).toEqual([before, place]);
   });
 
   test("random imports, writes and deploys to and from classic storage: `verify` and the count are always those of the documents as they came", () => {
