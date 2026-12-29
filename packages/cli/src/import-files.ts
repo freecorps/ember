@@ -36,24 +36,50 @@ export function replaceFile(path: string, text: string): void {
   syncFolder(dirname(path));
 }
 
+/** How long a run that looks at another's files waits for that one to say what it does, or to end. */
+const LOOKS_MS = 1000;
+/** And for others that look: they may be deleting a plan of some 100 GB. */
+const LOOKED_MS = 600_000;
+
 /**
  * Holds `<path>.lock` until the function that it returns is called, or throws when another run holds it. The lock is a transaction of SQLite
  * that writes nothing, so it is the operating system's: it ends with the process, however that ends, and none is ever left behind. The file
- * stays, empty: a run that deleted it could take away the one that the next run has just locked.
+ * stays, empty: a run that deleted it could take away the one that the next run has just locked. `looks`: this one only looks at the files,
+ * and so may others at that moment, for which every run waits (nothing else goes on in this process meanwhile).
  */
-export function onlyRun(path: string, what: string): () => void {
+export function onlyRun(path: string, what: string, { looks = false, log }: { looks?: boolean; log?: (l: string) => void } = {}): () => void {
   const lock = `${path}.lock`;
   const by = `${lock}.json`;
   const db = new DatabaseSync(lock);
-  try {
-    db.exec("BEGIN IMMEDIATE");
-  } catch (e) {
-    db.close();
-    if ((e as { errcode?: unknown }).errcode !== SQLITE_BUSY) throw new Error(`${lock} cannot be locked, so another run of this import could go on beside this one: ${(e as Error).message}. Nothing was sent.`);
-    throw new Error(`another run of ${what} is going on${holder(by)}. Nothing was sent. Two at once would lose track of what each has sent: wait until it ends or stop it, then run this again.`);
+  const last = Date.now() + LOOKED_MS;
+  let until = Date.now() + (looks ? LOOKS_MS : 0);
+  let said = false;
+  const began = Date.now();
+  for (;;) {
+    try {
+      db.exec("PRAGMA busy_timeout = 50");
+      db.exec("BEGIN IMMEDIATE");
+      break;
+    } catch (e) {
+      if ((e as { errcode?: unknown }).errcode !== SQLITE_BUSY) {
+        db.close();
+        throw new Error(`${lock} cannot be locked, so another run of this import could go on beside this one: ${(e as Error).message}. Nothing was sent.`);
+      }
+      const now = Date.now();
+      const h = holder(by);
+      // (And a moment for the next one, which may have the lock and not have said so yet.)
+      if (h.looks) until = Math.max(until, now + LOOKS_MS);
+      if (h.looks && !said && now > began + LOOKS_MS) {
+        said = true;
+        log?.(`waiting for another run${h.text}, which looks at the files of an earlier one or deletes them`);
+      }
+      if (now < Math.min(until, last)) continue;
+      db.close();
+      throw new Error(`another run of ${what} is going on${h.text}. Nothing was sent. Two at once would lose track of what each has sent: wait until it ends or stop it, then run this again.`);
+    }
   }
   try {
-    writeFileSync(by, JSON.stringify({ pid: process.pid, since: new Date().toISOString() }));
+    writeFileSync(by, JSON.stringify({ pid: process.pid, since: new Date().toISOString(), ...(looks ? { looks } : {}) }));
   } catch {
     // Without it the message of another run does not name this one.
   }
@@ -65,12 +91,12 @@ export function onlyRun(path: string, what: string): () => void {
 
 const SQLITE_BUSY = 5;
 
-/** (For the message alone: the file may be of a run that is gone, for an instant, or not be there yet.) */
-function holder(by: string): string {
+/** What the holder of a lock says of itself. (The file may be of a run that is gone, for an instant, or not be there yet.) */
+function holder(by: string): { looks: boolean; text: string } {
   try {
-    const { pid, since } = JSON.parse(readFileSync(by, "utf8")) as { pid?: unknown; since?: unknown };
-    return typeof pid === "number" && typeof since === "string" ? ` (process ${pid}, since ${since})` : "";
+    const { pid, since, looks } = JSON.parse(readFileSync(by, "utf8")) as { pid?: unknown; since?: unknown; looks?: unknown };
+    return { looks: looks === true, text: typeof pid === "number" && typeof since === "string" ? ` (process ${pid}, since ${since})` : "" };
   } catch {
-    return "";
+    return { looks: false, text: "" };
   }
 }

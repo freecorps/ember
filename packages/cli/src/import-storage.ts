@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import type { ImportConfig, ImportDoc, ImportFileRow } from "@freecorps/ember-server";
 import { SHARD_RE, normalizeSha256, someIds, type AdminClient, type ConvexImportOptions, type ConvexImportReport, type ConvexSnapshot } from "./import-convex.ts";
 import { Window } from "./import-load.ts";
+import { PlanDigest } from "./import-partition.ts";
 import type { ImportState } from "./import-state.ts";
 import type { ZipEntry } from "./zip.ts";
 
@@ -16,6 +17,19 @@ export function storageTargets(config: ImportConfig, refs: FileRefs, doc: Import
   const s = config.route("_storage", doc);
   if (s && !SHARD_RE.test(s)) throw new Error(`import.config route: _storage ${doc._id} → ${JSON.stringify(s)} is not a shard name (kind:key)`);
   return s ? [s] : [];
+}
+
+/** Whether this run sends files. */
+export const sendsFiles = (o: ConvexImportOptions): boolean => !o.only?.length || o.only.includes("_storage");
+
+/** Which file goes to which shard. `routed`: those that no document names. (The others follow their documents, also to a shard that names them later.) */
+export async function filesDigest(snap: ConvexSnapshot, config: ImportConfig, refs: FileRefs): Promise<{ all: PlanDigest; routed: PlanDigest }> {
+  const out = { all: new PlanDigest(), routed: new PlanDigest() };
+  for await (const text of snap.zip.lines(snap.storage!)) {
+    const doc = JSON.parse(text) as ImportDoc;
+    for (const shard of storageTargets(config, refs, doc)) for (const d of refs.get(doc._id)?.size ? [out.all] : [out.all, out.routed]) d.add("_storage", doc._id, shard);
+  }
+  return out;
 }
 
 /** What the documents name and the snapshot's list of files does not have. Without a list nobody knows. */
@@ -33,14 +47,15 @@ export async function unlistedByShard(snap: ConvexSnapshot, refs: FileRefs): Pro
 }
 
 /** The shards that `importFiles` is going to write to. */
-export async function fileShards(o: ConvexImportOptions, snap: ConvexSnapshot, config: ImportConfig, refs: FileRefs, state: ImportState, again: ReadonlySet<string>): Promise<Set<string>> {
+export async function fileShards(o: ConvexImportOptions, snap: ConvexSnapshot, config: ImportConfig, refs: FileRefs, state: ImportState, again: ReadonlySet<string>, mine: (shard: string) => boolean): Promise<Set<string>> {
   const out = new Set<string>();
-  if (!snap.storage || (o.only?.length && !o.only.includes("_storage")) || (state.files.done && !again.size)) return out;
+  if (!snap.storage || !sendsFiles(o) || (state.files.done && !again.size)) return out;
   let line = 0;
   for await (const text of snap.zip.lines(snap.storage)) {
     line++;
     const doc = JSON.parse(text) as ImportDoc;
-    if (snap.blobs.has(doc._id)) for (const shard of storageTargets(config, refs, doc)) if (line > state.files.line || again.has(shard)) out.add(shard);
+    if (snap.blobs.has(doc._id)) for (const shard of storageTargets(config, refs, doc)) if (!mine(shard)) continue;
+    else if (line > state.files.line || again.has(shard)) out.add(shard);
   }
   return out;
 }
@@ -72,12 +87,14 @@ export type FileTarget = {
   begin: (shard: string) => Promise<void>;
   /** The shards that get again what an earlier run sent them: they lack some of it. */
   again: ReadonlySet<string>;
+  /** Not a shard that another machine loads. */
+  mine: (shard: string) => boolean;
   /** The target has too much, or does not answer. */
   busy: (why: unknown) => void;
 };
 
 export async function importFiles(o: ConvexImportOptions, snap: ConvexSnapshot, config: ImportConfig, refs: FileRefs, report: ConvexImportReport, shards: Set<string>, log: (l: string) => void, to: FileTarget | null): Promise<void> {
-  if (!snap.storage || (o.only?.length && !o.only.includes("_storage"))) return;
+  if (!snap.storage || !sendsFiles(o)) return;
   const f = report.files;
   const state = to?.state.files;
   if (state?.done && !to!.again.size) {
@@ -104,9 +121,14 @@ export async function importFiles(o: ConvexImportOptions, snap: ConvexSnapshot, 
     line++;
     const doc = JSON.parse(text) as Upload["doc"];
     f.entries++;
-    const all = storageTargets(config, refs, doc);
-    if (!all.length) {
+    const every = storageTargets(config, refs, doc);
+    if (!every.length) {
       f.skipped++;
+      continue;
+    }
+    const all = to ? every.filter(to.mine) : every;
+    if (!all.length) {
+      f.elsewhere = (f.elsewhere ?? 0) + 1;
       continue;
     }
     const blob = snap.blobs.get(doc._id);
@@ -135,7 +157,7 @@ export async function importFiles(o: ConvexImportOptions, snap: ConvexSnapshot, 
       log(`warning: ${text}`);
     }
   }
-  log(`_storage: ${f.entries} entries, ${f.imported} imported, ${f.skipped} not referenced (skipped), ${f.missingBytes} without bytes`);
+  log(`_storage: ${f.entries} entries, ${f.imported} imported, ${f.skipped} not referenced (skipped), ${f.missingBytes} without bytes${f.elsewhere ? `, ${f.elsewhere} of other machines alone` : ""}`);
   if (f.skipped) {
     const text = `${f.skipped} file(s) of the snapshot were not imported: no v.file() field names them, and \`route("_storage", doc)\` of import.config gives no shard. Where the app has their ids in a string, or outside of the database, return their shard there`;
     report.warnings.push(text);

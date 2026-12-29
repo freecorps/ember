@@ -2,6 +2,7 @@
 // is killed at any write to the disk or request, in the middle of a write too; the power is cut, and what was not flushed is lost in part;
 // answers and requests are lost, and copies of them come runs later; between runs the app writes, the runtime is upgraded (from one that
 // does not know numbered requests) or rolled back, and import.config.ts, `--only`, `--fresh`, `--strict` and the size of batches change.
+// Some walks are of two machines (`--partition`), each with its own runs of all this, in one folder.
 // What holds is in `World.write` (at each request) and the end of `walk`.
 //
 //   SEED=17 bunx vitest run test/import-model.test.ts          one walk, with what it did
@@ -14,6 +15,7 @@ import { decodeJson } from "@freecorps/ember-values";
 import { defineImport, defineSchema, defineShard, defineTable, makeConvexId, seededRandom, v } from "@freecorps/ember-server";
 import type { Project } from "../src/config.ts";
 import { importConvex, type ConvexImportReport, type ImportTarget } from "../src/import-convex.ts";
+import { isMine, PlanDigest } from "../src/import-partition.ts";
 import { ZipWriter } from "../src/zip.ts";
 import { TMP } from "./helpers.ts";
 
@@ -234,12 +236,12 @@ type Table = (typeof TABLES)[number];
 type Doc = { _id: string; _creationTime: number; [k: string]: unknown };
 
 /** `import.config.ts`. `text`: a change that has no effect. `kept`: teams go where a `Map` says that `transform` fills from the projects. */
-type Config = { text: number; to: string; nowhere: boolean; kept: boolean };
+type Config = { text: number; to: string; nowhere: boolean; kept: boolean; /** One organization has another shard. */ one: boolean };
 /** Something that the config reads and its text does not tell. */
 let outside = "";
 let config: Config;
 const shardOf = (c: Config, t: Table, d: Doc, org: (id: string) => string | undefined): string | null => {
-  const at = (o: string | undefined, x = "") => (o === undefined || o === "none" ? null : `org:${c.to}${x}${o}`);
+  const at = (o: string | undefined, x = "") => (o === undefined || o === "none" ? null : `org:${c.to}${x}${c.one && o === "initech" ? "one-" : ""}${o}`);
   if (t === "plans") return "global:main";
   if (t === "tasks") return at(org(String(d.projectId)));
   if (t === "teams") return c.nowhere ? null : at(String(d.org), outside);
@@ -312,15 +314,21 @@ class World {
   fresh = false;
   /** The runtime takes numbered requests. */
   modern = true;
-  /** How many --fresh have begun to send. */
-  age = 0;
+  /** Two machines load it, or one (0). */
+  machines: 0 | 2 = 0;
+  /** Whose run this is: 1 or 2, and 0 for the one that loads all. */
+  machine = 0;
+  /** How many --fresh of each have begun to send. */
+  readonly ages = [0, 0, 0];
+  /** Machine and table → where the documents of all machines went when it sent some of it. It may not send another part of it by another `route`. */
+  private readonly went = new Map<string, string>();
   /** Numbered requests that may come once more, whenever. */
   late: Array<() => void> = [];
   /** The request of this run whose answer is lost, or that never comes. */
   lose: { n: number; done: boolean } | null = null;
   /** Shard → the ids of its request under way. */
   private readonly sent = new Map<string, string[]>();
-  /** Documents whose answer a run wrote down: no later one may send them. `noted`: not flushed, so a power cut may lose it. */
+  /** Machine and document whose answer a run wrote down: no later one may send them. `noted`: not flushed, so a power cut may lose it. */
   readonly sure = new Set<string>();
   noted = new Set<string>();
   readonly snap: Snapshot;
@@ -331,18 +339,17 @@ class World {
     disk.onLog = (line) => {
       const e = JSON.parse(line) as { a?: string; no?: true };
       if (e.a === undefined || e.no) return;
-      for (const id of this.sent.get(e.a) ?? []) this.noted.add(id);
+      for (const id of this.sent.get(e.a) ?? []) this.noted.add(`${this.machine} ${id}`);
     };
     disk.onFlush = () => this.flushed();
   }
   forget(): void {
-    this.age++;
-    this.sure.clear();
-    this.noted.clear();
+    this.ages[this.machine]!++;
+    for (const of of [this.sure, this.noted, this.went]) for (const x of of.keys()) if (x.startsWith(`${this.machine} `)) of.delete(x);
   }
   flushed(): void {
-    for (const id of this.noted) this.sure.add(id);
-    this.noted.clear();
+    // (Each machine has a log of its own.)
+    for (const x of this.noted) if (x.startsWith(`${this.machine} `)) this.sure.add(x), this.noted.delete(x);
   }
   at(name: string): Shard {
     let s = this.shards.get(name);
@@ -354,11 +361,14 @@ class World {
     adminToken: "t",
     fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
       const n = ++this.calls;
-      const path = new URL(String(input)).pathname.split("/").at(-1)!;
+      const { pathname, searchParams } = new URL(String(input));
+      const path = pathname.split("/").at(-1)!;
       const b = path === "blob" || !init?.body ? null : (decodeJson(typeof init.body === "string" ? init.body : new TextDecoder().decode(init.body as Uint8Array)) as Body);
       const asks = path === "capabilities" || b?.close === true;
       if (!asks && ++this.requests === 1 && this.fresh) this.forget();
-      const age = this.age;
+      const to = b?.shard ?? searchParams.get("shard");
+      if (to !== null && this.machines && !isMine({ i: this.machine, n: this.machines })(to)) throw new Error(`machine ${this.machine} sends ${path} to ${to}`);
+      const age = this.ages[this.machine]!;
       const again = () => {
         if (path === "load" && this.random() < 0.7) this.late.push(() => void this.load(b!, age, true));
       };
@@ -451,16 +461,23 @@ class World {
     if (!copy) this.sent.set(b.shard, parts.flatMap((t) => t.docs.map((d) => d._id)));
     const isBad = (d: Doc) => d.title === "bad" || d.name === "bad";
     if (b.strict && parts.some((t) => t.docs.some(isBad))) return null;
+    for (const { table } of copy ? [] : parts) {
+      const [k, now] = [`${this.machine} ${table}`, JSON.stringify(this.want(table as Table).map((x) => [x.doc._id, x.shard]))];
+      if (this.machines && (this.went.get(k) ?? now) !== now) throw new Error(`machine ${this.machine} sends ${table} by another route than before`);
+      this.went.set(k, now);
+    }
     return parts.map(({ table, docs }) => {
       let last: Doc | null = null;
       for (const d of docs) {
         if (last && (last._creationTime > d._creationTime || (last._creationTime === d._creationTime && last._id >= d._id))) throw new Error(`${b.shard} got ${table} out of order`);
         last = d;
         if (!copy) {
-          if (!this.fresh && (this.sure.has(d._id) || this.noted.has(d._id))) throw new Error(`${d._id} was sent again: the answer of ${b.shard} was on the disk`);
+          if (!this.fresh && [this.sure, this.noted].some((x) => x.has(`${this.machine} ${d._id}`))) throw new Error(`${d._id} was sent again: the answer of ${b.shard} was on the disk`);
           const elsewhere = [...this.shards].filter(([name, x]) => name !== b.shard && x.rows.has(d._id)).map(([name]) => name);
           const named = this.named().get(d._id) ?? [];
-          for (const name of elsewhere) if (!named.includes(name)) throw new Error(`${d._id} goes to ${b.shard}, is in ${name}, and no file names it`);
+          // (One in a shard of the other machine: `went`. That one's own --fresh, which names it, may come later.)
+          const others = (name: string) => this.machines > 0 && !isMine({ i: this.machine, n: this.machines })(name);
+          for (const name of elsewhere) if (!named.includes(name) && !others(name)) throw new Error(`${d._id} goes to ${b.shard}, is in ${name}, and no file names it`);
         }
         const note = (d.note as { id: string } | undefined)?.id;
         if (note !== undefined && !s.bodies.has(note)) throw new Error(`${d._id} came before its body`);
@@ -491,6 +508,19 @@ class World {
       return shard ? [{ doc, shard }] : [];
     });
   }
+}
+
+/** What `--plan` says of the snapshot under the config of now. */
+function digestOf(w: World, only?: string[]): string {
+  const [d, files] = [new PlanDigest(), new Map<string, Set<string>>()];
+  for (const t of TABLES) {
+    for (const { doc, shard } of w.want(t)) {
+      if (!only || only.includes(t)) d.add(t, doc._id, shard);
+      if (typeof doc.logo === "string") files.set(doc.logo, (files.get(doc.logo) ?? new Set()).add(shard));
+    }
+  }
+  if (!only || only.includes("_storage")) for (const id of w.snap.files) for (const shard of files.get(id) ?? [`org:${config.to}undefined`]) d.add("_storage", id, shard);
+  return d.toString();
 }
 
 /** An import that the CLI before plans left, half done or whole: its state file, and its record, which runs past the checkpoint. */
@@ -563,31 +593,36 @@ async function walk(seed: number, say: (l: string) => void): Promise<void> {
   disk.reset();
   disk.random = r;
   outside = "";
-  config = { text: 0, to: "", nowhere: chance(0.2), kept: chance(0.3) };
+  config = { text: 0, to: "", nowhere: chance(0.2), kept: chance(0.3), one: false };
   const w = new World(pick(r, snaps), r);
   /** The plans that the state file names: the one that is sent, and the one that the known set is of ("0": of the CLI before). */
   const plans = (): string[] => {
-    const f = real.existsSync(dir) ? real.readdirSync(dir).find((x) => /^convex-\w+\.json$/.test(x)) : undefined;
+    const f = real.existsSync(dir) ? real.readdirSync(dir).find((x) => (w.machine ? new RegExp(`^convex-\\w+-${w.machine}of2\\.json$`) : /^convex-\w+\.json$/).test(x)) : undefined;
     const { plan, known } = f ? (JSON.parse(real.readFileSync(join(dir, f), "utf8")) as { plan?: string; known?: string }) : {};
     return [plan, known?.split("known-")[1]].filter((x): x is string => x !== undefined && x !== "0");
   };
   if (chance(0.3)) w.modern = false;
-  const run = async (o: { fresh?: boolean; strict?: boolean; only?: string[] }): Promise<ConvexImportReport | Error> => {
+  const run = async (o: { fresh?: boolean; strict?: boolean; only?: string[]; plan?: boolean }): Promise<ConvexImportReport | Error> => {
     w.requests = w.calls = 0;
     w.fresh = o.fresh === true;
     const sizes = { batchDocs: 1 + Math.floor(r() * 4), concurrency: 1 + Math.floor(r() * 6), partBytes: pick(r, [200, 2000, 1e6]), sortBytes: pick(r, [300, 1e6]) };
-    const out = await importConvex({ project, zip: w.snap.zip, target: w.target, patienceMs: 0, ...sizes, ...o, log: () => {} }).catch((e: Error) => e);
-    say(`${JSON.stringify(o)} ${JSON.stringify(sizes)}: ${w.requests} request(s) of ${w.calls}, ${out instanceof Error ? (disk.dead ? "killed" : out.message.slice(0, 300)) : "done"}`);
+    const out = await importConvex({ project, zip: w.snap.zip, target: w.target, patienceMs: 0, ...sizes, ...(w.machine ? { partition: { i: w.machine, n: 2 }, digest: digestOf(w, o.only) } : {}), ...o, log: () => {} }).catch((e: Error) => e);
+    say(`${w.machine ? `machine ${w.machine}: ` : ""}${JSON.stringify(o)} ${JSON.stringify(sizes)}: ${w.requests} request(s) of ${w.calls}, ${out instanceof Error ? (disk.dead ? "killed" : out.message.slice(0, 300)) : "done"}`);
     return out;
   };
   /** What each run went by since the first, or since a --fresh that sends all again. */
-  let by = new Set<string>();
+  const by = [0, 1, 2].map(() => new Set<string>());
   const now = () => JSON.stringify([config, outside]);
-  if (chance(0.25)) (say(before(w, chance)), by.add(now()));
+  if (chance(0.25)) {
+    w.machines = 2;
+    // (It sent nothing: its files are in nobody's way, and go.)
+    if (chance(0.5)) expect(await run({ plan: true })).not.toBeInstanceOf(Error);
+  } else if (chance(0.25)) (say(before(w, chance)), by[0]!.add(now()));
   let moved = false;
   for (let step = 1 + Math.floor(r() * 7); step > 0; step--) {
+    if (w.machines) w.machine = pick(r, [1, 2]);
     if (chance(0.35)) {
-      const change = pick(r, ["text", "to", "nowhere", "kept", "outside"] as const);
+      const change = pick(r, ["text", "to", "nowhere", "kept", "outside", "one", "one"] as const);
       if (change === "text") config = { ...config, text: config.text + 1 };
       else if (change === "to") config = { ...config, to: pick(r, ["", "v2-", "v3-"]) };
       else if (change === "outside") [outside, moved] = [pick(r, ["", "x-"]), true];
@@ -609,11 +644,11 @@ async function walk(seed: number, say: (l: string) => void): Promise<void> {
     const had = plans();
     const out = await run({ ...(chance(0.12) ? { fresh: true } : {}), ...(chance(0.12) ? { strict: true } : {}), ...(only ? { only } : {}) });
     const killed = disk.dead;
-    const known = out instanceof Error && !killed && /another shard now|^lost|invalid document/.test(out.message);
+    const known = out instanceof Error && !killed && /another shard now|^lost|invalid document|has the digest/.test(out.message);
     if (out instanceof Error && !killed && !known) throw out;
-    if (out instanceof Error && !killed && /another shard now/.test(out.message)) {
+    if (out instanceof Error && !killed && /another shard now|has the digest/.test(out.message)) {
       expect(w.requests).toBe(0);
-      expect([...by], "nothing has another shard now").not.toEqual([now()]);
+      expect([...by[w.machine]!], "nothing has another shard now").not.toEqual([now()]);
     }
     if (killed && fault === "cut") {
       w.noted.clear();
@@ -624,8 +659,8 @@ async function walk(seed: number, say: (l: string) => void): Promise<void> {
     if (process.env.SEED !== undefined) for (const f of real.readdirSync(dir)) if (f.endsWith(".json")) say(`   ${real.readFileSync(join(dir, f), "utf8").replace(/\s+/g, "")}`);
     // A --fresh that came to an import of its own sends all again from then on. One that did not leaves the import before it as it was.
     if (w.fresh && w.requests === 0 && (!(out instanceof Error) || plans().some((x) => !had.includes(x)))) w.forget();
-    if (w.fresh && (w.requests || !(out instanceof Error) || plans().some((x) => !had.includes(x)))) by = new Set();
-    by.add(now());
+    if (w.fresh && (w.requests || !(out instanceof Error) || plans().some((x) => !had.includes(x)))) by[w.machine]!.clear();
+    by[w.machine]!.add(now());
     w.arrive(0.3);
     for (const s of w.shards.values()) for (const row of s.rows.values()) if (chance(0.2)) [row.edited, row.doc] = [true, { ...row.doc, name: "edited" }];
   }
@@ -634,16 +669,22 @@ async function walk(seed: number, say: (l: string) => void): Promise<void> {
   // (A plan that was sent from is gone on with, whatever `outside` is by now: only another text makes a new one.)
   if (moved) config = { ...config, text: config.text + 1 };
   w.lose = null;
-  let last = await run({});
-  if (last instanceof Error && /another shard now/.test(last.message)) {
-    expect([...by], "nothing has another shard now").not.toEqual([now()]);
-    // It is right to say so: a document is, or may be, where the config does not put it now.
-    expect(w.requests).toBe(0);
-    last = await run({ fresh: true });
+  const machines = w.machines ? [1, 2] : [0];
+  const ends: ConvexImportReport[] = [];
+  for (w.machine of machines) {
+    let last = await run({});
+    if (last instanceof Error && /another shard now/.test(last.message)) {
+      expect([...by[w.machine]!], "nothing has another shard now").not.toEqual([now()]);
+      // It is right to say so: a document is, or may be, where the config does not put it now.
+      expect(w.requests).toBe(0);
+      last = await run({ fresh: true });
+    }
+    if (last instanceof Error) throw last;
+    ends.push(last);
   }
-  if (last instanceof Error) throw last;
   // (The last file alone: it is the one that each run names.)
-  const named = last.movedFile === undefined ? new Map<string, string[]>() : w.named(last.movedFile);
+  const named = new Map<string, string[]>();
+  for (const x of ends) if (x.movedFile !== undefined) for (const [id, from] of w.named(x.movedFile)) named.set(id, [...(named.get(id) ?? []), ...from]);
   for (const t of TABLES) {
     const want = w.want(t);
     const good = want.filter(({ doc }) => doc.title !== "bad" && doc.name !== "bad" && doc.note !== 5);
@@ -651,25 +692,37 @@ async function walk(seed: number, say: (l: string) => void): Promise<void> {
       expect(w.shards.get(shard)?.rows.has(doc._id), `${t} ${doc._id} is in ${shard}`).toBe(true);
       for (const [name, s] of w.shards) if (name !== shard && s.rows.has(doc._id)) expect(named.get(doc._id) ?? [], `${doc._id} is in ${name} too`).toContain(name);
     }
-    expect([t, last.tables[t]!.read, last.tables[t]!.imported, last.tables[t]!.invalid]).toEqual([t, w.snap.docs[t].length, good.length, want.length - good.length]);
+    const sum = (of: "imported" | "invalid") => ends.reduce((n, x) => n + x.tables[t]![of], 0);
+    expect([t, ...ends.map((x) => x.tables[t]!.read), sum("imported"), sum("invalid")]).toEqual([t, ...ends.map(() => w.snap.docs[t].length), good.length, want.length - good.length]);
   }
   expect([...w.shards].filter(([, s]) => s.open).map(([name]) => name), "not finished").toEqual([]);
   // A copy that --fresh left somewhere may lack its file: the file goes where the document is now.
   const lacking = [...w.shards].filter(([, s]) => w.lacks(s).length > 0);
   for (const [name, s] of lacking) for (const { doc } of w.lacks(s)) expect(named.get(doc) ?? [], `${doc} in ${name} lacks a file`).toContain(name);
-  for (const name of last.missing ?? []) expect(lacking.map(([n]) => n)).toContain(name);
-  expect(last.interrupted).toBeUndefined();
+  for (const last of ends) {
+    for (const name of last.missing ?? []) expect(lacking.map(([n]) => n)).toContain(name);
+    expect(last.interrupted).toBeUndefined();
+  }
   // And then there is nothing left to do, nor to keep.
-  const again = await run({ ...(chance(0.3) ? { only: [pick(r, TABLES)] } : {}) });
-  if (again instanceof Error) throw again;
-  if (!last.missing) expect(w.calls).toBe(0);
+  for (const [i, machine] of machines.entries()) {
+    w.machine = machine;
+    const again = await run({ ...(chance(0.3) ? { only: [pick(r, TABLES)] } : {}) });
+    if (again instanceof Error) throw again;
+    if (!ends[i]!.missing) expect(w.calls).toBe(0);
+  }
   // Copies that come after the end change nothing.
   const all = () => JSON.stringify([...w.shards].map(([name, s]) => [name, s.open, [...s.rows]]));
   const then = all();
   w.arrive(1);
   expect(all()).toBe(then);
   expect(real.readdirSync(dir).filter((f) => /\.plan-|\.tmp$/.test(f))).toEqual([]);
-  expect(real.readdirSync(dir).filter((f) => f.includes(".known-")).length).toBeLessThanOrEqual(1);
+  expect(real.readdirSync(dir).filter((f) => f.includes(".known-")).length).toBeLessThanOrEqual(machines.length);
+  // Nor does it go on as another division, once something was sent.
+  if (w.machines && w.shards.size) {
+    w.machine = 0;
+    expect(await run({ fresh: chance(0.5) })).toMatchObject({ message: expect.stringMatching(/as one of 2 machines/) });
+    expect(w.calls).toBe(0);
+  }
 }
 
 it("an import that is stopped, changed and run again at random ends whole, and sends nothing twice that a shard has answered", async () => {

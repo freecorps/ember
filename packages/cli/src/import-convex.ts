@@ -47,7 +47,8 @@ import { SentRecord, type Place } from "./import-record.ts";
 import { onlyRun, syncFolder } from "./import-files.ts";
 import { loadParts, Window, type LoadRequest } from "./import-load.ts";
 import { Routes } from "./import-routes.ts";
-import { fileShards, importFiles, storageTargets, unlistedByShard, unlistedText } from "./import-storage.ts";
+import { fileShards, filesDigest, importFiles, sendsFiles, storageTargets, unlistedByShard, unlistedText } from "./import-storage.ts";
+import { hasSent, isMine, oneDivision, PlanDigest, type Partition } from "./import-partition.ts";
 import { endPlan, hashFile, partsFor, PlanWriter, readPlan, readRefs, writeRefs, syncFile } from "./import-plan.ts";
 import { CANNOT_TELL, importPaths, LivePlan, openImport, saveState, settle, type ImportPaths, type ImportState, type Known, type Left, type Opened, type PassTable, type Places, type PlanMeta, swapInvalid } from "./import-state.ts";
 import { sendBodies, takeBodies, type OutBody } from "./import-bodies.ts";
@@ -84,6 +85,12 @@ export interface ConvexImportOptions {
   batchBytes?: number;
   /** Requests under way at once, one for each shard (default 64). */
   concurrency?: number;
+  /** Makes the plan, and sends no document. The run after it, with `digest`, loads it. */
+  plan?: boolean;
+  /** What `ConvexImportReport.digest` of `plan` was: a run whose own plan has another one sends nothing. */
+  digest?: string;
+  /** This machine loads one of `n` parts of the shards. Each needs `digest`, so that they all have one plan. */
+  partition?: Partition;
   /** How long a request is repeated that gets no answer, a 429 or a 5xx (default 5 minutes). */
   patienceMs?: number;
   /** Tests: stop (as a crash would) after this many batches. */
@@ -103,13 +110,19 @@ export type TableReport = {
   skipped: number;
   /** `via` child whose parent was skipped or missing. */
   orphans: number;
+  /** With `partition`: those that go to a shard of another machine. `shards` has this one's. */
+  elsewhere?: number;
   shards: Record<string, number>;
 };
 
 export interface ConvexImportReport {
   dryRun: boolean;
   tables: Record<string, TableReport>;
-  files: { entries: number; imported: number; skipped: number; missingBytes: number; shaMismatch: number; uploads: number };
+  files: { entries: number; imported: number; skipped: number; missingBytes: number; shaMismatch: number; uploads: number; /** That only shards of other machines get. */ elsewhere?: number };
+  /** Which document goes to which shard, in a few characters (null: a dry run). It says nothing of what is in them. */
+  digest: string | null;
+  /** The plan was made, and nothing of it sent (`plan`): the documents that it has. */
+  planned?: number;
   /** Schema check and snapshot notes (printed before the upload starts). */
   warnings: string[];
   /** First invalid documents (all of them in `invalidFile`). */
@@ -665,10 +678,12 @@ export function importLacks(shards: readonly string[]): string | null {
 const emptyTable = (): TableReport => ({ read: 0, imported: 0, invalid: 0, skipped: 0, orphans: 0, shards: {} });
 
 /** What a pass over the snapshot found, and the plan of what is still to be sent (null: nothing, or a dry run). */
-type Pass = { tables: Record<string, PassTable & { valid: number }>; warnings: string[]; refs: Map<string, Set<string>>; plan: { id: string; dir: string; /** That get documents of it. */ shards: number } | null; left?: Left | undefined };
+type Pass = { tables: Record<string, PassTable & { valid: number }>; warnings: string[]; refs: Map<string, Set<string>>; digest: string; routes: Record<string, string>; plan: { id: string; dir: string; /** That get documents of it. */ shards: number } | null; left?: Left | undefined };
 
 export async function importConvex(o: ConvexImportOptions): Promise<ConvexImportReport> {
   const log = o.log ?? (() => {});
+  if (o.dryRun && (o.plan || o.digest !== undefined || o.partition)) throw new Error("--dry-run checks the whole snapshot and makes no plan: leave --plan, --digest and --partition out");
+  if (o.partition && !o.plan && o.digest === undefined) throw new Error("--partition needs --digest, so that every machine loads the same plan: `ember import convex <snapshot.zip> --plan` prints it, and sends nothing");
   if (!o.dryRun && !o.target) throw new Error("ember import convex: no target (pass --env or --url, or --dry-run)");
   const { manifest, config, documentSize, codeHash } = await loadImport(o.project);
   const snap = await openConvexSnapshot(o.zip);
@@ -692,6 +707,7 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
       dryRun: !!o.dryRun,
       tables: Object.fromEntries(p.tables.map((t) => [t, emptyTable()])),
       files: { entries: 0, imported: 0, skipped: 0, missingBytes: 0, shaMismatch: 0, uploads: 0 },
+      digest: null,
       warnings,
       invalid: [],
       shards: [],
@@ -707,7 +723,8 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
       log(`the target is busy or cannot be reached, and each request is sent again for a while: ${(why as Error).message}`);
     };
     if (admin) admin.onBusy = waits;
-    const files = o.target ? importPaths(o.project, o.zip, o.target.url) : null;
+    const files = o.target ? importPaths(o.project, o.zip, o.target.url, o.partition) : null;
+    const mine = isMine(o.partition);
     const pipe = makePipeline(manifest, config, p.tables, undefined, tableOfId);
     const upload = new Set(p.tables.filter((t) => !only || only.has(t)));
     const sends = pipe.order.filter((t) => upload.has(t));
@@ -718,10 +735,10 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
       if (files && !o.dryRun) appendFileSync(invalidFile!, `${JSON.stringify({ table, shard, id, message })}\n`);
     };
     const passed = (pass: Record<string, PassTable>) => {
-      for (const [t, { read, invalid, skipped, orphans, shards }] of Object.entries(pass)) Object.assign(report.tables[t]!, { read, invalid, skipped, orphans, shards });
+      for (const [t, { read, invalid, skipped, orphans, elsewhere, shards }] of Object.entries(pass)) Object.assign(report.tables[t]!, { read, invalid, skipped, orphans, ...(elsewhere === undefined ? {} : { elsewhere }), shards });
       report.shards = [...new Set(Object.values(pass).flatMap((x) => Object.keys(x.shards)))].sort();
     };
-    const pass = (from: Opened | null, replaces: string[] = []) => passOver({ replaces, o, snap, manifest, documentSize, pipe, upload, sends, files, from, tableOfId, print: codeHash, log, recordInvalid });
+    const pass = (from: Opened | null, replaces: string[] = []) => passOver({ replaces, mine, o, snap, config, manifest, documentSize, pipe, upload, sends, files, from, tableOfId, print: codeHash, log, recordInvalid });
 
     if (o.dryRun || !files || !admin) {
       if (files && o.fresh) opened = await openImport(files, { look: true, fresh: true }, () => {}, log);
@@ -738,8 +755,9 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
 
     // ---- what earlier runs left, and the plan
     mkdirSync(files.dir, { recursive: true });
-    release = onlyRun(files.lock, `this import (${resolve(o.zip)} into ${o.target!.url})`);
+    release = onlyRun(files.lock, `this import (${resolve(o.zip)} into ${o.target!.url})`, { log });
     warnOfOthers(files, o.target!.url, log);
+    oneDivision(files, files.whole, o.partition, false, log);
     const was = (opened = await openImport(files, { look: false, fresh: !!o.fresh }, (sent) => refuseCopies(manifest, sent), log));
     rmSync(`${files.invalid}.tmp`, { force: true });
     if (was.gap) log(`warning: an earlier run of this import left no whole record of where it sent its documents (an older ember did it, or the file is gone). ${CANNOT_TELL}`);
@@ -781,12 +799,30 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
     }
     const replaces = was.live ? [...(was.live.meta.replaces ?? []), was.live.meta.id].slice(-20) : was.lost === undefined ? [] : [was.lost];
     let refs: Map<string, Set<string>>;
-    const follow = was.live && !o.fresh && was.live.used && was.live.meta.print === printOf(codeHash, manifest) && was.live.meta.sends.join() === sends.join() ? was.live : null;
+    let routes: Record<string, string>;
+    const differs = ({ digest, routes }: { digest: string; routes: Record<string, string> }) => {
+      report.digest = digest;
+      // (`Moves` has seen this machine's own.)
+      const other = o.partition && !o.fresh ? Object.keys(routes).filter((t) => (was.state?.routes?.[t] ?? routes[t]) !== routes[t]) : [];
+      if (other.length) {
+        throw new Error(
+          `\`route\` (or \`transform\`) in ember/import.config.ts has changed since this import began: it gives documents of ${other.join(", ")} another shard now, or one to some that had none, and those may be of other machines, which this one cannot tell apart. Nothing was sent. ` +
+            `Put the earlier one back to go on, or run it with --fresh on every machine: every document is then sent to the shard that it has now, over what the app changed there, and the copies in the old shards stay. Where no machine has sent anything yet, --fresh loses nothing. For an environment that nobody uses yet, a new, empty one is the clean way`,
+        );
+      }
+      if (o.digest === undefined || o.digest === digest) return;
+      throw new Error(`the plan of this run has the digest ${digest}, and --digest is ${o.digest}: \`route\` or \`transform\` in ember/import.config.ts gives some document another shard here, or the snapshot, the config or --only is another one than --plan had. Nothing was sent. A config that reads the clock, a local file or random numbers does this on two machines`);
+    };
+    // (`digest`: the plan of a run before this one that only made it. With another code it is made again: the digest says nothing of what is in
+    // a document. So it is with --strict where the pass found invalid documents: it stops at the first one.)
+    const follow = was.live && !o.fresh && (was.live.used || (o.digest !== undefined && was.live.meta.digest === o.digest)) && was.live.meta.print === printOf(codeHash, manifest) && was.live.meta.sends.join() === sends.join() && (was.live.used || !o.strict || Object.values(was.live.meta.pass).every((x) => !x.invalid)) ? was.live : null;
     if (follow) {
       log(`resuming the import recorded in ${files.state} (--fresh starts over), with its plan of ${follow.meta.made}`);
       passed(follow.meta.pass);
       for (const w of follow.meta.warnings) warn(report, log, w);
       refs = await readRefs(follow.dir, follow.meta.refs);
+      differs(follow.meta);
+      routes = follow.meta.routes;
     } else {
       await settle(files, was, { fresh: !!o.fresh });
       if (was.state && !o.fresh) {
@@ -795,15 +831,24 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
       }
       if (o.fresh) writeFileSync((invalidFile = `${files.invalid}.tmp`), "");
       const found = await pass(was, replaces);
+      try {
+        differs(found);
+      } catch (e) {
+        if (found.plan) rmSync(found.plan.dir, { recursive: true, force: true });
+        if (found.left) rmSync(found.left.file, { force: true });
+        throw e;
+      }
       passed(found.tables);
       warnings.push(...found.warnings);
       refs = found.refs;
-      if (found.plan && found.plan.shards > MANY_SHARDS && (await runtime()).layout === "global") {
-        warn(report, log, `this import writes to ${found.plan.shards} shards, and each new one is a row that \`global:main\` writes in this environment's older shard catalog: \`ember shards directory migrate\` moves it to one that takes them in parallel. Better before the import`);
+      routes = found.routes;
+      if (found.plan && found.plan.shards * (o.partition?.n ?? 1) > MANY_SHARDS && (await runtime()).layout === "global") {
+        warn(report, log, `this import writes to ${o.partition ? `about ${found.plan.shards * o.partition.n}` : found.plan.shards} shards, and each new one is a row that \`global:main\` writes in this environment's older shard catalog: \`ember shards directory migrate\` moves it to one that takes them in parallel. Better before the import`);
       }
       await startPlan(files, was, found, o.target!.url, !!o.fresh);
       invalidFile = files.invalid;
     }
+    oneDivision(files, files.whole, o.partition, true, log);
     const state = was.state!;
     const save = () => saveState(files, state);
     report.stateFile = files.state;
@@ -816,6 +861,19 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
         r.invalid += (x?.invalid ?? 0) + (now?.invalid ?? 0);
       }
     };
+
+    if (o.plan) {
+      count();
+      const parts = was.live?.meta.parts ?? [];
+      report.planned = parts.reduce((n, x) => n + x.docs, 0) - (was.live?.sentLines() ?? 0);
+      if (o.fresh && state.sent) warn(report, log, "earlier runs of this import sent documents, and this plan starts over: the next run sends every document again, over what the app changed since. Only an environment that nobody uses yet, or an import whose `route` has changed, needs that");
+      return report;
+    }
+    if (o.partition) {
+      // (Before anything is sent. A later run compares with it: a machine's own files say nothing of the documents of the others.)
+      state.routes = { ...state.routes, ...Object.fromEntries(Object.entries(routes).filter(([t]) => t === "_storage" || upload.has(t))) };
+      save();
+    }
 
     // ---- load
     const begun = new Set<string>();
@@ -892,7 +950,7 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
     count();
     for (const t of pipe.order) {
       const r = report.tables[t]!;
-      log(`${t}: ${r.read} read, ${r.imported} imported, ${r.invalid} invalid, ${r.skipped} skipped${r.orphans ? `, ${r.orphans} without a parent` : ""}, ${Object.keys(r.shards).length} shard(s)`);
+      log(`${t}: ${r.read} read, ${r.imported} imported, ${r.invalid} invalid, ${r.skipped} skipped${r.orphans ? `, ${r.orphans} without a parent` : ""}${r.elsewhere ? `, ${r.elsewhere} of other machines` : ""}, ${Object.keys(r.shards).length} shard(s)`);
     }
 
     // ---- files, and the end of each shard
@@ -910,10 +968,13 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
     /** `again`: the shards that lack files which an earlier run had sent, or had no shard for. */
     const sendFiles = async (again: ReadonlySet<string>) => {
       const before = open.size;
-      for (const shard of await fileShards(o, snap, config, refs, state, again)) open.add(shard);
-      if (open.size > before) progress();
+      for (const shard of await fileShards(o, snap, config, refs, state, again, mine)) open.add(shard);
+      if (open.size > before) {
+        state.sent = true;
+        progress();
+      }
       report.files = { entries: 0, imported: 0, skipped: 0, missingBytes: 0, shaMismatch: 0, uploads: report.files.uploads };
-      await importFiles(o, snap, config, refs, report, shards, log, { admin, concurrency, state, save, begin, again, busy: waits });
+      await importFiles(o, snap, config, refs, report, shards, log, { admin, concurrency, state, save, begin, again, mine, busy: waits });
     };
     const movedBy = new Map<string, number>();
     const finish = async () => {
@@ -1032,6 +1093,7 @@ const MANY_SHARDS = 10_000;
 async function passOver(x: {
   o: ConvexImportOptions;
   snap: ConvexSnapshot;
+  config: ImportConfig;
   manifest: SchemaManifest;
   documentSize: number;
   pipe: Pipeline;
@@ -1041,19 +1103,21 @@ async function passOver(x: {
   from: Opened | null;
   tableOfId: (id: string) => string | undefined;
   print: string;
+  mine: (shard: string) => boolean;
   /** Plans whose place this one's takes. */
   replaces: string[];
   log: (l: string) => void;
   recordInvalid: (table: string, shard: string | null, id: string | null, message: string) => void;
 }): Promise<Pass> {
-  const { o, snap, manifest, pipe, files, from, log } = x;
+  const { o, snap, manifest, pipe, files, from, log, mine } = x;
   const [dry, fresh] = [!!o.dryRun, !!o.fresh];
   const places = from?.places ?? null;
   const known: Known = fresh ? new Map() : (from?.known ?? new Map());
   const again = new Set<string>(dry || fresh ? [] : from?.state?.again);
   const id = randomBytes(6).toString("hex");
   const dir = dry || !files ? null : files.plan(id);
-  const out: Pass = { tables: {}, warnings: [], refs: new Map(), plan: null };
+  const out: Pass = { tables: {}, warnings: [], refs: new Map(), plan: null, digest: "", routes: {} };
+  const digest = new PlanDigest();
   const bytes = x.sends.reduce((n, t) => n + snap.tables.get(t)!.size, 0);
   const writer = dir === null ? null : new PlanWriter(dir, partsFor(bytes, o.partBytes));
   let planned: SentRecord | null = null;
@@ -1061,7 +1125,8 @@ async function passOver(x: {
   try {
     if (dir !== null) {
       const { bavail, bsize } = statfsSync(dir);
-      if (!known.size && bavail * bsize < 1.4 * bytes) log(`warning: the plan of this import takes about ${gb(1.4 * bytes)} in ${files!.dir}, and the disk has ${gb(bavail * bsize)} left`);
+      const takes = (1.4 * bytes) / (o.partition?.n ?? 1);
+      if (!known.size && bavail * bsize < takes) log(`warning: the plan of this import takes about ${gb(takes)} in ${files!.dir}, and the disk has ${gb(bavail * bsize)} left`);
       planned = SentRecord.create(join(dir, "places.jsonl"), true);
       if (fresh && places) next = SentRecord.create(join(dir, "sent.jsonl"), true);
     }
@@ -1069,7 +1134,7 @@ async function passOver(x: {
     const sizes = new Map<string, number>();
     let said: Set<string> | null = null;
     for (const [number, table] of pipe.order.entries()) {
-      const tr = (out.tables[table] = { read: 0, valid: 0, invalid: 0, skipped: 0, orphans: 0, shards: {} as Record<string, number> });
+      const tr = (out.tables[table] = { read: 0, valid: 0, invalid: 0, skipped: 0, orphans: 0, ...(o.partition ? { elsewhere: 0 } : {}), shards: {} as Record<string, number> });
       const { manifest: tm, files: filesShape } = importShapes(manifest, table);
       const sending = !dry && x.upload.has(table);
       const extra = indexBytes(tm);
@@ -1077,6 +1142,7 @@ async function passOver(x: {
       const has = known.get(table);
       const resend = sending && again.size > 0 && shapeHasBlobs(tm.document);
       let entries = 0;
+      const to = new PlanDigest();
       const invalid = (doc: ImportDoc, shard: string, message: string) => {
         tr.invalid++;
         const docId = typeof doc._id === "string" ? doc._id : null;
@@ -1092,7 +1158,7 @@ async function passOver(x: {
         const was = place?.(line);
         if (was) {
           const elsewhere = moves.see(table, String(doc._id), shard, was);
-          next?.add(table, line, [shard, ...elsewhere]);
+          next?.add(table, line, [shard && mine(shard) ? shard : null, ...elsewhere]);
         }
         if (!shard) {
           if (why === "orphan") tr.orphans++;
@@ -1100,12 +1166,18 @@ async function passOver(x: {
           if (sending) planned?.add(table, line, [null]);
           continue;
         }
-        tr.shards[shard] = (tr.shards[shard] ?? 0) + 1;
+        to.add(table, String(doc._id), shard);
         for (const f of collectFiles(filesShape, doc)) {
           let s = out.refs.get(f);
           if (!s) out.refs.set(f, (s = new Set()));
           s.add(shard);
         }
+        if (!mine(shard)) {
+          tr.elsewhere!++;
+          if (sending) planned?.add(table, line, [null]);
+          continue;
+        }
+        tr.shards[shard] = (tr.shards[shard] ?? 0) + 1;
         if (!dry && !sending) continue;
         const sent = has?.has(line) === true;
         if (sent && !(resend && again.has(shard))) {
@@ -1139,15 +1211,26 @@ async function passOver(x: {
         sizes.set(shard, (sizes.get(shard) ?? 0) + (json.length && json.length + extra));
         entries++;
       }
+      out.routes[table] = to.toString();
+      if (x.upload.has(table)) digest.merge(to);
       for (const w of pipe.unsure(table)) {
         out.warnings.push(w);
         log(`warning: ${w}`);
       }
-      const all = `${table}: ${tr.read} read, ${tr.skipped} skipped${tr.orphans ? `, ${tr.orphans} without a parent` : ""}`;
+      const all = `${table}: ${tr.read} read, ${tr.skipped} skipped${tr.orphans ? `, ${tr.orphans} without a parent` : ""}${tr.elsewhere ? `, ${tr.elsewhere} of other machines` : ""}`;
       if (dry) log(`${all}, ${tr.valid} valid, ${tr.invalid} invalid, ${Object.keys(tr.shards).length} shard(s)`);
-      else if (sending) log(entries ? `${all}, ${entries} to send` : `${table}: already imported (${from?.state?.tables[table]?.imported ?? 0} documents)`);
+      else if (sending) {
+        const none = tr.elsewhere && !Object.keys(tr.shards).length;
+        log(entries ? `${all}, ${entries} to send` : none ? `${all}: none is this machine's` : `${table}: already imported (${from?.state?.tables[table]?.imported ?? 0} documents)`);
+      }
     }
     pipe.end();
+    if (!dry && snap.storage && sendsFiles(o)) {
+      const to = await filesDigest(snap, x.config, out.refs);
+      out.routes._storage = to.routed.toString();
+      digest.merge(to.all);
+    }
+    out.digest = digest.toString();
     out.left = moves.end(pipe, places, next, log);
     for (const [shard, n] of [...sizes].filter(([, n]) => n > (o.largeShard ?? LARGE_SHARD)).sort((a, b) => b[1] - a[1]).slice(0, 10)) {
       const w = `${shard} gets about ${gb(n)} of documents with their indexes, and a shard holds 10 GB in all: let \`route\` give its documents to more shards, or leave some out`;
@@ -1162,7 +1245,7 @@ async function passOver(x: {
       const refs = writeRefs(dir, out.refs);
       const where = (await hashFile(join(dir, "places.jsonl")))!;
       const pass = Object.fromEntries(Object.entries(out.tables).map(([t, { valid: _v, ...y }]) => [t, y]));
-      endPlan(dir, { id, made: new Date().toISOString(), print: printOf(x.print, manifest), tables: pipe.order, sends: x.sends, parts, pass, warnings: out.warnings, refs, places: where, ...(x.replaces.length ? { replaces: x.replaces } : {}) } satisfies PlanMeta);
+      endPlan(dir, { id, made: new Date().toISOString(), print: printOf(x.print, manifest), tables: pipe.order, sends: x.sends, parts, pass, warnings: out.warnings, refs, places: where, digest: out.digest, routes: out.routes, ...(x.replaces.length ? { replaces: x.replaces } : {}) } satisfies PlanMeta);
       out.plan = { id, dir, shards: sizes.size };
     }
     return out;
@@ -1178,7 +1261,9 @@ const gb = (n: number) => `${(n / 1e9).toFixed(1)} GB`;
 /** The import goes on with what `found` planned: the state file names it from here on. Nothing was sent of it yet. */
 async function startPlan(at: ImportPaths, was: Opened, found: Pass, url: string, fresh: boolean): Promise<void> {
   const first = !was.state;
-  if (first || fresh) was.state = { version: 2, zip: at.zip, url, tables: {}, files: { line: 0, done: false, imported: 0 }, open: was.state?.open ?? [], ...(found.left ? { left: found.left } : {}) };
+  // (`--fresh`: by the `route` of now, also for a table that it does not send. Every file goes again, whenever they do.)
+  const routes = Object.entries(was.state?.routes ?? {}).flatMap(([t, d]) => (t in found.routes || t !== "_storage" ? [[t, found.routes[t] ?? d]] : []));
+  if (first || fresh) was.state = { version: 2, zip: at.zip, url, tables: {}, files: { line: 0, done: false, imported: 0 }, open: was.state?.open ?? [], ...(was.state?.sent ? { sent: true } : {}), ...(routes.length ? { routes: Object.fromEntries(routes) as Record<string, string> } : {}), ...(found.left ? { left: found.left } : {}) };
   const state = was.state!;
   if (!was.places) closeSync(openSync(at.sent, "a"));
   if (found.plan) {
@@ -1288,15 +1373,15 @@ class Moves {
 /** Says that this environment has an import that this run cannot compare with: a run is known again by its file's path, size and time alone. */
 function warnOfOthers(files: ImportPaths, url: string, log: (l: string) => void): void {
   for (const f of readdirSync(files.dir)) {
-    const key = /^(convex-[0-9a-f]{16})\.(json|sent\.jsonl)$/.exec(f);
+    const key = /^(convex-[0-9a-f]{16}(?:-\d+of\d+)?)\.(json|sent\.jsonl)$/.exec(f);
     const state = key && join(files.dir, `${key[1]}.json`);
-    if (!state || state === files.state) continue;
+    if (!state || key[1]!.startsWith(files.whole)) continue;
     if (key[2] === "json") {
-      let other: Partial<ImportState> & { begun?: string[] } = {};
+      let other: Partial<ImportState> = {};
       try {
         other = JSON.parse(readFileSync(state, "utf8")) as typeof other;
       } catch {}
-      if (other.url === url && (other.begun?.length || other.known || other.plan || other.open?.length)) log(`warning: ${other.zip?.path ?? "another file"} was imported into this environment before (${state}), and it is another file than this one, or was changed since. ${CANNOT_TELL}`);
+      if (other.url === url && hasSent(files.dir, key[1]!, other)) log(`warning: ${other.zip?.path ?? "another file"} was imported into this environment before (${state}), and it is another file than this one, or was changed since. ${CANNOT_TELL}`);
     } else if (!existsSync(state) && statSync(join(files.dir, f)).size) log(`warning: ${join(files.dir, f)} is the record of an import whose state file is gone. If it was into this environment: ${CANNOT_TELL[0]!.toLowerCase()}${CANNOT_TELL.slice(1)}`);
   }
 }

@@ -189,7 +189,7 @@ describe("the files of a plan", () => {
       await vi.waitFor(() => {
         gc();
         expect([made.length, made[0]!.deref() === undefined]).toEqual([1, true]);
-      });
+      }, 10_000);
       await expect(reader.next()).rejects.toThrow(/closed/);
       expect(part.held).toBe(sortCost(parts[0]!));
       // A damaged one gives it back: the next one makes none.
