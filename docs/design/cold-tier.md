@@ -1,13 +1,13 @@
 # Old rows leave the shard: time partitions or an archive (#215)
 
-> **Status:** a design to approve. Nothing is implemented. #222 is the implementation, after #216, #224 and format 4 (#212, #213).
+> **Status:** decided on 2026-12-28 (§6). Not implemented yet: that is #222, after #216, #224 and format 4 (#212, #213).
 
 A tenant's shard only grows, and a Durable Object holds 10 GB. Splitting (#225) spreads the rows that are in use. This is about the rows that nobody changes any more: closed orders, paid invoices, last year's events.
 
-## 1. Recommendation
+## 1. The decision
 
 1. **An archive in R2, declared on the table.** `.retain()` moves old, finished rows out of the shard in whole groups.
-2. **No time partitions.** `.partitionBy()` leaves the plan (PLAN §5).
+2. **No time partitions.** `.partitionBy()` is out of the plan (PLAN §5).
 3. **No archive objects** (a second Durable Object per tenant that holds the old rows). Section 6 says what would bring them back.
 
 ```ts
@@ -90,9 +90,11 @@ The table of `bench:storage` (one wide row, 14 indexes), 50,000 rows, `docs/spik
 - **It is not about the bill.** A deleted row is one row written ($1 per million). A million documents free 3.7 GB, which is $0.74 a month today and $0.23 in format 4. What it buys is the ceiling.
 - Prices: [Durable Objects](https://developers.cloudflare.com/durable-objects/platform/pricing/), [R2](https://developers.cloudflare.com/r2/pricing/), read on 2026-12-28.
 
-## 6. To decide
+## 6. Decisions
 
-| | Recommended | The other way |
+Heitor left these to the manager of #251 on 2026-12-28. The recommendations stand.
+
+| | Chosen | The other way |
 |---|---|---|
 | **A. The surface** | `.retain()` to R2 only | Partitions or archive objects. Worth another look if an app has to query old rows by many indexes, often |
 | **B. What says that a row is finished** | `where: { status: "closed" }`: literal values, as in `.due()`. It is in the manifest, and an index finds the rows | `when: (doc) => boolean`, as #222 proposes. It says more, but finding the rows means running it on each one, and a changed function changes which rows are frozen without the schema showing it |
