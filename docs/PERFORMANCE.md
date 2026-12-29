@@ -299,6 +299,27 @@ cd bench/megatenant && RUNS=3 bun run bench    # the baseline above: 3 runs per 
 
 Run either one alone, under the heavy lock (`mkdir /tmp/ember-heavy.lock` with your shell's pid in it). `run.ts` warns when no lock is held, and refuses to start while the lock is held by a process that is not one of its ancestors.
 
+## Storage: bytes per document (#251, local): baseline
+
+`bench/megatenant/storage.ts`: one tenant's table of 50,000 rows with 14 indexes, 12 of them led by the shard field, loaded through the engine on `node:sqlite` in each storage format. SQLite's files are the same as in a Durable Object, so the bytes carry over. The times are the engine's alone, in memory: compare them with each other. Full table, per index: [evidence/storage.md](../bench/megatenant/evidence/storage.md).
+
+| 50k rows, commit `3e3bbe939a`, Apple M3, median of 5 | compact 3 (new) | compact 2 (older) | classic, Convex ids (imported) |
+|---|---|---|---|
+| **bytes per document** | **3,692.5** | **3,692.5** | **3,680.3** |
+| of that, the indexes' B-trees | 1,636.4 | 1,636.4 | 1,627.3 |
+| `_k_*` columns, in the row | 1,238.1 | 1,283.1 | 1,254.5 |
+| without the empty space of pages | 3,091.7 | 3,137.7 | 3,087.9 |
+| **documents in 10 GB** (10^10 bytes) | **2.71 M** | **2.71 M** | **2.72 M** |
+| insert, µs per document | 38.9 | 39.7 | 104.5 (importer) |
+| `db.get`, µs | 6.6 | 6.3 | 7.2 |
+| `withIndex().take(50)` / `paginate(50)`, µs | 121.9 / 142 | 121.2 / 141.6 | 118.7 / 139.2 |
+| `patch` over 4 indexes, µs | 35.7 | 34.1 | 36.8 |
+
+- **Index keys take 7.4 times the rest of the row**: 1,636 B in B-trees and 1,238 B more as copies in the row, against 386 B for everything else in it.
+- **Page fit hides small savings.** A 4 KiB page holds two of these rows, whether they have 1,624 or 1,670 bytes, so formats 2 and 3 cost the same here. Compare formats by the line without empty space too.
+- **Classic is not larger here**, against the 137 B per document that #216 measured on an older version. Its two additional indexes take 147 B (104 B in B-trees, 43 B in the row), and its other entries are smaller: ids 2 characters shorter, and a small `_rowid`, where compact storage has one of 8 bytes in every index entry.
+- **Assumptions**: the shape is made up (`storage-shape.ts` lists what was picked). Another ratio of indexes to document gives another capacity.
+
 ## Auth shards: Worker routing (#217 c4a, local)
 
 > Local Miniflare (one workerd process: every shard shares this laptop's cores), commit `8cc9bb84` plus the bench's own fixes, one run per configuration under the heavy lock, 16 requests in flight, 6 s per operation, Better Auth's limiter on (database storage; at N > 1 each client's key counted on its own shard, D-c9), each request from its own address. Rates are completions per second; the median and range are over the run's 1-second windows. These measure the routing's cost on one machine, not a deployment's scale-out. Command: `bun --conditions=@freecorps/ember-source run docs/spikes/local-bench/auth-shards.ts`.
@@ -442,6 +463,7 @@ bun --conditions=@freecorps/ember-source run docs/spikes/local-bench/auth-shards
 # Auth refresh spill (#330): the prune's worst case and the filter rebuild in workerd against 100 ms each; numbers in docs/design/auth-refresh.md b3-4 (env: PRUNE_BENCH_RUNS)
 (cd packages/auth && bun run bench:refresh-prune)
 # scale harness (#233): writes bench/megatenant/evidence/; env in the header of bench/megatenant/run.ts (RUNS, SCALE, MODES, MIX_RATES, STEP_RATES, ...)
+(cd bench/megatenant && bun run bench:storage)    # storage formats (#251): bytes per document; env in the header of storage.ts (ROWS, RUNS, FORMATS)
 (cd bench/megatenant && bun run bench)            # RUNS=1; the baseline is RUNS=3 (see "Scale harness")
 ```
 

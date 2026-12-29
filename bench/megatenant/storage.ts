@@ -1,0 +1,223 @@
+// Bytes per document and the cost of a read and a write, per storage format, on one index-heavy table (#251). The formats
+// hold the same documents (`storage-shape.ts`), written by the real engine over `node:sqlite`. SQLite's file format is the
+// same as in a Durable Object's, so the bytes carry over; the times are the engine's on this machine, in memory: compare
+// them with each other, not with production's.
+//
+//   (cd bench/megatenant && bun run bench:storage)      writes evidence/storage.{json,md} (storage-run.ts)
+//
+// Environment: ROWS=50000 RUNS=5 SEED=251 FORMATS=compact3,compact2,classic. Run it alone, under the heavy lock (AGENTS.md).
+// The bytes are deterministic: two runs that differ in them are an error. The times are a median over RUNS, each with
+// a database of its own, the formats taking turns.
+
+import { createEngine, DocSetHash, makeConvexId, mutationGeneric, queryGeneric, seededRandom, type Engine } from "@freecorps/ember-server";
+import { createNodeSqliteDriver, type NodeSqliteDriver } from "@freecorps/ember-server/testing";
+import { percentile, spread } from "./stats.ts";
+import { ORG, storageData, storageSchema, TABLE } from "./storage-shape.ts";
+
+/** Cloudflare's limit for one Durable Object's SQLite, read as decimal: the smaller of the two readings of "10 GB". */
+export const SHARD_LIMIT_BYTES = 10e9;
+
+export const FORMATS = {
+  /** New tables: compact format 3. */
+  compact3: "compact format 3 (new tables)",
+  /** Tables made before format 3: the `_k_by_creation_time` column is kept. */
+  compact2: "compact format 2 (older tables)",
+  /** What `ember import convex` makes: classic storage and Convex's ids (#216). */
+  classic: "classic with Convex ids (imported tables)",
+} as const;
+export type Format = keyof typeof FORMATS;
+
+/** What is timed, and what each one does. */
+export const OPS = {
+  get: "`db.get`",
+  unique: "`withIndex` on 2 fields, `.unique()`",
+  take: "`withIndex` on 2 of 3 fields, `.take(50)`",
+  page: "`paginate`, 50 per page, newest first",
+  patch: "`patch` that moves the row in 4 indexes",
+} as const;
+export type Op = keyof typeof OPS;
+const OP_NAMES = Object.keys(OPS) as Op[];
+export type Timing = { n: number; p50: number; p99: number };
+
+export type IndexBytes = { name: string; /** The B-tree, per document of the table. */ tree: number; /** The `_k_*` column in the row. */ column: number };
+export interface StorageSize {
+  rows: number;
+  /** Everything the table takes: its B-tree and every index. */
+  bytes: number;
+  bytesPerDoc: number;
+  /** The table's own B-tree, `_k_*` columns included. */
+  tablePerDoc: number;
+  /** What SQLite left empty in the table's pages: a row that does not fit goes to the next page, so this moves in steps. */
+  tableUnusedPerDoc: number;
+  /** The rows themselves (the table's payload), `_k_*` columns included. */
+  rowPerDoc: number;
+  /** Table and indexes without the empty space in their pages: what a format saves, whatever the rows' size. */
+  usedPerDoc: number;
+  /** Keys kept a second time, in the row. */
+  keyColumnsPerDoc: number;
+  indexesPerDoc: number;
+  /** (indexes + key columns) over the rest of the row. */
+  indexToDocument: number;
+  docsIn10GB: number;
+  indexes: IndexBytes[];
+}
+export interface StorageRun {
+  format: Format;
+  /** `DocSetHash` of the documents read back: equal over formats that keep the ids. */
+  hash: string;
+  size: StorageSize;
+  /** µs per document, in batches of `BATCH`. */
+  insertUs: number;
+  /** µs per call. */
+  times: Record<Op, Timing>;
+}
+
+const BATCH = 100;
+const PAGE = 50;
+type Row = Record<string, unknown> & { _id: string; _creationTime: number };
+// The benchmark names functions, tables and indexes at run time: there is no generated `api` to type them with.
+type Ctx = { db: any };
+
+const round = (x: number, d = 1) => Math.round(x * 10 ** d) / 10 ** d;
+
+/** The size of `table`, from SQLite's own page accounting (`dbstat`). */
+export function sizeOf(driver: NodeSqliteDriver, table: string): StorageSize {
+  const all = (sql: string, ...p: string[]) => driver.db.prepare(sql).all(...p) as Array<Record<string, unknown>>;
+  const rows = Number(all(`SELECT count(*) AS n FROM "${table}"`)[0]!.n);
+  // `tbl_name`: the table's own B-tree, its indexes and the UNIQUE autoindex of classic storage.
+  const objects = all(
+    `SELECT m.name AS name, m.type AS type, sum(s.pgsize) AS bytes, sum(s.unused) AS unused, sum(s.payload) AS payload FROM dbstat s JOIN sqlite_master m ON m.name = s.name WHERE m.tbl_name = ? GROUP BY m.name, m.type ORDER BY m.name`,
+    table,
+  );
+  const columns = all(`SELECT name FROM pragma_table_info(?) WHERE name LIKE '\\_k\\_%' ESCAPE '\\'`, table).map((c) => String(c.name));
+  const lengths = columns.length ? all(`SELECT ${columns.map((c) => `sum(length("${c}")) AS "${c}"`).join(", ")} FROM "${table}"`)[0]! : {};
+  const per = (bytes: unknown) => Number(bytes ?? 0) / rows;
+  const own = per(objects.find((o) => o.type === "table")?.bytes);
+  const row = per(objects.find((o) => o.type === "table")?.payload);
+  const unused = objects.reduce((n, o) => n + per(o.unused), 0);
+  const trees = objects.filter((o) => o.type === "index");
+  const names = new Set([...trees.map((o) => String(o.name).replace(`${table}__`, "")), ...columns.map((c) => c.slice(3))]);
+  const indexes = [...names].map((name) => ({
+    name,
+    tree: round(per(trees.find((o) => String(o.name).replace(`${table}__`, "") === name)?.bytes)),
+    column: round(per(lengths[`_k_${name}`])),
+  }));
+  const indexesPerDoc = trees.reduce((n, o) => n + per(o.bytes), 0);
+  const keyColumns = columns.reduce((n, c) => n + per(lengths[c]), 0);
+  const bytesPerDoc = own + indexesPerDoc;
+  return {
+    rows,
+    bytes: Math.round(bytesPerDoc * rows),
+    bytesPerDoc: round(bytesPerDoc),
+    tablePerDoc: round(own),
+    tableUnusedPerDoc: round(per(objects.find((o) => o.type === "table")?.unused)),
+    rowPerDoc: round(row),
+    usedPerDoc: round(bytesPerDoc - unused),
+    keyColumnsPerDoc: round(keyColumns),
+    indexesPerDoc: round(indexesPerDoc),
+    indexToDocument: round((indexesPerDoc + keyColumns) / (row - keyColumns), 2),
+    docsIn10GB: Math.floor(SHARD_LIMIT_BYTES / bytesPerDoc),
+    indexes: indexes.sort((a, b) => b.tree + b.column - (a.tree + a.column) || (a.name < b.name ? -1 : 1)),
+  };
+}
+
+function open(format: Format, now: number): { engine: Engine; driver: NodeSqliteDriver } {
+  const driver = createNodeSqliteDriver();
+  const engine = createEngine({ schema: storageSchema, driver, now: () => now, random: seededRandom(1), compactFormat: format === "compact2" ? 2 : 3, shardName: () => `org:${ORG}` });
+  engine.migrate();
+  return { engine, driver };
+}
+
+/** One format, from an empty database: load, size, then the timed reads and writes. */
+export function runStorage(format: Format, o: { rows: number; seed: number; samples?: number }): StorageRun {
+  const data = storageData(o.rows, o.seed);
+  const docs: Row[] = [];
+  for (const r of data.rows({ tables: ["entries"], check: true })) docs.push(r.doc as Row);
+  // The engine's clock is just after the newest document: ids are taken as they are, and no run depends on today.
+  const now = docs.reduce((t, d) => Math.max(t, d._creationTime), 0) + 1000;
+  const { engine, driver } = open(format, now);
+  try {
+    const mutate = (fn: (ctx: Ctx) => unknown) => engine.runMutation(mutationGeneric({ handler: fn as never }) as never, {}).value;
+    const query = (fn: (ctx: Ctx) => unknown) => engine.runQuery(queryGeneric({ handler: fn as never }) as never, {}).value;
+
+    if (format === "classic") {
+      const random = seededRandom(o.seed);
+      for (const d of docs) d._id = makeConvexId(10_001, random);
+      engine.importer.begin({ foreignIds: { convex: { "10001": TABLE } }, tables: [TABLE] });
+    }
+    const t0 = performance.now();
+    for (let i = 0; i < docs.length; i += BATCH) {
+      const batch = docs.slice(i, i + BATCH);
+      if (format === "classic") engine.importer.documents(TABLE, batch, { strict: true });
+      else
+        mutate((ctx) => {
+          for (const { _id, _creationTime, ...fields } of batch) ctx.db.insert(TABLE, fields, { id: _id });
+        });
+    }
+    const insertUs = round(((performance.now() - t0) * 1000) / docs.length);
+    const size = sizeOf(driver, TABLE);
+
+    // Read back through the engine: a format that lost or changed a document is not a cheaper one.
+    const hash = new DocSetHash();
+    for (let cursor: string | null = null, done = false; !done; ) {
+      // In pages: one query reads at most 16,384 documents.
+      const r = query((ctx) => ctx.db.query(TABLE).paginate({ numItems: 1_000, cursor })) as { page: Row[]; isDone: boolean; continueCursor: string };
+      for (const d of r.page) hash.add(d);
+      cursor = r.continueCursor;
+      done = r.isDone;
+    }
+    const want = new DocSetHash();
+    for (const d of docs) want.add(d);
+    if (hash.sum !== want.sum || hash.count !== docs.length) throw new Error(`${format}: ${hash.count} documents read back do not hash as the ${docs.length} written`);
+
+    const samples = o.samples ?? 2_000;
+    const pick = seededRandom(o.seed + 1);
+    const any = () => docs[Math.floor(pick() * docs.length)]!;
+    const time = (n: number, fn: () => unknown): Timing => {
+      const us: number[] = [];
+      // The first tenth warms the statements and the JIT up, and is not counted.
+      for (let i = -Math.ceil(n / 10); i < n; i++) {
+        const t = performance.now();
+        fn();
+        if (i >= 0) us.push((performance.now() - t) * 1000);
+      }
+      const sorted = Float64Array.from(us).sort();
+      return { n, p50: round(percentile(sorted, 0.5)), p99: round(percentile(sorted, 0.99)) };
+    };
+    const get = time(samples, () => { const d = any(); return query((ctx) => ctx.db.get(d._id)); });
+    const unique = time(samples, () => { const d = any(); return query((ctx) => ctx.db.query(TABLE).withIndex("by_org_number", (q: any) => q.eq("orgId", ORG).eq("number", d.number)).unique()); });
+    const take = time(samples, () => { const d = any(); return query((ctx) => ctx.db.query(TABLE).withIndex("by_org_customer_issued", (q: any) => q.eq("orgId", ORG).eq("customerId", d.customerId)).take(PAGE)); });
+    let cursor: string | null = null;
+    const page = time(Math.ceil(samples / 4), () => {
+      const r = query((ctx) => ctx.db.query(TABLE).withIndex("by_org_status_issued", (q: any) => q.eq("orgId", ORG).eq("status", "paid")).order("desc").paginate({ numItems: PAGE, cursor })) as { isDone: boolean; continueCursor: string };
+      cursor = r.isDone ? null : r.continueCursor;
+    });
+    // Moves the row in the four indexes on `status` and `issuedAt`. Last: it changes the data.
+    const patch = time(samples, () => { const d = any(); return mutate((ctx) => ctx.db.patch(d._id, { status: pick() < 0.5 ? "open" : "paid", issuedAt: d.issuedAt as number + 1 })); });
+    return { format, hash: hash.sum, size, insertUs, times: { get, unique, take, page, patch } };
+  } finally {
+    driver.close();
+  }
+}
+
+export interface StorageSummary {
+  format: Format;
+  hash: string;
+  size: StorageSize;
+  insertUs: ReturnType<typeof spread>;
+  /** Medians, in µs. */
+  p50: Record<Op, ReturnType<typeof spread>>;
+}
+
+/** Folds the runs of each format: the bytes have to agree, the times are medians. */
+export function summarizeStorage(runs: readonly StorageRun[]): StorageSummary[] {
+  const out: StorageSummary[] = [];
+  for (const format of [...new Set(runs.map((r) => r.format))]) {
+    const of = runs.filter((r) => r.format === format);
+    const first = of[0]!;
+    for (const r of of) if (r.hash !== first.hash || JSON.stringify(r.size) !== JSON.stringify(first.size)) throw new Error(`${format}: two runs differ in their documents or bytes`);
+    const p50 = Object.fromEntries(OP_NAMES.map((op) => [op, spread(of.map((r) => r.times[op].p50))])) as StorageSummary["p50"];
+    out.push({ format, hash: first.hash, size: first.size, insertUs: spread(of.map((r) => r.insertUs)), p50 });
+  }
+  return out;
+}

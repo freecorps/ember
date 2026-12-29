@@ -1,0 +1,58 @@
+// The storage benchmark (#251) at 2,000 rows: what its numbers rest on. The bytes are SQLite's own and add up to the whole
+// database, the same fixture gives the same ones, and each format gives back every document.
+
+import { describe, expect, it } from "vitest";
+import { createNodeSqliteDriver } from "@freecorps/ember-server/testing";
+import { FORMATS, runStorage, sizeOf, summarizeStorage, type Format, type StorageRun } from "../storage.ts";
+import { ORG, STORAGE_SEED, storageData, storageSchema, TABLE } from "../storage-shape.ts";
+
+const o = { rows: 2_000, seed: STORAGE_SEED, samples: 20 };
+const runs = Object.fromEntries((Object.keys(FORMATS) as Format[]).map((f) => [f, runStorage(f, o)])) as Record<Format, StorageRun>;
+
+describe("storage benchmark", () => {
+  it("the fixture is index-heavy: 14 indexes, 12 of them led by a shard key of 32 characters", () => {
+    const t = storageSchema.manifest.tables[TABLE]!;
+    expect(t.indexes).toHaveLength(14);
+    expect(t.indexes.filter((i) => i.fields[0] === t.shard!.field)).toHaveLength(12);
+    expect(ORG).toHaveLength(32);
+    const docs = [...storageData(50).rows({ tables: ["entries"], check: true })].map((r) => r.doc);
+    // Each way of being absent or null is there: they are the hard cases of a key format.
+    expect(new Set(docs.map((d) => d.priority)).has(null)).toBe(true);
+    expect(docs.some((d) => d.priority === undefined)).toBe(true);
+    expect(docs.some((d) => d.externalId === undefined)).toBe(true);
+  });
+
+  it("the same rows and seed give the same bytes and documents", () => {
+    const again = runStorage("compact3", o);
+    expect(again.size).toEqual(runs.compact3.size);
+    expect(again.hash).toBe(runs.compact3.hash);
+    expect(() => summarizeStorage([runs.compact3, { ...again, size: { ...again.size, bytes: again.size.bytes + 1 } }])).toThrow("two runs differ");
+  });
+
+  it("formats 2 and 3 hold the same documents, and differ by the creation time's key alone", () => {
+    expect(runs.compact2.hash).toBe(runs.compact3.hash);
+    const column = runs.compact2.size.indexes.find((i) => i.name === "by_creation_time")!;
+    expect(column).toEqual({ name: "by_creation_time", tree: 0, column: 45 });
+    expect(runs.compact2.size.keyColumnsPerDoc - runs.compact3.size.keyColumnsPerDoc).toBeCloseTo(45, 1);
+  });
+
+  it("only classic storage has an index of ids and one of creation times", () => {
+    const names = (f: Format) => runs[f].size.indexes.filter((i) => i.tree > 0).map((i) => i.name);
+    expect(names("compact3")).toHaveLength(14);
+    expect(names("classic").filter((n) => !names("compact3").includes(n)).sort()).toEqual(["by_creation_time", `sqlite_autoindex_${TABLE}_1`]);
+  });
+
+  it("sizeOf counts every page of the table and its indexes, and no other table's", () => {
+    const driver = createNodeSqliteDriver();
+    driver.db.exec(`CREATE TABLE "t" ("_rowid" INTEGER PRIMARY KEY, "_id" TEXT UNIQUE, "_k_a" BLOB); CREATE INDEX "t__a" ON "t" ("_k_a"); CREATE TABLE "other" (x)`);
+    for (let i = 0; i < 500; i++) driver.db.prepare(`INSERT INTO "t" VALUES (?, ?, ?)`).run(i, `id${i}`, new Uint8Array(40).fill(i));
+    driver.db.exec(`INSERT INTO "other" VALUES (zeroblob(100000))`);
+    const s = sizeOf(driver, "t");
+    const pages = (sql: string) => Number((driver.db.prepare(sql).get() as { n: number }).n);
+    const outside = pages(`SELECT sum(pgsize) AS n FROM dbstat WHERE name IN ('other', 'sqlite_schema')`);
+    expect(s.bytes).toBe(pages(`SELECT page_count * page_size AS n FROM pragma_page_count(), pragma_page_size()`) - outside);
+    expect(s.keyColumnsPerDoc).toBe(40);
+    expect(s.docsIn10GB).toBe(Math.floor(10e9 / (s.bytes / 500)));
+    driver.close();
+  });
+});

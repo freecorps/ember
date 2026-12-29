@@ -17,14 +17,14 @@
 // restarted, a thrown run), after writing the evidence anyway. Absolute paths are scrubbed from the output.
 
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { BENCH_DIR, DEFAULT_MIX_RATES, DEFAULT_STEP_RATES, HarnessRunError, runHarness, type HarnessResult, type MixRates } from "./harness.ts";
+import { requireHeavyLock } from "./lock.ts";
 import { collectRuns, summarize } from "./runs.ts";
 import { DEFAULT_SEED, idsEndFor, type Mode } from "./shape.ts";
 import type { Latency, spread } from "./stats.ts";
 
-const LOCK = "/tmp/ember-heavy.lock";
 const env = process.env;
 
 // ---------------------------------------------------------------- environment (strict)
@@ -78,26 +78,7 @@ const options = {
 
 // ---------------------------------------------------------------- the heavy lock
 
-/** This process's ancestors (pid chain up to 1). */
-function ancestors(): Set<number> {
-  const out = new Set<number>();
-  for (let pid = process.pid; pid > 1 && !out.has(pid); ) {
-    out.add(pid);
-    try {
-      pid = Number(execFileSync("ps", ["-o", "ppid=", "-p", String(pid)], { encoding: "utf8" }).trim());
-    } catch {
-      break;
-    }
-  }
-  return out;
-}
-
-if (existsSync(LOCK)) {
-  const holder = Number(existsSync(join(LOCK, "pid")) ? readFileSync(join(LOCK, "pid"), "utf8").trim() : NaN);
-  if (!ancestors().has(holder)) fail(`${LOCK} is held by pid ${Number.isNaN(holder) ? "unknown" : holder}, not by this run: wait for it (benchmarks run alone)`);
-} else {
-  console.warn(`megatenant: ${LOCK} is not held; run alone on an idle machine (see the header of run.ts)`);
-}
+requireHeavyLock("megatenant");
 
 // ---------------------------------------------------------------- runs
 
