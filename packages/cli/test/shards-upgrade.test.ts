@@ -70,6 +70,12 @@ describe("ember shards upgrade", () => {
     expect([ok, out]).toEqual([false, expect.stringMatching(/org:a: still at work \(docs: queued\)|The shards still at work go on by themselves/)]);
   });
 
+  it("does not take a refused plan, as of a table that is none, for nothing to do", async () => {
+    const w = worker({ "org:a": { error: [400, 'The shard has no table "dosc"'] } });
+    const { ok, out } = await run(w, { shard: "org:a", tables: ["dosc"], confirm: async () => expect.unreachable() });
+    expect([ok, out]).toEqual([false, expect.stringContaining('The shard has no table "dosc"')]);
+  });
+
   it("stops an upgrade", async () => {
     const w = worker({ "org:a": {} });
     expect(await run(w, { shard: "org:a", stop: true })).toMatchObject({ ok: true, out: expect.stringContaining("no upgrade goes on") });

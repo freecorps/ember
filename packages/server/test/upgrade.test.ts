@@ -172,6 +172,46 @@ describe("an upgrade", () => {
     expect(e.engine.upgrade.step()).toMatchObject({ phase: "copy", processed: 4 });
   });
 
+  test("one that is to start again does not, once it is stopped", () => {
+    const d = createNodeSqliteDriver();
+    fill(open(d, sharded(), { compactFormat: 3 }));
+    open(d, sharded()).engine.upgrade.queue();
+    open(d, sharded()).upgrade("copy");
+    // (A deploy that changes the table: what was copied is deleted first.)
+    const e = open(d, sharded().index("by_n_s", ["n", "s"]));
+    expect(e.engine.upgrade.states()).toMatchObject([{ phase: "clean", again: true }]);
+    expect(e.engine.upgrade.stop()).toEqual(["t"]);
+    e.upgrade();
+    expect([e.engine.upgrade.plan()[0]!.format, leftovers(d), e.engine.upgrade.states()]).toEqual([3, [], []]);
+  });
+
+  test("it waits while another table is to leave classic storage, which its marker would end", () => {
+    const formats = (upgrades: boolean) => {
+      const d = createNodeSqliteDriver();
+      const other = defineTable({ x: v.string() });
+      fill(open(d, sharded(), { compactFormat: 2 }));
+      open(d, sharded(), { tables: { other }, tableStorage: "classic" }).tx((db) => ["b", "a"].forEach((x) => db.insert("other", { x })));
+      d.exec(`UPDATE "_ember_meta" SET "value" = '1' WHERE "key" = 'storage'`);
+      const engine = createEngine({ schema: defineSchema({ shards: { org }, tables: { t: sharded(), other: other.index("by_x", ["x"]) } }), driver: d, shardName: () => "org:a" });
+      expect(engine.migrate().staged).toHaveLength(1);
+      if (upgrades) {
+        engine.upgrade.queue(["t"]);
+        expect([engine.upgrade.step(), leftovers(d)]).toEqual([{ done: false, processed: 0, phase: "queued", table: "t" }, []]);
+      }
+      while (!engine.backfillStep(1).done);
+      while (!engine.upgrade.step().done);
+      return engine.upgrade.plan().map((x) => [x.table, x.format]);
+    };
+    expect([formats(false), formats(true)]).toEqual([[["t", 2], ["other", 2]], [["t", 4], ["other", 2]]]);
+  });
+
+  test("a plan of some tables looks at those alone, and refuses a name that is none", () => {
+    const d = createNodeSqliteDriver();
+    const e = open(d, sharded(), { compactFormat: 3, tables: { other: defineTable({ x: v.string() }).index("by_x", ["x"]) } });
+    expect(e.engine.upgrade.plan(["other"]).map((x) => x.table)).toEqual(["other"]);
+    expect(() => e.engine.upgrade.plan(["othre"])).toThrow('The shard has no table "othre"');
+  });
+
   test("stopped before the switch, it leaves the table as it was", () => {
     const d = createNodeSqliteDriver();
     const e = open(d, sharded(), { compactFormat: 3 });
@@ -234,7 +274,8 @@ describe("what an upgrade does not do", () => {
     ["a copy that is not the table", `UPDATE _ember_up_t SET s = 'q' WHERE _rowid = (SELECT max(_rowid) FROM t)`, "the copy has another row for"],
     ["a copy with a key of its own", `UPDATE _ember_up_t SET _t_by_s = x'07' WHERE _rowid = (SELECT max(_rowid) FROM t)`, "the copy has another row for"],
     ["a copy with a row more", `INSERT INTO _ember_up_t (_rowid, _id, _creationTime) SELECT max(_rowid) - 1, 'x', 0 FROM t`, "the copy has"],
-    ["a key that does not end in the time and id of its row", `UPDATE t SET _k_by_s = CAST(substr(_k_by_s, 1, length(_k_by_s) - 2) || x'4100' AS BLOB) WHERE _rowid = (SELECT max(_rowid) FROM t)`, "in by_s does not end in its creation time and id"],
+    // (No id has a small letter there.)
+    ["a key that does not end in the time and id of its row", `UPDATE t SET _k_by_s = CAST(substr(_k_by_s, 1, length(_k_by_s) - 2) || x'6100' AS BLOB) WHERE _rowid = (SELECT max(_rowid) FROM t)`, "in by_s does not end in its creation time and id"],
     ["rows that are not in the order of creation", `UPDATE t SET _creationTime = 1 WHERE _rowid = (SELECT max(_rowid) FROM t)`, "is not in the order of creation"],
   ])("it refuses %s, and leaves the table", (_, sql, note) => {
     const { d, e } = started();

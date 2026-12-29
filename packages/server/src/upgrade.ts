@@ -16,7 +16,7 @@ import { q, type SqlDriver, type SqlRow } from "./driver.ts";
 import { tableLayout, type Layout } from "./layout.ts";
 import { introspect, ownOf, rowsUpTo } from "./migrate.ts";
 import type { SchemaManifest, TableManifest } from "./schema.ts";
-import { keyColumn, leftOut, legacyIdIndexSql, ownKeySql, readStorage, STORAGE_FORMAT_V4, type OwnKey, type TableStorage } from "./storage.ts";
+import { keyColumn, leftOut, legacyIdIndexSql, ownKeySql, readStorage, storageConverted, STORAGE_FORMAT_V4, type OwnKey, type TableStorage } from "./storage.ts";
 import { hasUpgrades, mirrorPrefix, stopUpgrade, UPGRADE_DDL, UPGRADE_TABLE, upgradeTables } from "./upgrade-state.ts";
 
 export type UpgradePhase = "queued" | "copy" | "verify" | "clean" | "failed";
@@ -144,13 +144,20 @@ export function failUpgrade(driver: SqlDriver, note: string): void {
   });
 }
 
-/** The upgrade that a step works on. A table whose indexes are being filled waits for them: its new keys are made of the old ones. */
-const nextJob = (driver: SqlDriver): SqlRow | undefined =>
-  rows(driver, `SELECT * FROM "${UPGRADE_TABLE}" WHERE "phase" <> 'failed' AND NOT ("phase" = 'queued' AND "tbl" IN (SELECT "tbl" FROM "_ember_indexes")) ORDER BY "phase" = 'queued', "tbl" LIMIT 1`)[0];
+/**
+ * The upgrade that a step works on. A table whose indexes are being filled waits for them: its new keys are made of the old ones. While tables
+ * wait for that to leave classic storage, all do: the marker that an upgrade writes says that no table is left to convert.
+ */
+function nextJob(driver: SqlDriver): SqlRow | undefined {
+  const marker = rows(driver, `SELECT "value" FROM "_ember_meta" WHERE "key" = 'storage'`)[0]?.value;
+  const waiting = storageConverted(marker == null ? undefined : String(marker)) ? "" : `OR EXISTS (SELECT 1 FROM "_ember_indexes")`;
+  return rows(driver, `SELECT * FROM "${UPGRADE_TABLE}" WHERE "phase" <> 'failed' AND NOT ("phase" = 'queued' AND ("tbl" IN (SELECT "tbl" FROM "_ember_indexes") ${waiting})) ORDER BY "phase" = 'queued', "tbl" LIMIT 1`)[0];
+}
 
-export type UpgradeState = { table: string; phase: UpgradePhase; cursor: number; until: number; note: string | null };
+/** `again`: once what is left is deleted, it starts from the beginning. */
+export type UpgradeState = { table: string; phase: UpgradePhase; cursor: number; until: number; again: boolean; note: string | null };
 export const upgradeStates = (driver: SqlDriver): UpgradeState[] =>
-  hasUpgrades(driver) ? rows(driver, `SELECT * FROM "${UPGRADE_TABLE}" ORDER BY "tbl"`).map((r) => ({ table: String(r.tbl), phase: String(r.phase) as UpgradePhase, cursor: Number(r.cursor), until: Number(r.until), note: r.note === null ? null : String(r.note) })) : [];
+  hasUpgrades(driver) ? rows(driver, `SELECT * FROM "${UPGRADE_TABLE}" ORDER BY "tbl"`).map((r) => ({ table: String(r.tbl), phase: String(r.phase) as UpgradePhase, cursor: Number(r.cursor), until: Number(r.until), again: Number(r.again) === 1, note: r.note === null ? null : String(r.note) })) : [];
 
 /** The next piece of the upgrades that were asked for, in one transaction. */
 export function upgradeStep(driver: SqlDriver, m: SchemaManifest, o: UpgradeOptions): UpgradeProgress {
@@ -255,7 +262,7 @@ const sum = (xs: string[]): string => (xs.length < 2 ? (xs[0] ?? "0") : `(${sum(
 /** How many of the next rows make a step, and the last one's `_rowid`: by number, and by what their documents take. */
 function window(driver: SqlDriver, table: string, s: Shape, cursor: number, until: number, limit: number): [n: number, end: number] {
   const long = ["_json", ...s.layout.columns.filter((c) => c.spec.sqlType === "TEXT" || c.spec.sqlType === "BLOB").map((c) => c.field)];
-  const next = rows(driver, `SELECT "_rowid" AS r, ${sum(long.map((c) => `coalesce(length(CAST(${q(c)} AS BLOB)), 0)`))} AS n FROM ${q(table)} WHERE "_rowid" > ? AND "_rowid" <= ? ORDER BY "_rowid" LIMIT ?`, cursor, until, limit);
+  const next = rows(driver, `SELECT "_rowid" AS r, ${sum(long.map((c) => `coalesce(octet_length(${q(c)}), 0)`))} AS n FROM ${q(table)} WHERE "_rowid" > ? AND "_rowid" <= ? ORDER BY "_rowid" LIMIT ?`, cursor, until, limit);
   let [n, bytes] = [0, 0];
   while (n < next.length && bytes < STEP_BYTES) bytes += Number(next[n++]!.n);
   return [n, n ? Number(next[n - 1]!.r) : until];
@@ -342,7 +349,7 @@ const [TABLE_FILL, INDEX_FILL] = [0.95, 0.72];
 function sizes(driver: SqlDriver, table: string, t: TableManifest, from: TableStorage, to: TableStorage, n: number): { bytes: number; after: number } {
   if (!n) return { bytes: 0, after: 0 };
   const s = shapeOf(table, t, from, to);
-  const len = (x: string) => `coalesce(length(CAST(${x} AS BLOB)), 0)`;
+  const len = (x: string) => `coalesce(octet_length(${x}), 0)`;
   const [was, will] = [storedKeys(t, from).map((k) => q(k.column)), s.keys.map((k) => k.sql(""))];
   const part = (xs: string[], as: string) => `avg(${sum(xs.map(len))}) AS ${as}, avg(${sum(xs.map((x) => `(${x} IS NOT NULL)`))}) AS ${as}n`;
   const sample = `(SELECT * FROM (SELECT * FROM ${q(table)} ORDER BY "_rowid" LIMIT ${SAMPLE}) UNION ALL SELECT * FROM (SELECT * FROM ${q(table)} ORDER BY "_rowid" DESC LIMIT ${SAMPLE}))`;
@@ -352,11 +359,12 @@ function sizes(driver: SqlDriver, table: string, t: TableManifest, from: TableSt
   return { bytes: size(Number(r.a), Number(r.an), was.length, was.length), after: size(Number(r.b), Number(r.bn), will.length, will.length) };
 }
 
-/** What an upgrade would do, and what it is doing, table by table. It counts the rows of the ones that would change. */
-export function planUpgrade(driver: SqlDriver, m: SchemaManifest, o: Pick<UpgradeOptions, "shard">): UpgradeEstimate[] {
+/** What an upgrade would do, and what it is doing, table by table (`tables`: these). It counts the rows of the ones that would change. */
+export function planUpgrade(driver: SqlDriver, m: SchemaManifest, o: Pick<UpgradeOptions, "shard">, tables?: readonly string[]): UpgradeEstimate[] {
   const doing = new Map(upgradeStates(driver).map((s) => [s.table, s]));
   const cur = introspect(driver);
   return Object.entries(m.tables).flatMap(([table, t]): UpgradeEstimate[] => {
+    if (tables && !tables.includes(table)) return [];
     const from = cur.tables.get(table)?.storage;
     if (!from) return [];
     const base = { table, format: formatOf(from), ...(from.own ? { without: from.own.field } : {}) };

@@ -8227,14 +8227,20 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
   }
 
+  /** What ends an upgrade leaves rows for the alarm to delete, also of one that had failed, for which it has no work. */
+  private upgradeLeft(): void {
+    if (this.getMeta(UPGRADE) === null && this.engine.upgrade.states().some((s) => s.phase !== "failed")) this.setMeta(UPGRADE, "1");
+  }
+
   /** RPC (admin `POST /api/_ember/storage/upgrade`): what an upgrade of these tables, or of all, would do; asks for it, or ends it before the switch. */
   async storageUpgrade(shard: string, o: { action: "plan" | "start" | "stop"; tables: string[] | null }): Promise<FileResult<StorageUpgradeAnswer>> {
     const r = this.dueOp(shard, () =>
       this.driver.transaction(() => {
         const tables = o.tables ?? undefined;
-        if (o.action === "start" && this.engine.upgrade.queue(tables).length) this.setMeta(UPGRADE, "1");
+        if (o.action === "start") this.engine.upgrade.queue(tables);
         if (o.action === "stop") this.engine.upgrade.stop(tables);
-        return { databaseSize: this.ctx.storage.sql.databaseSize, working: this.getMeta(UPGRADE) !== null, tables: this.engine.upgrade.plan().filter((t) => !tables || tables.includes(t.table)) };
+        this.upgradeLeft();
+        return { databaseSize: this.ctx.storage.sql.databaseSize, working: this.getMeta(UPGRADE) !== null, tables: this.engine.upgrade.plan(tables) };
       }),
     );
     if (r.ok && r.value.working) this.armAlarm();
@@ -10559,7 +10565,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   async importBegin(shard: string, o: { foreignIds?: ForeignIds; tables: string[]; blobs?: boolean }): Promise<FileResult<{ converted: string[] }>> {
     const gated = await this.importGate(shard);
     if (gated) return gated;
-    const r = this.importOp(shard, true, () => (this.blobsUnknown(o), this.engine.importer.begin(o)));
+    const r = this.importOp(shard, true, () => {
+      this.blobsUnknown(o);
+      const out = this.engine.importer.begin(o);
+      this.upgradeLeft();
+      return out;
+    }, () => this.getMeta(UPGRADE) !== null);
     if (r.ok) this.holdForImport();
     if (r.ok && !this.refused) this.gidx.rewritten();
     // The tables are in classic storage from here on.

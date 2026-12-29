@@ -8,7 +8,7 @@ import { lit, q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts"
 import { writeShapeOf } from "./variants.ts";
 import { CLASSIC_STORAGE, docKey, indexFields, indexKey, readSetFields, readSetSparse, selectById, storedKeyOf, storedKeys, type CompactFormat, type StoredKey, type TableStorage } from "./ddl.ts";
 import { failUpgrade, planUpgrade, queueUpgrade, upgradeStates, upgradeStep, type UpgradeEstimate, type UpgradeOptions, type UpgradeProgress, type UpgradeState } from "./upgrade.ts";
-import { stopUpgrade } from "./upgrade-state.ts";
+import { stopUpgrade, upgradeTables } from "./upgrade-state.ts";
 import { storageWith, STORAGE_FORMAT_CONVERTED, storageConverted, storageAhead, storageTooNew } from "./storage.ts";
 import { AppError, EmberError, errorInfo, type WireError } from "./errors.ts";
 import { BlobBodies, type BlobReader, type MutationBlobs } from "./blob-bodies.ts";
@@ -523,7 +523,8 @@ export interface Engine {
    * takes. `step`: a piece of it (call until `done`). `fail`: a step threw this, and its table is given up. `stop`: of these tables, or all; one that has switched stays as it is.
    */
   readonly upgrade: {
-    plan(): UpgradeEstimate[];
+    /** Of these tables, or all. */
+    plan(tables?: readonly string[]): UpgradeEstimate[];
     queue(tables?: readonly string[]): UpgradeEstimate[];
     step(o?: Pick<UpgradeOptions, "limit" | "room">): UpgradeProgress;
     fail(note: string): void;
@@ -1055,9 +1056,7 @@ class EngineImpl implements Engine {
       const staged = snap.objects.has("_ember_indexes") ? this.driver.exec(`SELECT "tbl", "name", "kind", "cursor", "until" FROM "_ember_indexes" ORDER BY "tbl", "name"`).rows : [];
       this.nowMigrated();
       this.staged = new Map(staged.map((r) => [`${r.tbl}\u0000${r.name}`, { cursor: Number(r.cursor), until: Number(r.until) }] as const));
-      for (const t of this.tables.values()) {
-        this.setStorage(t, storageFromSnapshot(snap, t.name));
-      }
+      this.storageOf(snap);
       this.foreign = parseForeignIds(snap.meta?.get(FOREIGN_IDS_META));
       return { changed: false, fromVersion: from, toVersion: this.manifest.version, steps: [], staged: staged.map((r) => ({ table: String(r.tbl), index: String(r.name), kind: String(r.kind) })) };
     }
@@ -1122,9 +1121,25 @@ class EngineImpl implements Engine {
     for (const r of this.driver.exec(`SELECT type, name, sql FROM sqlite_master WHERE type IN ('table', 'index')`).rows) {
       snap.objects.set(String(r.name), { type: String(r.type), sql: typeof r.sql === "string" ? r.sql : "" });
     }
+    this.storageOf(snap);
+  }
+
+  private storageOf(snap: BootSnapshot): void {
+    this.mirrored = false;
     for (const t of this.tables.values()) {
       this.setStorage(t, storageFromSnapshot(snap, t.name));
+      if (snap.objects.has(upgradeTables(t.name)[0])) this.mirrored = true;
     }
+  }
+
+  /** A table has the copy of an upgrade, whose triggers write each of its rows again. */
+  private mirrored = false;
+  /**
+   * What an app may write does not shrink while a table is upgraded: Durable Objects count the rows of the triggers too. A write of the row and
+   * k keys is 1 + k rows, and the copy adds at most 1 + 2k (a trigger for each key), each found by a read.
+   */
+  private withMirror(l: Limits): Limits {
+    return this.mirrored ? { ...l, rowsWritten: l.rowsWritten * 3, rowsRead: l.rowsRead + l.rowsWritten * 2 } : l;
   }
 
   /** What a table's storage decides: how it is read, and the keys its rows hold. */
@@ -1159,29 +1174,29 @@ class EngineImpl implements Engine {
   }
 
   readonly upgrade: Engine["upgrade"] = {
-    plan: () => {
+    plan: (tables) => {
       this.ensureMigrated();
-      return planUpgrade(this.driver, this.manifest, { shard: this.shardName() });
+      for (const x of tables ?? []) if (!Object.hasOwn(this.manifest.tables, x)) throw new EmberError("BadRequest", `The shard has no table ${JSON.stringify(x)}`);
+      return planUpgrade(this.driver, this.manifest, { shard: this.shardName() }, tables);
     },
     queue: (tables) => {
       if (this.compactFormat !== undefined && this.compactFormat !== 4) throw new EmberError("BadRequest", `The app asks for tables of format ${this.compactFormat} (compactFormat), so that an older Ember can still open its shards: take it off to upgrade them`);
-      const plan = this.upgrade.plan();
-      for (const x of tables ?? []) if (!plan.some((p) => p.table === x)) throw new EmberError("BadRequest", `The shard has no table ${JSON.stringify(x)}`);
-      const some = plan.filter((p) => (tables ? tables.includes(p.table) : p.state === "ready" || p.state === "failed") && p.state !== "current" && p.state !== "skipped");
+      const some = this.upgrade.plan(tables).filter((p) => (tables || p.state === "ready" || p.state === "failed") && p.state !== "current" && p.state !== "skipped");
       if (some.length) this.driver.transaction(() => queueUpgrade(this.driver, some.map((p) => p.table)));
       return some;
     },
     step: (o) => {
       this.ensureMigrated();
       const p = upgradeStep(this.driver, this.manifest, { ...o, shard: this.shardName() });
-      if (p.switched) {
+      // A copy that is made, or has the table's name, or is gone: `mirrored` and how the table is stored.
+      if (p.switched || p.phase === "queued" || p.done) {
         this.refreshStorage();
         this.driver.ifRolledBack?.(() => this.refreshStorage());
       }
       return p;
     },
     fail: (note) => failUpgrade(this.driver, note),
-    stop: (tables) => this.driver.transaction(() => upgradeStates(this.driver).flatMap((s) => (s.phase !== "clean" && (!tables || tables.includes(s.table)) && stopUpgrade(this.driver, s.table, false) ? [s.table] : []))),
+    stop: (tables) => this.driver.transaction(() => upgradeStates(this.driver).flatMap((s) => ((s.phase !== "clean" || s.again) && (!tables || tables.includes(s.table)) && stopUpgrade(this.driver, s.table, false) ? [s.table] : []))),
     states: () => upgradeStates(this.driver),
   };
 
@@ -2740,11 +2755,11 @@ class EngineImpl implements Engine {
 
   /** What a mutation starts with. */
   private mutationState(fn: AnyRegisteredFunction, ctx: AuthCtx | undefined): MutationState {
-    const tx = this.tx(null, this.limitsOf(fn));
+    const tx = this.tx(null, this.withMirror(this.limitsOf(fn)));
     return {
       tx,
       // The applier's own writes have no counters; the app's code they run (triggers) has the app's, per write.
-      appTx: isGroupApplier(fn) && this.triggers.size ? this.tx(null, this.limits, tx) : undefined,
+      appTx: isGroupApplier(fn) && this.triggers.size ? this.tx(null, this.withMirror(this.limits), tx) : undefined,
       now: this.now(),
       random: seededRandom((Math.floor(this.random() * 2 ** 32) ^ (++this.mutationSeq * 2654435761)) >>> 0),
       changes: new ChangeMap(),

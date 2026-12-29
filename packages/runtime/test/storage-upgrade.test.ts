@@ -60,6 +60,67 @@ it("the endpoint refuses what it cannot read, and stops an upgrade", async () =>
   expect((await admin({ shard, action: "stop" })).body.value.working).toBe(false);
 });
 
+it("what ends an upgrade leaves nothing in the shard, also one that had failed", async () => {
+  for (const how of ["stop", "import"]) {
+    const shard = `up:${crypto.randomUUID()}`;
+    setEmberConfig({ ...config, compactFormat: 3 });
+    for (let i = 0; i < 5; i++) await send(shard, `m${i}`);
+    setEmberConfig(config);
+    await runInDurableObject(shardStub(shard), (i) => void ((i as unknown as { engine: { compactFormat: unknown } }).engine.compactFormat = undefined));
+    await admin({ shard, action: "start", tables: ["messages"] });
+    const left = () => runInDurableObject(shardStub(shard), (_i, s) => s.storage.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND (name GLOB '_ember_up_*' OR name GLOB '_ember_old_*')").toArray().length);
+    await alarmUntil(shardStub(shard), async () => (await left()) > 0);
+    // As after a step that threw: the copy is there, and the alarm has nothing to do.
+    await runInDurableObject(shardStub(shard), (i) => (i as unknown as { engine: { upgrade: { fail(note: string): void } } }).engine.upgrade.fail("no"));
+    await alarmUntil(shardStub(shard), async () => !(await admin({ shard, action: "plan" })).body.value.working);
+    expect(await left()).toBe(1);
+    if (how === "stop") expect((await admin({ shard, action: "stop" })).body.value).toMatchObject({ working: true });
+    else expect(await shardStub(shard).importBegin(shard, { tables: ["messages"], blobs: true })).toMatchObject({ ok: true });
+    await alarmUntil(shardStub(shard), async () => (await left()) === 0);
+  }
+});
+
+it("a mutation writes as many rows while its table is copied as before, and a poll does not count the other tables", async () => {
+  await runInDurableObject(shardStub(`f4-up-${crypto.randomUUID()}`), (_i, state) => {
+    let t: any = defineTable({ org: v.string(), a: v.number(), b: v.string() });
+    for (let i = 0; i < 14; i++) t = t.index(`i${i}`, i % 2 ? ["org", "a"] : ["a", "b"]);
+    const schema = defineSchema({ tables: { t, other: defineTable({ x: v.string() }).index("by_x", ["x"]) } });
+    const driver = new DoSqlDriver(state.storage);
+    const open = (compactFormat?: 3) => {
+      const engine = createEngine({ schema, driver, functions: {}, shardName: () => "org:a", limits: { rowsWritten: 300 }, ...(compactFormat ? { compactFormat } : {}) });
+      engine.migrate();
+      return engine;
+    };
+    const run = (e: ReturnType<typeof open>, f: (db: any) => unknown) => e.runMutation(mutationGeneric({ handler: (ctx) => f(ctx.db) }) as any, {}).value as any;
+    // 20 documents of 15 rows, and an index in the patch moves 7 keys or all 14.
+    const insert = (n: number) => (db: any) => Array.from({ length: n }, (_, i) => db.insert("t", { org: "a", a: i, b: "x" }));
+    const patch = (ids: string[], x: number) => (db: any) => ids.forEach((id) => db.patch(id, { a: x, b: "y" }));
+    const old = open(3);
+    const ids = run(old, insert(20)) as string[];
+    expect(() => run(old, insert(21))).toThrow(/Too many rows written/);
+    const most = (e: ReturnType<typeof open>, x: number) => {
+      for (let n = ids.length; n > 0; n--) try { run(e, patch(ids.slice(0, n), x)); return n; } catch (err) { if (!/Too many rows/.test(String(err))) throw err; }
+      return 0;
+    };
+    const patched = most(old, 1);
+    expect(patched).toBeGreaterThan(5);
+    const e = open();
+    e.upgrade.queue(["t"]);
+    e.upgrade.step({ limit: 5 });
+    // Also for an object that starts in the middle.
+    for (const x of [e, open()]) {
+      run(x, insert(20));
+      expect(most(x, 2)).toBeGreaterThanOrEqual(patched);
+    }
+    while (!e.upgrade.step({ limit: 1000 }).done);
+    // And no more than before once it is over.
+    expect(() => run(e, insert(21))).toThrow(/limit 300/);
+    run(old, (db) => { for (let i = 0; i < 100; i++) db.insert("other", { x: "x" }); });
+    const read = (f: () => unknown) => { const was = driver.rowsRead; f(); return driver.rowsRead - was; };
+    expect(read(() => e.upgrade.plan()) - read(() => e.upgrade.plan(["t"]))).toBeGreaterThanOrEqual(100);
+  });
+});
+
 // What node:sqlite does not have: a limit of 100 columns, of the depth of an expression and of the parameters of a statement.
 it("a table with all of its 100 columns, a search index and text of every kind", async () => {
   const fields = Object.fromEntries(Array.from({ length: 62 }, (_, i) => [`f${i}`, i % 2 ? v.number() : v.string()]));

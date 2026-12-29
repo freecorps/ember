@@ -88,7 +88,7 @@ New tables get format 4. An existing table stays as it is, and works, until an o
 
 `ember shards upgrade <kind:key> | --kind k | --all [--dry-run]` asks each shard for it (`POST /api/_ember/storage/upgrade`), and waits. A shard does it by itself, one step for each turn of its alarm, while its tables are read and written (`upgrade.ts`):
 
-1. **Begin.** A copy of the table is made beside it, empty and of the new format (`_ember_up_<table>`), with its indexes. SQLite triggers on the old table write to the copy whatever is written there. So no code that writes rows knows of the upgrade, and none can forget it.
+1. **Begin.** A copy of the table is made beside it, empty and of the new format (`_ember_up_<table>`), with its indexes. SQLite triggers on the old table write to the copy whatever is written there. So no code that writes rows knows of the upgrade, and none can forget it. The one thing that does is the limit of rows of a mutation: Durable Objects count what the triggers write, so while there is a copy the limits are three times `rowsWritten`, and `rowsRead` with twice `rowsWritten` more. A mutation that fitted before still fits.
 2. **Copy** in batches by `_rowid`, of at most 1,000 rows and 2 MB of documents. A row that was written meanwhile is there already. The new keys are cut in SQL out of the bytes that the old ones store, and never computed again from the document: a string with half a surrogate pair does not read back as it was written.
 3. **Verify** in batches: each row of the copy against the table's, by every column; the number of rows; that each old key ends in the row's own `[_creationTime, _id]`, which is what was cut off; and that the rows are in the order of those two, the order that equal keys have from now on.
 4. **Switch** in one transaction, which only changes names: the table becomes `_ember_old_<table>` and the copy takes its name. What hangs on the table by its name (the triggers of a search index) is made again on the new one, whose rows have the same `_rowid`s. This takes under 1 ms, whatever the size.
@@ -98,14 +98,15 @@ Until step 4 only the old table is read, so `--stop` loses nothing. After it, go
 
 What an upgraded table is, byte for byte, is what a new one is. The indexes of the copy need other names, since SQLite does not rename an index: they end in `__b`, and a comment in the `CREATE TABLE` text says so (`TableStorage.alt`).
 
-**What it takes** (`bench:storage`, 14 indexes): 18 to 20 µs per document, no step over 16 ms, and one row written for the document and one for each index that keeps a key, 14 or 15 here, which Cloudflare bills. Over 20,000 rows, the deletion of the old ones adds one each. While it copies, the shard stores both tables: 1.3 times the old one with the shard key left out, 1.6 times without. A shard that would not have 100 MB left is told so, and keeps its table. So does one that grows to within 50 MB of the limit during the copy. This means that a shard over about 7.6 GB cannot be upgraded with the shard key left out, nor one over 6.2 GB without: it needs a split, or rows moved out, first.
+**What it takes** (`bench:storage`, 14 indexes): 18 to 20 µs per document, no step over 16 ms (documents of 0.4 KB; with large ones a step ends at 2 MB), and one row written for the document and one for each index that keeps a key, 14 or 15 here, which Cloudflare bills. Over 20,000 rows, the deletion of the old ones adds one each. While it copies, the shard stores both tables: 1.3 times the old one with the shard key left out, 1.6 times without. A shard that would not have 100 MB left is told so, and keeps its table. So does one that grows to within 50 MB of the limit during the copy. This means that a shard over about 7.6 GB cannot be upgraded with the shard key left out, nor one over 6.2 GB without: it needs a split, or rows moved out, first.
 
 **What ends it on the way:**
 
 | | Then |
 |---|---|
 | A crash | A step is one transaction with its cursor in it: it runs again. |
-| A migration changes the table, or an index of it is being filled | The copy is thrown away, and the upgrade starts again when the indexes are ready. |
+| A migration changes the table | The copy is thrown away, and the upgrade starts again. |
+| An index of the table is being filled, or tables of the shard wait to leave classic storage | It has not begun yet, and waits. |
 | A row holds another value than the shard's key | The keys keep the shard key (`_t_*`), and the dry run names the rows. |
 | The copy is not the table (step 3), or a step throws | The table stays as it is, with the reason in the answer of the endpoint. Asking again tries again. |
 | An import replaces the table | The upgrade ends. |

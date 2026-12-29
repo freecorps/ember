@@ -27,7 +27,7 @@ export function stopUpgrade(driver: SqlDriver, table: string, again: boolean, kn
   for (const o of owned) if (o.type === "trigger" && String(o.name).startsWith(prefix) && [table, old].includes(String(o.tbl_name))) driver.exec(`DROP TRIGGER ${q(String(o.name))}`);
   for (const o of owned) if (o.type === "index" && [copy, old].includes(String(o.tbl_name))) driver.exec(`DROP INDEX ${q(String(o.name))}`);
   // (One that failed for good stays so, and one that is only ended goes with what its last step may have left.)
-  driver.exec(`UPDATE "${UPGRADE_TABLE}" SET "phase" = CASE WHEN "phase" = 'queued' OR ("phase" = 'failed' AND ?1) THEN "phase" ELSE 'clean' END, "note" = CASE WHEN ?1 OR "phase" = 'clean' THEN "note" END, "again" = max("again" * ("phase" = 'clean'), ?1) WHERE "tbl" = ?2`, again ? 1 : 0, table);
+  driver.exec(`UPDATE "${UPGRADE_TABLE}" SET "phase" = CASE WHEN "phase" = 'queued' OR ("phase" = 'failed' AND ?1) THEN "phase" ELSE 'clean' END, "note" = CASE WHEN ?1 OR "phase" = 'clean' THEN "note" END, "again" = ?1 WHERE "tbl" = ?2`, again ? 1 : 0, table);
   if (!again) driver.exec(`DELETE FROM "${UPGRADE_TABLE}" WHERE "tbl" = ? AND "phase" = 'queued'`, table);
   return true;
 }
