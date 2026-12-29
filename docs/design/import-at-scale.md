@@ -1,6 +1,6 @@
 # Import at scale: plan, load, verify (#223)
 
-> **Status:** decided on 2026-12-29. The plan, the log, the state and the parallel load are implemented (§9, first pull request), over `import/begin` and `import/batch`. The CLI's part does not depend on format 4; both ship in one release, because imported tables need documents in the order of time ([compact-import.md](compact-import.md) §4).
+> **Status:** decided on 2026-12-29. The plan, the log, the state and the parallel load are implemented (§9, first pull request), over `import/begin` and `import/batch`. The CLI's part does not depend on format 4; both ship in one release, because the tables of an import want documents in the order of time ([compact-import.md](compact-import.md) §4).
 
 `ember import convex` reads the snapshot once and sends as it reads. That is right and simple, and too slow for a large app: with 5,000 shards it sends 1.4 documents a request, one request after another ([measured](../spikes/import-at-scale/README.md)). A billion documents would take months.
 

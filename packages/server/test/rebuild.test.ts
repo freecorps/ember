@@ -10,7 +10,7 @@ import { FileStore } from "../src/files.ts";
 import { forgetReplicas, readReplicaStatus, replicaApplyFunction, withReplicas, type ReplicaTableSpec } from "../src/replica.ts";
 import { rebuildDerived } from "../src/rebuild.ts";
 import { markerOfSql } from "../src/storage.ts";
-import { createEngine, defineSchema, defineShard, defineTable, mutationGeneric, queryGeneric, v, type CreateEngineOptions, type SqlDriver } from "../src/index.ts";
+import { createEngine, defineSchema, defineShard, defineTable, makeConvexId, mutationGeneric, queryGeneric, seededRandom, v, type CreateEngineOptions, type SqlDriver } from "../src/index.ts";
 
 type Driver = ReturnType<typeof createNodeSqliteDriver>;
 type Engine = ReturnType<typeof createEngine>;
@@ -118,6 +118,8 @@ interface Scenario {
   fill?: (e: Engine, d: Driver) => void;
   /** What is stopped (default: the migration). */
   run?: (e: Engine) => void;
+  /** It moves documents of one time, and a rollback does not move them back. */
+  moves?: true;
   /** Cut points at which a table is gone: refused, though it was empty. */
   refused?: number;
 }
@@ -134,6 +136,15 @@ const fillCopies = (e: Engine, _d?: Driver, role: unknown = "owner", rate: unkno
   e.runMutation(apply, { source: "auth", snapshot: { id: "s", first: true, rows: [{ table: "auth:member", id: "m1", doc: { role } }], end: { cut: 5 } } } as never);
   e.runMutation(apply, { source: "global:main", snapshot: { id: "s", first: true, rows: [{ table: "rates", id: "rates_01J00000000000000000000000", doc: { _creationTime: 1, base: "EUR", rate } }], end: { cut: 5 } } } as never);
 };
+/** Convex's ids, three of them at one time, in a table that an older import left in classic storage. */
+const fillTied = (e: Engine, d: Driver) => {
+  fill(e, d);
+  e.importer.begin({ tables: ["docs"], foreignIds: { convex: { 1: "docs" } } });
+  e.importer.documents("docs", [5, 7, 7, 7, 7 + 1 / 4096].map((_creationTime, i) => ({ _id: makeConvexId(1, seededRandom(i + 1)), _creationTime, title: `text ${i}`, n: i % 3 })));
+  while (!e.backfillStep(100).done);
+  e.importer.finish();
+  while (!e.backfillStep(100).done);
+};
 const scenarios: Record<string, Scenario> = {
   "indexes, a column and a table added, a field removed, a search index and an aggregate changed": { from: base, to: next },
   "indexes that keep their name and get other fields": { from: keyed1, to: keyed2 },
@@ -145,11 +156,24 @@ const scenarios: Record<string, Scenario> = {
   "the first format 4 table of a format 2 shard": { from: base, to: next, start: { compactFormat: 2 } },
   "a table leaves the schema and its data stays": { from: base, to: without },
   "the tables that copy other shards' rows are rebuilt": { from: copies(COPIED), to: copies({ ...COPIED, fields: [{ name: "role", type: "number", optional: false }] }, true), fill: fillCopies },
-  "an import takes a table back to classic storage": { from: base, to: base, run: (e) => void e.importer.begin({ tables: ["docs"], foreignIds: { convex: { 1: "docs" } } }) },
+  "an import takes a table back to classic storage": { from: base, to: base, start: { compactFormat: 3 }, end: { compactFormat: 3 }, run: (e) => void e.importer.begin({ tables: ["docs"], foreignIds: { convex: { 1: "docs" } } }) },
   "index keys that left the shard key out have it again": { from: placed(true, ["org", "s"]), to: placed(false, ["org", "s"]), fill: fillPlaced },
   "indexes of a table that leaves the shard key out": { from: placed(true, ["org", "s"]), to: placed(true, ["org", "n"], true), fill: fillPlaced },
   "an index on nothing but the shard key that is left out gets another field": { from: placed(true, ["org"]), to: placed(true, ["org", "n"]), fill: fillPlaced },
-  "an import takes a table that leaves the shard key out back to classic storage": { from: placed(true, ["org", "s"]), to: placed(true, ["org", "s"]), fill: fillPlaced, run: (e) => void e.importer.begin({ tables: ["mine"] }) },
+  "an import takes a table that leaves the shard key out back to classic storage": { from: placed(true, ["org", "s"]), to: placed(true, ["org", "s"]), end: { compactFormat: 3 }, fill: fillPlaced, run: (e) => void e.importer.begin({ tables: ["mine"] }) },
+  "an import makes a table one for its documents": { from: base, to: base, run: (e) => void e.importer.begin({ tables: ["docs"], foreignIds: { convex: { 1: "docs" } } }) },
+  "an import makes a format 2 table one for its documents": { from: base, to: base, start: { compactFormat: 2 }, run: (e) => void e.importer.begin({ tables: ["docs"] }) },
+  "an import makes a classic table, with documents of one time, one for its documents": { from: base, to: base, start: { compactFormat: 3 }, fill: fillTied, moves: true, run: (e) => void e.importer.begin({ tables: ["docs"] }) },
+  "an import makes a table that leaves the shard key out one for its documents": {
+    from: placed(true, ["org", "s"]),
+    to: placed(true, ["org", "s"]),
+    fill: fillPlaced,
+    // (With an index still to fill nobody can say that each row holds the shard's key: then the new table keeps it.)
+    run: (e) => {
+      while (!e.backfillStep(100).done);
+      e.importer.begin({ tables: ["mine"] });
+    },
+  },
   "an import takes a format 2 table back to classic storage": { from: base, to: base, start: { compactFormat: 2 }, end: { compactFormat: 2 }, run: (e) => void e.importer.begin({ tables: ["docs"] }) },
 };
 
@@ -257,7 +281,10 @@ describe("a migration saved halfway, accepted", () => {
         fillCopies(e, d, ...(which === "next" ? ([2, "1"] as const) : []));
         expect(read(e, (ctx) => ctx.db.query("rates").collect()), at).toHaveLength(1);
         expect(d.exec(`SELECT 1 FROM "auth:member"`).rows, at).toHaveLength(1);
-      } else expect(got, at).toEqual(want[which].answers);
+      } else {
+        const times = (x: unknown) => (s.moves && which === "previous" ? JSON.parse(JSON.stringify(x, (k, y: unknown) => (k === "_creationTime" ? Math.round(y as number) : y))) : x);
+        expect(times(got), at).toEqual(times(want[which].answers));
+      }
       // A storage conversion is not taken back by a rollback, and may be what the cut left whole.
       if (which === "next") expect(objects(d, s.to), at).toEqual(want.next.objects);
       else expect(objects(d, s.from).staged, at).toEqual([]);
@@ -390,7 +417,7 @@ describe("an index that a migration made again and never filled", () => {
 
   for (const [name, start, run] of [
     ["classic storage to compact", "classic", undefined],
-    ["an import takes a table back to classic storage", "compact", scenarios["an import takes a table back to classic storage"]!.run],
+    ["an import takes a table back to classic storage", "compact", (e: Engine) => ((e as any).compactFormat = 3, scenarios["an import takes a table back to classic storage"]!.run!(e))],
   ] as const) {
     test(`the creation order still being filled when a deploy takes the table away is made again when it comes back: ${name}`, () => {
       let interrupted = 0;
@@ -501,7 +528,7 @@ describe("the file recount", () => {
         const d = createNodeSqliteDriver();
         const other = defineTable({ f: v.optional(v.file()) });
         const open = (tables: any) => {
-          const e = createEngine({ schema: defineSchema({ tables }), driver: d, storage: { shard: () => SHARD } });
+          const e = createEngine({ schema: defineSchema({ tables }), driver: d, storage: { shard: () => SHARD }, ...(classic ? { compactFormat: 3 } : {}) });
           e.migrate();
           return e;
         };
@@ -509,7 +536,7 @@ describe("the file recount", () => {
         addFiles(d, 2);
         write(first, (ctx) => ctx.db.insert("docs", { x: value }));
         write(first, (ctx) => ctx.db.insert("other", {}));
-        // An import turns the tables it is told about classic.
+        // An import turns the tables it is told about classic, in an app that asks for format 3.
         if (classic) first.importer.begin({ tables: ["docs"] });
         const sql = String(d.exec(`SELECT sql FROM sqlite_master WHERE name = 'docs'`).rows[0]!.sql);
         expect(/"_id" TEXT NOT NULL UNIQUE/.test(sql)).toBe(classic);

@@ -24,6 +24,9 @@ import {
   CREATION_INDEX,
   createTableDdl,
   createTableSql,
+  fineStorage,
+  newStorage,
+  tableDdl,
   dbIndexesOf,
   docKey,
   indexFields,
@@ -38,7 +41,7 @@ import {
   type TableStorage,
 } from "./ddl.ts";
 import { hasUpgrades, stopUpgrade } from "./upgrade-state.ts";
-import { CLASSIC_STORAGE, indexOfKeyColumn, keyColumn, leftOut, markerOfSql, ownColumn, ownKey, ownKeySql, readStorage, storageConverted, type OwnKey } from "./storage.ts";
+import { CLASSIC_STORAGE, indexOfKeyColumn, keyColumn, leftOut, markerOfSql, ownColumn, ownKey, ownKeySql, readStorage, rowidSql, storageConverted, type OwnKey } from "./storage.ts";
 import { blindIndexField, bodyFields, isEncryptedDoc, readsEncrypted, storedDocument } from "./e2ee.ts";
 import { blobsMayDiffer } from "./blobs.ts";
 import { collectFiles, fileRefsMayDiffer, shapeHasFiles } from "./files.ts";
@@ -387,26 +390,34 @@ export function pinClassic(driver: SqlDriver, tables: Iterable<string>): void {
   );
 }
 
+/** `table` is no longer pinned: it is in compact storage. */
+export function unpinClassic(driver: SqlDriver, table: string): void {
+  const all = classicTables(driver);
+  if (all.delete(table)) driver.exec(`UPDATE "_ember_meta" SET "value" = ? WHERE "key" = ?`, JSON.stringify([...all].sort()), CLASSIC_TABLES_META);
+}
+
 /** Whether every value of a shape is a string. */
 const stringsAlone = (s: Shape): boolean =>
   s.kind === "string" || s.kind === "id" || (s.kind === "literal" && typeof s.value === "string") || (s.kind === "union" && s.members.length > 0 && s.members.every(stringsAlone));
 
 /**
  * The shard key that the index keys of a table leave out in `shard` when its rows all hold it (docs/design/key-format-4.md §2): one of a
- * `.shard(kind, field)` table, in a shard of that kind, of a type with one encoding per shard: a number or a union has more (`0` and `-0`, `5` and `"5"`).
+ * `.shard(kind, field)` table (`legacy`: with a `_legacy` column), in a shard of that kind, of a type with one encoding per shard: a number or a union has more (`0` and `-0`, `5` and `"5"`).
  */
-export function ownOf(table: string, t: TableManifest, shard: string | null | undefined): OwnKey | undefined {
+export function ownOf(table: string, t: TableManifest, shard: string | null | undefined, legacy = false): OwnKey | undefined {
   const s = t.shard;
   if (!s || !shard?.startsWith(`${s.name}:`)) return undefined;
   const f = shapeAtPath(t.document, s.field);
   const own = f && !f.optional && stringsAlone(f.shape) ? ownKey(s.field, shard.slice(s.name.length + 1)) : undefined;
-  return own && fits(table, t, own) ? own : undefined;
+  return own && fits(table, t, { legacy, v3: true, v4: true, own }) ? own : undefined;
 }
 
 /** DO SQLite's limit of columns in a table (node:sqlite has 2,000). */
 const MAX_COLUMNS = 100;
-/** Whether the column that says what the keys leave out has a place beside the others: `_rowid`, `_id`, `_creationTime`, `_json`, the fields' and the keys'. */
-const fits = (table: string, t: TableManifest, own: OwnKey): boolean => 4 + tableLayout(table, t).columns.length + storedKeys(t, { v3: true, v4: true, own }).length + 1 <= MAX_COLUMNS;
+/** Whether a table has a place for its columns: `_rowid`, `_id`, `_creationTime`, `_json`, the fields', the keys', `_legacy`, and the one that says what the keys leave out. */
+export const fits = (table: string, t: TableManifest, s: Pick<TableStorage, "legacy" | "v3" | "v4" | "own">): boolean => 4 + (s.legacy ? 1 : 0) + tableLayout(table, t).columns.length + storedKeys(t, s).length + (s.own ? 1 : 0) <= MAX_COLUMNS;
+/** What is said of one that has none. */
+export const NO_ROOM = `it has no column left among the ${MAX_COLUMNS} that Durable Objects allow`;
 
 /** The compact format of the tables a migration creates (`PlanOptions.compactFormat`). */
 export function newTableFormat(cur: Introspection, opts: PlanOptions): CompactFormat {
@@ -903,9 +914,11 @@ function planTable(
   if (rebuild) {
     // An emptied replica forgets how far its source got: the next delivery finds the gap and asks for a resync.
     const resync = projection ? forgetTargetSql(driver, table) : replica && have.hasData ? [REPLICA_STATE_DDL, `DELETE FROM "${REPLICA_STATE_TABLE}" WHERE ${t.replica ? sourceFamilySql(t.replica.source) : `"source" = ${lit(source)}`}`] : [];
-    return [
-      { op: "rebuildTable", table, reason: rebuild, sql: [...dropTableSql(table, have), ...createTableDdl(table, t, kinds, compact && format, ownOf(table, t, shard)), ...resync], ...(compact ? { compact: format } : {}) },
-    ];
+    // (One for imported documents stays so: an import may be under way.)
+    const fine = have.storage.perMs !== undefined && !t.replicated;
+    const own = ownOf(table, t, shard, fine);
+    const ddl = fine ? tableDdl(table, t, kinds, fineStorage(own)) : createTableDdl(table, t, kinds, compact && format, own);
+    return [{ op: "rebuildTable", table, reason: rebuild, sql: [...dropTableSql(table, have), ...ddl, ...resync], ...(fine || compact ? { compact: fine ? 4 : format } : {}) }];
   }
 
   // Indexes: compare each wanted index with what exists (objects by SQL text, key column, stored spec).
@@ -914,18 +927,18 @@ function planTable(
   // An index takes the form of the table's others. The first one of a table without any is of the format of new tables (storage.ts `v4`).
   const { own, ...full } = have.storage;
   // (A shard that does not know its name yet keeps what the table says.)
-  const now = own && ownOf(table, t, shard ?? `${t.shard?.name}:${own.value}`);
+  const now = own && ownOf(table, t, shard ?? `${t.shard?.name}:${own.value}`, have.storage.legacy);
   let stays = now !== undefined && now.field === own!.field && now.value === own!.value;
   // To drop a key's column rewrites the table, once for each index. Too much for the start of a large one, which stays as it is: what it
   // stores is right for the rows it has, and it takes no row with another key (`misplaced`) until the operator's upgrade.
   // (Only for the indexes that stay: the column of another is dropped in any case, and the one that says what is left out takes no bytes.)
   const kept = (i: IndexSpec) => have.columns.has(keyColumn(i, have.storage) ?? "") && (!prev || same(prev.indexes.find((p) => p.name === i.name)?.fields, i.fields));
   if (own && !stays && dbIndexesOf(t).some((i) => leftOut(i, have.storage) && kept(i)) && rowsUpTo(driver, table, COMPACT_MAX_ROWS + 1) > COMPACT_MAX_ROWS) {
-    if (!fits(table, t, own)) return [{ op: "refuse", table, reason: `the table would have more than ${MAX_COLUMNS} columns, SQLite's limit in a Durable Object, and it has more than ${COMPACT_MAX_ROWS} documents, too many to make its index keys again while deploying (remove an index or a field)` }];
+    if (!fits(table, t, have.storage)) return [{ op: "refuse", table, reason: `the table would have more than ${MAX_COLUMNS} columns, SQLite's limit in a Durable Object, and it has more than ${COMPACT_MAX_ROWS} documents, too many to make its index keys again while deploying (remove an index or a field)` }];
     stays = true;
     notes.push({ op: "noop", table, field: own.field, reason: `its index keys leave out ${own.field}, and it has more than ${COMPACT_MAX_ROWS} documents, too many to put it back while deploying: a row with another value than this shard's key is still refused` });
   }
-  const storage = own && stays ? have.storage : { ...full, v4: full.v4 && (format === 4 || own !== undefined || [...have.columns.keys()].some((c) => indexOfKeyColumn(c) !== undefined)) };
+  const storage = own && stays ? have.storage : { ...full, v4: full.v4 && (format === 4 || own !== undefined || full.perMs !== undefined || [...have.columns.keys()].some((c) => indexOfKeyColumn(c) !== undefined)) };
   if (own && !stays) notes.push({ op: "keepShardKey", table, field: own.field, reason: "its rows may hold another shard key from now on, so every index led by it stores it again", sql: [`ALTER TABLE ${q(table)} DROP COLUMN ${q(ownColumn(own))}`] });
   const wanted = ownedObjects(table, t, kinds, layout, storage);
   const wantedNames = new Set(wanted.map((w) => w.index.name));
@@ -1344,7 +1357,7 @@ function convertTable(driver: SqlDriver, table: string, t: TableManifest, have: 
   const [tmp] = conversionTables(table);
   driver.exec(`DROP TABLE IF EXISTS ${q(tmp)}`);
   // Converted tables are compact format 2: the conversion is the format-2 path as it was (the key column is copied).
-  driver.exec(createTableSql(tmp, layout, t, 2, hasData));
+  driver.exec(createTableSql(tmp, layout, t, { ...newStorage(2), legacy: hasData }));
   const cols = (rows(driver, `SELECT name FROM pragma_table_xinfo(?)`, tmp) as Array<{ name: string }>).map((c) => c.name).filter((c) => c !== "_rowid" && c !== "_legacy");
   const extra = [...have.columns.keys()].filter((c) => c !== "_rowid" && !cols.includes(c));
   if (cols.some((c) => !have.columns.has(c)) || extra.length) {
@@ -1352,10 +1365,11 @@ function convertTable(driver: SqlDriver, table: string, t: TableManifest, have: 
     return `columns differ from the schema (${extra.join(", ") || "missing columns"})`;
   }
   if (hasData) {
-    const dup = Number(rows(driver, `SELECT count(*) - count(DISTINCT CAST(round("_creationTime" * 1000) AS INTEGER)) AS d FROM ${q(table)}`)[0]!.d);
+    const at = rowidSql({}, `"_creationTime"`);
+    const dup = Number(rows(driver, `SELECT count(*) - count(DISTINCT ${at}) AS d FROM ${q(table)}`)[0]!.d);
     if (dup > 0) spreadCreationTimes(driver, table, t, layout);
     const list = cols.map(q).join(", ");
-    driver.exec(`INSERT INTO ${q(tmp)} ("_rowid", "_legacy", ${list}) SELECT CAST(round("_creationTime" * 1000) AS INTEGER), 1, ${list} FROM ${q(table)}`);
+    driver.exec(`INSERT INTO ${q(tmp)} ("_rowid", "_legacy", ${list}) SELECT ${at}, 1, ${list} FROM ${q(table)}`);
   }
   const keep = new Set(t.indexes.filter((i) => i.kind === AGGREGATE_KIND).map((i) => i.name));
   const order = { trigger: 0, index: 1, table: 2 } as const;
@@ -1387,10 +1401,11 @@ export function toClassic(driver: SqlDriver, table: string, t: TableManifest, ki
     stopUpgrade(driver, table, false);
     const have = introspect(driver).tables.get(table);
     if (!have || !have.storage.compact) return false;
+    if (!fits(table, t, CLASSIC_STORAGE)) throw new EmberError("ValidationError", `Table ${table} cannot take imported documents: ${NO_ROOM} (remove an index or a field)`);
     const layout = tableLayout(table, t);
     const [, tmp] = conversionTables(table);
     driver.exec(`DROP TABLE IF EXISTS ${q(tmp)}`);
-    driver.exec(createTableSql(tmp, layout, t, false));
+    driver.exec(createTableSql(tmp, layout, t, CLASSIC_STORAGE));
     const cols = (rows(driver, `SELECT name FROM pragma_table_xinfo(?)`, tmp) as Array<{ name: string }>).map((c) => c.name);
     const shared = cols.filter((c) => have.columns.has(c));
     if (have.hasData && !have.storage.v3) driver.exec(`INSERT INTO ${q(tmp)} (${shared.map(q).join(", ")}) SELECT ${shared.map(q).join(", ")} FROM ${q(table)}`);

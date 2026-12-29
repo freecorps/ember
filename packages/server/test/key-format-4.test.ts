@@ -3,7 +3,8 @@
 // walks there, `WALKS=n` sets how many.
 import { bytesToBase64, compareBytes, concatBytes, decodeKey, elementsEnd, encodeKey, keySuccessor, prefixEnd } from "@freecorps/ember-values";
 import { describe, expect, test } from "vitest";
-import { createEngine, defineSchema, defineShard, defineTable, mutationGeneric, queryGeneric, v } from "../src/index.ts";
+import { createEngine, defineSchema, defineShard, defineTable, makeConvexId, makeIdMicros, mutationGeneric, queryGeneric, v } from "../src/index.ts";
+import { FINE, IMPORT_TIME_END, rowidOf, timeOf } from "../src/storage.ts";
 import { sqlScan, type ScannedRow } from "../src/query.ts";
 import { seededRandom } from "../src/ids.ts";
 import { createNodeSqliteDriver } from "../src/testing.ts";
@@ -61,9 +62,9 @@ const read = queryGeneric({
 const write = mutationGeneric({
   args: { ops: v.any() },
   handler: (ctx, a) => {
-    const ops = a.ops as Array<{ insert?: Row; patch?: [string, Row]; replace?: [string, Row]; delete?: string }>;
+    const ops = a.ops as Array<{ insert?: Row; id?: string; patch?: [string, Row]; replace?: [string, Row]; delete?: string }>;
     const db = ctx.db as any;
-    return ops.map((o) => (o.insert ? db.insert("t", o.insert) : o.patch ? db.patch(...o.patch) : o.replace ? db.replace(...o.replace) : db.delete(o.delete)));
+    return ops.map((o) => (o.insert ? db.insert("t", o.insert, ...(o.id ? [{ id: o.id }] : [])) : o.patch ? db.patch(...o.patch) : o.replace ? db.replace(...o.replace) : db.delete(o.delete)));
   },
 });
 
@@ -75,6 +76,11 @@ function shard(compactFormat: 2 | 3 | 4, seed: number, now = 1_700_000_000_000, 
   return { driver, engine, clock, step: undefined as (() => void) | undefined };
 }
 type Shard = ReturnType<typeof shard>;
+/** An import in an app that asks for format 3 since: its tables are in classic storage. */
+const classicImport = (s: Shard) => {
+  (s.engine as any).compactFormat = 3;
+  s.engine.importer.begin({ tables: ["t"] });
+};
 const outcome = (fn: () => unknown): unknown => {
   try {
     return fn();
@@ -95,9 +101,15 @@ const ORGS: unknown[] = [ORG, ORG, ORG, ORG, ORG, ORG, ORG, ORG, "", "a\0", "a\0
 const seen: string[] = [];
 /** Upgrades that ended while a walk was reading. */
 let switches = 0;
+let imports = 0;
 
-/** `upgraded`: the second shard is of an older format, or keeps the shard key, and is upgraded while the walk writes and reads. */
-function walk(seed: number, own: boolean, upgraded = false) {
+/**
+ * `upgraded`: the second shard is of an older format, or keeps the shard key, and is upgraded while the walk writes and reads. `imported`: at
+ * some time an import begins, for which the first shard, that asks for format 3, takes the classic table and the second one a table that
+ * counts 1/4096 ms. Ids that the engine makes are not the same in the two, so there each document has one that the walk made.
+ */
+function walk(seed: number, own: boolean, mode?: "upgraded" | "imported") {
+  const [upgraded, imported] = [mode === "upgraded", mode === "imported"];
   const INDEXES = own ? OWN : PLAIN;
   const r = seededRandom(seed);
   const pick = <T,>(xs: readonly T[]): T => xs[Math.floor(r() * xs.length)]!;
@@ -128,14 +140,52 @@ function walk(seed: number, own: boolean, upgraded = false) {
   const opt = (k: string, x: unknown): Row => (x === undefined ? {} : { [k]: x });
   const doc = (): Row => ({ ...(own ? { org: ORG } : {}), s: pick(STRINGS), n: pick(NUMBERS), ...opt("x", pick(ANY)), ...(r() < 0.7 ? { o: opt("deep", pick([undefined, null, "a", "ab", 1, NaN])) } : {}), ...opt("i", pick([undefined, 0n, -1n, 2n ** 62n])), ...opt("b", pick([undefined, new Uint8Array([]), new Uint8Array([0]), new Uint8Array([0, 255, 1])])) });
   let ids: string[] = [];
+  // Every 2 µs a place for a document of the app, and between two of them three steps of an imported one.
+  const [places, foreign] = [new Set<number>(), { convex: { 10001: "t" } }];
+  const place = (): number => {
+    for (;;) {
+      const at = Math.floor(r() * 5000);
+      if (places.has(at)) continue;
+      places.add(at);
+      return at;
+    }
+  };
+  const came = new Map<string, Row>();
+  let begun = false;
+  const bring = (n: number) => {
+    const docs = Array.from({ length: n }, () => {
+      const old = r() < 0.3 && came.size ? pick([...came.values()]) : undefined;
+      const at = r() < 0.02 ? pick([0, 1 / FINE, 0.5, IMPORT_TIME_END - 1 / FINE, 2 ** 40, 2 ** 40 + 1 / FINE]) : timeOf({ perMs: FINE }, rowidOf({ perMs: FINE }, 1_700_000_000_000 + place() * 0.002) + pick([3, 4, 5]));
+      if ([...came.values()].some((d) => d._creationTime === at)) return undefined;
+      const d = { ...doc(), _id: old?._id ?? makeConvexId(10001, r), _creationTime: old && r() < 0.5 ? old._creationTime : at };
+      came.set(d._id, d);
+      return d;
+    }).filter((d) => d !== undefined);
+    if (r() < 0.5) docs.sort((x, y) => x._creationTime - y._creationTime);
+    expect(both((s) => s.engine.importer.documents("t", docs))).toEqual({ written: docs.length, invalid: [] });
+    ids = [...new Set([...ids, ...docs.map((d) => d._id as string)])];
+    if (r() < 0.5) {
+      const gone = [pick(ids), pick(ids), "nope"];
+      both((s) => s.engine.importer.delete("t", gone));
+      ids = ids.filter((x) => !gone.includes(x));
+      for (const x of gone) came.delete(x);
+    }
+  };
   const mutate = (n: number) => {
+    if (imported && !begun && ids.length && r() < 0.3) {
+      begun = true;
+      expect(both((s) => s.engine.importer.begin({ foreignIds: foreign, tables: ["t"] }))).toEqual({ converted: ["t"] });
+    }
+    if (begun && r() < 0.6) bring(n);
     const ops = Array.from({ length: n }, () => {
       const k = r();
+      if (imported && (!ids.length || k < 0.7)) return { insert: doc(), id: makeIdMicros("t", 1_700_000_000_000_000 + place() * 2, r) };
       if (!ids.length || k < 0.7) return { insert: doc() };
       const id = pick(ids);
       if (k < 0.8) return { patch: [id, r() < 0.5 ? { s: pick(STRINGS) } : { x: pick(ANY), n: pick(NUMBERS) }] };
       if (k < 0.9) return { replace: [id, doc()] };
       ids = ids.filter((x) => x !== id);
+      came.delete(id);
       return { delete: id };
     });
     // Two in one µs stay apart, a gap between others.
@@ -198,6 +248,9 @@ function walk(seed: number, own: boolean, upgraded = false) {
       }
     }
   }
+  // (Now and then no import comes up.)
+  if (begun) imports++;
+  if (begun) expect([b.driver.exec("SELECT count(*) AS n FROM t WHERE _rowid <> _creationTime * 4096").rows, b.driver.exec("PRAGMA integrity_check").rows], `SEED=${seed}`).toEqual([[{ n: 0 }], [{ integrity_check: "ok" }]]);
   if (upgraded) {
     b.engine.upgrade.queue();
     for (let k = 0; !b.engine.upgrade.step({ limit: 20 }).done; k++) expect(k, `SEED=${seed}`).toBeLessThan(500);
@@ -244,8 +297,16 @@ describe("format 4 against format 3", () => {
   test.each([["", false], [", and leaves the shard key out", true]] as const)("the same of a table that is upgraded meanwhile%s", (_, own) => {
     seen.length = 0;
     switches = 0;
-    for (let i = 0; i < WALKS; i++) walk(SEED + i, own, true);
+    for (let i = 0; i < WALKS; i++) walk(SEED + i, own, "upgraded");
     expect(switches).toBeGreaterThan(WALKS / 3);
+    expect(seen.filter((x) => x === "rows").length / seen.length).toBeGreaterThan(0.4);
+  }, 600_000);
+
+  test.each([["", false], [", without the shard key", true]] as const)("the same of a table that an import writes to, against classic storage%s", (_, own) => {
+    seen.length = 0;
+    imports = 0;
+    for (let i = 0; i < WALKS; i++) walk(SEED + i, own, "imported");
+    expect(imports).toBeGreaterThan(WALKS * 0.8);
     expect(seen.filter((x) => x === "rows").length / seen.length).toBeGreaterThan(0.4);
   }, 600_000);
 
@@ -642,7 +703,7 @@ describe("which tables are of format 4", () => {
       const keys = (format: 3 | 4) => {
         const s = shard(format, 5, undefined, true);
         s.engine.runMutation("t:write", { ops: STRINGS.map((x, i) => ({ insert: { org: ORG, s: x, n: i, ...(i % 2 ? { x: ANY[i] ?? null } : {}) } })) });
-        s.engine.importer.begin({ tables: ["t"] });
+        classicImport(s);
         const names = (s.driver.exec(`SELECT name FROM pragma_table_xinfo('t') WHERE name GLOB '_[a-z]*_*' ORDER BY name`).rows as Array<{ name: string }>).map((c) => c.name);
         expect(names).toEqual(["by_creation_time", ...Object.keys(OWN)].map((i) => `_k_${i}`).sort());
         return s.driver.exec(`SELECT _id, ${names.map((c) => `"${c}", typeof("${c}") AS "is ${c}"`).join(", ")} FROM t ORDER BY _rowid`).rows;
@@ -656,7 +717,7 @@ describe("which tables are of format 4", () => {
     const ops = [...STRINGS.map((s, i) => ({ insert: { s, n: i, ...(i % 2 ? { x: ANY[i] ?? null } : {}) } }))];
     const keys = (s: Shard) => {
       s.engine.runMutation("t:write", { ops });
-      s.engine.importer.begin({ tables: ["t"] });
+      classicImport(s);
       const names = (s.driver.exec(`SELECT name FROM pragma_table_info('t') WHERE name GLOB '_k_*' ORDER BY name`).rows as Array<{ name: string }>).map((c) => c.name);
       return s.driver.exec(`SELECT _id, ${names.map((c) => `"${c}", typeof("${c}") AS "is ${c}"`).join(", ")} FROM t ORDER BY _rowid`).rows;
     };

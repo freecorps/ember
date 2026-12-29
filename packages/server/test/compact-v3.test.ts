@@ -708,9 +708,10 @@ formats("deploys, migrations and rollbacks", () => {
     expect(s.marker()).toBe(String(format));
   });
 
-  test("import begin turns a format 3 table with data into classic storage with every key computed", () => {
+  test("import begin turns a table with data into classic storage with every key computed, where the app asks for format 3", () => {
     const driver = createNodeSqliteDriver();
-    const s = shard({ driver });
+    if (format === 4) shard({ driver });
+    const s = shard({ driver, compactFormat: 3 });
     // More rows than two chunks, not a multiple of one: the last chunk is short.
     const n = CREATION_KEY_CHUNK * 2 + 10;
     for (let i = 0; i < n; i += 25) s.engine.runMutation("m:insert", { docs: Array.from({ length: Math.min(25, n - i) }, (_, k) => ({ text: `x${i + k}`, n: (i + k) % 4 })) });

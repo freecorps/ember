@@ -8,21 +8,26 @@
 // - A row's new keys are cut out of the bytes that its old ones store, never computed again from the document: a string with half a
 //   surrogate pair does not read back as it was written.
 // - The switch is one transaction that changes names. Until then the old table is the only one that is read, and stopping loses nothing.
+// - A small table in classic storage (documents that came from Convex before #216) is written again in one step instead (fine.ts).
 // - What changes the table in another way (a migration, an import) stops the upgrade, which starts again (`stopUpgrade`).
 
 import { compareBytes } from "@freecorps/ember-values";
-import { createTableSql, dbIndexObject, dbIndexesOf, docKey, storedKeys, type StoredKey } from "./ddl.ts";
+import { createTableSql, dbIndexObject, dbIndexesOf, docKey, fineStorage, storedKeys, type StoredKey } from "./ddl.ts";
 import { q, type SqlDriver, type SqlRow } from "./driver.ts";
 import { tableLayout, type Layout } from "./layout.ts";
-import { introspect, ownOf, rowsUpTo } from "./migrate.ts";
+import { toFine } from "./fine.ts";
+import type { IndexKind } from "./indexKinds.ts";
+import { COMPACT_MAX_ROWS, introspect, ownOf, rowsUpTo } from "./migrate.ts";
 import type { SchemaManifest, TableManifest } from "./schema.ts";
-import { keyColumn, leftOut, legacyIdIndexSql, ownKeySql, readStorage, storageConverted, STORAGE_FORMAT_V4, type OwnKey, type TableStorage } from "./storage.ts";
+import { keyColumn, leftOut, legacyIdIndexSql, ownKeySql, readStorage, storageConverted, STORAGE_FORMAT_V4, type TableStorage } from "./storage.ts";
+import { keptOut, misplacedRows, newKeys, rows, sameOwn, tieLength, type NewKey } from "./rekey.ts";
 import { hasUpgrades, mirrorPrefix, stopUpgrade, UPGRADE_DDL, UPGRADE_TABLE, upgradeTables } from "./upgrade-state.ts";
 
 export type UpgradePhase = "queued" | "copy" | "verify" | "clean" | "failed";
 export type UpgradeOptions = {
   /** The shard's name, by which a `.shard()` table leaves its key out. */
   shard: string | null | undefined;
+  kinds: ReadonlyMap<string, IndexKind>;
   /** Rows of a step (default 1,000). */
   limit?: number;
   /** Bytes that the database may still grow by. */
@@ -37,6 +42,10 @@ export type UpgradeProgress = {
   processed: number;
   /** The table has the new format from this step on: what is kept of how it is stored is out of date. */
   switched?: boolean;
+  /** Indexes of it are left to fill. */
+  staged?: true;
+  /** Documents of it have another `_creationTime` now (two had one: fine.ts), so what was read before is not what is there. */
+  moved?: true;
 };
 export type UpgradeEstimate = {
   table: string;
@@ -55,10 +64,7 @@ export type UpgradeEstimate = {
   writes?: number;
 };
 
-const rows = (driver: SqlDriver, sql: string, ...p: Array<string | number | null | Uint8Array>): SqlRow[] => driver.exec(sql, ...p).rows;
 const TIE = ["_creationTime", "_id"];
-/** Bytes of `encodeKey([_creationTime, _id])` that are not of the id: a number, and the tag and the end of a string. */
-const TIE_BYTES = 11;
 /** Bytes of documents that one step copies, but for the last of them. */
 const STEP_BYTES = 2_000_000;
 /** Bytes that an upgrade leaves for what the app writes meanwhile. */
@@ -67,66 +73,28 @@ const SPARE = 100_000_000;
 const DROP_ROWS = 20_000;
 
 const formatOf = (s: TableStorage): "classic" | 2 | 3 | 4 => (!s.compact ? "classic" : s.v4 ? 4 : s.v3 ? 3 : 2);
-const sameOwn = (a: OwnKey | undefined, b: OwnKey | undefined): boolean => a?.field === b?.field && a?.value === b?.value;
 
 /** What the table is to be, or why it stays as it is. */
 function targetOf(driver: SqlDriver, table: string, t: TableManifest, from: TableStorage, shard: string | null | undefined): { to: TableStorage; whole?: string } | { state: "current" | "skipped"; note: string } {
-  if (!from.compact) return { state: "skipped", note: "classic storage (imported ids, a copy of another shard's rows, or a table never converted)" };
-  let own = ownOf(table, t, shard);
-  let whole: string | undefined;
-  if (own && !sameOwn(own, from.own)) {
-    const led = dbIndexesOf(t).some((i) => i.fields[0] === own!.field && !i.sparse);
-    if (!led) own = undefined;
-    else {
-      const other = misplacedRows(driver, table, t, from, own);
-      if (other.length) {
-        whole = `its keys keep ${own.field}: ${other.length > 4 ? "more than 4 rows hold" : `${other.length} row(s) hold`} another value than this shard's key (${other.slice(0, 4).join(", ")})`;
-        own = undefined;
-      }
-    }
+  if (!from.compact) {
+    if (t.replicated) return { state: "skipped", note: "classic storage: a copy has the ids and times of its source" };
+    if (rowsUpTo(driver, table, COMPACT_MAX_ROWS + 1) > COMPACT_MAX_ROWS) return { state: "skipped", note: `classic storage with more than ${COMPACT_MAX_ROWS} documents: only an import into an empty shard makes a new table of it` };
+    return { to: fineStorage(keptOut(driver, table, t, from, shard, true).own) };
   }
+  const { own, whole } = keptOut(driver, table, t, from, shard, from.legacy);
   if (from.v4 && sameOwn(own, from.own)) return { state: "current", note: whole ?? "" };
-  return { to: { compact: true, legacy: from.legacy, v3: true, v4: true, ...(own ? { own } : {}), ...(from.alt ? {} : { alt: true }) }, ...(whole ? { whole } : {}) };
-}
-
-/** Ids of rows whose key does not start with `own`, at most 5: by the ends of an index that the shard key leads, so the size of the table does not matter. */
-function misplacedRows(driver: SqlDriver, table: string, t: TableManifest, from: TableStorage, own: OwnKey): string[] {
-  const led = dbIndexesOf(t).find((i) => i.fields[0] === own.field && !i.sparse)!;
-  // (Its keys leave out another value: every row holds that one.)
-  if (from.own?.field === own.field) return rows(driver, `SELECT "_id" FROM ${q(table)} LIMIT 5`).map((r) => String(r._id));
-  const column = q(keyColumn(led, from)!);
-  // After a value comes the next one's type, or the end: 0xFF only where the text goes on with a NUL.
-  const past = new Uint8Array(own.key.length + 1).fill(0xff);
-  past.set(own.key);
-  const by = `FROM ${q(table)} INDEXED BY ${q(dbIndexObject(table, led, from)!.name)} WHERE ${column}`;
-  return [...rows(driver, `SELECT "_id" ${by} < ? LIMIT 5`, own.key), ...rows(driver, `SELECT "_id" ${by} >= ? LIMIT 5`, past)].slice(0, 5).map((r) => String(r._id));
+  return { to: { compact: true, legacy: from.legacy, v3: true, v4: true, ...(own ? { own } : {}), ...(from.alt ? {} : { alt: true }), ...(from.perMs ? { perMs: from.perMs } : {}) }, ...(whole ? { whole } : {}) };
 }
 
 /** The columns of a row, but for the keys, and each new key by the old row's columns (`of`: what they are called, `NEW.` or an alias). */
-type Shape = { copy: string; old: string; layout: Layout; to: TableStorage; from: TableStorage; data: string[]; keys: Array<{ column: string; by: string; sql: (of: string) => string }>; ddl: string };
+type Shape = { copy: string; old: string; layout: Layout; to: TableStorage; from: TableStorage; data: string[]; keys: NewKey[]; ddl: string };
 
 function shapeOf(table: string, t: TableManifest, from: TableStorage, to: TableStorage): Shape {
   const [copy, old] = upgradeTables(table);
   const layout = tableLayout(table, t);
-  const keys = dbIndexesOf(t).flatMap((i) => {
-    const column = keyColumn(i, to);
-    if (column === undefined) return [];
-    const [stored, own, cut] = [keyColumn(i, from), leftOut(i, from), leftOut(i, to)];
-    const sql = (of: string): string => {
-      const c = stored === undefined ? undefined : `${of}${q(stored)}`;
-      const fields = c === undefined ? "x''" : from.v4 ? c : `substr(${c}, 1, length(${c}) - ${tieLength(of)})`;
-      if (own && cut) return fields;
-      if (own) return `CAST(${ownKeySql(own)} || ${fields} AS BLOB)`;
-      return cut ? `substr(${fields}, ${cut.key.length + 1})` : fields;
-    };
-    return [{ column, by: stored ?? "_id", sql }];
-  });
   const data = ["_rowid", "_id", "_creationTime", ...layout.columns.map((c) => c.field), "_json", ...(from.legacy ? ["_legacy"] : [])];
-  return { copy, old, layout, from, to, data, keys, ddl: createTableSql(copy, layout, t, 4, from.legacy, to.own, to.alt) };
+  return { copy, old, layout, from, to, data, keys: newKeys(t, from, to), ddl: createTableSql(copy, layout, t, to) };
 }
-
-/** How long the row's `encodeKey([_creationTime, _id])` is. */
-const tieLength = (of: string): string => `(length(CAST(${of}"_id" AS BLOB)) + ${TIE_BYTES})`;
 
 /** Asks for the upgrade of these tables. Steps do it. In the caller's transaction. */
 export function queueUpgrade(driver: SqlDriver, tables: readonly string[]): void {
@@ -209,6 +177,13 @@ export function upgradeStep(driver: SqlDriver, m: SchemaManifest, o: UpgradeOpti
           return progress();
         }
       }
+      if (!from.compact) {
+        // A small table with ids that do not say where a row is (an import from before #216): in this one step.
+        const done = toFine(driver, table, t, o.kinds, o.shard);
+        if ("why" in done) driver.exec(`UPDATE "${UPGRADE_TABLE}" SET "phase" = 'failed', "note" = ? WHERE "tbl" = ?`, done.why, table);
+        else finish();
+        return progress(0, "why" in done ? {} : { switched: true, ...(done.staged ? { staged: true } : {}), ...(done.moved ? { moved: true } : {}) });
+      }
       const ends = rows(driver, `SELECT min("_rowid") AS a, max("_rowid") AS z FROM ${q(table)}`)[0]!;
       driver.exec(`UPDATE "${UPGRADE_TABLE}" SET "phase" = 'copy', "cursor" = ?, "until" = ?, "whole" = ?, "again" = 0 WHERE "tbl" = ?`, ends.a === null ? 0 : Number(ends.a) - 1, ends.z === null ? 0 : Number(ends.z), target.to.own ? 0 : 1, table);
       // After it: were the transaction saved halfway (#493), what is there is known to be of an upgrade.
@@ -216,8 +191,8 @@ export function upgradeStep(driver: SqlDriver, m: SchemaManifest, o: UpgradeOpti
       return progress();
     }
 
-    const own = Number(job.whole) ? undefined : ownOf(table, t, o.shard ?? undefined);
-    const s = shapeOf(table, t, from, { compact: true, legacy: from.legacy, v3: true, v4: true, ...(own ? { own } : {}), ...(from.alt ? {} : { alt: true }) });
+    const own = Number(job.whole) ? undefined : ownOf(table, t, o.shard ?? undefined, from.legacy);
+    const s = shapeOf(table, t, from, { compact: true, legacy: from.legacy, v3: true, v4: true, ...(own ? { own } : {}), ...(from.alt ? {} : { alt: true }), ...(from.perMs ? { perMs: from.perMs } : {}) });
     // The schema, or the shard's name, is not that of the copy any more. (An index that is being filled is no matter: the triggers see its keys too.)
     if (rows(driver, `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`, s.copy)[0]?.sql !== s.ddl) {
       stopUpgrade(driver, table, true, true);
@@ -353,9 +328,12 @@ function sizes(driver: SqlDriver, table: string, t: TableManifest, from: TableSt
   const [was, will] = [storedKeys(t, from).map((k) => q(k.column)), s.keys.map((k) => k.sql(""))];
   const part = (xs: string[], as: string) => `avg(${sum(xs.map(len))}) AS ${as}, avg(${sum(xs.map((x) => `(${x} IS NOT NULL)`))}) AS ${as}n`;
   const sample = `(SELECT * FROM (SELECT * FROM ${q(table)} ORDER BY "_rowid" LIMIT ${SAMPLE}) UNION ALL SELECT * FROM (SELECT * FROM ${q(table)} ORDER BY "_rowid" DESC LIMIT ${SAMPLE}))`;
-  const r = rows(driver, `SELECT avg(${sum(s.data.slice(1).map((c) => len(q(c))))}) AS d, ${part(was, "a")}, ${part(will, "b")} FROM ${sample}`)[0]!;
+  // (Ids that do not say where their row is are in an index of their own.)
+  const ids = !from.compact ? len(`"_id"`) : from.legacy ? `CASE WHEN "_legacy" IS NOT NULL THEN ${len(`"_id"`)} ELSE 0 END` : "0";
+  const r = rows(driver, `SELECT avg(${ids}) AS i, avg(${sum(s.data.slice(1).map((c) => len(q(c))))}) AS d, ${part(was, "a")}, ${part(will, "b")} FROM ${sample}`)[0]!;
   const row = Number(r.d) + s.data.length + 10;
-  const size = (keys: number, entries: number, indexed: number, columns: number) => n * ((row + keys + 2 * columns) / TABLE_FILL + (indexed ? (keys + entries * 11) / INDEX_FILL : 0));
+  const byId = Number(r.i) ? (Number(r.i) + 11) / INDEX_FILL : 0;
+  const size = (keys: number, entries: number, indexed: number, columns: number) => n * (byId + (row + keys + 2 * columns) / TABLE_FILL + (indexed ? (keys + entries * 11) / INDEX_FILL : 0));
   return { bytes: size(Number(r.a), Number(r.an), was.length, was.length), after: size(Number(r.b), Number(r.bn), will.length, will.length) };
 }
 
@@ -375,7 +353,7 @@ export function planUpgrade(driver: SqlDriver, m: SchemaManifest, o: Pick<Upgrad
     const n = Number(rows(driver, `SELECT count(*) AS n FROM ${q(table)}`)[0]!.n);
     const indexed = dbIndexesOf(t).filter((i) => dbIndexObject(table, i, target.to)).length;
     const note = target.whole ?? job?.note;
-    return [{ ...base, state: job ? "failed" : "ready", ...(note ? { note } : {}), rows: n, ...round(sizes(driver, table, t, from, target.to, n)), writes: n * (1 + indexed) + (n > DROP_ROWS ? n : 0) }];
+    return [{ ...base, state: job ? "failed" : "ready", ...(note ? { note } : {}), rows: n, ...round(sizes(driver, table, t, from, target.to, n)), writes: n * (1 + indexed + (from.compact ? 0 : 1)) + (from.compact && n > DROP_ROWS ? n : 0) }];
   });
 }
 const round = (x: { bytes: number; after: number }) => ({ bytes: Math.round(x.bytes), after: Math.round(x.after) });

@@ -106,6 +106,7 @@ async function works(t: Turn, shard: string, as: string): Promise<void> {
     }
   }).catch((e: unknown) => String(e));
   expect(again).not.toMatch(/no such (table|column)|already exists|has no column/i);
+  if (t.ends) await inside(shard, (i) => t.ends!(i, as));
   await evictDurableObject(shardStub(shard));
   expect(await codeOf(shard, as)).toBeNull();
   await filled(shard, as);

@@ -12,7 +12,7 @@ import { OUTBOX_DDL } from "./external.ts";
 import type { IndexKind } from "./indexKinds.ts";
 import { fieldOf, layoutOf, tableLayout, type Layout } from "./layout.ts";
 import type { SchemaManifest, TableManifest } from "./schema.ts";
-import { ALT_MARK, CLASSIC_STORAGE, indexObject, keyColumn, leftOut, ownColumnSql, type KeyForm, type OwnKey, type TableStorage } from "./storage.ts";
+import { ALT_MARK, CLASSIC_STORAGE, FINE, FINE_CHECK, indexObject, keyColumn, leftOut, legacyIdIndexSql, ownColumnSql, type KeyForm, type OwnKey, type TableStorage } from "./storage.ts";
 import type { Doc, IndexSpec, OwnedObject } from "./types.ts";
 
 export { CLASSIC_STORAGE, isCompactSql, isCompactV3Sql, legacyIdIndex, legacyIdIndexSql, readStorage, selectById, storageOfSql, type TableStorage } from "./storage.ts";
@@ -111,26 +111,28 @@ export const dbIndex = (t: TableManifest, name: string): IndexSpec => (name === 
 /** What `key.column` holds for a document: null when it is not in the index (sparse). */
 export const storedKeyOf = (key: StoredKey, doc: Doc): Uint8Array | null => indexKey(doc, key.fields, key.sparse);
 
+/** The storage of a new table for imported documents (docs/design/compact-import.md). */
+export const fineStorage = (own?: OwnKey): TableStorage => ({ ...newStorage(4, own), legacy: true, perMs: FINE });
+
 /** The storage a new table of this format has. `own`: the shard key that its rows hold (migrate.ts `ownOf`), for format 4. */
-const storageOf = (compact: CompactFormat | false, own?: OwnKey): TableStorage =>
+export const newStorage = (compact: CompactFormat | false, own?: OwnKey): TableStorage =>
   compact ? { compact: true, legacy: false, v3: compact !== 2, v4: compact === 4, ...(own && compact === 4 ? { own } : {}) } : CLASSIC_STORAGE;
 
 /**
- * CREATE TABLE of a user table. `compact`: the compact format (storage.ts), or false for classic storage. No default
- * format: a table of format 3 or 4 needs the shard's storage marker set with it (migrate.ts `applyMigration`), so callers
- * say which one they create. `legacy`: the `_legacy` column of a table converted from classic storage. `alt`: storage.ts `TableStorage.alt`.
+ * CREATE TABLE of a user table in this storage (storage.ts). No default: a table of format 3 or 4 needs the shard's storage marker set
+ * with it (migrate.ts `applyMigration`), so callers say which one they create. `legacy`: the `_legacy` column, of a table that holds ids
+ * which do not say their `_rowid`.
  */
-export function createTableSql(table: string, layout: Layout, t: TableManifest, compact: CompactFormat | false = false, legacy = false, own?: OwnKey, alt = false): string {
-  const storage = storageOf(compact, own);
+export function createTableSql(table: string, layout: Layout, t: TableManifest, storage: TableStorage): string {
   const cols = [
     `"_rowid" INTEGER PRIMARY KEY`,
-    compact ? `"_id" TEXT NOT NULL${alt ? ` ${ALT_MARK}` : ""}` : `"_id" TEXT NOT NULL UNIQUE`,
-    `"_creationTime" REAL NOT NULL`,
+    storage.compact ? `"_id" TEXT NOT NULL${storage.alt ? ` ${ALT_MARK}` : ""}` : `"_id" TEXT NOT NULL UNIQUE`,
+    `"_creationTime" REAL NOT NULL${storage.perMs ? ` ${FINE_CHECK}` : ""}`,
     ...layout.columns.map((c) => `${q(c.field)} ${c.spec.sqlType}`),
     `"_json" TEXT NOT NULL DEFAULT '{}'`,
     ...storedKeys(t, storage).map((k) => `${q(k.column)} BLOB`),
     ...(storage.own ? [ownColumnSql(storage.own)] : []),
-    ...(compact && legacy ? [`"_legacy" INTEGER`] : []),
+    ...(storage.compact && storage.legacy ? [`"_legacy" INTEGER`] : []),
   ];
   return `CREATE TABLE ${q(table)} (${cols.join(", ")}) STRICT`;
 }
@@ -171,8 +173,16 @@ export function ownedObjects(table: string, t: TableManifest, kinds: ReadonlyMap
 
 /** DDL for a brand-new table (all indexes ready, nothing to backfill). */
 export function createTableDdl(table: string, t: TableManifest, kinds: ReadonlyMap<string, IndexKind>, compact: CompactFormat | false = false, own?: OwnKey): string[] {
+  return tableDdl(table, t, kinds, newStorage(compact, own));
+}
+/** `createTableDdl`, for any storage. */
+export function tableDdl(table: string, t: TableManifest, kinds: ReadonlyMap<string, IndexKind>, storage: TableStorage): string[] {
   const layout = tableLayout(table, t);
-  return [createTableSql(table, layout, t, compact, false, own), ...ownedObjects(table, t, kinds, layout, storageOf(compact, own)).flatMap((o) => o.objects.map((x) => x.sql))];
+  return [
+    createTableSql(table, layout, t, storage),
+    ...ownedObjects(table, t, kinds, layout, storage).flatMap((o) => o.objects.map((x) => x.sql)),
+    ...(storage.compact && storage.legacy ? [legacyIdIndexSql(table, storage.alt)] : []),
+  ];
 }
 
 /**

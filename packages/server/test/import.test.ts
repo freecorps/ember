@@ -96,23 +96,24 @@ describe("Convex ids", () => {
 });
 
 describe("engine import", () => {
-  test("begin pins the tables to classic storage; compaction never converts them", () => {
+  test("begin makes the tables ones for imported documents, once; foreign ids of another table are refused", () => {
     const { engine, driver, sql } = setup();
-    expect(sql(`SELECT sql FROM sqlite_master WHERE name = 'tasks'`)[0]!.sql).not.toMatch(/UNIQUE/);
+    const inFine = /CHECK \("_rowid" = "_creationTime" \* 4096\)/;
+    expect(sql(`SELECT sql FROM sqlite_master WHERE name = 'tasks'`)[0]!.sql).not.toMatch(inFine);
     expect(engine.importer.begin({ foreignIds, tables: ["orgs", "tasks"] }).converted).toEqual(["orgs", "tasks"]);
-    expect(sql(`SELECT sql FROM sqlite_master WHERE name = 'tasks'`)[0]!.sql).toMatch(/"_id" TEXT NOT NULL UNIQUE/);
-    expect([...classicTables(driver)]).toEqual(["orgs", "tasks"]);
-    // A new engine on the same database (a reboot) keeps them classic.
+    expect(sql(`SELECT sql FROM sqlite_master WHERE name = 'tasks'`)[0]!.sql).toMatch(inFine);
+    expect([...classicTables(driver)]).toEqual([]);
+    // A new engine on the same database (a reboot) keeps them so.
     const again = createEngine({ schema, driver });
     const report = again.migrate();
     expect(report.compacted ?? []).toEqual([]);
-    expect(sql(`SELECT sql FROM sqlite_master WHERE name = 'tasks'`)[0]!.sql).toMatch(/UNIQUE/);
+    expect(sql(`SELECT sql FROM sqlite_master WHERE name = 'tasks'`)[0]!.sql).toMatch(inFine);
     expect(again.storageBehind()).toBe(false);
     expect(engine.importer.begin({ foreignIds, tables: ["tasks"] }).converted).toEqual([]);
     expect(() => engine.importer.begin({ foreignIds: { convex: { [ORGS]: "tasks" } }, tables: [] })).toThrow(/table number 10001 is orgs/);
   });
 
-  test("a compact table with Ember documents converts to classic keeping them readable", () => {
+  test("the documents that a table has stay readable", () => {
     const { engine } = setup();
     const org = engine.runMutation(mutationGeneric({ handler: (ctx: any) => ctx.db.insert("orgs", { name: "native" }) }) as any).value as string;
     const t = engine.runMutation(addTask, { orgId: org, title: "native task" }).value as string;
@@ -128,7 +129,7 @@ describe("engine import", () => {
     const o1 = orgId();
     expect(engine.importer.documents("orgs", [{ _id: o1, _creationTime: 1700000000000.123, name: "Acme" }])).toEqual({ written: 1, invalid: [] });
     // Sub-ms floats as Convex stores them, out of order, two with the same ms.
-    const cts = [1700697415295.742, 1700000000001.5, 1700697415295.7417, 0.1 + 0.2, 1e15 + 0.25, 1700000000001.0000002];
+    const cts = [1700697415295.742, 1700000000001.5, 1700697415295.7417, 0.25, 2 ** 41 - 60_000.25, 1700000000001.0002];
     const docs = cts.map((ct, i) => ({ _id: taskId(), _creationTime: ct, orgId: o1, title: `t${i}`, points: i + 0.1, done: i % 2 === 0, big: BigInt(2) ** 60n + BigInt(i), raw: Uint8Array.of(i, 255) }));
     expect(engine.importer.documents("tasks", docs).written).toBe(docs.length);
     const listed = engine.runQuery(listQ).value as Doc[];
@@ -523,7 +524,7 @@ describe("import into a sparse index", () => {
     ];
     expect(engine.importer.documents("items", docs).written).toBe(2);
     engine.importer.finish();
-    const keys = driver.exec(`SELECT "a", "_k_by_k" IS NULL AS absent FROM "items" ORDER BY "_creationTime"`).rows;
+    const keys = driver.exec(`SELECT "a", "_t_by_k" IS NULL AS absent FROM "items" ORDER BY "_creationTime"`).rows;
     expect(keys).toEqual([{ a: "with", absent: 0 }, { a: "without", absent: 1 }]);
     expect((engine.runQuery(byK, { k: "x" }).value as Doc[]).map((d) => d.a)).toEqual(["with"]);
     expect((engine.runQuery(keyed).value as Doc[]).map((d) => d.a)).toEqual(["with"]);

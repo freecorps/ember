@@ -314,5 +314,5 @@ for (const b of loaderBatches(data.rows(), { check: data })) await client.mutati
 for (const chunk of emberExportZip(data.rows())) out.write(chunk);
 ```
 
-A raw import (`ember import ember`) pins the tables it writes to classic storage (contracts.md "Importing from
+A raw import (`ember import ember`) makes the tables it writes ones for imported documents (contracts.md "Importing from
 Convex"); load through mutations for the storage a running app has.

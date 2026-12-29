@@ -8208,18 +8208,27 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return this.getMeta("backfill") !== null || this.getMeta(UPGRADE) !== null;
   }
 
-  /** One step of the upgrade of a table's storage per alarm turn (docs/design/key-format-4.md §6). No result changes, so no subscription runs. */
+  /**
+   * One step of the upgrade of a table's storage per alarm turn (docs/design/key-format-4.md §6). No result changes, so no subscription runs; but for
+   * a classic table with documents of one time, some of which move by a step (docs/design/compact-import.md §5): then subscribers start over.
+   */
   private upgradeTurn(): void {
     try {
-      this.driver.transaction(() => {
+      const epoch = this.driver.transaction(() => {
         const p = this.engine.upgrade.step({ ...(this.cfg.backfillChunk ? { limit: this.cfg.backfillChunk } : {}), room: () => SHARD_BYTES - this.ctx.storage.sql.databaseSize });
         if (p.switched) {
           // As after `compacted` in `backfillTurn`: they keep how a table is stored.
           this.gidx.rewritten();
           this.due.resetStore();
         }
+        if (p.staged) this.setMeta("backfill", "1");
         if (p.done) this.deleteMeta(UPGRADE);
+        if (!p.moved) return null;
+        const next = crypto.randomUUID();
+        this.replaced(next);
+        return next;
       });
+      if (epoch) this.resetSubscribers(epoch, "ember storage upgrade");
     } catch (e) {
       console.error("ember: a step of a storage upgrade failed", e);
       // Or the next alarm, which is due at once, would throw it again.
@@ -10507,15 +10516,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (arm) this.beforeArmInside();
       const value = this.driver.transaction(() => {
         const out = fn();
-        this.setMeta("epoch", epoch);
-        this.gidx.carry(this.epoch, epoch);
-        this.proj.carry(this.epoch, epoch);
-        carryProjectionTargets(this.driver, this.epoch, epoch);
+        this.replaced(epoch);
         if (arm?.()) this.armInside();
         return out;
       });
       this.insideEnded(true);
-      this.resetForImport(epoch);
+      this.resetSubscribers(epoch, "ember import");
       return { ok: true, value };
     } catch (e) {
       this.noImport = false;
@@ -10525,12 +10531,20 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
   }
 
+  /** In the transaction that writes documents outside of the commit pipeline: versions from before say nothing of what is there now. `resetSubscribers` follows. */
+  private replaced(epoch: string): void {
+    this.setMeta("epoch", epoch);
+    this.gidx.carry(this.epoch, epoch);
+    this.proj.carry(this.epoch, epoch);
+    carryProjectionTargets(this.driver, this.epoch, epoch);
+  }
+
   /**
-   * Imported rows bypass the commit pipeline (no change log, no patches): every subscriber starts over. The new epoch
-   * `importOp` committed with them (no client resumes from a version taken before), every socket closed with 1012 (clients reconnect and receive
-   * snapshots, as after a restore), and nested results dropped.
+   * Rows that an import or a storage upgrade wrote bypass the commit pipeline (no change log, no patches): every subscriber starts over. The new
+   * epoch that `replaced` committed with them (no client resumes from a version taken before), every socket closed with 1012 (clients reconnect and
+   * receive snapshots, as after a restore), and nested results dropped.
    */
-  private resetForImport(epoch: string): void {
+  private resetSubscribers(epoch: string, why: string): void {
     this.subIdent = undefined;
     this.parsedChanges.clear();
     this.parsedSize = 0;
@@ -10539,7 +10553,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     for (const ws of this.ctx.getWebSockets()) {
       const att = ws.deserializeAttachment() as Attachment | null;
       if (att?.sid) this.dropSocket(att.sid);
-      this.closeNow(ws, 1012, "ember import");
+      this.closeNow(ws, 1012, why);
     }
   }
 
@@ -10567,13 +10581,14 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (gated) return gated;
     const r = this.importOp(shard, true, () => {
       this.blobsUnknown(o);
-      const out = this.engine.importer.begin(o);
+      const { converted, staged } = this.engine.importer.begin(o);
       this.upgradeLeft();
-      return out;
-    }, () => this.getMeta(UPGRADE) !== null);
+      if (staged) this.setMeta("backfill", "1");
+      return { converted };
+    }, () => this.getMeta(UPGRADE) !== null || this.getMeta("backfill") !== null);
     if (r.ok) this.holdForImport();
     if (r.ok && !this.refused) this.gidx.rewritten();
-    // The tables are in classic storage from here on.
+    // The tables are stored in another way from here on.
     this.due.resetStore();
     if (this.due.needsArm) this.armAlarm();
     return r;

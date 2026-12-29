@@ -83,8 +83,8 @@ const b64url = (s: string): string => bytesToBase64(new TextEncoder().encode(s),
  * The rows as an `ember export` ZIP, in chunks to write as they come (a file, an R2 multipart upload):
  * `shards/<base64url(shard)>/<table>/documents.jsonl` (tagged JSON with `_id` and `_creationTime`, one per line) and
  * `ember-export.json` last. `ember import ember <zip>` loads it as is. Each (shard, table) must be contiguous in
- * `rows`, as `SyntheticData.rows()` yields them. A raw import pins the tables it writes to classic storage: load
- * through mutations (`loaderBatches`) for compact storage, as a running app has it.
+ * `rows`, as `SyntheticData.rows()` yields them. A raw import makes tables for imported
+ * documents (docs/design/compact-import.md): load through mutations (`loaderBatches`) for those that a running app has.
  */
 export function* emberExportZip(rows: Iterable<SyntheticRow>, o: EmberExportZipOptions = {}): Generator<Uint8Array> {
   const chunkBytes = o.chunkBytes ?? 256 * 1024;

@@ -3,10 +3,11 @@
 // the local R2), the verify hash, and what live subscribers see.
 import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
-import { defineSchema, defineShard, defineTable, DocSetHash, fileKey, IMPORT_IDLE_MS, makeConvexId, makeId, mutationGeneric, newStorageId, seededRandom, storageDigestDoc, v } from "@freecorps/ember-server";
+import { createEngine, type Engine, defineSchema, defineShard, defineTable, DocSetHash, fileKey, IMPORT_IDLE_MS, makeConvexId, makeId, mutationGeneric, newStorageId, queryGeneric, seededRandom, storageDigestDoc, v } from "@freecorps/ember-server";
 import { decodeJson, encodeJson } from "@freecorps/ember-values";
 import { setEmberConfig } from "../src/config.ts";
 import { forgetVerifiedInIsolate } from "../src/shard.ts";
+import { DoSqlDriver } from "../src/sql-driver.ts";
 import { runAlarm } from "./alarms.ts";
 import { api, connect, hello, shardStub, sleep, SOON } from "./helpers.ts";
 import { config } from "./worker.ts";
@@ -84,6 +85,40 @@ describe("import endpoints", () => {
     expect(fin.body.value).toEqual({ staged: [], refcounts: null });
   });
 
+  it("a `begin` whose transaction fails after it changed the storage leaves the object as the shard is: what is written next is found", async () => {
+    const shard = `global:import-back-${crypto.randomUUID()}`;
+    const send = async (body: string) => (await api("mutation", { fn: "messages:send", args: { channel: "c", body }, shard })).body.value as string;
+    const ids = [await send("one")];
+    await runInDurableObject(shardStub(shard), (i) => void vi.spyOn((i as unknown as { gidx: { carry(): void } }).gidx, "carry").mockImplementationOnce(() => { throw new Error("no room"); }));
+    const failed = await post("begin", { shard, foreignIds, tables: ["messages"] });
+    expect([failed.status === 200, failed.body.error?.message]).toEqual([false, expect.stringContaining("no room")]);
+    ids.push(await send("two"));
+    const read = () => runInDurableObject(shardStub(shard), (i) => ids.map((id) => ((i as unknown as { engine: Engine }).engine.runQuery(queryGeneric({ handler: (ctx) => ctx.db.get(id as never) }) as never).value as { body: string } | null)?.body));
+    expect(await read()).toEqual(["one", "two"]);
+    expect((await post("begin", { shard, foreignIds, tables: ["messages"] })).body.value).toEqual({ converted: ["messages"] });
+    ids.push(await send("three"));
+    expect(await read()).toEqual(["one", "two", "three"]);
+  });
+
+  it("tables of 100 columns, the limit of a Durable Object: one with a shard key keeps it in its index keys, and one with no room is refused by name", async () => {
+    await runInDurableObject(shardStub(`import-wide-${crypto.randomUUID()}`), (_i, state) => {
+      const make = (fields: number, own: boolean) => {
+        let t: any = defineTable({ s: v.string(), ...Object.fromEntries(Array.from({ length: fields - 1 }, (_, i) => [`f${i}`, v.optional(v.number())])) });
+        if (own) t = t.shard("org", "s");
+        for (let i = 0; i < 32; i++) t = t.index(`by_${i}`, ["s", `f${i}`]);
+        return t;
+      };
+      const schema = defineSchema({ shards: { org: defineShard({ key: v.string() }) }, tables: { room: make(63, true), full: make(64, false) } });
+      const engine = createEngine({ schema, functions: {}, driver: new DoSqlDriver(state.storage), shardName: () => "org:a" });
+      engine.migrate();
+      const columns = (t: string) => state.storage.sql.exec(`SELECT count(*) AS n FROM pragma_table_xinfo('${t}')`).one().n;
+      expect([columns("room"), columns("full")]).toEqual([100, 100]);
+      expect(engine.importer.begin({ tables: ["room"] })).toEqual({ converted: ["room"] });
+      expect(columns("room")).toBe(100);
+      expect(() => engine.importer.begin({ tables: ["full"] })).toThrow(/full cannot take imported documents: it has no column left/);
+    });
+  });
+
   it("live subscribers are reset: new epoch and sockets closed (1012)", async () => {
     const shard = "global:import-b";
     await api("mutation", { fn: "messages:send", args: { channel: "c", body: "before" }, shard });
@@ -94,7 +129,7 @@ describe("import endpoints", () => {
     await post("begin", { shard, foreignIds, tables: ["messages"] });
     expect(await closed).toBe(1012);
     expect((await shardStub(shard).inspect()).epoch).not.toBe(before.epoch);
-    // The table was compact format 3: turned classic (its by_creation_time keys computed in batches), rows kept.
+    // The table was written again, for imported documents: rows kept.
     const list = await api("query", { fn: "messages:list", args: { channel: "c" }, shard });
     expect(list.body.value.map((m: { body: string }) => m.body)).toEqual(["before"]);
   });
@@ -209,7 +244,7 @@ describe("import endpoints", () => {
     expect(page.value).toEqual({ count: 2, sum: h.sum, next: null });
     // `ember export` reads the same shard back: meta (map, pinned tables, counts) and pages as stored.
     const described = (await (await admin(`meta?shard=${shard}`)).json()) as any;
-    expect(described.value).toMatchObject({ foreignIds, classicTables: ["photos"], files: 2 });
+    expect(described.value).toMatchObject({ foreignIds, classicTables: [], files: 2 });
     expect(described.value.tables).toEqual(expect.arrayContaining([{ name: "photos", rows: 1 }]));
     const exp = decodeJson(await (await admin(`export?shard=${shard}&table=photos`)).text()) as any;
     // `refs`: the files that the documents name, once each.

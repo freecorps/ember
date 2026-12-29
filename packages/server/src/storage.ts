@@ -28,17 +28,50 @@ import { idMicros } from "./ids.ts";
  *
  * `alt`: the SQLite indexes of its keys, and `<table>__by_id`, have `__b` at the end of their names. An upgrade (upgrade.ts) fills a copy
  * beside the table it is to replace, whose names are taken, and SQLite does not rename an index. A comment in the CREATE TABLE text says so.
+ *
+ * `perMs` (compact, with `v4`; docs/design/compact-import.md): the table may hold imported documents, and its `_rowid` counts 1/4096 ms,
+ * Convex's own step of time, instead of µs. A CHECK in the CREATE TABLE text says so. A time or an id becomes a `_rowid` only through
+ * `rowidOf` and `rowidOfId`.
  */
-export type TableStorage = { compact: boolean; legacy: boolean; v3: boolean; v4: boolean; own?: OwnKey; alt?: boolean };
+export type TableStorage = { compact: boolean; legacy: boolean; v3: boolean; v4: boolean; own?: OwnKey; alt?: boolean; perMs?: typeof FINE };
 /** The shard key that the keys of a table leave out: the field, its value in every row, and `encodeKey([value])`. */
 export type OwnKey = { readonly field: string; readonly value: string; readonly key: Uint8Array };
+/** `TableStorage.perMs` of a table for imported documents. */
+export const FINE = 4096;
+/** From here on (2039-09-07, in ms) a float64 is coarser than 1/4096 ms, and a `_rowid` that counts those is past 2^53. */
+export const FAR = 2 ** 41;
+/** What an imported `_creationTime` stays below: the minute is room for documents that a tie moves on. */
+export const IMPORT_TIME_END = FAR - 60_000;
+/** What a `_rowid` of a table counts: `TableStorage.perMs`. */
+export type Unit = { readonly perMs?: typeof FINE | undefined };
+/** The `_rowid` of a document created at `ms`, in a compact table. */
+export const rowidOf = (unit: Unit, ms: number): number => Math.round(ms * (unit.perMs ?? 1000));
+/** The `_creationTime` of the document at a `_rowid`. */
+export const timeOf = (unit: Unit, rowid: number): number => rowid / (unit.perMs ?? 1000);
+/** The `_rowid` of a document whose id has this µs. */
+export const rowidAt = (unit: Unit, micros: number): number => (unit.perMs ? rowidOf(unit, micros / 1000) : micros);
+/** The `_rowid` that an id names; undefined: none, as an id of Convex. A document that is not there is found by `<table>__by_id`. */
+export function rowidOfId(unit: Unit, id: string): number | undefined {
+  const micros = idMicros(id);
+  if (micros === undefined) return undefined;
+  const rowid = rowidAt(unit, micros);
+  return Number.isSafeInteger(rowid) ? rowid : undefined;
+}
+/** `rowidOf` in SQL. `time`: the expression of a `_creationTime`. */
+export const rowidSql = (unit: Unit, time: string): string => `CAST(round(${time} * ${unit.perMs ?? 1000}) AS INTEGER)`;
+/** `timeOf` in SQL. `rowid`: the expression of a `_rowid`. */
+export const timeSql = (unit: Unit, rowid: string): string => `${rowid} / ${unit.perMs ?? 1000}.0`;
+/** The first and last `_rowid` in the slot of an id of that µs: half a µs to each side, as a client's optimistic insert looks (local-mutation.ts). */
+export const slotOf = (unit: Unit, micros: number): [first: number, last: number] =>
+  unit.perMs ? [Math.ceil(((micros - 0.5) / 1000) * FINE), Math.ceil(((micros + 0.5) / 1000) * FINE) - 1] : [micros, micros];
 export const CLASSIC_STORAGE: TableStorage = { compact: false, legacy: false, v3: false, v4: false };
 /**
  * `_ember_meta.storage`, compared as numbers (`storageAhead`). "2": every classic table that can be compact
  * was converted (`migrate()` `compactTables`). "3": the same, and the shard has compact format 3 tables, written in the
  * transaction that creates the first one: a runtime that knows only "2" refuses the shard (`StorageFormatTooNew`)
  * instead of reading or writing a column that is not there. A shard that never had a format 3 table keeps "2", so
- * rolling the runtime back is refused only where it would break. "4": the same for the first `_t_*`, `_s_*` or `_own_*` column. A high-water mark:
+ * rolling the runtime back is refused only where it would break. "4": the same for the first `_t_*`, `_s_*` or `_own_*` column, and the first table
+ * that counts 1/4096 ms. A high-water mark:
  * nothing lowers it (not `toClassic` of the last format 3 table, not a rebuild as classic), so such a shard keeps refusing a
  * runtime that knows only "2".
  */
@@ -77,6 +110,8 @@ export const indexObject = (table: string, index: string, alt: boolean | undefin
 /** In the CREATE TABLE text of a table whose storage is `alt`, after the type of `_id`, a column that is never dropped. */
 export const ALT_MARK = "/*b*/";
 const ALT_SQL = /"_id" TEXT NOT NULL \/\*b\*\//;
+/** In the CREATE TABLE text of a table with `perMs`, on `_creationTime`. It also refuses a row that is not at its place. */
+export const FINE_CHECK = `CHECK ("_rowid" = "_creationTime" * ${FINE})`;
 const CLASSIC_ID = /"_id"\s+TEXT\s+NOT\s+NULL\s+UNIQUE/i;
 /** Whether a user table's CREATE TABLE text is compact storage. */
 export const isCompactSql = (sql: string): boolean => !CLASSIC_ID.test(sql);
@@ -145,7 +180,7 @@ const TIED_KEY = new RegExp(`"(?:${TIED_PREFIX}|${SHORT_PREFIX}|${OWN_PREFIX})[^
 export function storageOfSql(sql: string, legacy: boolean): TableStorage {
   if (!isCompactSql(sql)) return CLASSIC_STORAGE;
   const own = ownOfSql(sql);
-  return { compact: true, legacy, v3: isCompactV3Sql(sql), v4: !WHOLE_KEY.test(sql), ...(own ? { own } : {}), ...(ALT_SQL.test(sql) ? { alt: true } : {}) };
+  return { compact: true, legacy, v3: isCompactV3Sql(sql), v4: !WHOLE_KEY.test(sql), ...(own ? { own } : {}), ...(ALT_SQL.test(sql) ? { alt: true } : {}), ...(sql.includes(FINE_CHECK) ? { perMs: FINE } : {}) };
 }
 /** `storageOfSql`, with whether an index of a name exists for `legacy`. */
 export function storageWith(sql: string, table: string, hasIndex: (name: string) => boolean): TableStorage {
@@ -154,7 +189,7 @@ export function storageWith(sql: string, table: string, hasIndex: (name: string)
 }
 
 /** The storage marker that a table with this CREATE TABLE text needs; undefined: every runtime that knows compact tables reads it. */
-export const markerOfSql = (sql: string): string | undefined => (!isCompactSql(sql) ? undefined : TIED_KEY.test(sql) ? STORAGE_FORMAT_V4 : isCompactV3Sql(sql) ? STORAGE_FORMAT_V3 : undefined);
+export const markerOfSql = (sql: string): string | undefined => (!isCompactSql(sql) ? undefined : TIED_KEY.test(sql) || sql.includes(FINE_CHECK) ? STORAGE_FORMAT_V4 : isCompactV3Sql(sql) ? STORAGE_FORMAT_V3 : undefined);
 
 /** The SQL of the legacy-id index (compact tables converted from classic ones). */
 export const legacyIdIndexSql = (table: string, alt?: boolean, on: string = table): string =>
@@ -174,14 +209,32 @@ export function readStorage(exec: (sql: string, ...params: SqlValue[]) => SqlRow
  * so the index key BLOBs are not copied out).
  */
 export function selectById<R = SqlRow>(exec: (sql: string, ...params: SqlValue[]) => R[], table: string, storage: TableStorage, id: string, columns = "*"): R | undefined {
-  if (!storage.compact) return exec(`SELECT ${columns} FROM ${q(table)} WHERE "_id" = ?`, id)[0];
-  const micros = idMicros(id);
-  if (micros !== undefined) {
-    const row = exec(`SELECT ${columns} FROM ${q(table)} WHERE "_rowid" = ? AND "_id" = ?`, micros, id)[0];
+  const { byId, byRowid } = byIdSql(table, storage, columns);
+  if (byRowid !== undefined) {
+    const rowid = rowidOfId(storage, id);
+    const row = rowid === undefined ? undefined : exec(byRowid, rowid, id)[0];
     if (row) return row;
   }
-  if (!storage.legacy) return undefined;
-  return exec(`SELECT ${columns} FROM ${q(table)} INDEXED BY ${q(legacyIdIndex(table, storage.alt))} WHERE "_id" = ? AND "_legacy" IS NOT NULL`, id)[0];
+  return byId === undefined ? undefined : exec(byId, id)[0];
+}
+
+type ByIdSql = { /** Compact: by the place that the id names. */ byRowid?: string; /** By an index of ids. Absent: every id names a place. */ byId?: string };
+/** The statements of `selectById`: made once, since each `ctx.db.get` asks for them. */
+const byIdSqls = new WeakMap<TableStorage, Map<string, Map<string, ByIdSql>>>();
+function byIdSql(table: string, storage: TableStorage, columns: string): ByIdSql {
+  let tables = byIdSqls.get(storage);
+  if (!tables) byIdSqls.set(storage, (tables = new Map()));
+  let lists = tables.get(table);
+  if (!lists) tables.set(table, (lists = new Map()));
+  let sql = lists.get(columns);
+  if (!sql) {
+    const from = `SELECT ${columns} FROM ${q(table)}`;
+    sql = !storage.compact
+      ? { byId: `${from} WHERE "_id" = ?` }
+      : { byRowid: `${from} WHERE "_rowid" = ? AND "_id" = ?`, ...(storage.legacy ? { byId: `${from} INDEXED BY ${q(legacyIdIndex(table, storage.alt))} WHERE "_id" = ? AND "_legacy" IS NOT NULL` } : {}) };
+    lists.set(columns, sql);
+  }
+  return sql;
 }
 
 /**
@@ -212,8 +265,8 @@ export function selectByIds(
     read((m) => `SELECT ${columns} FROM ${q(table)} WHERE "_id" IN (${m})`, [...want]);
     return out;
   }
-  const micros = [...new Set([...want].map(idMicros).filter((x): x is number => x !== undefined))];
-  read((m) => `SELECT ${columns} FROM ${q(table)} WHERE "_rowid" IN (${m})`, micros);
+  const rowids = [...new Set([...want].map((id) => rowidOfId(storage, id)).filter((x): x is number => x !== undefined))];
+  read((m) => `SELECT ${columns} FROM ${q(table)} WHERE "_rowid" IN (${m})`, rowids);
   if (storage.legacy) {
     const left = [...want].filter((id) => !out.has(id));
     read((m) => `SELECT ${columns} FROM ${q(table)} INDEXED BY ${q(legacyIdIndex(table, storage.alt))} WHERE "_id" IN (${m}) AND "_legacy" IS NOT NULL`, left);

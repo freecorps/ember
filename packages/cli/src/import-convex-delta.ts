@@ -62,6 +62,8 @@ export interface ConvexDeltaReport {
   invalid: number;
   /** Shards whose documents name files that they do not have (no file comes this way), those of earlier runs included. */
   missing?: string[];
+  /** Documents of the shards written to whose `_creationTime` another one had: they are a few steps of 0.24 µs later. */
+  moved?: number;
   /** Tables of which a `--fresh` found nothing that earlier runs sent, and how many of those documents are still there (`deleteEmptied`). */
   kept?: Record<string, number>;
   cursor: string | null;
@@ -208,7 +210,7 @@ const strip = (v: Record<string, unknown>): Record<string, unknown> => {
 
 /** Upserts and deletes per (shard, table), the last operation per id winning; sent page by page. */
 class Uploader {
-  private readonly ops = new Map<string, Map<string, { doc: string; bodies: OutBody[] } | null>>();
+  private readonly ops = new Map<string, Map<string, { doc: string; time: number; bodies: OutBody[] } | null>>();
   private readonly begun = new Map<string, number>();
   /** Written to since their last `finish`, those of a run that stopped before it included. */
   readonly touched = new Set<string>();
@@ -221,6 +223,8 @@ class Uploader {
   private readonly log: (l: string) => void;
   /** What each shard's last `finish` said of files it does not have. */
   private readonly missing = new Map<string, string | null>();
+  /** How many documents each shard's last `finish` counted at another time than theirs. */
+  readonly moved = new Map<string, number>();
   /** The shards that lack files, those of earlier runs included. */
   readonly lacking = new Set<string>();
 
@@ -246,7 +250,7 @@ class Uploader {
     if (!m) this.ops.set(this.key(shard, table), (m = new Map()));
     m.delete(doc._id);
     const taken = takeBodies(this.manifest, table, doc);
-    if (typeof taken !== "string") return void m.set(doc._id, { doc: encodeJson(taken.doc), bodies: taken.bodies });
+    if (typeof taken !== "string") return void m.set(doc._id, { doc: encodeJson(taken.doc), time: doc._creationTime, bodies: taken.bodies });
     if (this.strict) throw new Error(`invalid document ${doc._id} for ${table}: ${taken}`);
     this.refused(table, doc._id, shard, taken);
   }
@@ -263,7 +267,7 @@ class Uploader {
     m.set(id, null);
   }
 
-  /** Before a (shard, table)'s first batch, and again when the id map grew: only that table is pinned classic. */
+  /** Before a (shard, table)'s first batch, and again when the id map grew: only that table is prepared for imported documents. */
   private async begin(shard: string, table: string) {
     const k = this.key(shard, table);
     if (this.begun.get(k) === this.version) return;
@@ -299,7 +303,9 @@ class Uploader {
         deletes = [];
         bytes = 0;
       };
-      for (const [id, enc] of m) {
+      // In the order of time, as a table keeps them (docs/design/compact-import.md §4). Deletes first: they free their places.
+      const order = [...m].sort(([a, x], [b, y]) => (x && y ? x.time - y.time || (a < b ? -1 : 1) : Number(!!x) - Number(!!y)));
+      for (const [id, enc] of order) {
         if (enc === null) deletes.push(id);
         else {
           docs.push(enc.doc);
@@ -315,7 +321,8 @@ class Uploader {
   /** `again`: also the shards that lacked something the last time, as a ZIP may have brought it since. `done`: after each shard. */
   async finish(again: boolean, done: (shard: string) => void): Promise<void> {
     for (const shard of [...new Set([...this.touched, ...(again ? this.lacking : [])])].sort()) {
-      const missing = await finishImport(this.admin, shard);
+      const { missing, moved } = await finishImport(this.admin, shard);
+      this.moved.set(shard, moved);
       // With `--watch` each round ends here: said again only when it changed.
       if (missing && this.missing.get(shard) !== missing) this.log(`warning: ${missing}`);
       this.missing.set(shard, missing);
@@ -645,6 +652,8 @@ export async function importConvexDeltas(o: ConvexDeltaOptions): Promise<ConvexD
       if (o.signal?.aborted) break;
     }
     if (o.watch) await finish(true);
+    const moved = [...up.moved.values()].reduce((a, b) => a + b, 0);
+    if (moved) report.moved = moved;
     if (up.lacking.size) report.missing = [...up.lacking].sort();
     const still = Object.entries(kept).map(([table, before]) => [table, ours(table) ? older(table, before) : 0] as const).filter(([, n]) => n);
     if (still.length) report.kept = Object.fromEntries(still);

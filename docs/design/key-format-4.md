@@ -25,7 +25,7 @@ The column's name says what is in it, so the `CREATE TABLE` text is still the on
 
 | Column | Holds | Used by |
 |---|---|---|
-| `_k_<index>` | `[fields…, _creationTime, _id]` | classic tables (Convex imports until #216, copies of `.replicated()` tables, offline SQLite), compact formats 2 and 3 |
+| `_k_<index>` | `[fields…, _creationTime, _id]` | classic tables (Convex imports from before #216, copies of `.replicated()` tables, offline SQLite), compact formats 2 and 3 |
 | `_t_<index>` | `[fields…]` | format 4 |
 | `_s_<index>` | `[fields…]` without the leading shard key | format 4, `.shard()` table, index led by that field |
 
@@ -110,9 +110,10 @@ What an upgraded table is, byte for byte, is what a new one is. The indexes of t
 | A row holds another value than the shard's key | The keys keep the shard key (`_t_*`), and the dry run names the rows. |
 | The copy is not the table (step 3), or a step throws | The table stays as it is, with the reason in the answer of the endpoint. Asking again tries again. |
 | An import replaces the table | The upgrade ends. |
-| The table is classic (Convex ids until #216, copies of another shard's rows) | Skipped, and said. |
+| The table is classic (an import from before #216) | Up to 100,000 rows: one step makes it a table for imported documents ([compact-import.md](compact-import.md) §5). |
+| It is classic and larger, or has copies of another shard's rows | Skipped, and said. |
 
-Live subscriptions see nothing: read sets, versions and cursors are logical, and no document changes.
+Live subscriptions see nothing: read sets, versions and cursors are logical, and no document changes. The one exception is a classic table in which any two documents share a `_creationTime`: one of them moves by a 0.24 µs step, and the shard's subscriptions start over ([compact-import.md](compact-import.md) §5).
 
 *The design approved first added the new columns to the table itself and emptied the old ones after the switch.* It would have kept those columns for good on a large table (`DROP COLUMN` rewrites all of it in one statement), gone through a point with the key columns of both formats, which 100 columns do not always hold, and had `ADD COLUMN` and `CREATE INDEX` run over a full table. Its gain was room: about 20% and 50% more than the table against 30% and 60%.
 
