@@ -329,17 +329,17 @@ Run either one alone, under the heavy lock (`mkdir /tmp/ember-heavy.lock` with y
 
 `bench/megatenant/import-run.ts`: `ember import convex` with 100,000 documents of the scale harness as a Convex snapshot, against a target that answers after 30 ms and stores nothing, up to 64 requests at once. Full table: [evidence/import.md](../bench/megatenant/evidence/import.md).
 
-| Commit `634a520ec2`, Apple M3, one run | 1 shard | 100 shards | 5,000 shards |
+| Commit `51261184dd`, Apple M3, one run | 1 shard | 100 shards | 5,000 shards |
 |---|---|---|---|
-| requests | 211 | 1,600 | 75,000 |
-| documents a batch | 491 | 125.4 | 3.3 |
-| load, documents/s | 12,988 | 116,607 | 3,007 |
-| largest RSS | 374 MB | 407 MB | 433 MB |
+| requests | 202 | 357 | 10,001 |
+| documents a request | 498 | 392 | 22.9 |
+| load, documents/s | 13,394 | 298,458 | 35,498 |
+| largest RSS | 386 MB | 413 MB | 455 MB |
 
-Into a real runtime (Miniflare, SQLite on disk, the same machine): 100,282 documents in 100 shards at 29,126 documents/s, 128 ms a batch with 64 at once, and `verify` then finds no difference in 700 pairs of table and shard.
+Into a real runtime (Miniflare, SQLite on disk, the same machine): 100,282 documents in 100 shards at 35,064 documents/s, 619 ms a request with 64 at once, and `verify` then finds no difference in 700 pairs of table and shard, in 2.4 s.
 
 - **One shard is bound by the round trip**: its requests go one after another, 500 documents each.
-- **5,000 small shards are bound by the number of requests**, 15 a shard. The importer before this one sent 123,159, one after another ([spike](spikes/import-at-scale/README.md)): an hour at 30 ms each, against 38 s here. One request a shard comes with `import/load` ([import-at-scale.md](design/import-at-scale.md) §3).
+- **A small shard gets two requests**: its documents, of all its tables (`import/load`), and `finish`. With `begin` and one table in each request (commit `634a520ec2`) it was 15 a shard: 75,000 for the 5,000 shards, 3,007 documents/s, and 116,607 documents/s with 100 shards. The importer before that sent 123,159, one after another ([spike](spikes/import-at-scale/README.md)): an hour at 30 ms each, against 3.2 s here and 2.7 s for `finish`.
 - **Not measured**: a deployment, and millions of documents. **Deferred — full scale unmeasured** (#283).
 
 ## Auth shards: Worker routing (#217 c4a, local)
