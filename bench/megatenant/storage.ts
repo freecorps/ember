@@ -5,7 +5,7 @@
 //
 //   (cd bench/megatenant && bun run bench:storage)      writes evidence/storage.{json,md} (storage-run.ts)
 //
-// Environment: ROWS=50000 RUNS=5 SEED=251 FORMATS=compact4,compact3,compact2,classic. Run it alone, under the heavy lock (AGENTS.md).
+// Environment: ROWS=50000 RUNS=5 SEED=251 FORMATS=compact4,compact4tied,compact3,compact2,classic. Run it alone, under the heavy lock (AGENTS.md).
 // The bytes are deterministic: two runs that differ in them are an error. The times are a median over RUNS, each with
 // a database of its own, the formats taking turns.
 
@@ -18,8 +18,10 @@ import { ORG, storageData, storageSchema, TABLE } from "./storage-shape.ts";
 export const SHARD_LIMIT_BYTES = 10e9;
 
 export const FORMATS = {
-  /** New tables: compact format 4, whose keys leave out `_creationTime` and `_id` (`_t_*` columns). */
+  /** New `.shard()` tables: compact format 4, whose keys leave out `_creationTime` and `_id`, and the shard key that leads them (`_s_*` columns). */
   compact4: "compact format 4 (new tables)",
+  /** The same for a table without `.shard()`: only the first two are left out (`_t_*`). Here, a shard that does not know its name. */
+  compact4tied: "compact format 4, without `.shard()`",
   /** Tables made before format 4, and with `compactFormat: 3`. */
   compact3: "compact format 3 (older tables)",
   /** Tables made before format 3: the `_k_by_creation_time` column is kept. */
@@ -126,7 +128,7 @@ export function sizeOf(driver: NodeSqliteDriver, table: string): StorageSize {
 
 function open(format: Format, now: number): { engine: Engine; driver: NodeSqliteDriver } {
   const driver = createNodeSqliteDriver();
-  const engine = createEngine({ schema: storageSchema, driver, now: () => now, random: seededRandom(1), compactFormat: format === "compact2" ? 2 : format === "compact3" ? 3 : 4, shardName: () => `org:${ORG}` });
+  const engine = createEngine({ schema: storageSchema, driver, now: () => now, random: seededRandom(1), compactFormat: format === "compact2" ? 2 : format === "compact3" ? 3 : 4, shardName: () => (format === "compact4tied" ? null : `org:${ORG}`) });
   engine.migrate();
   return { engine, driver };
 }

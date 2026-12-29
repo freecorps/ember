@@ -6,6 +6,7 @@ import { afterEach, describe, expect, test } from "vitest";
 import {
   createEngine,
   defineSchema,
+  defineShard,
   defineTable,
   dueAt,
   dueBindingsOf,
@@ -40,6 +41,22 @@ const schema = defineSchema({
       .due("_creationTime", ref, { after: 25 }),
   },
 });
+/** `old` in a shard `org:a`, led by its key, which format 4 leaves out of the stored ones: with a field after it, two, and none; and one that waits for another shard's rows. */
+const ownSchema = defineSchema({
+  shards: { org: defineShard({ key: v.string() }) },
+  tables: {
+    old: defineTable({ org: v.string(), state: v.union(v.string(), v.null()), n: v.number() })
+      .shard("org", "org")
+      .index("by_state", ["org", "state"])
+      .due("_creationTime", ref, { where: { org: "a", state: "open" }, after: 10 })
+      .index("by_n", ["org", "state", "n"])
+      .due("n", ref, { where: { org: "a", state: null }, after: 0.0004 })
+      .index("by_org", ["org"])
+      .due("_creationTime", ref, { where: { org: "a" }, after: 25 })
+      .index("by_other", ["org"])
+      .due("_creationTime", ref, { where: { org: "b" } }),
+  },
+});
 const policy: DuePolicy = { backoff: (n) => 100 * 2 ** (n - 1), maxAttempts: 3 };
 
 let driver: NodeSqliteDriver | undefined;
@@ -48,7 +65,7 @@ afterEach(() => {
   driver = undefined;
 });
 
-function open(compactFormat?: 2 | 3 | 4, now: () => number = Date.now) {
+function open(compactFormat?: 2 | 3 | 4, now: () => number = Date.now, own = false) {
   const db = (driver = createNodeSqliteDriver());
   type Db = { insert(t: string, d: unknown): string; patch(id: string, f: unknown): void; delete(id: string): void };
   let last: readonly RowChange[] = [];
@@ -59,14 +76,15 @@ function open(compactFormat?: 2 | 3 | 4, now: () => number = Date.now) {
       del: mutationGeneric({ args: { id: v.string() }, handler: (ctx, a) => void (ctx.db as unknown as Db).delete(a.id) }),
     },
   };
-  const engine = createEngine({ schema, functions, driver: db, now, random: seededRandom(5), ...(compactFormat ? { compactFormat } : {}) });
+  const engine = createEngine({ schema: own ? ownSchema : schema, ...(own ? { shardName: () => "org:a" } : {}), functions, driver: db, now, random: seededRandom(5), ...(compactFormat ? { compactFormat } : {}) });
   engine.migrate();
   const run = (fn: string, args: unknown) => {
     const r = engine.runMutation(fn, args);
     last = r.changes;
     return r.value;
   };
-  const [ttl, lease, ...old] = dueBindingsOf(schema.manifest) as [DueBinding, DueBinding, ...DueBinding[]];
+  const [ttl, lease, ...others] = dueBindingsOf(schema.manifest) as [DueBinding, DueBinding, ...DueBinding[]];
+  const old = own ? dueBindingsOf(ownSchema.manifest) : others;
   return {
     ttl,
     lease,
@@ -138,14 +156,14 @@ describe("due by the creation time", () => {
   });
 
   // Format 3 has the due time in the key, so what it says is right.
-  test("the same answers in every storage format, over random writes, charges and leases", () => {
+  test.each([["", false], [", without the shard key that leads them", true]] as const)("the same answers in every storage format, over random writes, charges and leases%s", (_, own) => {
     const rnd = seededRandom(Number(process.env.SEED ?? 1));
     const pick = <T>(xs: readonly T[]): T => xs[Math.floor(rnd() * xs.length)]!;
     let some = 0;
     for (let walk = 0; walk < 12; walk++) {
       // (-3 is before 1970; several rows get one millisecond.)
       let now = pick([-3, 0, 1_700_000_000_000]);
-      const shards = ([3, 2, 4] as const).map((f) => ({ f, ...open(f, () => now), db: driver! }));
+      const shards = ([3, 2, 4] as const).map((f) => ({ f, ...open(f, () => now, own), db: driver! }));
       const all = <T>(what: string, fn: (s: (typeof shards)[number]) => T): T => {
         const [want, ...got] = shards.map(fn);
         got.forEach((g, i) => expect(g, `walk ${walk}, format ${shards[i + 1]!.f}: ${what}`).toEqual(want));
@@ -157,7 +175,7 @@ describe("due by the creation time", () => {
         const k = Math.floor(rnd() * 3);
         const t = now + pick([-25, -10, -1, -0.0006, 0, 0.0004, 9, 10, 25, 26]);
         const some3 = Array.from({ length: 3 }, () => pick(ids.length ? ids : ["none"]));
-        const doc = { state: pick(["open", "open", "shut", null]), n: pick([1, 1, 2]) };
+        const doc = { ...(own ? { org: "a" } : {}), state: pick(["open", "open", "shut", null]), n: pick([1, 1, 2]) };
         const act = pick(["put", "put", "patch", "del", "post", "lease", "charge", "release", "cleanup"]);
         const id = some3[0]!;
         const three = Array.from({ length: 3 }, () => doc);
@@ -175,6 +193,14 @@ describe("due by the creation time", () => {
       if (walk < 11) shards[2]!.db.close();
     }
     expect(some).toBeGreaterThan(500);
+  });
+
+  test("a binding that waits for another shard's key has no row here, and reads none", () => {
+    const { old, store, put } = open(4, () => 1000, true);
+    const [id] = put("old", [{ org: "a", state: "open", n: 0 }]);
+    const [, , mine, other] = old as [DueBinding, DueBinding, DueBinding, DueBinding];
+    expect([store.select(mine, 2000, 5), store.next(mine)]).toEqual([[id], { at: 1025, head: id, parked: 0 }]);
+    expect([store.select(other, 2000, 5), store.countDue(other, 2000), store.next(other), store.selectable(other, [id!], 2000)]).toEqual([[], 0, { at: null, head: null, parked: 0 }, []]);
   });
 
   test("format 4 finds them by the index, up to their rowid", () => {

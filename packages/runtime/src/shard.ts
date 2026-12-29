@@ -1884,6 +1884,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       ...(indexBuildBudget ? { indexBuildBudget } : {}),
       // `defineApp({ storage: { compactFormat } })` / `createEmberWorker({ compactFormat })`: the format of new tables.
       ...this.compactFormatOpt(),
+      // The index keys of a new shard's tables leave its key out (docs/design/key-format-4.md §2).
+      ...(this.ctx.id.name !== undefined ? { bornAs: this.ctx.id.name } : {}),
       // `ember deploy --allow-e2ee-migration | --allow-e2ee-downgrade` (docs/design/e2ee.md §7.1): bound to its schema.
       ...this.e2eeAllowOpt(),
     });

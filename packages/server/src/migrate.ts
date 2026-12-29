@@ -18,7 +18,7 @@
 //   removed index                          dropIndex
 //   removed table                          keepTable (data kept); dropTable for a projection's named target
 
-import { columnSpecFor, type FieldShape, type ObjectShape, type Shape, storageShape, validate } from "@freecorps/ember-values";
+import { columnSpecFor, type FieldShape, type ObjectShape, type Shape, shapeAtPath, storageShape, validate } from "@freecorps/ember-values";
 import { lit, q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import {
   CREATION_INDEX,
@@ -37,7 +37,7 @@ import {
   type CompactFormat,
   type TableStorage,
 } from "./ddl.ts";
-import { CLASSIC_STORAGE, indexOfKeyColumn, keyColumn, markerOfSql, readStorage, storageConverted } from "./storage.ts";
+import { CLASSIC_STORAGE, indexOfKeyColumn, keyColumn, leftOut, markerOfSql, ownColumn, ownKey, ownKeySql, readStorage, storageConverted, type OwnKey } from "./storage.ts";
 import { blindIndexField, bodyFields, isEncryptedDoc, readsEncrypted, storedDocument } from "./e2ee.ts";
 import { blobsMayDiffer } from "./blobs.ts";
 import { collectFiles, fileRefsMayDiffer, shapeHasFiles } from "./files.ts";
@@ -64,6 +64,8 @@ export type MigrationStep =
   | { op: "noop"; table: string; field?: string; reason: string; e2ee?: E2eeRefusal }
   | { op: "createIndex"; table: string; index: string; kind: string; staged: boolean; sql: string[] }
   | { op: "dropIndex"; table: string; index: string; sql: string[] }
+  /** The table's rows may no longer all hold the shard key that its index keys leave out (storage.ts `OwnKey`): the indexes led by it are made again, whole. */
+  | { op: "keepShardKey"; table: string; field: string; reason: string; sql: string[] }
   /** The id index of rows older than the table's compact storage, missing (storage.ts `legacyIdIndex`). */
   | { op: "createLegacyIndex"; table: string; sql: string[] }
   | { op: "keepTable"; table: string; reason: string }
@@ -383,6 +385,21 @@ export function pinClassic(driver: SqlDriver, tables: Iterable<string>): void {
   );
 }
 
+/** Whether every value of a shape is a string. */
+const stringsAlone = (s: Shape): boolean =>
+  s.kind === "string" || s.kind === "id" || (s.kind === "literal" && typeof s.value === "string") || (s.kind === "union" && s.members.length > 0 && s.members.every(stringsAlone));
+
+/**
+ * The shard key that the index keys of a table leave out in `shard` when its rows all hold it (docs/design/key-format-4.md §2): one of a
+ * `.shard(kind, field)` table, in a shard of that kind, of a type with one encoding per shard: a number or a union has more (`0` and `-0`, `5` and `"5"`).
+ */
+function ownOf(t: TableManifest, shard: string | null | undefined): OwnKey | undefined {
+  const s = t.shard;
+  if (!s || !shard?.startsWith(`${s.name}:`)) return undefined;
+  const f = shapeAtPath(t.document, s.field);
+  return f && !f.optional && stringsAlone(f.shape) ? ownKey(s.field, shard.slice(s.name.length + 1)) : undefined;
+}
+
 /** The compact format of the tables a migration creates (`PlanOptions.compactFormat`). */
 export function newTableFormat(cur: Introspection, opts: PlanOptions): CompactFormat {
   if (opts.compactFormat === 2) return 2;
@@ -403,7 +420,7 @@ export function planMigration(driver: SqlDriver, next: SchemaManifest, kinds: Re
     // Imported tables (foreign ids) and `.replicated()` tables (the source's ids in every shard) stay classic.
     const compact = (opts.compact ?? false) && !opts.classic?.has(table) && !t.replicated;
     if (!have) {
-      const sql = createTableDdl(table, t, kinds, compact && format);
+      const sql = createTableDdl(table, t, kinds, compact && format, ownOf(t, opts.shard));
       steps.push({ op: "createTable", table, sql: t.projection ? [...sql, ...forgetTargetSql(driver, table)] : sql, ...(compact ? { compact: format } : {}) });
       continue;
     }
@@ -415,7 +432,7 @@ export function planMigration(driver: SqlDriver, next: SchemaManifest, kinds: Re
       steps.push({ op: "refuse", table, reason: `${table} becomes .replicated() but this shard (${opts.shard}, not ${REPLICATED_SOURCE}) has documents of its own; move them to ${REPLICATED_SOURCE} or delete them (a data migration), then deploy again` });
       continue;
     }
-    steps.push(...planTable(driver, table, t, have, prev, kinds, compact, format, tableOfId, target, opts.e2eeAllow, opts.countsFiles === false ? undefined : (prev ?? cur.dropped[table])));
+    steps.push(...planTable(driver, table, t, have, prev, kinds, compact, format, opts.shard, tableOfId, target, opts.e2eeAllow, opts.countsFiles === false ? undefined : (prev ?? cur.dropped[table])));
   }
   for (const [table, have] of cur.tables) {
     if (table in next.tables) continue;
@@ -513,6 +530,7 @@ function planTable(
   kinds: ReadonlyMap<string, IndexKind>,
   compact: boolean,
   format: CompactFormat,
+  shard: string | null | undefined,
   tableOfId: (id: string) => string | undefined,
   /** A `.replicated()` table in a shard that only holds a copy of it. */
   replicatedCopy = false,
@@ -878,7 +896,7 @@ function planTable(
     // An emptied replica forgets how far its source got: the next delivery finds the gap and asks for a resync.
     const resync = projection ? forgetTargetSql(driver, table) : replica && have.hasData ? [REPLICA_STATE_DDL, `DELETE FROM "${REPLICA_STATE_TABLE}" WHERE ${t.replica ? sourceFamilySql(t.replica.source) : `"source" = ${lit(source)}`}`] : [];
     return [
-      { op: "rebuildTable", table, reason: rebuild, sql: [...dropTableSql(table, have), ...createTableDdl(table, t, kinds, compact && format), ...resync], ...(compact ? { compact: format } : {}) },
+      { op: "rebuildTable", table, reason: rebuild, sql: [...dropTableSql(table, have), ...createTableDdl(table, t, kinds, compact && format, ownOf(t, shard)), ...resync], ...(compact ? { compact: format } : {}) },
     ];
   }
 
@@ -886,7 +904,12 @@ function planTable(
   const dropSteps: MigrationStep[] = [];
   const createSteps: MigrationStep[] = [];
   // An index takes the form of the table's others. The first one of a table without any is of the format of new tables (storage.ts `v4`).
-  const storage = have.storage.v4 && format !== 4 && ![...have.columns.keys()].some((c) => indexOfKeyColumn(c) !== undefined) ? { ...have.storage, v4: false } : have.storage;
+  const { own, ...full } = have.storage;
+  // (A shard that does not know its name yet keeps what the table says.)
+  const now = own && ownOf(t, shard ?? `${t.shard?.name}:${own.value}`);
+  const stays = now !== undefined && now.field === own!.field && now.value === own!.value;
+  const storage = own && stays ? have.storage : { ...full, v4: full.v4 && (format === 4 || own !== undefined || [...have.columns.keys()].some((c) => indexOfKeyColumn(c) !== undefined)) };
+  if (own && !stays) notes.push({ op: "keepShardKey", table, field: own.field, reason: "its rows may hold another shard key from now on, so every index led by it stores it again", sql: [`ALTER TABLE ${q(table)} DROP COLUMN ${q(ownColumn(own))}`] });
   const wanted = ownedObjects(table, t, kinds, layout, storage);
   const wantedNames = new Set(wanted.map((w) => w.index.name));
   const prevSpecs = new Map<string, IndexSpec>((prev ? [...dbIndexesOf(prev), ...prev.indexes.filter((i) => i.kind !== "db")] : []).map((i) => [i.name, i]));
@@ -913,8 +936,8 @@ function planTable(
     const existing = existingByIndex.get(index.name) ?? [];
     const objectsSame =
       existing.length === objects.length && objects.every((o) => existing.some((e) => e.name === o.name && norm(e.sql) === norm(o.sql)));
-    // (An index whose key this storage keeps in no column has its order from `_rowid`: storage.ts.)
-    const column = index.kind === "db" ? keyColumn(index.name, storage) : undefined;
+    // (An index whose key this storage keeps in no column has its order from `_rowid`: storage.ts. There is nothing to fill.)
+    const column = index.kind === "db" ? keyColumn(index, storage) : undefined;
     const keyOk = column === undefined || have.columns.has(column);
     const kindOf = index.kind === "db" ? undefined : kinds.get(index.kind);
     const ident = (x: IndexSpec | undefined) => (x && kindOf?.identity ? kindOf.identity(x) : x);
@@ -928,7 +951,7 @@ function planTable(
     const drop = dropIndexSql(index.name);
     if (drop.length) dropSteps.push({ op: "dropIndex", table, index: index.name, sql: drop });
     const kind = index.kind === "db" ? undefined : kinds.get(index.kind);
-    const staged = have.hasData && (index.kind === "db" || index.kind === AGGREGATE_KIND || kind?.backfill !== undefined);
+    const staged = have.hasData && (index.kind === "db" ? column !== undefined : index.kind === AGGREGATE_KIND || kind?.backfill !== undefined);
     const sql = [
       ...(column === undefined ? [] : [`ALTER TABLE ${q(table)} ADD COLUMN ${q(column)} BLOB`]),
       ...objects.map((o) => o.sql),
@@ -1371,10 +1394,16 @@ export const CREATION_KEY_CHUNK = 45;
  */
 function copyCompletingKeys(driver: SqlDriver, table: string, tmp: string, shared: readonly string[], t: TableManifest, have: IntrospectedTable): void {
   const fields = indexFields(t, "by_creation_time")!;
-  const tied = have.storage.v4 ? storedKeys(t, have.storage).filter((k) => have.columns.has(k.column)) : [];
+  // By index, the parts of its whole key: the shard key that the format leaves out, the stored bytes, the creation time and the id.
+  const tied = (have.storage.v4 ? t.indexes : []).flatMap((i) => {
+    if (i.kind !== "db") return [];
+    const [own, column] = [leftOut(i, have.storage), keyColumn(i, have.storage)];
+    if (column !== undefined && !have.columns.has(column)) return [];
+    return [{ index: i, sql: `CAST(${[...(own ? [ownKeySql(own)] : []), ...(column === undefined ? [] : [`s.${q(column)}`]), `v."column2"`].join(" || ")} AS BLOB)` }];
+  });
   const first = `SELECT "_rowid", "_id", "_creationTime" FROM ${q(table)} ORDER BY "_rowid" LIMIT ${CREATION_KEY_CHUNK}`;
   const next = `SELECT "_rowid", "_id", "_creationTime" FROM ${q(table)} WHERE "_rowid" > ? ORDER BY "_rowid" LIMIT ${CREATION_KEY_CHUNK}`;
-  const into = `INSERT INTO ${q(tmp)} (${[...shared, ...["by_creation_time", ...tied.map((k) => k.name)].map((i) => keyColumn(i, CLASSIC_STORAGE)!)].map(q).join(", ")}) SELECT ${[...shared.map((c) => `s.${q(c)}`), `v."column2"`, ...tied.map((k) => `CAST(s.${q(k.column)} || v."column2" AS BLOB)`)].join(", ")}`;
+  const into = `INSERT INTO ${q(tmp)} (${[...shared, ...[CREATION_INDEX, ...tied.map((k) => k.index)].map((i) => keyColumn(i, CLASSIC_STORAGE)!)].map(q).join(", ")}) SELECT ${[...shared.map((c) => `s.${q(c)}`), `v."column2"`, ...tied.map((k) => k.sql)].join(", ")}`;
   let last: number | undefined;
   for (;;) {
     const batch = last === undefined ? rows(driver, first) : rows(driver, next, last);
@@ -1393,7 +1422,7 @@ function spreadCreationTimes(driver: SqlDriver, table: string, t: TableManifest,
   const keys = storedKeys(t, CLASSIC_STORAGE);
   let prev = -SAFE;
   // Only the creation times in key order; a whole document is read only when it has to move.
-  for (const r of rows(driver, `SELECT "_rowid", "_creationTime" FROM ${q(table)} ORDER BY ${q(keyColumn("by_creation_time", CLASSIC_STORAGE)!)}`)) {
+  for (const r of rows(driver, `SELECT "_rowid", "_creationTime" FROM ${q(table)} ORDER BY ${q(keyColumn(CREATION_INDEX, CLASSIC_STORAGE)!)}`)) {
     const ct = Number(r._creationTime);
     let us = Math.round(ct * 1000);
     if (us <= prev) us = prev + 1;

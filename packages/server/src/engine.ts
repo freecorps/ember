@@ -134,6 +134,11 @@ export interface CreateEngineOptions {
   indexBuildBudget?: IndexBuildBudget;
   /** The shard this engine serves (`<kind>:<key>`), for functions declared with `shard:`; unknown = not checked. */
   shardName?: () => string | null | undefined;
+  /**
+   * The name of the shard's object, where it is known before `shardName` is (a new shard has it from its first request, after its tables
+   * are made): what `migrate()` takes for the shard meanwhile.
+   */
+  bornAs?: string;
   /** The secrets `ctx.tokens.mint` signs with (`tokenKeys`), read at each use. Without it, `mint` throws `TokenSecretMissing`. */
   tokens?: () => TokenKeys;
   /** The app's Auth shards (`ember.shards`, default 1): `ctx.authCommands` routes each command at insert (#235, §4.2). A function is asked then. */
@@ -867,6 +872,7 @@ class EngineImpl implements Engine {
   private readonly e2eeAllow: CreateEngineOptions["e2eeAllow"];
   private readonly scopes: ComponentScopes;
   private readonly shardName: () => string | null | undefined;
+  private readonly bornAs: string | undefined;
   private readonly authShards: () => number;
   private readonly tokenKeys: () => TokenKeys;
   /** Physical table -> its triggers (app tables only). */
@@ -901,6 +907,7 @@ class EngineImpl implements Engine {
     this.storageOpts = { shard: () => null, countRefs: (id) => countRefs(this.driver, this.manifest, id), ...o.storage };
     this.blobBacklog = this.storageOpts.blobBacklog ?? { bytes: undefined };
     this.shardName = o.shardName ?? (() => this.storageOpts.shard());
+    this.bornAs = o.bornAs;
     const authShards = o.authShards ?? 1;
     this.authShards = typeof authShards === "function" ? authShards : () => authShards;
     this.tokenKeys = o.tokens ?? (() => tokenKeys([]));
@@ -1068,7 +1075,7 @@ class EngineImpl implements Engine {
   private planOptions(): PlanOptions {
     const allow = this.e2eeAllow;
     const e2eeAllow = allow && allow.version === this.manifest.version ? { ...(allow.migration ? { migration: true } : {}), ...(allow.downgrade ? { downgrade: true } : {}) } : undefined;
-    return { compact: this.compact, classic: classicTables(this.driver), shard: this.shardName() ?? null, ...(this.compactFormat ? { compactFormat: this.compactFormat } : {}), ...(e2eeAllow ? { e2eeAllow } : {}) };
+    return { compact: this.compact, classic: classicTables(this.driver), shard: this.shardName() ?? this.bornAs ?? null, ...(this.compactFormat ? { compactFormat: this.compactFormat } : {}), ...(e2eeAllow ? { e2eeAllow } : {}) };
   }
 
   private refreshForeign() {
@@ -1112,6 +1119,7 @@ class EngineImpl implements Engine {
     t.compact = storage.compact;
     t.v3 = storage.v3;
     t.v4 = storage.v4;
+    t.own = storage.own;
     t.keyIndexes = storedKeys(t.manifest, storage);
     t.keyIndexesOf = keyIndexesByField(t.keyIndexes);
   }
@@ -1799,7 +1807,7 @@ class EngineImpl implements Engine {
         }
       }
       // After the schema: the field is there, and of the key's type.
-      if (t.manifest.shard) checkPlace(t.name, t.manifest, fields, this.shardName(), before);
+      if (t.manifest.shard || t.own) checkPlace(t.name, t.manifest, fields, this.shardName(), before, t.own);
       if (t.manifest.within) checkParent(t.name, t.manifest.within, fields, before);
       const size = valueSize(fields);
       if (size > tx.limits.documentSize) {

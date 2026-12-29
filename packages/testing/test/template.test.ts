@@ -33,6 +33,7 @@ const plain = defineSchema({
   shards,
   tables: { notes: defineTable({ text: v.string(), at: v.optional(v.number()) }).index("by_at", ["at"]) },
 });
+const placed = defineSchema({ shards, tables: { placed: defineTable({ org: v.string(), at: v.number() }).shard("org", "org").index("by_org", ["org"]).index("by_org_at", ["org", "at"]), other: defineTable({ x: v.number() }) } });
 /** Every kind of table and index that a shard has. */
 const rich = defineSchema({
   shards,
@@ -99,6 +100,7 @@ const notes = {
 describe("a copy is what the migration makes", () => {
   const schemas = {
     plain,
+    "tables of a kind of shard": placed,
     "every kind of index": rich,
     components: inService(rich, { components: true }),
     "auth replicas": inService(rich, { replicas: true }),
@@ -106,10 +108,14 @@ describe("a copy is what the migration makes", () => {
     "all of them": inService(rich, { components: true, replicas: true, projections: true }),
   };
   it.each(Object.entries(schemas))("%s", (_, schema) => {
-    const key = templateKey(schema);
     const first = open(schema, "global:main");
-    keepTemplate(first.driver.db, key);
-    for (const shard of ["global:main", "org:o1", "user:u1"]) {
+    for (const shard of ["global:main", "org:o1", "org:o2", "user:u1"]) {
+      const key = templateKey(schema, shard);
+      // The first shard's, or its own where its name matters.
+      const same = key === templateKey(schema, "global:main");
+      expect(same).toBe(!(shard.startsWith("org:") && schema.manifest.tables.placed));
+      const from = same ? first : open(schema, shard);
+      keepTemplate(from.driver.db, key);
       const real = open(schema, shard);
       const copy = open(schema, shard, key);
       expect([real.copied, copy.copied]).toEqual([false, true]);
@@ -145,7 +151,7 @@ describe("a copy is what the migration makes", () => {
   });
 
   it("a copy grows, and rolls back", () => {
-    const key = templateKey(plain);
+    const key = templateKey(plain, "org:2");
     keepTemplate(open(plain, "org:1").driver.db, key);
     const { driver } = open(plain, "org:2", key);
     driver.exec("CREATE TABLE big (x TEXT)");
@@ -181,11 +187,12 @@ describe("what a template is for", () => {
     const ab = defineSchema({ tables: { a, b } });
     const ba = defineSchema({ tables: { b, a } });
     expect(ba.manifest.hash).toBe(ab.manifest.hash);
-    expect(templateKey(defineSchema({ tables: { a, b } }))).toBe(templateKey(ab));
+    const keyOf = (s: SchemaDefinition) => templateKey(s, "org:1");
+    expect(keyOf(defineSchema({ tables: { a, b } }))).toBe(keyOf(ab));
     const withSql = defineSchema({ tables: { a, b }, privateSql: { tables: ["l"], ddl: ["create table if not exists l (k text)"] } });
     const [name, kind] = [...ab.indexKinds][0]!;
     const withKind = Object.assign(Object.create(Object.getPrototypeOf(ab) as object) as typeof ab, ab, { indexKinds: new Map([...ab.indexKinds, [name, { ...kind }]]) });
-    expect(new Set([ab, ba, withSql, withKind].map((s) => templateKey(s))).size).toBe(4);
+    expect(new Set([ab, ba, withSql, withKind].map(keyOf)).size).toBe(4);
   });
 
   it("they take a bounded memory together, and the one not used for longest goes first", () => {

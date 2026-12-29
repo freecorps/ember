@@ -12,7 +12,7 @@ import { OUTBOX_DDL } from "./external.ts";
 import type { IndexKind } from "./indexKinds.ts";
 import { fieldOf, layoutOf, tableLayout, type Layout } from "./layout.ts";
 import type { SchemaManifest, TableManifest } from "./schema.ts";
-import { CLASSIC_STORAGE, keyColumn, type TableStorage } from "./storage.ts";
+import { CLASSIC_STORAGE, keyColumn, leftOut, ownColumnSql, type KeyForm, type OwnKey, type TableStorage } from "./storage.ts";
 import type { Doc, IndexSpec, OwnedObject } from "./types.ts";
 
 export { CLASSIC_STORAGE, isCompactSql, isCompactV3Sql, legacyIdIndex, legacyIdIndexSql, readStorage, selectById, storageOfSql, type TableStorage } from "./storage.ts";
@@ -99,31 +99,37 @@ export function indexKey(doc: Doc, fields: readonly string[], sparse: boolean | 
 export type StoredKey = { name: string; column: string; fields: string[]; sparse: boolean };
 
 /** The keys that the rows of a table of this storage hold, in the order of its columns (`by_creation_time` first, where it has one). */
-export const storedKeys = (t: TableManifest, storage: Pick<TableStorage, "v3" | "v4">): StoredKey[] =>
+export const storedKeys = (t: TableManifest, storage: KeyForm): StoredKey[] =>
   dbIndexesOf(t).flatMap((i) => {
-    const column = keyColumn(i.name, storage);
-    return column === undefined ? [] : [{ name: i.name, column, fields: storage.v4 ? i.fields : indexFields(t, i.name)!, sparse: i.sparse === true }];
+    const column = keyColumn(i, storage);
+    return column === undefined ? [] : [{ name: i.name, column, fields: leftOut(i, storage) ? i.fields.slice(1) : storage.v4 ? i.fields : indexFields(t, i.name)!, sparse: i.sparse === true }];
   });
+
+/** A `db` index of the table by its name. */
+export const dbIndex = (t: TableManifest, name: string): IndexSpec => (name === CREATION_INDEX.name ? CREATION_INDEX : t.indexes.find((i) => i.name === name && i.kind === "db")!);
 
 /** What `key.column` holds for a document: null when it is not in the index (sparse). */
 export const storedKeyOf = (key: StoredKey, doc: Doc): Uint8Array | null => indexKey(doc, key.fields, key.sparse);
 
-/** The storage a new table of this format has. */
-const storageOf = (compact: CompactFormat | false): TableStorage => (compact ? { compact: true, legacy: false, v3: compact !== 2, v4: compact === 4 } : CLASSIC_STORAGE);
+/** The storage a new table of this format has. `own`: the shard key that its rows hold (migrate.ts `ownOf`), for format 4. */
+const storageOf = (compact: CompactFormat | false, own?: OwnKey): TableStorage =>
+  compact ? { compact: true, legacy: false, v3: compact !== 2, v4: compact === 4, ...(own && compact === 4 ? { own } : {}) } : CLASSIC_STORAGE;
 
 /**
  * CREATE TABLE of a user table. `compact`: the compact format (storage.ts), or false for classic storage. No default
  * format: a table of format 3 or 4 needs the shard's storage marker set with it (migrate.ts `applyMigration`), so callers
  * say which one they create. `legacy`: the `_legacy` column of a table converted from classic storage.
  */
-export function createTableSql(table: string, layout: Layout, t: TableManifest, compact: CompactFormat | false = false, legacy = false): string {
+export function createTableSql(table: string, layout: Layout, t: TableManifest, compact: CompactFormat | false = false, legacy = false, own?: OwnKey): string {
+  const storage = storageOf(compact, own);
   const cols = [
     `"_rowid" INTEGER PRIMARY KEY`,
     compact ? `"_id" TEXT NOT NULL` : `"_id" TEXT NOT NULL UNIQUE`,
     `"_creationTime" REAL NOT NULL`,
     ...layout.columns.map((c) => `${q(c.field)} ${c.spec.sqlType}`),
     `"_json" TEXT NOT NULL DEFAULT '{}'`,
-    ...storedKeys(t, storageOf(compact)).map((k) => `${q(k.column)} BLOB`),
+    ...storedKeys(t, storage).map((k) => `${q(k.column)} BLOB`),
+    ...(storage.own ? [ownColumnSql(storage.own)] : []),
     ...(compact && legacy ? [`"_legacy" INTEGER`] : []),
   ];
   return `CREATE TABLE ${q(table)} (${cols.join(", ")}) STRICT`;
@@ -135,13 +141,13 @@ export type OwnedByIndex = { index: IndexSpec; objects: OwnedObject[] };
 export function ownedObjects(table: string, t: TableManifest, kinds: ReadonlyMap<string, IndexKind>, layout: Layout, storage: TableStorage): OwnedByIndex[] {
   const out: OwnedByIndex[] = [];
   for (const spec of [CREATION_INDEX, ...t.indexes]) {
-    if (spec === CREATION_INDEX && storage.compact) {
-      // The primary key is the creation order: no SQLite object (format 2 keeps an unindexed key column).
+    if ((spec === CREATION_INDEX && storage.compact) || (spec.kind === "db" && keyColumn(spec, storage) === undefined)) {
+      // The primary key is the order: no SQLite object (format 2 keeps an unindexed key column).
       out.push({ index: spec, objects: [] });
     } else if (spec.kind === "db") {
       const name = `${table}__${spec.name}`;
       // Sparse: a partial index over the documents that have every field (the others keep a NULL key).
-      const col = q(keyColumn(spec.name, storage)!);
+      const col = q(keyColumn(spec, storage)!);
       const where = spec.sparse ? ` WHERE ${col} IS NOT NULL` : "";
       out.push({ index: spec, objects: [{ type: "index", name, sql: `CREATE INDEX ${q(name)} ON ${q(table)} (${col})${where}` }] });
     } else {
@@ -160,9 +166,9 @@ export function ownedObjects(table: string, t: TableManifest, kinds: ReadonlyMap
 }
 
 /** DDL for a brand-new table (all indexes ready, nothing to backfill). */
-export function createTableDdl(table: string, t: TableManifest, kinds: ReadonlyMap<string, IndexKind>, compact: CompactFormat | false = false): string[] {
+export function createTableDdl(table: string, t: TableManifest, kinds: ReadonlyMap<string, IndexKind>, compact: CompactFormat | false = false, own?: OwnKey): string[] {
   const layout = tableLayout(table, t);
-  return [createTableSql(table, layout, t, compact), ...ownedObjects(table, t, kinds, layout, storageOf(compact)).flatMap((o) => o.objects.map((x) => x.sql))];
+  return [createTableSql(table, layout, t, compact, false, own), ...ownedObjects(table, t, kinds, layout, storageOf(compact, own)).flatMap((o) => o.objects.map((x) => x.sql))];
 }
 
 /**

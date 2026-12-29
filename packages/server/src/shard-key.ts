@@ -5,6 +5,7 @@
 import { EmberError } from "./errors.ts";
 import { fieldOf } from "./layout.ts";
 import type { TableManifest } from "./schema.ts";
+import type { OwnKey } from "./storage.ts";
 
 /**
  * Why a document of `table` with `fields` may not be written in `shard`, or undefined when it may: also for a table without
@@ -12,6 +13,9 @@ import type { TableManifest } from "./schema.ts";
  *
  * `before`: the stored document of a patch or a replace. One that was misplaced before the rule was enforced keeps its
  * value: it can be changed, repaired and deleted. No write makes a new one.
+ *
+ * `own`: the key that the table's index keys leave out (storage.ts). Every row holds that very string, and another value with the same text
+ * is refused too.
  */
 export function misplaced(
   table: string,
@@ -19,8 +23,17 @@ export function misplaced(
   fields: Record<string, unknown>,
   shard: string | null | undefined,
   before?: Record<string, unknown>,
+  own?: OwnKey,
 ): { message: string; data: { table: string; field: string; expected: string; shard: string } } | undefined {
   const s = t.shard;
+  if (own) {
+    const x = fieldOf(fields, own.field);
+    if (x === own.value) return undefined;
+    // (The rule below says it better, unless it has nothing against the value.)
+    if (!s || !shard || `${s.name}:${keyOf(x)}` === shard) {
+      return { message: `${table}.${own.field} must be the string ${JSON.stringify(own.value)} in every row of this shard, whose index keys leave it out`, data: { table, field: own.field, expected: own.value, shard: shard ?? "" } };
+    }
+  }
   if (!s || !shard) return undefined;
   const value = keyOf(fieldOf(fields, s.field));
   if (before && keyOf(fieldOf(before, s.field)) === value) return undefined;

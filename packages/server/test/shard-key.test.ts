@@ -102,8 +102,8 @@ describe("a row that is there", () => {
   });
 });
 
-test("taking .shard() off is the way out for a table that is written elsewhere: no row and no index changes", () => {
-  const t = at("org:a");
+test("taking .shard() off is the way out for a table that is written elsewhere: no row and no index changes, where the keys have the shard's", () => {
+  const t = fresh({ schema, shardName: () => "org:a", compactFormat: 3 });
   t.insert("notes", note("a"));
   const stored = () => t.sql(`SELECT * FROM "notes"`).concat(t.sql(`SELECT name, sql, rootpage FROM sqlite_master WHERE tbl_name = 'notes' ORDER BY name`));
   const before = stored();

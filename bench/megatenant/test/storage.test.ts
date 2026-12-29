@@ -36,12 +36,20 @@ describe("storage benchmark", () => {
     expect(runs.compact2.size.keyColumnsPerDoc - runs.compact3.size.keyColumnsPerDoc).toBeCloseTo(45, 1);
   });
 
+  const columns = (f: Format) => new Map(runs[f].size.indexes.map((i) => [i.name, i.column]));
+
   it("format 4 holds the same documents, and leaves the creation time and the id out of every key", () => {
-    expect(runs.compact4.hash).toBe(runs.compact3.hash);
-    const columns = (f: Format) => new Map(runs[f].size.indexes.map((i) => [i.name, i.column]));
-    const [three, four] = [columns("compact3"), columns("compact4")];
+    expect(runs.compact4tied.hash).toBe(runs.compact3.hash);
+    const [three, four] = [columns("compact3"), columns("compact4tied")];
     expect([...four.keys()].sort()).toEqual([...three.keys()].sort());
     for (const [name, bytes] of four) if (name !== "by_external") expect(three.get(name)! - bytes, name).toBeCloseTo(45, 1);
+  });
+
+  it("and with `.shard()` the shard key too, where it leads one; an index on nothing else takes no bytes", () => {
+    expect(runs.compact4.hash).toBe(runs.compact3.hash);
+    const [tied, four] = [columns("compact4tied"), columns("compact4")];
+    expect([...tied.keys()].filter((name) => !four.has(name))).toEqual(["by_org"]);
+    for (const [name, bytes] of four) expect(tied.get(name)! - bytes, name).toBeCloseTo(name.startsWith("by_org_") ? ORG.length + 2 : 0, 1);
   });
 
   it("only classic storage has an index of ids and one of creation times", () => {

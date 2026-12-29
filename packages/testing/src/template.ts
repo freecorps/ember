@@ -17,13 +17,21 @@ const kindId = (kind: object): number => {
   return kindIds.get(kind)!;
 };
 
+const hashes = new WeakMap<SchemaDefinition, string>();
+
 /**
- * All that the migration of an empty shard depends on: neither its name nor the clock (test/template.test.ts). The manifest as
- * it is stored, since schemas with the same hash may have their tables in another order.
+ * All that the migration of an empty shard depends on: not the clock (test/template.test.ts), and the shard's name only where it has
+ * tables of its kind (`.shard()`), whose index keys leave that name's key out. The manifest as it is stored, since schemas with the same
+ * hash may have their tables in another order.
  */
-export function templateKey(schema: SchemaDefinition): string {
-  const kinds = [...schema.indexKinds].map(([name, kind]) => [name, kindId(kind)]);
-  return createHash("sha256").update(JSON.stringify([kinds, schema.privateSql ?? null, schema.manifest])).digest("hex");
+export function templateKey(schema: SchemaDefinition, shard: string): string {
+  let hash = hashes.get(schema);
+  if (hash === undefined) {
+    const kinds = [...schema.indexKinds].map(([name, kind]) => [name, kindId(kind)]);
+    hashes.set(schema, (hash = createHash("sha256").update(JSON.stringify([kinds, schema.privateSql ?? null, schema.manifest])).digest("hex")));
+  }
+  const own = Object.values(schema.manifest.tables).some((t) => t.shard && shard.startsWith(`${t.shard.name}:`)) ? shard : "";
+  return `${hash} ${own}`;
 }
 
 /** Makes `db`, still empty, the database of a migrated shard. False: there is no template, and the shard has to migrate. */

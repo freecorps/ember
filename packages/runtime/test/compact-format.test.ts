@@ -2,7 +2,7 @@
 // (`defineApp({ storage: { compactFormat } })`) or by the Worker entry (`createEmberWorker({ compactFormat })`), it decides
 // the format of the tables a shard's migration creates. Default 4 (keys without `_creationTime` and `_id` in `_t_*` columns, marker "4").
 import { runInDurableObject } from "cloudflare:test";
-import { defineApp, type SchemaManifest } from "@freecorps/ember-server";
+import { defineApp, defineSchema, defineShard, defineTable, v, type SchemaManifest } from "@freecorps/ember-server";
 import { afterEach, describe, expect, it } from "vitest";
 import { compactFormatOf, setEmberConfig, type EmberConfig } from "../src/config.ts";
 import { createEmberWorker } from "../src/index.ts";
@@ -16,7 +16,7 @@ async function storageOf(shard: string) {
   return runInDurableObject(shardStub(shard), (_i, state) => {
     const sql = state.storage.sql.exec("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'messages'").one().sql as string;
     const marker = state.storage.sql.exec("SELECT value FROM _ember_meta WHERE key = 'storage'").toArray()[0]?.value ?? null;
-    return { keys: [...sql.matchAll(/"(_[kt]_\w+)"/g)].map((m) => m[1]), marker };
+    return { keys: [...sql.matchAll(/"(_(?:[kts]|own)_\w+)"/g)].map((m) => m[1]), marker };
   });
 }
 
@@ -28,6 +28,18 @@ describe("compactFormat", () => {
 
   it("default: new tables are format 4, marker 4", async () => {
     expect(await storageOf("cf:default")).toEqual({ keys: ["_t_by_channel"], marker: "4" });
+  });
+
+  // A shard learns its name from its first request, and makes its tables before that: from the object's own name.
+  it("a `.shard()` table of a new shard leaves its key out of the index keys, and only in a shard of its kind", async () => {
+    const messages = defineTable({ channel: v.string(), body: v.string() }).shard("cf", "channel").index("by_channel", ["channel"]).index("by_body", ["channel", "body"]);
+    // (The test Worker's triggers are for other tables.)
+    const { triggers: _, ...rest } = config;
+    setEmberConfig({ ...rest, schema: defineSchema({ shards: { cf: defineShard({ key: v.string() }) }, tables: { messages } }) as unknown as EmberConfig["schema"] });
+    expect(await storageOf("cf:c")).toEqual({ keys: ["_s_by_body", "_own_channel"], marker: "4" });
+    const rows = await runInDurableObject(shardStub("cf:c"), (_i, state) => state.storage.sql.exec(`SELECT channel, hex(_own_channel) AS own FROM messages`).toArray());
+    expect(rows).toEqual([{ channel: "c", own: "076300" }]);
+    expect(await runInDurableObject(shardStub("other:c"), (_i, state) => state.storage.sql.exec("SELECT name FROM pragma_table_xinfo('messages') WHERE name GLOB '_[a-z]*_*'").toArray().map((r) => r.name))).toEqual(["_t_by_channel", "_t_by_body"]);
   });
 
   it("createEmberWorker({ compactFormat: 3 }): new tables are format 3, marker 3: a runtime before format 4 reads the shard", async () => {

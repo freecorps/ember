@@ -3,7 +3,7 @@
 // walks there, `WALKS=n` sets how many.
 import { bytesToBase64, compareBytes, concatBytes, decodeKey, elementsEnd, encodeKey, keySuccessor, prefixEnd } from "@freecorps/ember-values";
 import { describe, expect, test } from "vitest";
-import { createEngine, defineSchema, defineTable, mutationGeneric, queryGeneric, v } from "../src/index.ts";
+import { createEngine, defineSchema, defineShard, defineTable, mutationGeneric, queryGeneric, v } from "../src/index.ts";
 import { sqlScan, type ScannedRow } from "../src/query.ts";
 import { seededRandom } from "../src/ids.ts";
 import { createNodeSqliteDriver } from "../src/testing.ts";
@@ -11,9 +11,9 @@ import { createNodeSqliteDriver } from "../src/testing.ts";
 type Row = Record<string, any>;
 const [SEED, WALKS] = [Number(process.env.SEED ?? 1), Number(process.env.WALKS ?? 25)];
 
-const table = () =>
-  defineTable({ s: v.string(), n: v.number(), x: v.optional(v.any()), o: v.optional(v.object({ deep: v.optional(v.union(v.string(), v.number(), v.null())) })), i: v.optional(v.int64()), b: v.optional(v.bytes()) });
-const INDEXES: Record<string, string[]> = { by_s: ["s"], by_n_s: ["n", "s"], by_x: ["x"], by_deep: ["o.deep", "n"], by_i: ["i"], by_b: ["b"], sparse_x: ["x", "s"], by_time_s: ["_creationTime", "s"] };
+const fields = { s: v.string(), n: v.number(), x: v.optional(v.any()), o: v.optional(v.object({ deep: v.optional(v.union(v.string(), v.number(), v.null())) })), i: v.optional(v.int64()), b: v.optional(v.bytes()) };
+const table = () => defineTable(fields);
+const PLAIN: Record<string, string[]> = { by_s: ["s"], by_n_s: ["n", "s"], by_x: ["x"], by_deep: ["o.deep", "n"], by_i: ["i"], by_b: ["b"], sparse_x: ["x", "s"], by_time_s: ["_creationTime", "s"] };
 const schema = defineSchema({
   tables: {
     t: table()
@@ -27,6 +27,25 @@ const schema = defineSchema({
       .index("by_time_s", ["_creationTime", "s"]),
   },
 });
+
+/** The same in a shard `org:a`, whose key the indexes led by `org` leave out (`_s_*`), and `by_org` whole. */
+const ORG = "a";
+const OWN: Record<string, string[]> = { by_org: ["org"], by_org_s: ["org", "s"], by_org_n_s: ["org", "n", "s"], by_org_x: ["org", "x"], by_org_deep: ["org", "o.deep"], sparse_org_x: ["org", "x", "n"], sparse_org: ["org"], by_org_time_s: ["org", "_creationTime", "s"], by_s_org: ["s", "org"], by_n_s: ["n", "s"] };
+const ownTable = () =>
+  defineTable({ ...fields, org: v.string() })
+    .shard("org", "org")
+    .index("by_org", ["org"])
+    .index("by_org_s", ["org", "s"])
+    .index("by_org_n_s", ["org", "n", "s"])
+    .index("by_org_x", ["org", "x"])
+    .index("by_org_deep", ["org", "o.deep"])
+    .index("sparse_org_x", ["org", "x", "n"], { sparse: true })
+    .index("sparse_org", ["org"], { sparse: true })
+    .index("by_org_time_s", ["org", "_creationTime", "s"])
+    .index("by_s_org", ["s", "org"])
+    .index("by_n_s", ["n", "s"]);
+const org = defineShard({ key: v.string() });
+const ownSchema = defineSchema({ shards: { org }, tables: { t: ownTable() } });
 
 type Op = ["eq" | "gt" | "gte" | "lt" | "lte", string, unknown];
 type Spec = { index: string; range: Op[]; desc: boolean; filter?: number; page?: { numItems: number; cursor: string | null; endCursor?: string }; take?: number };
@@ -48,10 +67,10 @@ const write = mutationGeneric({
   },
 });
 
-function shard(compactFormat: 3 | 4, seed: number, now = 1_700_000_000_000) {
+function shard(compactFormat: 3 | 4, seed: number, now = 1_700_000_000_000, own = false) {
   const driver = createNodeSqliteDriver();
   const clock = { now };
-  const engine = createEngine({ schema, functions: { t: { read, write } }, driver, compactFormat, now: () => clock.now, random: seededRandom(seed) });
+  const engine = createEngine({ schema: own ? ownSchema : schema, functions: { t: { read, write } }, driver, compactFormat, ...(own ? { shardName: () => `org:${ORG}` } : {}), now: () => clock.now, random: seededRandom(seed) });
   engine.migrate();
   return { driver, engine, clock };
 }
@@ -69,20 +88,24 @@ const STRINGS = ["", "a", "a", "a", "ab", "a\0", "a\0b", "\0", "é", "\ud800", "
 const NUMBERS = [0, -0, 1, 1, 1, -1, NaN, Infinity, -Infinity, 1.5, Number.MAX_VALUE, Number.MIN_VALUE];
 const ANY: unknown[] = [undefined, null, 1, 1, 1n, -(2n ** 63n), true, false, "a", "a\0", new Uint8Array([0, 255]), [], ["a"], ["a", 1], {}, { k: "a" }, { k: [1, { z: null }] }, NaN];
 
+/** This shard's key, mostly, and others on each side of it, also one that it starts. */
+const ORGS: unknown[] = [ORG, ORG, ORG, ORG, ORG, ORG, ORG, ORG, "", "a\0", "a\0b", "ab", "b", null, undefined, 1];
+
 /** What each read of a walk gave, so that a model whose reads all fail alike is no proof. */
 const seen: string[] = [];
 
-function walk(seed: number) {
+function walk(seed: number, own: boolean) {
+  const INDEXES = own ? OWN : PLAIN;
   const r = seededRandom(seed);
   const pick = <T,>(xs: readonly T[]): T => xs[Math.floor(r() * xs.length)]!;
-  const [a, b] = [shard(3, seed), shard(4, seed)];
+  const [a, b] = [shard(3, seed, undefined, own), shard(4, seed, undefined, own)];
   const both = <T,>(what: (s: Shard) => T): T => {
     const [x, y] = [outcome(() => what(a)), outcome(() => what(b))];
     expect(y, `SEED=${seed}`).toEqual(x);
     return y as T;
   };
   const opt = (k: string, x: unknown): Row => (x === undefined ? {} : { [k]: x });
-  const doc = (): Row => ({ s: pick(STRINGS), n: pick(NUMBERS), ...opt("x", pick(ANY)), ...(r() < 0.7 ? { o: opt("deep", pick([undefined, null, "a", "ab", 1, NaN])) } : {}), ...opt("i", pick([undefined, 0n, -1n, 2n ** 62n])), ...opt("b", pick([undefined, new Uint8Array([]), new Uint8Array([0]), new Uint8Array([0, 255, 1])])) });
+  const doc = (): Row => ({ ...(own ? { org: ORG } : {}), s: pick(STRINGS), n: pick(NUMBERS), ...opt("x", pick(ANY)), ...(r() < 0.7 ? { o: opt("deep", pick([undefined, null, "a", "ab", 1, NaN])) } : {}), ...opt("i", pick([undefined, 0n, -1n, 2n ** 62n])), ...opt("b", pick([undefined, new Uint8Array([]), new Uint8Array([0]), new Uint8Array([0, 255, 1])])) });
   let ids: string[] = [];
   const mutate = (n: number) => {
     const ops = Array.from({ length: n }, () => {
@@ -101,9 +124,18 @@ function walk(seed: number) {
     ids.push(...(value.filter((x) => typeof x === "string") as string[]));
   };
   mutate(60);
-  const values = (f: string): readonly unknown[] => (f === "s" ? STRINGS : f === "n" ? NUMBERS : f === "o.deep" ? [undefined, null, "a", 1, NaN] : f === "i" ? [undefined, 0n, -1n] : f === "b" ? [undefined, new Uint8Array([0])] : ANY);
+  // No write puts another key in, and one that says the same changes nothing.
+  if (own) {
+    const id = pick(ids);
+    for (const op of [{ insert: { ...doc(), org: "b" } }, { patch: [id, { org: "a\0" }] }, { replace: [id, { ...doc(), org: "" }] }]) expect(both((s) => s.engine.runMutation("t:write", { ops: [op] }))).toEqual({ error: "WrongShard" });
+    // (Of a document whose strings read back as they were: where one does not, format 3 writes the keys with `org` again from what it reads.)
+    const insert = { ...doc(), s: "z" };
+    const [whole] = both((s) => s.engine.runMutation("t:write", { ops: [{ insert }] }).value) as [string];
+    both((s) => s.engine.runMutation("t:write", { ops: [{ patch: [whole, { org: ORG, n: 1 }] }] }).value);
+  }
+  const values = (f: string): readonly unknown[] => (f === "org" ? ORGS : f === "s" ? STRINGS : f === "n" ? NUMBERS : f === "o.deep" ? [undefined, null, "a", 1, NaN] : f === "i" ? [undefined, 0n, -1n] : f === "b" ? [undefined, new Uint8Array([0])] : ANY);
   const range = (index: string): Op[] => {
-    const docs = both((s) => s.engine.runQuery("t:read", { spec: { index: "by_s", range: [], desc: false } }).value) as Row[];
+    const docs = both((s) => s.engine.runQuery("t:read", { spec: { index: "by_n_s", range: [], desc: false } }).value) as Row[];
     const out: Op[] = [];
     for (const f of new Set([...INDEXES[index]!, "_creationTime", "_id"])) {
       const d = pick(docs);
@@ -157,6 +189,7 @@ function walk(seed: number) {
       const key = pick(whole);
       const cut = elementsEnd(key, 1 + Math.floor(r() * (INDEXES[index]!.length + 2)));
       const at = key.slice(0, cut);
+      if (own && r() < 0.15) return concatBytes(encodeKey([pick(ORGS)]), pick([new Uint8Array(0), Uint8Array.of(0xff), key]));
       return pick([() => key, () => keySuccessor(key), () => at, () => prefixEnd(at), () => keySuccessor(at), () => key.slice(0, Math.floor(r() * key.length)), () => concatBytes(at, Uint8Array.of(pick([0, 1, 3, 4, 5, 7, 255]), pick([0, 255])))])();
     };
     for (let k = 0; k < 12; k++) {
@@ -170,7 +203,13 @@ function walk(seed: number) {
 
 describe("format 4 against format 3", () => {
   test("random writes, ranges, pages, cursors and bounds", () => {
-    for (let i = 0; i < WALKS; i++) walk(SEED + i);
+    for (let i = 0; i < WALKS; i++) walk(SEED + i, false);
+    expect(seen.filter((x) => x === "rows").length / seen.length).toBeGreaterThan(0.4);
+  }, 600_000);
+
+  test("the same without the shard key, asked for with it and with others", () => {
+    seen.length = 0;
+    for (let i = 0; i < WALKS; i++) walk(SEED + i, true);
     expect(seen.filter((x) => x === "rows").length / seen.length).toBeGreaterThan(0.4);
   }, 600_000);
 
@@ -254,7 +293,7 @@ describe("what format 4 reads", () => {
       const n = read({ index: "by_s", range: [], desc, page: { numItems: 5, cursor: p.continueCursor } });
       read({ index: "by_s", range: [], desc, page: { numItems: 5, cursor: p.continueCursor, endCursor: n.continueCursor } });
       read({ index: "by_s", range: [["eq", "s", "b"], ["gt", "_creationTime", ct], ["lt", "_creationTime", ct + 1]], desc, take: 5 });
-      for (const index of Object.keys(INDEXES)) read({ index, range: [], desc, take: 1 });
+      for (const index of Object.keys(PLAIN)) read({ index, range: [], desc, take: 1 });
     }
     expect([...pairs].sort()).toEqual([0, 1, 2]);
   });
@@ -341,6 +380,119 @@ describe("which tables are of format 4", () => {
     const after = engine(d, plain().index("by_s", ["s"]));
     expect([columns(d), marker(d)]).toEqual([["_t_by_s"], "4"]);
     expect((after.runQuery(queryGeneric({ handler: (ctx) => (ctx.db as any).query("t").withIndex("by_s", (q: any) => q.eq("s", "2")).collect() }) as any).value as Row[]).map((x) => x.s)).toEqual(["2"]);
+  });
+
+  // What a `.shard()` table's keys leave out (`_s_*`), and when.
+  describe("without the shard key", () => {
+    type Opts = { shard?: string | null; bornAs?: string; format?: 3; key?: any; valid?: boolean; kind?: string };
+    const org = (key: any) => defineShard({ key });
+    const notes = (key: any = v.string()) => defineTable({ org: key, s: v.string() });
+    const open = (d: ReturnType<typeof createNodeSqliteDriver>, t: any, { shard = "org:a", bornAs, format, key = v.string(), valid = true, kind = "org" }: Opts = {}) => {
+      const e = createEngine({ schema: defineSchema({ shards: { [kind]: org(key) } as any, tables: { t }, schemaValidation: valid }), driver: d, shardName: () => shard, ...(bornAs ? { bornAs } : {}), ...(format ? { compactFormat: format } : {}), now: () => 1_700_000_000_000 + clock++ });
+      const report = e.migrate();
+      const staged = report.staged.map((x) => x.index);
+      while (!e.backfillStep(1).done);
+      return { staged, steps: report.steps.map((x) => x.op), tx: (fn: (db: any) => unknown) => e.runMutation(mutationGeneric({ handler: (ctx) => fn(ctx.db) }) as any).value as any, all: (index: string, org: unknown = "a") => (e.runQuery(queryGeneric({ handler: (ctx) => (ctx.db as any).query("t").withIndex(index, (q: any) => q.eq("org", org)).collect() }) as any).value as Row[]).map((x) => [x.org, x.s]) };
+    };
+    let clock = 0;
+    const forms = (d: ReturnType<typeof createNodeSqliteDriver>) => [
+      ...(d.exec(`SELECT name FROM pragma_table_xinfo('t') WHERE name GLOB '_[a-z]*_*'`).rows as Array<{ name: string }>).map((x) => x.name),
+      ...(d.exec(`SELECT name FROM sqlite_master WHERE type = 'index' ORDER BY name`).rows as Array<{ name: string }>).map((x) => x.name).filter((x) => x.startsWith("t__")),
+    ];
+    const both = (t: any) => t.index("by_org", ["org"]).index("by_org_s", ["org", "s"]).index("by_s", ["s"]);
+    const SHORT = ["_s_by_org_s", "_t_by_s", "_own_org", "t__by_org_s", "t__by_s"];
+    const WHOLE = ["_t_by_org", "_t_by_org_s", "_t_by_s", "t__by_org", "t__by_org_s", "t__by_s"];
+    const made = (t: any, o?: Opts) => {
+      const d = createNodeSqliteDriver();
+      open(d, t, o);
+      return forms(d);
+    };
+
+    test("a new table in a shard of its kind; an index on that key alone is the primary key", () => {
+      const d = createNodeSqliteDriver();
+      open(d, both(notes().shard("org", "org")));
+      expect([forms(d), marker(d)]).toEqual([SHORT, "4"]);
+      // The name of the object is enough: a new shard makes its tables before its first request says it.
+      expect(made(both(notes().shard("org", "org")), { shard: null, bornAs: "org:a" })).toEqual(SHORT);
+      for (const key of [v.id("t"), v.literal("a"), v.union(v.literal("a"), v.literal("b"))]) expect(made(both(notes(key).shard("org", "org")), { key })).toEqual(SHORT);
+    });
+
+    test("not where a row may hold something else, or read back as something else", () => {
+      const t = (key?: any) => both(notes(key).shard("org", "org"));
+      expect(made(both(notes()))).toEqual(WHOLE);
+      for (const shard of [null, "user:a", "global:main", "org", "orgs:a", "org:a\0", "org:\ud800"]) expect(made(t(), { shard }), String(shard)).toEqual(WHOLE);
+      for (const key of [v.number(), v.int64(), v.union(v.string(), v.number()), v.union(v.literal("a"), v.literal(1))]) expect(made(t(key), { key })).toEqual(WHOLE);
+      expect(made(t(), { format: 3 }).filter((c) => /^_[^k]_|^_own/.test(c))).toEqual([]);
+    });
+
+    test("every write holds the very key, also without schema validation", () => {
+      const d = createNodeSqliteDriver();
+      const { tx, all } = open(d, both(notes().shard("org", "org")), { shard: "org:5", valid: false });
+      const id = tx((db) => db.insert("t", { org: "5", s: "x" }));
+      for (const org of [5, 5n, "a", null, undefined, ["5"]]) {
+        expect(outcome(() => tx((db) => db.insert("t", { org, s: "x" }))), String(org)).toEqual({ error: "WrongShard" });
+        expect(outcome(() => tx((db) => db.patch(id, { org }))), String(org)).toEqual({ error: "WrongShard" });
+      }
+      expect(() => tx((db) => db.insert("t", { org: 5, s: "x" }))).toThrow('t.org must be the string "5" in every row of this shard');
+      expect([all("by_org", "5"), all("by_org", 5), all("by_org_s", "5")]).toEqual([[["5", "x"]], [], [["5", "x"]]]);
+    });
+
+    test("an index that is added leaves it out too, and one on the key alone has nothing to build", () => {
+      const d = createNodeSqliteDriver();
+      const sharded = () => notes().shard("org", "org");
+      const e = open(d, sharded());
+      expect([forms(d), marker(d)]).toEqual([["_own_org"], "4"]);
+      e.tx((db) => ["y", "x"].forEach((s) => db.insert("t", { org: "a", s })));
+      const one = open(d, sharded().index("by_org", ["org"]));
+      expect([one.staged, one.all("by_org")]).toEqual([[], [["a", "y"], ["a", "x"]]]);
+      // (The shard's own word on its name may be missing at a later start, and the format asked for another.)
+      const more = open(d, both(sharded()), { shard: null, format: 3 });
+      expect([more.staged, more.all("by_org_s"), forms(d)]).toEqual([["by_org_s", "by_s"], [["a", "x"], ["a", "y"]], ["_own_org", "_s_by_org_s", "_t_by_s", "t__by_org_s", "t__by_s"]]);
+      // Dropped again, all of them.
+      expect(open(d, sharded()).steps).toEqual(["dropIndex", "dropIndex"]);
+      expect(forms(d)).toEqual(["_own_org"]);
+    });
+
+    test("a schema by which rows may hold another key puts it back in every index led by it, and only then takes one", () => {
+      const next: Array<[string, any, Opts]> = [
+        ["no .shard()", both(notes()), {}],
+        ["another kind", both(notes().shard("team", "org")), { kind: "team" }],
+      ];
+      for (const [what, t, o] of next) {
+        const d = createNodeSqliteDriver();
+        const was = open(d, both(notes().shard("org", "org")));
+        was.tx((db) => ["y", "x"].forEach((s) => db.insert("t", { org: "a", s })));
+        const now = open(d, t, o);
+        expect(now.staged, what).toEqual(["by_org", "by_org_s"]);
+        expect(now.steps, what).toContain("keepShardKey");
+        expect(forms(d).toSorted(), what).toEqual(WHOLE.toSorted());
+        expect([now.all("by_org"), now.all("by_org_s")], what).toEqual([[["a", "y"], ["a", "x"]], [["a", "x"], ["a", "y"]]]);
+        if (what === "no .shard()") now.tx((db) => db.insert("t", { org: "b", s: "z" })), expect(now.all("by_org_s", "b")).toEqual([["b", "z"]]);
+        // And back: the table stays as it is, for a row may be of another shard.
+        open(d, both(notes().shard("org", "org")));
+        expect(forms(d).toSorted(), what).toEqual(WHOLE.toSorted());
+      }
+      // A wider type, which a table with rows takes where the key is in an object.
+      const nested = (key: any) => defineTable({ o: v.object({ org: key }), s: v.string() }).shard("org", "o.org" as never).index("by_org", ["o.org"] as never).index("by_org_s", ["o.org", "s"] as never);
+      const d = createNodeSqliteDriver();
+      open(d, nested(v.string())).tx((db) => db.insert("t", { o: { org: "a" }, s: "x" }));
+      expect(forms(d)).toEqual(["_s_by_org_s", "_own_o.org", "t__by_org_s"]);
+      const wide = v.union(v.string(), v.number());
+      expect(open(d, nested(wide), { key: wide }).staged).toEqual(["by_org", "by_org_s"]);
+      expect(forms(d).toSorted()).toEqual(["_t_by_org", "_t_by_org_s", "t__by_org", "t__by_org_s"]);
+    });
+
+    test("an import takes one back to classic storage with every key whole", () => {
+      const keys = (format: 3 | 4) => {
+        const s = shard(format, 5, undefined, true);
+        s.engine.runMutation("t:write", { ops: STRINGS.map((x, i) => ({ insert: { org: ORG, s: x, n: i, ...(i % 2 ? { x: ANY[i] ?? null } : {}) } })) });
+        s.engine.importer.begin({ tables: ["t"] });
+        const names = (s.driver.exec(`SELECT name FROM pragma_table_xinfo('t') WHERE name GLOB '_[a-z]*_*' ORDER BY name`).rows as Array<{ name: string }>).map((c) => c.name);
+        expect(names).toEqual(["by_creation_time", ...Object.keys(OWN)].map((i) => `_k_${i}`).sort());
+        return s.driver.exec(`SELECT _id, ${names.map((c) => `"${c}", typeof("${c}") AS "is ${c}"`).join(", ")} FROM t ORDER BY _rowid`).rows;
+      };
+      expect(keys(4)).toEqual(keys(3));
+    });
   });
 
   test("an import takes one back to classic storage with every key whole, also those that the document no longer gives", () => {
