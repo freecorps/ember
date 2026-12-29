@@ -63,6 +63,7 @@ const CODES: Record<EmberErrorCode, "nothing" | "may have written" | "not a muta
   DocumentExists: "nothing",
   ParentNotFound: "nothing",
   ChildrenExist: "nothing",
+  RetainedRowImmutable: "nothing",
   LimitExceeded: "nothing",
   Unavailable: "nothing",
 };

@@ -1,5 +1,5 @@
 // One batch of a migration: a page of a query, each document through `migrateOne`. What both entries' `define` run.
-import type { AnyDataModel, MutationCtx, OrderedQuery, PaginationResult } from "@freecorps/ember-server";
+import { writeRetained, type AnyDataModel, type MutationCtx, type OrderedQuery, type PaginationResult } from "@freecorps/ember-server";
 import { compareValues } from "@freecorps/ember-values";
 import type { DryRunReport } from "./component.ts";
 
@@ -76,8 +76,15 @@ function trackWrites(ctx: MutationCtx<AnyDataModel>): { ctx: MutationCtx<AnyData
   return t;
 }
 
-/** A page of `query`, each document through `migrateOne`; the patches it returns are applied. */
-export function runBatch(ctx: MutationCtx<AnyDataModel>, query: { paginate: OrderedQuery<AnyDataModel[string]>["paginate"] }, a: { cursor: string | null; batchSize: number; dryRun?: boolean | undefined }, migrateOne: MigrateOne) {
+/**
+ * A page of `query`, each document through `migrateOne`; the patches it returns are applied. Rows that `.retain()` froze are
+ * migrated too: a schema change that needs every row would have no way there otherwise.
+ */
+export function runBatch(...a: Parameters<typeof batch>): ReturnType<typeof batch> {
+  return writeRetained(a[0], () => batch(...a));
+}
+
+function batch(ctx: MutationCtx<AnyDataModel>, query: { paginate: OrderedQuery<AnyDataModel[string]>["paginate"] }, a: { cursor: string | null; batchSize: number; dryRun?: boolean | undefined }, migrateOne: MigrateOne) {
   const page: PaginationResult<Doc> = query.paginate({ cursor: a.cursor, numItems: a.batchSize });
   let changed = 0;
   const samples: DryRunReport["samples"] = [];

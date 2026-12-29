@@ -148,6 +148,7 @@ were done get it twice.
 - That flow needs the field to keep its storage when it becomes required. An optional field that also accepts `null`
   (`v.optional(v.union(v.string(), v.null()))`) lives in the JSON column, and the required one gets a column of its
   own: the planner refuses that change on a table with data even when every document has the field.
+- Rows that `.retain()` froze are migrated like any other, for as long as they are in the shard.
 - Not to be confused with `ember migrate convex`, the codemod.
 
 Contract: [`docs/design/contracts.md`](https://github.com/freecorps/ember/blob/main/docs/design/contracts.md),

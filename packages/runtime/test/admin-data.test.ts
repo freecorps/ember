@@ -82,6 +82,7 @@ describe("dashboard data endpoints", () => {
       orders: defineTable(org).shard("org", "org"),
       lines: defineTable({ ...org, order: v.id("orders") }).shard("org", "org").within("orders", "order", { onDelete: "restrict" }),
       parts: defineTable({ ...org, line: v.id("lines") }).shard("org", "org").within("lines", "line", { onDelete: "cascade" }),
+      bills: defineTable({ ...org, paidAt: v.number() }).shard("org", "org").index("by_paid", ["paidAt"]).retain({ hot: "1d", by: "paidAt" }),
     };
     const schema = defineSchema({ shards: { org: defineShard({ key: v.string() }) }, tables });
     // (`createEmberWorker` adds these to an app's own.)
@@ -106,6 +107,10 @@ describe("dashboard data endpoints", () => {
       const long = (await insert("lines", { order: (await insert("orders", {})).body.value })).body.value;
       for (let i = 0; i < 9; i++) await insert("parts", { line: long });
       expect([await remove("lines", long), await parts()]).toEqual([[400, "TooManyDocumentsRead"], 9]);
+      // An operator does not change a row that is old enough to leave the shard either (`.retain()`).
+      const paid = (await insert("bills", { paidAt: 1 })).body.value;
+      const patched = await admin("data/patch", { shard, table: "bills", id: paid, fields: { paidAt: 2 } });
+      expect([patched.status, patched.body.error?.code, await remove("bills", paid)]).toEqual([409, "RetainedRowImmutable", [409, "RetainedRowImmutable"]]);
     } finally {
       setEmberConfig(config);
     }

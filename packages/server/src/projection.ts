@@ -8,6 +8,7 @@ import { canonicalJson } from "./canonical-json.ts";
 import type { DatabaseReader, TableNamesIn } from "./functions.ts";
 import { projectionIdOf, projectionTableManifest } from "./projection-target.ts";
 import { REPLICATED_SOURCE } from "./replica.ts";
+import { topTable } from "./retain.ts";
 import type { AnyDataModel, GenericDataModel, SchemaManifest } from "./schema.ts";
 import { sha256Hex } from "./sha256.ts";
 
@@ -180,6 +181,9 @@ export function checkProjections(projections: readonly ProjectionDefinition[], s
       const t = Object.hasOwn(schema.tables, table) ? schema.tables[table] : undefined;
       if (!t) throw new Error(`Projection ${p.name}: from: the schema has no table ${table}`);
       if (t.replicated) throw new Error(`Projection ${p.name}: from: ${table} is .replicated(), so one change to it would make every shard send its row`);
+      const top = topTable(schema, table);
+      const retain = schema.tables[top]!.retain;
+      if (retain && !retain.aggregates) throw new Error(`Projection ${p.name}: from: the rows of ${table} leave the shard when they are old (.retain() of ${top}), and map reads only what is in it. Say aggregates: "hot" there if that is what the projection is about`);
       if (t.shard && t.shard.name !== shard) throw new Error(`Projection ${p.name}: from: ${table} is in the shards of ${t.shard.name}, not in those of ${shard}`);
     }
   }

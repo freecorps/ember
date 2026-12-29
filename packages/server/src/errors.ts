@@ -94,6 +94,8 @@ export type EmberErrorCode =
   | "ParentNotFound"
   /** A delete of a row that others are within, with `onDelete: "restrict"`. `data`: `{ table, id, child }`. */
   | "ChildrenExist"
+  /** A write to a row that is old enough to leave the shard (`.retain()`), or an insert within one. `data`: `{ table, id, root }`. */
+  | "RetainedRowImmutable"
   /** `ctx.db.insert(table, doc, { id })` with an id a document already has (an insert never overwrites). */
   | "DocumentExists"
   /**
@@ -347,6 +349,7 @@ export const REFUSAL_CODES: ReadonlySet<string> = new Set([
   "DocumentExists",
   "ParentNotFound",
   "ChildrenExist",
+  "RetainedRowImmutable",
   "bad_shard",
 ]);
 

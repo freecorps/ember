@@ -98,7 +98,7 @@ const OPTION_KEYS = new Set(["where", "after", "batch", "maxAttempts", "coalesce
 
 const flatten = (s: Shape): Shape[] => (s.kind === "union" ? s.members.flatMap(flatten) : [s]);
 /** `v.number()`, optional or not, or a union of numbers and `v.null()`. */
-const isDueField = (f: FieldShape): boolean => {
+export const isDueField = (f: FieldShape): boolean => {
   const members = flatten(f.shape);
   return members.every((m) => m.kind === "number" || m.kind === "null") && members.some((m) => m.kind === "number");
 };
@@ -262,7 +262,7 @@ type IsDueValue<T> = 0 extends 1 & T
         : false
     : false;
 /** A `where` value: what the field holds, never `undefined` (`resolveDue` refuses it). */
-type DueWhereValue<Doc, K extends string> = Exclude<FieldTypeFromPath<Doc, K>, undefined>;
+export type DueWhereValue<Doc, K extends string> = Exclude<FieldTypeFromPath<Doc, K>, undefined>;
 /** The index fields before `D` (the `where` prefix). */
 export type DuePrefixOf<Fields extends readonly string[], D, Acc extends string = never> = Fields extends readonly [infer H extends string, ...infer R extends string[]]
   ? H extends D

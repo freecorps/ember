@@ -75,6 +75,7 @@ import {
   internalQueryGeneric,
   makeFunctionReference,
   v,
+  writeRetained,
   type E2eeClientManifest,
   type E2eeClientTable,
 } from "@freecorps/ember-server";
@@ -1156,7 +1157,8 @@ export class E2eeMigrations {
         args: { table: v.string(), direction: vDirection, item: vItem },
         handler: (c0: unknown, a): Applied => {
           const ctx = c0 as Ctx;
-          return self.applied(ctx, a.table, a.direction, a.item as MigrationItem);
+          // Rows that `.retain()` froze too: they would stay in clear, or under an old key, and the job could not end.
+          return writeRetained(ctx, () => self.applied(ctx, a.table, a.direction, a.item as MigrationItem));
         },
       }),
 

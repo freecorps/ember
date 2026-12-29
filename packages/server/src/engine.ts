@@ -75,7 +75,7 @@ import type { AuthCtx, Doc, FilterExpr, Identity, Job, ReadSet, RowChange } from
 import { checkAccess, resolveReference, scopesOf, TABLE_SEP, type ComponentScopes, type Scope } from "./components.ts";
 import { isRuntimeFunction, runtimeFunctionError } from "./runtime-names.ts";
 import { deterministicSection } from "./env.ts";
-import { keepScope } from "./sync-value.ts";
+import { keepScope, syncValue } from "./sync-value.ts";
 import { resolveTriggers, skipsNested, type Change, type TriggersDefinition } from "./triggers.ts";
 import { NO_TXN, TxnFrame, type TxnState, type TxnStateSlot } from "./txn.ts";
 import {
@@ -90,7 +90,8 @@ import {
 } from "./scheduled.ts";
 import { isGroupApplier, isReplicaApplier, readReplicaStatus, receivesReplicated, REPLICA_FLUSH, REPLICA_FOREIGN, REPLICA_ID_INDEX, REPLICA_INSERT, REPLICA_PART, REPLICA_SQL, type ReplicaStatus, REPLICATED_SOURCE, replicatedTablesOf, shardKindOf } from "./replica.ts";
 import { idMicros } from "./ids.ts";
-import { childrenOf, type WithinManifest } from "./groups.ts";
+import { childrenOf, groupRoot, type WithinManifest } from "./groups.ts";
+import { retainRules, WRITE_RETAINED, type RetainRule } from "./retain.ts";
 import { checkPlace } from "./shard-key.ts";
 
 import { addUsage, checkLimits, DEFAULT_LIMITS, newUsage, uncounted, readBytes, transactionMetrics, wroteBytes, wroteDocument, type Limits, type QueryMeta, type Usage } from "./limits.ts";
@@ -711,7 +712,7 @@ export function createEngine(options: CreateEngineOptions): Engine {
 const txnOf = (st: MutationState): TxnState => ({
   get: (slot) => {
     alive(st.tx);
-    return st.txn.get(slot);
+    return st.txn.get(slot, (st.appTx ?? st.tx).writesRetained);
   },
 });
 
@@ -836,6 +837,8 @@ class EngineImpl implements Engine {
   private readonly pushedFilters = new WeakMap<FilterExpr, { t: TableRuntime; pushed: PushedFilter | undefined }>();
   /** By parent table, the tables whose rows its delete refuses or deletes (`.within()` with an `onDelete`). */
   private readonly children = new Map<string, Array<WithinManifest & { child: string }>>();
+  /** By table, the rule of its group's `.retain()`. */
+  private readonly retain: ReadonlyMap<string, RetainRule>;
   private readonly functions: Map<string, AnyRegisteredFunction | RegisteredHttpAction>;
   private readonly now: () => number;
   private readonly random: () => number;
@@ -968,6 +971,7 @@ class EngineImpl implements Engine {
       const acting = of.filter((c) => c.onDelete);
       if (acting.length) this.children.set(parent, acting);
     }
+    this.retain = retainRules(this.manifest);
     // App tables only (their logical name is the physical one).
     this.triggers = resolveTriggers(this.manifest, o.triggers);
     this.importer = new Importer({
@@ -1452,7 +1456,7 @@ class EngineImpl implements Engine {
     const meta: QueryMeta = { getTransactionMetrics: () => transactionMetrics(usage) };
     // `ended`: the top-level function's name, once it is over. Shared by every ctx of the transaction (nested calls, triggers):
     // they are synchronous too, so none of them runs late while it is still open.
-    const tx = { exec, execRaw, docs, readSet, rows, usage, limits, meta, ended: null as string | null, unwatched: false, numbers: undefined as Set<number> | undefined, blobs: of ? of.blobs : newBlobTx() };
+    const tx = { exec, execRaw, docs, readSet, rows, usage, limits, meta, ended: null as string | null, unwatched: false, writesRetained: false, numbers: undefined as Set<number> | undefined, blobs: of ? of.blobs : newBlobTx() };
     return tx;
   }
 
@@ -1832,6 +1836,21 @@ class EngineImpl implements Engine {
       }
       if (!there(parent)) throw new EmberError("ParentNotFound", `${table}.${w.field}: ${w.table} has no document ${String(parent)} in this shard (.within("${w.table}", "${w.field}"))`, { table, field: w.field, parent });
     };
+    /**
+     * `.retain()` (retain.ts): refuses a write to a row whose group is old enough to leave the shard. `fields`: a row as it is
+     * stored, or one about to be inserted (`id` undefined). Reads the rows above it, up to the group's root.
+     */
+    const checkRetained = (table: string, id: string | undefined, fields: Record<string, unknown>): void => {
+      const rule = this.retain.get(table);
+      if (!rule || tx.writesRetained) return;
+      const w = this.manifest.tables[table]!.within;
+      let root: Record<string, unknown> | undefined = w ? undefined : fields;
+      if (w) groupRoot(this.manifest, table, fields, (_, parent) => (root = read(parent)?.doc));
+      // (`undefined`: a row above is gone, so nothing says when this one goes.)
+      if (!root || !rule.old(root, now)) return;
+      const what = id === undefined ? `${table}: nothing can be inserted within ${String(root._id)}` : `${id} cannot change`;
+      throw new EmberError("RetainedRowImmutable", `${what}: ${root._id === id ? "it" : String(root._id)} is old enough to leave the shard (.retain() of ${rule.table}: ${rule.spec.by})`, { table, id: id ?? null, root: root._id as string });
+    };
     /** The next children of `id` in `c.child`, by its index: read into the row cache, from which each delete takes its own. */
     const childrenIn = (c: WithinManifest & { child: string }, id: string, limit: number): string[] => {
       if (this.staged.has(`${c.child}\u0000${c.index}`)) throw new EmberError("IndexNotReady", `Index ${c.child}.${c.index} is still backfilling, and deleting a ${c.table} document needs it (.within())`);
@@ -1856,7 +1875,7 @@ class EngineImpl implements Engine {
         }
         for (const c of of) {
           if (c.onDelete !== "cascade") continue;
-          for (let ids; (ids = childrenIn(c, id, CASCADE_BATCH)).length; found = true) for (const child of ids) if (read(child)) deleteOne(child);
+          for (let ids; (ids = childrenIn(c, id, CASCADE_BATCH)).length; found = true) for (const child of ids) if (read(child)) deleteOne(child, true);
         }
       }
     };
@@ -1880,7 +1899,12 @@ class EngineImpl implements Engine {
       }
       // After the schema: the field is there, and of the key's type.
       if (t.manifest.shard || t.own) checkPlace(t.name, t.manifest, fields, this.shardName(), before, t.own);
-      if (t.manifest.within) checkParent(t.name, t.manifest.within, fields, before);
+      if (before) checkRetained(t.name, before._id, before);
+      if (t.manifest.within) {
+        checkParent(t.name, t.manifest.within, fields, before);
+        // (A row whose parent was gone may take another.)
+        if (!before || before[t.manifest.within.field] !== fields[t.manifest.within.field]) checkRetained(t.name, before?._id, fields);
+      }
       const size = valueSize(fields);
       if (size > tx.limits.documentSize) {
         throw new EmberError("DocumentTooLarge", `Document for ${t.name} is ${size} bytes (limit ${tx.limits.documentSize})`);
@@ -2145,7 +2169,8 @@ class EngineImpl implements Engine {
       if (counted(cur.t)) atomic(() => replaceRaw(cur, id, value));
       else replaceRaw(cur, id, value);
     });
-    const deleteOne = (id: string): void => fire(typeof id === "string" ? this.tableOfId(id) : undefined, () => {
+    /** `below`: a row above it is being deleted, and was asked whether its group may change. */
+    const deleteOne = (id: string, below = false): void => fire(typeof id === "string" ? this.tableOfId(id) : undefined, () => {
       let cur = getRaw(id);
       if (!cur) throw new EmberError("NotFound", `Document ${id} not found`);
       const remove = ({ t, row, doc }: NonNullable<typeof cur>): void => {
@@ -2153,6 +2178,7 @@ class EngineImpl implements Engine {
         tx.exec(`DELETE FROM ${q(t.name)} WHERE "_rowid" = ?`, Number(row._rowid));
         record(t.name, id, doc, null, Number(row._rowid));
       };
+      if (!below) checkRetained(cur.t.name, id, cur.doc);
       const children = this.children.get(cur.t.name);
       if (!children) return remove(cur);
       // All or none, also when the handler catches the refusal of one of them.
@@ -2164,6 +2190,16 @@ class EngineImpl implements Engine {
     });
     const write = {
       ...db,
+      /** `writeRetained` (retain.ts). Of the transaction, so that the triggers and nested calls of `f` may too. */
+      [WRITE_RETAINED]<T>(f: () => T): T {
+        const was = tx.writesRetained;
+        tx.writesRetained = true;
+        try {
+          return syncValue(f()) as T;
+        } finally {
+          tx.writesRetained = was;
+        }
+      },
       // `insert(table, (id) => doc)`: the document is built from its id (fields that need it, such as a job
       // scheduled for the document), so it is written once instead of an insert and a patch. What the callback
       // writes (a job, a row pointing back at the id) and the row go in one savepoint (`atomic`): a callback that
@@ -2896,10 +2932,18 @@ class EngineImpl implements Engine {
     this.renewApp(st);
     st.txn.flush(
       () => this.triggerCtx(st, "flushCtx"),
-      (slot) => {
-        const { triggerRuns } = (st.appTx ?? st.tx).limits;
+      (slot, retained, flush) => {
+        const tx = st.appTx ?? st.tx;
+        const { triggerRuns } = tx.limits;
         if (++st.runs.n > triggerRuns) {
           throw new EmberError("TriggerLoop", `Too many trigger runs and flushes in one mutation (limit ${triggerRuns}): the flush of ${slot} keeps filling a state that flushes again`);
+        }
+        const was = tx.writesRetained;
+        tx.writesRetained ||= retained;
+        try {
+          flush();
+        } finally {
+          tx.writesRetained = was;
         }
       },
     );

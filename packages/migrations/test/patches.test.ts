@@ -81,22 +81,28 @@ const entries = {
   "/convex": (migrateOne: MigrateOne) => new ConvexMigrations<DM>({} as never).define({ table: "orgs", migrateOne }),
 };
 
-function shard(entry: keyof typeof entries) {
+/** The same tables, with orgs that nothing may change 1 ms after they were made (`.retain()`). */
+const old = defineSchema({ tables: { orgs: defineTable(schema.tables.orgs.validator).retain({ hot: 1, by: "_creationTime" }), notes: defineTable({ text: v.string() }) } });
+
+function shard(entry: keyof typeof entries, of: typeof schema | typeof old = schema) {
+  let now = 1_700_000_000_000;
   const defs = Object.fromEntries(Object.entries(shapes).map(([k, f]) => [k, entries[entry](f)]));
   const api = {
     seed: mutationGeneric({ args: {}, handler: (ctx) => { for (let n = 0; n < 3; n++) ctx.db.insert("orgs", { n, seats: 5, tags: ["a"], any: { v: 1 } }); } }),
     push: mutationGeneric({ args: { id: v.id("orgs") }, handler: (ctx, { id }) => ctx.db.patch(id as never, { tags: ["a", "x"] } as never) }),
     nine: mutationGeneric({ args: {}, handler: (ctx) => ctx.db.patch(second(ctx as unknown as MutationCtx<DM>)._id as never, { seats: 9 } as never) }),
   };
-  const app = composeApp({ schema, functions: { defs, api }, app: defineApp() });
+  const app = composeApp({ schema: of, functions: { defs, api }, app: defineApp() });
   const driver = createNodeSqliteDriver();
-  const engine = createEngine({ schema: app.schema, functions: app.functions, driver });
+  const engine = createEngine({ schema: app.schema, functions: app.functions, driver, now: () => now });
   engine.migrate();
   engine.runMutation("api:seed", {});
+  now += 1000;
   /** One batch over every org, as the component runs it. */
   const run = (shape: Shape, args: object = {}) => engine.runMutation(`defs:${shape}`, { cursor: null, batch: true, ...args }).value as { processed: number; changed: number };
   const orgs = () => driver.exec(`SELECT seats, _json FROM orgs ORDER BY _creationTime`).rows.map((r) => ({ seats: r.seats, ...(JSON.parse(String(r._json)) as object) }));
-  return { run, orgs };
+  const nine = () => engine.runMutation("api:nine", {});
+  return { run, orgs, nine };
 }
 
 describe.each(Object.keys(entries) as Array<keyof typeof entries>)("%s", (entry) => {
@@ -114,6 +120,14 @@ describe.each(Object.keys(entries) as Array<keyof typeof entries>)("%s", (entry)
     const h = shard(entry);
     h.run(shape);
     expect(h.orgs().map((o) => o.seats)).toEqual([5, 5, 5]);
+  });
+
+  test("rows that .retain() froze are migrated, whatever way migrateOne writes them", () => {
+    const h = shard(entry, old);
+    expect(h.nine).toThrow(/old enough to leave the shard/);
+    for (const shape of ["push", "pushAndPatch", "nestedMutation"] as const) h.run(shape);
+    expect(h.orgs()).toMatchObject([0, 1, 2].map(() => ({ seats: 5, tags: ["a", "x", "x"] })));
+    expect(h.nine).toThrow(/old enough to leave the shard/);
   });
 
   test("a patch equal to the stored document is not written", () => {
