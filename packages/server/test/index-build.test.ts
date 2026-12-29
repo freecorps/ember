@@ -206,13 +206,13 @@ describe("indexes that a migration builds itself (#503)", () => {
     const exec = driver.exec;
     let updates = 0;
     driver.exec = (sql, ...p) => {
-      if (sql.startsWith(`UPDATE "t" SET "_k_by_amount"`) && ++updates === 7) throw new Error("no");
+      if (sql.startsWith(`UPDATE "t" SET "_t_by_amount"`) && ++updates === 7) throw new Error("no");
       return exec.call(driver, sql, ...p);
     };
     const to = defineSchema({ tables: { t: defineTable(fields).index("by_amount", ["amount"]).index("by_shop", ["shop"]) } });
     const s = open(to, driver, BUDGET);
     expect(staged(driver)).toEqual([["t.by_amount", -1]]);
-    expect(driver.exec(`SELECT count("_k_by_amount") AS a, count("_k_by_shop") AS s FROM "t"`).rows).toEqual([{ a: 0, s: 20 }]);
+    expect(driver.exec(`SELECT count("_t_by_amount") AS a, count("_t_by_shop") AS s FROM "t"`).rows).toEqual([{ a: 0, s: 20 }]);
     expect(s.engine.backfillStep().done).toBe(true);
     expect((s.engine.runQuery(Q((db) => db.query("t").withIndex("by_amount").collect())).value as unknown[]).length).toBe(20);
   });
@@ -221,7 +221,7 @@ describe("indexes that a migration builds itself (#503)", () => {
     const driver = filled({ t: defineTable(fields) }, { t: docs(20) });
     const exec = driver.exec;
     driver.exec = (sql, ...p) => {
-      if (!sql.startsWith(`UPDATE "t" SET "_k_by_shop"`)) return exec.call(driver, sql, ...p);
+      if (!sql.startsWith(`UPDATE "t" SET "_t_by_shop"`)) return exec.call(driver, sql, ...p);
       // What SQLite does by itself when the disk is full.
       exec.call(driver, `DELETE FROM "_ember_indexes"`);
       throw new Error("database or disk is full");

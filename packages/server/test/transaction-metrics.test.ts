@@ -35,7 +35,7 @@ type Shard = ReturnType<typeof fresh>;
  * count is the UTF-16 length), a BLOB its length, NULL 0, a number 8.
  */
 function storedBytes(s: Shard, table: string, ids: readonly string[]): number {
-  const columns = (s.sql(`PRAGMA table_info("${table}")`) as Array<{ name: string }>).map((c) => c.name).filter((c) => c !== "_rowid" && c !== "_legacy" && !c.startsWith("_k_"));
+  const columns = (s.sql(`PRAGMA table_info("${table}")`) as Array<{ name: string }>).map((c) => c.name).filter((c) => c !== "_rowid" && c !== "_legacy" && !/^_[kt]_/.test(c));
   const size = columns.map((c) => `CASE typeof("${c}") WHEN 'text' THEN length("${c}") WHEN 'blob' THEN length("${c}") WHEN 'null' THEN 0 ELSE 8 END`).join(" + ");
   let n = 0;
   for (const id of ids) n += Number((s.sql(`SELECT ${size} AS n FROM "${table}" WHERE "_id" = ?`, id)[0] as { n: number }).n);

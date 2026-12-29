@@ -197,8 +197,8 @@ const deploys = Object.entries(turns).filter(([, t]) => t.previous);
 /** They by test file of `twiceSweep`, about as many pairs of cuts in each. */
 const TWICE: string[][] = [
   ["a deploy's migration and what it does to the due rows", "a deploy that takes a table away and adds one"],
-  ["a deploy's migration and the report it owes to the shard's bucket", "the first table of storage format 3"],
-  ["a deploy that rebuilds the copies of other shards' tables"],
+  ["a deploy's migration and the report it owes to the shard's bucket", "the first table of storage format 4"],
+  ["a deploy that rebuilds the copies of other shards' tables", "the first table of storage format 4, on a shard of format 2"],
   ["the storage of every table becomes compact"],
   ["a deploy's migration that builds its new indexes itself"],
 ];

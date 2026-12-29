@@ -425,6 +425,56 @@ export function decodeKey(key: Uint8Array): unknown[] {
   return out;
 }
 
+/** The end of an escaped body (string, bytes, a key of an object) from `at`: past its terminator. -1: it does not end. */
+function escapedEnd(key: Uint8Array, at: number): number {
+  for (let i = at; i < key.length; i++) {
+    if (key[i] !== TAG.end) continue;
+    if (key[i + 1] !== 0xff) return i + 1;
+    i++;
+  }
+  return -1;
+}
+
+function elementEnd(key: Uint8Array, at: number): number {
+  switch (key[at]) {
+    case TAG.undefined:
+    case TAG.null:
+    case TAG.false:
+    case TAG.true:
+      return at + 1;
+    case TAG.int64:
+    case TAG.number:
+      return at + 9 <= key.length ? at + 9 : -1;
+    case TAG.string:
+    case TAG.bytes:
+      return escapedEnd(key, at + 1);
+    case TAG.array:
+    case TAG.object: {
+      const object = key[at] === TAG.object;
+      let i = at + 1;
+      while (i >= 0 && i < key.length) {
+        if (key[i] === TAG.end) return i + 1;
+        // (0x01 before each key of an object.)
+        if (object && (key[i] !== 0x01 || (i = escapedEnd(key, i + 1)) < 0)) return -1;
+        i = elementEnd(key, i);
+      }
+      return -1;
+    }
+    default:
+      return -1;
+  }
+}
+
+/**
+ * Where the first `n` elements of `key` end; -1 when it does not begin with `n` whole ones. For a bound too, which need not be a
+ * key. In one that ends in 0xFF (`prefixEnd`) after a string or bytes, that byte reads as an escaped 0x00, and the element as not whole.
+ */
+export function elementsEnd(key: Uint8Array, n: number): number {
+  let at = 0;
+  for (let i = 0; i < n && at >= 0; i++) at = elementEnd(key, at);
+  return at;
+}
+
 // ---------------------------------------------------------------------------------------------- bytes & bounds
 
 /** memcmp: negative, zero or positive. */

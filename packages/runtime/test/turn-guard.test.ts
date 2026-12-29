@@ -191,7 +191,7 @@ describe("a migration killed while it builds its new indexes itself (#503)", () 
       const now = await inside(c.shard, async (i, s) => ({
         writes: (await mutate(i, c.shard, "t:add", { room: "b", n: 4 })).ok,
         mark: s.storage.sql.exec("SELECT v FROM _ember_rt_meta WHERE k = 'index_build'").toArray(),
-        keyless: s.storage.sql.exec('SELECT count(*) AS n FROM docs WHERE "_k_by_n" IS NULL').one().n,
+        keyless: s.storage.sql.exec('SELECT count(*) AS n FROM docs WHERE "_t_by_n" IS NULL').one().n,
       }));
       expect(now).toEqual({ writes: true, mark: [], keyless: 0 });
       await forget(c.shard);

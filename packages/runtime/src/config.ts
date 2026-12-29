@@ -345,12 +345,12 @@ export interface EmberConfig {
   createEngine?: CreateEngine;
   /**
    * The compact format of the tables every shard's migration creates from now on (`createEngine({ compactFormat })`,
-   * contracts.md "Compact storage"). Default 3; 2 is the way back if format 3 shows a problem. Existing tables
-   * keep their format (format 3 tables already created stay readable), and 3 never skips a pending classic → compact
+   * contracts.md "Compact storage"). Default 4; 3 is the way back if format 4 shows a problem. Existing tables
+   * keep their format (all of them stay readable), and neither 3 nor 4 skips a pending classic → compact
    * conversion. Same as `defineApp({ storage: { compactFormat } })`; set in both with different values,
    * `createEmberWorker` refuses.
    */
-  compactFormat?: 2 | 3;
+  compactFormat?: 2 | 3 | 4;
   /** Rows backfilled per alarm turn for staged indexes (default 500). */
   backfillChunk?: number;
   /**
@@ -528,15 +528,15 @@ function shown(x: unknown): string {
 
 /**
  * The compact format the shards' engines create tables in: `compactFormat` of the config, else the app's
- * `defineApp({ storage: { compactFormat } })`, else undefined (the engine's default, 3). Throws on a value other than 2
- * or 3, and when both are set and differ.
+ * `defineApp({ storage: { compactFormat } })`, else undefined (the engine's default, 4). Throws on a value other than 2,
+ * 3 or 4, and when both are set and differ.
  */
-export function compactFormatOf(cfg: Pick<EmberConfig, "compactFormat" | "app">): 2 | 3 | undefined {
+export function compactFormatOf(cfg: Pick<EmberConfig, "compactFormat" | "app">): 2 | 3 | 4 | undefined {
   const own = cfg.compactFormat;
-  if (own !== undefined && own !== 2 && own !== 3) throw new Error(`compactFormat must be 2 or 3 (got ${shown(own)})`);
+  if (own !== undefined && own !== 2 && own !== 3 && own !== 4) throw new Error(`compactFormat must be 2, 3 or 4 (got ${shown(own)})`);
   // `storage` is optional here: an app defined by an older @freecorps/ember-server has none.
   const fromApp = (cfg.app as { storage?: { compactFormat?: unknown } } | undefined)?.storage?.compactFormat;
-  if (fromApp !== undefined && fromApp !== 2 && fromApp !== 3) throw new Error(`defineApp({ storage }): compactFormat must be 2 or 3 (got ${shown(fromApp)})`);
+  if (fromApp !== undefined && fromApp !== 2 && fromApp !== 3 && fromApp !== 4) throw new Error(`defineApp({ storage }): compactFormat must be 2, 3 or 4 (got ${shown(fromApp)})`);
   if (own !== undefined && fromApp !== undefined && own !== fromApp) {
     throw new Error(`compactFormat ${own} differs from the app's defineApp({ storage: { compactFormat: ${fromApp} } }): set it in one place`);
   }

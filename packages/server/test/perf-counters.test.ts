@@ -141,8 +141,8 @@ describe(".filter(): batches sized to the take", () => {
     const s = setup();
     const r = s.engine.runQuery(filtered(3, 150));
     expect((r.value as any[]).map((d) => d.likes)).toEqual([150, 151, 152]);
-    // 8 + 32 + 128 = 168 rows cover rows 0..167.
-    expect(r.usage!.rowsRead).toBe(8 + 32 + 128);
+    // 8 + 32 + 128 = 168 rows cover rows 0..167. A batch after the first also reads the row that it goes on from.
+    expect(r.usage!.rowsRead).toBe(8 + 32 + 128 + 2);
     // Read set: up to the last match, as before.
     const range = r.readSet.find((e: any) => e.index === "by_channel");
     expect(range!.filter).toBeDefined();
@@ -161,7 +161,7 @@ describe(".filter(): batches sized to the take", () => {
       ),
     );
     expect((r.value as any[]).map((d) => d.likes)).toEqual([299]);
-    expect(r.usage!.rowsRead).toBe(300);
+    expect(r.usage!.rowsRead).toBe(300 + 2);
   });
 });
 

@@ -49,7 +49,7 @@ describe("driver quirks", () => {
     });
     expect(s.byA("z")).toEqual([2]);
     const row = inner.exec(`SELECT * FROM "t"`).rows[0]!;
-    expect(row._k_by_a).toEqual(docKey({ a: "z", _creationTime: row._creationTime, _id: id } as any, indexFields(s.engine.manifest.tables.t!, "by_a")!));
+    expect(row._t_by_a).toEqual(docKey({ a: "z" } as any, ["a"]));
     // A patch of another field leaves a key that matches the document alone.
     s.run((ctx) => ctx.db.patch(id, { n: 3 }));
     expect(s.byA("z")).toEqual([3]);
@@ -74,7 +74,7 @@ describe("driver quirks", () => {
     const a = (s.engine.runQuery(Q((ctx) => ctx.db.get(id))).value as any).a as string;
     expect(a).toBe(d.truncatesTextAtNul ? "z" : "z\u0000tail");
     const row = d.exec(`SELECT * FROM "t"`).rows[0]!;
-    expect(row._k_by_a).toEqual(docKey({ a, _creationTime: row._creationTime, _id: id } as any, indexFields(s.engine.manifest.tables.t!, "by_a")!));
+    expect(row._t_by_a).toEqual(docKey({ a } as any, ["a"]));
     expect(s.byA(a)).toEqual([3]);
   });
 

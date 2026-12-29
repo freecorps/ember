@@ -4,11 +4,12 @@
 // runtime table `_ember_due`. Pure TypeScript over the engine's `SqlDriver`: the runtime's alarm turn
 // (packages/runtime/src/due.ts) runs it, and nothing here knows about alarms, markers or the catalog.
 
-import { compareBytes, decodeKey, fromJSONValue, rangeFor } from "@freecorps/ember-values";
+import { compareBytes, concatBytes, decodeKey, encodeKey, fromJSONValue, rangeFor } from "@freecorps/ember-values";
 import { indexFields } from "./ddl.ts";
 import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import type { DueSpec } from "./due.ts";
 import { fieldOf } from "./layout.ts";
+import { rowidBound } from "./query.ts";
 import type { SchemaManifest } from "./schema.ts";
 import { keyColumn, readStorage, selectByIds, type TableStorage } from "./storage.ts";
 import type { Doc, RowChange } from "./types.ts";
@@ -56,6 +57,8 @@ export type DueBinding = {
   readonly where: readonly unknown[];
   /** The index fields up to and including the due field: a write that changes one of them ends an episode (§5.4). */
   readonly dueFields: readonly string[];
+  /** The due field is the `_creationTime` that every index ends in, not one of the index's own fields: storage format 4 keeps it out of the key. */
+  readonly tie: boolean;
   readonly after: number;
   readonly batch: number;
   /** Absent: the scheduler's. */
@@ -81,6 +84,7 @@ export function dueBindingsOf(manifest: SchemaManifest): DueBinding[] {
         field: spec.field,
         where: prefix.map((f) => fromJSONValue(spec.where?.[f] ?? null)),
         dueFields: declared.slice(0, at + 1),
+        tie: at === declared.length - 2, // (..., _creationTime, _id)
         after: spec.after ?? 0,
         batch: spec.batch,
         maxAttempts: spec.maxAttempts,
@@ -130,7 +134,7 @@ export function dueAt(value: number, after: number): number {
   return t;
 }
 
-/** The due time of a stored key of the binding's index (null: not a number, so never due). */
+/** The due time of a key of the binding's index (null: not a number, so never due). */
 export function dueTimeOfKey(b: Pick<DueBinding, "where" | "after">, key: Uint8Array): number | null {
   const v = decodeKey(key)[b.where.length];
   return typeof v === "number" && !Number.isNaN(v) ? dueAt(v, b.after) : null;
@@ -218,12 +222,42 @@ export class DueStore {
     return q(keyColumn(b.index, this.storage(b.table))!);
   }
 
-  /** The stored key of each row of `ids` (absent: no such row; null: not in the index, a sparse key). */
+  /** Whether the due time is the row's `_creationTime` and the stored key does not have it. */
+  private tied(b: DueBinding): boolean {
+    return b.tie && this.storage(b.table).v4;
+  }
+
+  /**
+   * The rows of table `t` due at `now` (null: every row in the binding), as `dueKeys` says it of whole keys, and their index order. With the
+   * due time out of the stored key, they are the group of `where` up to a creation time.
+   */
+  private due(b: DueBinding, now: number | null): { where: string; params: SqlValue[]; order: string } {
+    const k = `t.${this.column(b)}`;
+    const order = `${k}, t."_rowid"`;
+    if (!this.tied(b)) {
+      const { lo, hiNow, hiAll } = dueKeys(b, now ?? 0);
+      return { where: `${k} >= ? AND ${k} < ?`, params: [lo, now === null ? hiAll : hiNow], order };
+    }
+    const max = now === null ? Number.MAX_VALUE : now - b.after;
+    return { where: `${k} = ? AND t."_rowid" <= ? AND t."_creationTime" <= ?`, params: [encodeKey(b.where), rowidBound(encodeKey([max]), true), max], order };
+  }
+
+  /** A row's whole key in the binding's index, up to the due field at least (null: not in the index, a sparse key). From `keyCols`. */
+  private keyOf(b: DueBinding, r: SqlRow): Uint8Array | null {
+    if (!(r.k instanceof Uint8Array)) return null;
+    return this.tied(b) ? concatBytes(r.k, encodeKey([Number(r.ct)])) : r.k;
+  }
+
+  private keyCols(b: DueBinding): string {
+    return `${this.column(b)} AS k${this.tied(b) ? `, "_creationTime" AS ct` : ""}`;
+  }
+
+  /** The key of each row of `ids` (`keyOf`; absent: no such row). */
   keysOf(b: DueBinding, ids: readonly string[]): Map<string, Uint8Array | null> {
     const out = new Map<string, Uint8Array | null>();
     if (!ids.length) return out;
-    const rows = selectByIds(this.exec, b.table, this.storage(b.table), ids, `"_id", ${this.column(b)} AS k`);
-    for (const [id, r] of rows) out.set(id, r.k instanceof Uint8Array ? r.k : null);
+    const rows = selectByIds(this.exec, b.table, this.storage(b.table), ids, `"_id", ${this.keyCols(b)}`);
+    for (const [id, r] of rows) out.set(id, this.keyOf(b, r));
     return out;
   }
 
@@ -250,17 +284,16 @@ export class DueStore {
    * in the binding (the join, in JS: `_ember_due` has few rows, and a compact table finds a row by the rowid in its id).
    */
   next(b: DueBinding): DueNext {
-    const column = this.column(b);
     this.reads++;
     const { lo, hiAll } = dueKeys(b, 0);
+    const all = this.due(b, null);
     const table = this.hasTable();
-    const first = this.exec(
-      table
-        ? `SELECT "_id" AS id, ${column} AS k FROM ${q(b.table)} t WHERE ${column} >= ? AND ${column} < ? AND NOT EXISTS (SELECT 1 FROM ${DUE_TABLE} d WHERE d.binding = ? AND d.id = t."_id") ORDER BY ${column} LIMIT 1`
-        : `SELECT "_id" AS id, ${column} AS k FROM ${q(b.table)} WHERE ${column} >= ? AND ${column} < ? ORDER BY ${column} LIMIT 1`,
-      lo, hiAll, ...(table ? [b.key] : []),
-    )[0];
-    let at: number | null = first && first.k instanceof Uint8Array ? dueTimeOfKey(b, first.k) : null;
+    const [first] = this.exec(
+      `SELECT "_id" AS id, ${this.keyCols(b)} FROM ${q(b.table)} t WHERE ${all.where}${table ? ` AND NOT EXISTS (SELECT 1 FROM ${DUE_TABLE} d WHERE d.binding = ? AND d.id = t."_id")` : ""} ORDER BY ${all.order} LIMIT 1`,
+      ...all.params, ...(table ? [b.key] : []),
+    );
+    const k = first && this.keyOf(b, first);
+    let at: number | null = k ? dueTimeOfKey(b, k) : null;
     let head: string | null = at === null ? null : (first!.id as string);
     if (!table) return { at, head, parked: 0 };
     const retry = this.exec(`SELECT id, next_at FROM ${DUE_TABLE} WHERE binding = ? AND state = 'retry'`, b.key);
@@ -282,17 +315,16 @@ export class DueStore {
    * bisection caps (a row joins while the batch stays within every member's cap, §5.3).
    */
   select(b: DueBinding, t: number, limit: number): string[] {
-    const column = this.column(b);
     this.reads++;
-    const { lo, hiNow } = dueKeys(b, t);
+    const due = this.due(b, t);
     if (!this.hasTable()) {
-      return this.exec(`SELECT "_id" AS id FROM ${q(b.table)} WHERE ${column} >= ? AND ${column} < ? ORDER BY ${column} LIMIT ?`, lo, hiNow, limit).map((r) => r.id as string);
+      return this.exec(`SELECT "_id" AS id FROM ${q(b.table)} t WHERE ${due.where} ORDER BY ${due.order} LIMIT ?`, ...due.params, limit).map((r) => r.id as string);
     }
     const rows = this.exec(
       `SELECT t."_id" AS id, d.cap AS cap FROM ${q(b.table)} t LEFT JOIN ${DUE_TABLE} d ON d.binding = ? AND d.id = t."_id"
-        WHERE t.${column} >= ? AND t.${column} < ? AND (d.id IS NULL OR (d.state = 'retry' AND d.next_at <= ?))
-        ORDER BY t.${column} LIMIT ?`,
-      b.key, lo, hiNow, t, limit,
+        WHERE ${due.where} AND (d.id IS NULL OR (d.state = 'retry' AND d.next_at <= ?))
+        ORDER BY ${due.order} LIMIT ?`,
+      b.key, ...due.params, t, limit,
     );
     const out: string[] = [];
     let cap = limit;
@@ -509,12 +541,11 @@ export class DueStore {
 
   /** Rows a turn at `t` could deliver (due, not parked, leased nor backed off), counted up to `max`. */
   countDue(b: DueBinding, t: number, max = DUE_COUNT_MAX): number {
-    const column = this.column(b);
-    const { lo, hiNow } = dueKeys(b, t);
+    const due = this.due(b, t);
     const held = this.hasTable();
     const [r] = this.exec(
-      `SELECT COUNT(*) AS n FROM (SELECT 1 FROM ${q(b.table)} t WHERE t.${column} >= ? AND t.${column} < ?${held ? ` AND NOT EXISTS (SELECT 1 FROM ${DUE_TABLE} d WHERE d.binding = ? AND d.id = t."_id" AND (d.state != 'retry' OR d.next_at > ?))` : ""} LIMIT ?)`,
-      lo, hiNow, ...(held ? [b.key, t] : []), max,
+      `SELECT COUNT(*) AS n FROM (SELECT 1 FROM ${q(b.table)} t WHERE ${due.where}${held ? ` AND NOT EXISTS (SELECT 1 FROM ${DUE_TABLE} d WHERE d.binding = ? AND d.id = t."_id" AND (d.state != 'retry' OR d.next_at > ?))` : ""} LIMIT ?)`,
+      ...due.params, ...(held ? [b.key, t] : []), max,
     );
     return Number(r?.n ?? 0);
   }

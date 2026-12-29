@@ -152,7 +152,7 @@ describe("union table: indexes and reads", () => {
     expect(byPage.map((d) => d.kind).sort()).toEqual(["click", "view"]);
     const byX = e.run((db) => db.query("events").withIndex("by_x").collect()).value as Doc[];
     expect(byX.map((d) => d.x)).toEqual([2, 5]);
-    expect(e.sql(`SELECT count(*) AS n FROM events WHERE "_k_by_x" IS NULL`)[0]!.n).toBe(1);
+    expect(e.sql(`SELECT count(*) AS n FROM events WHERE "_t_by_x" IS NULL`)[0]!.n).toBe(1);
     // A full index on a variant's field holds every document, the other variants first (an absent key), as in Convex.
     const full = fresh({ schema: defineSchema({ tables: { events: defineTable(v.union(click, view)).index("by_y", ["y"]) } }) });
     full.insert("events", { kind: "click", page: "/", x: 0, y: 3 });

@@ -121,9 +121,9 @@ export interface CreateEngineOptions {
    */
   tableStorage?: "compact" | "classic";
   /**
-   * The compact format of the tables `migrate()` creates (storage.ts). Default: 3 (no `_k_by_creation_time` column),
-   * or 2 while the shard still has classic tables to convert (also with `compactFormat: 3`, which cannot skip that
-   * conversion). Existing tables keep theirs: 2 and 3 both stay readable.
+   * The compact format of the tables `migrate()` creates (storage.ts). Default: 4 (index keys without `_creationTime` and
+   * `_id`), or 2 while the shard still has classic tables to convert (also with `compactFormat: 3` or `4`, which cannot skip
+   * that conversion). Existing tables keep theirs: all stay readable.
    */
   compactFormat?: CompactFormat;
   /**
@@ -1089,7 +1089,7 @@ class EngineImpl implements Engine {
     return this.compact && !storageConverted(stored);
   }
 
-  /** Marks the conversion done ("2"); a marker of "3" (format 3 tables, storage.ts) already says so and is kept. */
+  /** Marks the conversion done ("2"); a later marker (storage.ts) already says so and is kept. */
   private setStorageFormat() {
     if (storageConverted(storedStorageFormat(this.driver))) return;
     this.driver.exec(`INSERT INTO "_ember_meta" ("key", "value") VALUES ('storage', ?) ON CONFLICT ("key") DO UPDATE SET "value" = excluded."value"`, STORAGE_FORMAT_CONVERTED);
@@ -1111,6 +1111,7 @@ class EngineImpl implements Engine {
     t.storage = storage;
     t.compact = storage.compact;
     t.v3 = storage.v3;
+    t.v4 = storage.v4;
     t.keyIndexes = storedKeys(t.manifest, storage);
     t.keyIndexesOf = keyIndexesByField(t.keyIndexes);
   }

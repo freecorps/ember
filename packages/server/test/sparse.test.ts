@@ -45,7 +45,7 @@ const Q = (handler: (db: any) => unknown) => queryGeneric({ handler: (ctx: Query
 
 function env(schema: SchemaDefinition<any, any> = sparseSchema) {
   const e = fresh({ schema });
-  const keyOf = (id: string, index: string) => e.sql(`SELECT "_k_${index}" AS k FROM items WHERE _id = ?`, id)[0]!.k;
+  const keyOf = (id: string, index: string) => e.sql(`SELECT "_t_${index}" AS k FROM items WHERE _id = ?`, id)[0]!.k;
   const names = (index: string, build?: (q: any) => any, order: "asc" | "desc" = "asc") =>
     (e.run((db) => db.query("items").withIndex(index, build).order(order).collect()).value as any[]).map((d) => d.name);
   return { ...e, keyOf, names };
@@ -72,8 +72,8 @@ describe("sparse index: schema and DDL", () => {
     const e = env();
     e.insert("items", { name: "a", k: "x" });
     for (const sql of [
-      `SELECT * FROM "items" INDEXED BY "items__by_k" WHERE "_k_by_k" >= ? AND "_k_by_k" < ? ORDER BY "_k_by_k" ASC LIMIT ?`,
-      `SELECT * FROM "items" INDEXED BY "items__by_k" WHERE "_k_by_k" >= ? AND "_k_by_k" < ? ORDER BY "_k_by_k" DESC LIMIT ?`,
+      `SELECT * FROM "items" INDEXED BY "items__by_k" WHERE "_t_by_k" >= ? AND "_t_by_k" < ? ORDER BY "_t_by_k" ASC LIMIT ?`,
+      `SELECT * FROM "items" INDEXED BY "items__by_k" WHERE "_t_by_k" >= ? AND "_t_by_k" < ? ORDER BY "_t_by_k" DESC LIMIT ?`,
     ]) {
       const plan = e.sql(`EXPLAIN QUERY PLAN ${sql}`, new Uint8Array(), Uint8Array.of(0xff), 10).map((r: any) => String(r.detail));
       expect(plan.join("\n")).toMatch(/USING (COVERING )?INDEX items__by_k/);
@@ -223,7 +223,7 @@ describe("sparse index: migrations", () => {
     const names = (engine: ReturnType<typeof open>) =>
       (engine.runQuery(Q((db) => db.query("items").withIndex("by_k").collect())).value as any[]).map((d) => d.name).sort();
     const sql = (s: string, ...p: any[]) => driver.exec(s, ...p).rows;
-    const nullKeys = () => Number(sql(`SELECT count(*) AS n FROM items WHERE "_k_by_k" IS NULL`)[0]!.n);
+    const nullKeys = () => Number(sql(`SELECT count(*) AS n FROM items WHERE "_t_by_k" IS NULL`)[0]!.n);
     const indexSql = () => String(sql(`SELECT sql FROM sqlite_master WHERE name = 'items__by_k'`)[0]?.sql);
     return { open, insert, names, nullKeys, indexSql };
   }
@@ -240,7 +240,7 @@ describe("sparse index: migrations", () => {
     const r = engine.migrate();
     expect(r.steps.map((x) => [x.op, (x as { index?: string }).index])).toEqual([["dropIndex", "by_k"], ["createIndex", "by_k"]]);
     expect(r.staged).toEqual([{ table: "items", index: "by_k", kind: "db" }]);
-    expect(s.indexSql()).toMatch(/WHERE "_k_by_k" IS NOT NULL$/);
+    expect(s.indexSql()).toMatch(/WHERE "_t_by_k" IS NOT NULL$/);
     expect(() => s.names(engine)).toThrow(/still backfilling/);
     // a write during the backfill: absent stays NULL, present gets its key
     engine.runMutation(mutationGeneric((ctx) => ctx.db.insert("items", { name: "new", k: "kn" })) as any);

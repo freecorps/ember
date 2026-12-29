@@ -693,7 +693,15 @@ export const turns: Record<string, Turn> = {
     previous: true,
     keeps: true,
   },
-  "the first table of storage format 3": {
+  "the first table of storage format 4": {
+    from: { ...v1, compactFormat: 3 },
+    setup: (i, _s, shard) => mutate(i, shard, "t:add", { room: "a", n: 1 }),
+    run: bootAs(v2Tables),
+    boot: true,
+    previous: true,
+    keeps: true,
+  },
+  "the first table of storage format 4, on a shard of format 2": {
     from: { ...v1, compactFormat: 2 },
     setup: (i, _s, shard) => mutate(i, shard, "t:add", { room: "a", n: 1 }),
     run: bootAs(v2Tables),

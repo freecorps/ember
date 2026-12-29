@@ -1,6 +1,6 @@
 # Key format 4: index keys without their tiebreakers and without the shard key (#212, #213, #214)
 
-> **Status:** decided on 2026-12-28 (§9). Not implemented yet. Numbers: [docs/spikes/index-storage](../spikes/index-storage/README.md).
+> **Status:** decided on 2026-12-28 (§9). Built: the helper, and `_t_*` for new tables. Next: `_s_*`, then the upgrade. Numbers: [docs/spikes/index-storage](../spikes/index-storage/README.md).
 
 ## 1. The format
 
@@ -21,7 +21,7 @@ The target of #251 is about 2×. The issues propose telling clients the key form
 
 ## 2. What is stored
 
-The column's name says what is in it, so the `CREATE TABLE` text is still the only record of a table's format. It cannot disagree with the data after a half-saved transaction (#493), which a second record could. `inspect` and the admin API report it for each table.
+The column's name says what is in it, so the `CREATE TABLE` text is still the only record of a table's format. It cannot disagree with the data after a half-saved transaction (#493), which a second record could. `inspect` and the admin API are to report it for each table (with the upgrade).
 
 | Column | Holds | Used by |
 |---|---|---|
@@ -67,13 +67,16 @@ Every element of a key says where it ends, so no key's fields are a prefix of an
 
 **A time becomes a `_rowid` in one place.** Tables that hold imported documents count 1/4096 ms, not µs ([compact-import.md](compact-import.md) §2), so no scan multiplies by 1,000 itself.
 
-**A page that starts inside a group of equal keys needs its own statement.** SQLite does not seek an index by `(key, _rowid) > (?, ?)`: it reads the group from its start. In a group of 10,000 equal keys a page of 50 read 5,175 rows (289 µs). Split into `key = ? AND _rowid > ?` and then `key > ?`, it read 50 (30 µs). The second statement runs only when the first came short. A range over several keys can need a third, for the group it ends in.
+**A read is one statement, on the pair of key and `_rowid`.** For `(key, _rowid) > (?, ?)` SQLite seeks by the key alone, and reads a group of equal keys from its start: in a group of 10,000 a page of 50 read 5,175 rows. It leaves the second column out because it seeks a pair only where both sides have a collation, and a `_rowid` has none. With the bound's named, `(?, ? COLLATE BINARY)`, it seeks both (a bound that says no `_rowid` stays on the key alone, which is cheaper): in workerd, 41 rows in the middle of a group of 3,000 bill 42 rows and not 3,000. The rows are the same either way, so tests hold the plan (`test/key-format-4.test.ts`) and the bill (`packages/runtime/test/format-4-rows.test.ts`).
+
+(The first version had up to four statements for a page: the rest of the cursor's group, the keys after it, and the group where it ends. The review of #1027 measured a list on screen, which reads its page again by `endCursor`, 30 to 38% slower, and up to 5 more rows billed.)
 
 ## 5. Writing
 
 - An insert encodes fewer fields. Encoding the keys and SQLite's part fall from 28 to 15 µs per document on the fixture (plain SQL, without the engine).
 - `keyChanged` compares the fields without the tiebreakers, which no write changes.
 - These read or write `_k_*` by name today and go through one helper (`storedKey(table, index)`: column, fields, form): `ddl.ts`, `migrate.ts`, `rebuild.ts`, `engine.ts`, `importer.ts`, `query.ts`, `due-state.ts`, `projection-target.ts`, `replica.ts`, runtime `admin.ts` and `admin-data.ts`. A lint refuses a new `"_k_` outside of it.
+- A due index on the `_creationTime` that every index ends in reads the due time from the row, not from the key ([due-indexes.md](due-indexes.md) §3.1). CI found this one through `examples/files-auth-jobs`; `test/due-state.test.ts` now walks the three formats side by side.
 - Offline stores stay on `_k_*`. They are rebuilt from the server, hold few rows, and accept ids that tie with the server's.
 
 ## 6. Tables that exist
@@ -112,8 +115,8 @@ Live subscriptions see nothing: read sets, versions and cursors are logical, and
 - **Order and ranges:** random schemas, documents and bounds, format 4 against today's encoding on the same data, for keys, scans in both directions, pages and `matchIndex`. Values include int64, NaN, infinities, -0, absent against null, unions, nested paths, NUL, half surrogate pairs, and groups of equal keys larger than a page.
 - **Upgrade:** a model that writes, pages and stops at every transaction, with a live subscription whose result is compared with a fresh query after each step; and a kind of turn in `test/cut-turns.ts`.
 - **Old and new together:** cursors made by format 3 read on format 4 and back, and the published client of the last release against the new runtime.
-- **Reads:** `rowsRead` of a page must not exceed format 3's by more than 1 row, for each index of the fixture and inside a group of equal keys.
-- **Bytes and time:** `bench:storage` before and after. It fails under 3× with `.shard()` or 1.6× without, or if an insert, patch or page is more than 5% slower.
+- **Reads:** `rowsRead` of a page must not exceed format 3's by more than 1 row (the cursor's own), as workerd bills it. (A page that is read in several batches has one for each, and a range on `_creationTime` with both ends has two.) `node:sqlite` counts only the rows that a statement gives.
+- **Bytes and time:** `bench:storage` before and after. It fails under 3× with `.shard()` or 1.6× without, or if an insert, patch or page is more than 5% slower. One is, and was accepted by the manager of #251 in #1027: the page that a list on screen reads again by `endCursor`, 7% (9 µs for 50 documents), for 1.71 times the capacity.
 - One independent review of each pull request. No other storage change merges while this one is open.
 
 Order of work: the helper with no change of format; `_t_*` for new tables; `_s_*`; the upgrade. They ship in one release, so there is one marker and one rollback line.

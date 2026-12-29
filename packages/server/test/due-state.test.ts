@@ -18,6 +18,7 @@ import {
   type RowChange,
 } from "../src/index.ts";
 import { sameDueFields } from "../src/due-state.ts";
+import { seededRandom } from "../src/ids.ts";
 import { createNodeSqliteDriver, type NodeSqliteDriver } from "../src/testing.ts";
 import { mutationGeneric } from "../src/functions.ts";
 
@@ -29,6 +30,14 @@ const schema = defineSchema({
     lease: defineTable({ state: v.string(), until: v.number(), n: v.number() })
       .index("by_state", ["state", "until", "n"])
       .due("until", ref, { where: { state: "leased" }, after: 10, maxAttempts: 2 }),
+    // The due time is the creation time: the one that ends every index, which format 4 keeps out of the key, and one that the index names.
+    old: defineTable({ state: v.union(v.string(), v.null()), n: v.number() })
+      .index("by_state", ["state"])
+      .due("_creationTime", ref, { where: { state: "open" }, after: 10 })
+      .index("by_null", ["state", "n"])
+      .due("_creationTime", ref, { where: { state: null, n: 1 }, after: 0.0004 })
+      .index("by_created", ["_creationTime"])
+      .due("_creationTime", ref, { after: 25 }),
   },
 });
 const policy: DuePolicy = { backoff: (n) => 100 * 2 ** (n - 1), maxAttempts: 3 };
@@ -39,7 +48,7 @@ afterEach(() => {
   driver = undefined;
 });
 
-function open(compactFormat?: 2 | 3) {
+function open(compactFormat?: 2 | 3 | 4, now: () => number = Date.now) {
   const db = (driver = createNodeSqliteDriver());
   type Db = { insert(t: string, d: unknown): string; patch(id: string, f: unknown): void; delete(id: string): void };
   let last: readonly RowChange[] = [];
@@ -50,17 +59,18 @@ function open(compactFormat?: 2 | 3) {
       del: mutationGeneric({ args: { id: v.string() }, handler: (ctx, a) => void (ctx.db as unknown as Db).delete(a.id) }),
     },
   };
-  const engine = createEngine({ schema, functions, driver: db, ...(compactFormat ? { compactFormat } : {}) });
+  const engine = createEngine({ schema, functions, driver: db, now, random: seededRandom(5), ...(compactFormat ? { compactFormat } : {}) });
   engine.migrate();
   const run = (fn: string, args: unknown) => {
     const r = engine.runMutation(fn, args);
     last = r.changes;
     return r.value;
   };
-  const [ttl, lease] = dueBindingsOf(schema.manifest) as [DueBinding, DueBinding];
+  const [ttl, lease, ...old] = dueBindingsOf(schema.manifest) as [DueBinding, DueBinding, ...DueBinding[]];
   return {
     ttl,
     lease,
+    old,
     store: new DueStore(db),
     put: (table: string, docs: unknown[]) => run("t:put", { table, docs }) as string[],
     patch: (id: string, f: unknown): RowChange => (run("t:patch", { id, f }), last[0]!),
@@ -69,7 +79,7 @@ function open(compactFormat?: 2 | 3) {
 }
 
 describe("dueKeys and the minimum", () => {
-  for (const format of [2, 3] as const) {
+  for (const format of [2, 3, 4] as const) {
     test(`only a finite or -Infinity number at or before now is due (storage format ${format})`, () => {
       const { ttl, store, put } = open(format);
       const ids = put("ttl", [{}, { at: null }, { at: Number.NaN }, { at: Infinity }, { at: 100 }, { at: 100.5 }, { at: -Infinity }, { at: -0 }, { at: 99 }]);
@@ -107,6 +117,81 @@ describe("dueKeys and the minimum", () => {
     const k = dueKeys(ttl, 1000);
     expect(Buffer.compare(Buffer.from(k.lo), Buffer.from(k.hiNow))).toBeLessThan(0);
     expect(Buffer.compare(Buffer.from(k.hiNow), Buffer.from(k.hiAll))).toBeLessThan(0);
+  });
+});
+
+describe("due by the creation time", () => {
+  test("a row is due once it is old enough, and leaves with its where field", () => {
+    let now = 1000;
+    const { old, store, put, patch } = open(undefined, () => now);
+    const [b] = old as [DueBinding];
+    const [a, other] = put("old", [{ state: "open", n: 0 }, { state: "shut", n: 0 }]);
+    now = 1005;
+    const [later] = put("old", [{ state: "open", n: 0 }]);
+    expect(store.next(b)).toEqual({ at: 1010, head: a, parked: 0 });
+    expect([1009, 1010, 1015].map((t) => store.select(b, t, 8))).toEqual([[], [a], [a, later]]);
+    expect(store.countDue(b, 1010)).toBe(1);
+    expect(store.selectable(b, [later!, other!, a!], 1010)).toEqual([a]);
+    expect(store.postCheck(b, [a!, later!], 1010, 1010, "job", policy)).toMatchObject({ leased: [a], done: [later] });
+    patch(a!, { state: "shut" });
+    expect(store.next(b)).toMatchObject({ at: 1015, head: later });
+  });
+
+  // Format 3 has the due time in the key, so what it says is right.
+  test("the same answers in every storage format, over random writes, charges and leases", () => {
+    const rnd = seededRandom(Number(process.env.SEED ?? 1));
+    const pick = <T>(xs: readonly T[]): T => xs[Math.floor(rnd() * xs.length)]!;
+    let some = 0;
+    for (let walk = 0; walk < 12; walk++) {
+      // (-3 is before 1970; several rows get one millisecond.)
+      let now = pick([-3, 0, 1_700_000_000_000]);
+      const shards = ([3, 2, 4] as const).map((f) => ({ f, ...open(f, () => now), db: driver! }));
+      const all = <T>(what: string, fn: (s: (typeof shards)[number]) => T): T => {
+        const [want, ...got] = shards.map(fn);
+        got.forEach((g, i) => expect(g, `walk ${walk}, format ${shards[i + 1]!.f}: ${what}`).toEqual(want));
+        return want!;
+      };
+      const ids: string[] = [];
+      for (let step = 0; step < 60; step++) {
+        now += pick([0, 0, 1, 1, 7, 30]);
+        const k = Math.floor(rnd() * 3);
+        const t = now + pick([-25, -10, -1, -0.0006, 0, 0.0004, 9, 10, 25, 26]);
+        const some3 = Array.from({ length: 3 }, () => pick(ids.length ? ids : ["none"]));
+        const doc = { state: pick(["open", "open", "shut", null]), n: pick([1, 1, 2]) };
+        const act = pick(["put", "put", "patch", "del", "post", "lease", "charge", "release", "cleanup"]);
+        const id = some3[0]!;
+        const three = Array.from({ length: 3 }, () => doc);
+        if (act === "put") ids.push(...all("put", (s) => s.put("old", three)));
+        else if (act === "patch" && ids.length) all("patch", (s) => [s.patch(id, doc)].flatMap((change) => (change ? s.old.map((b) => [s.store.onWrite(b, change, true), s.store.timeAfterWrite(b, change, true)]) : [])));
+        else if (act === "del" && ids.length) ids.splice(0, ids.length, ...ids.filter((x) => x !== id)), all("del", (s) => void s.del(id));
+        else if (act === "post" || act === "lease") all(act, (s) => s.store.postCheck(s.old[k]!, s.store.select(s.old[k]!, t, 3), now, t, act === "lease" ? "job" : null, policy));
+        else if (act === "charge" && ids.length) all("charge", (s) => s.store.charge(s.old[k]!, id, now, "x", policy));
+        else if (act === "release") all("release", (s) => [...s.store.release("job", new Map(s.old.map((b) => [b.key, b])), t, policy)]);
+        else if (act === "cleanup") all("cleanup", (s) => s.store.cleanup(s.old[k]!));
+        some += all("what is due", (s) => s.old.map((b) => s.store.select(b, t, 5))).flat().length;
+        all("next, counted, selectable and parked", (s) => s.old.map((b) => [s.store.next(b), s.store.countDue(b, t), s.store.selectable(b, some3, t), s.store.parked(b, null, 50, true).map(({ parkedAt: _, ...r }) => r)]));
+      }
+      for (const s of shards.slice(0, 2)) s.db.close(); // (the last one: `afterEach`, or the next walk)
+      if (walk < 11) shards[2]!.db.close();
+    }
+    expect(some).toBeGreaterThan(500);
+  });
+
+  test("format 4 finds them by the index, up to their rowid", () => {
+    const { old, store, put } = open(4);
+    const [id] = put("old", [{ state: "open", n: 0 }]);
+    const said: string[] = [];
+    const exec = driver!.exec.bind(driver!);
+    driver!.exec = (sql, ...p) => {
+      if (sql.includes('FROM "old" t')) said.push(...exec(`EXPLAIN QUERY PLAN ${sql}`, ...p).rows.map((r) => String(r.detail)).filter((d) => !/ d |SUBQUERY|SCALAR|CO-ROUTINE|SCAN/.test(d) || /TEMP B-TREE/.test(d)));
+      return exec(sql, ...p);
+    };
+    const reads = () => (store.next(old[0]!), store.select(old[0]!, 1e15, 5), store.countDue(old[0]!, 1e15));
+    reads();
+    store.charge(old[0]!, id!, 10, "x", policy);
+    reads();
+    expect(said).toHaveLength(6);
+    for (const d of said) expect(d).toMatch(/^SEARCH t USING (COVERING )?INDEX old__by_state \(_t_by_state=\? AND rowid<\?\)$/);
   });
 });
 

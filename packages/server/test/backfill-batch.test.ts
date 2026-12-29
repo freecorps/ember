@@ -90,7 +90,7 @@ function liveAndBackfilled(schema: any, rows: Record<string, unknown>[], limit: 
 }
 
 const keys = (d: NodeSqliteDriver) =>
-  d.exec(`SELECT "_id", "_k_by_shop" FROM "orders" ORDER BY "_rowid"`).rows.map((r) => [r._id, r._k_by_shop ? Buffer.from(r._k_by_shop as Uint8Array).toString("hex") : ""]);
+  d.exec(`SELECT "_id", "_t_by_shop" FROM "orders" ORDER BY "_rowid"`).rows.map((r) => [r._id, r._t_by_shop ? Buffer.from(r._t_by_shop as Uint8Array).toString("hex") : ""]);
 
 describe("backfill: one read per batch", () => {
   test("db index: the batch is read once (500 rows, was 1000), one key UPDATE per row", () => {
@@ -99,7 +99,7 @@ describe("backfill: one read per batch", () => {
     expect(r.value).toMatchObject({ processed: 500, indexReady: false });
     const reads = r.sql.filter((s) => /FROM "orders"/.test(s));
     expect(reads).toHaveLength(1);
-    expect(reads[0]).not.toMatch(/SELECT \*/); // data columns only, not the other `_k_*` BLOBs
+    expect(reads[0]).not.toMatch(/SELECT \*/); // data columns only, not the other `_t_*` BLOBs
     expect(r.sql.filter((s) => s.startsWith(`UPDATE "orders"`))).toHaveLength(500);
     expect(r.rowsRead).toBeLessThanOrEqual(500 + 2); // the batch, the job row, the staged check
     while (!step().done);
@@ -121,7 +121,7 @@ describe("backfill: one read per batch", () => {
     expect(steps).toBeGreaterThanOrEqual(Math.ceil(183 / limit));
     expect(steps).toBeLessThanOrEqual(Math.ceil(183 / limit) + 1);
     const decoded = staged.engine.runQuery(Q((db) => db.query("orders").collect())).value as any[];
-    expect(keys(staged.driver).map(([, k]) => k)).toEqual(decoded.map((d) => Buffer.from(docKey(d, ["shop", "amount", "_creationTime", "_id"])).toString("hex")));
+    expect(keys(staged.driver).map(([, k]) => k)).toEqual(decoded.map((d) => Buffer.from(docKey(d, ["shop", "amount"])).toString("hex")));
     // Same index order as the table built live (ids differ between the two shards: compare the documents).
     const order = (e: typeof live.engine) => (e.runQuery(Q((db) => db.query("orders").withIndex("by_shop").collect())).value as any[]).map((d) => [d.shop, d.amount, d.status]);
     expect(order(staged.engine)).toEqual(order(live.engine));
@@ -146,7 +146,7 @@ describe("backfill: only the index's fields are read", () => {
     expect(read).toMatch(/CASE WHEN "shop" IS NULL OR "amount" IS NULL THEN "_json" ELSE '\{\}' END/);
     while (!step().done);
     const decoded = staged.engine.runQuery(Q((db) => db.query("orders").collect())).value as any[];
-    expect(keys(staged.driver).map(([, k]) => k)).toEqual(decoded.map((d) => Buffer.from(docKey(d, ["shop", "amount", "_creationTime", "_id"])).toString("hex")));
+    expect(keys(staged.driver).map(([, k]) => k)).toEqual(decoded.map((d) => Buffer.from(docKey(d, ["shop", "amount"])).toString("hex")));
     const order = (e: typeof live.engine) => (e.runQuery(Q((db) => db.query("orders").withIndex("by_shop").collect())).value as any[]).map((d) => [d.shop, Object.is(d.amount, -0) ? "-0" : d.amount]);
     expect(order(staged.engine)).toEqual(order(live.engine));
   });
@@ -328,9 +328,9 @@ describe("backfill: a projected row keys exactly like the whole document", () =>
     const s2 = shard(schema, staged.driver);
     expect(s2.engine.migrate().staged.length).toBeGreaterThan(0);
     while (!s2.engine.backfillStep(37).done);
-    const k = (d: NodeSqliteDriver) => d.exec(`SELECT "_k_by_kind" AS k FROM "orders" ORDER BY "_rowid"`).rows.map((r) => Buffer.from(r.k as Uint8Array).toString("hex"));
+    const k = (d: NodeSqliteDriver) => d.exec(`SELECT "_t_by_kind" AS k FROM "orders" ORDER BY "_rowid"`).rows.map((r) => Buffer.from(r.k as Uint8Array).toString("hex"));
     const decoded = s2.engine.runQuery(Q((db) => db.query("orders").collect())).value as any[];
-    expect(k(staged.driver)).toEqual(decoded.map((d) => Buffer.from(docKey(d, ["meta.kind", "meta.n", "opt.x", "_creationTime", "_id"])).toString("hex")));
+    expect(k(staged.driver)).toEqual(decoded.map((d) => Buffer.from(docKey(d, ["meta.kind", "meta.n", "opt.x"])).toString("hex")));
     const order = (e: typeof live.engine) => (e.runQuery(Q((db) => db.query("orders").withIndex("by_kind").collect())).value as any[]).map((d) => JSON.stringify([d.meta, d.opt ?? null, String(d.amount)]));
     expect(order(s2.engine)).toEqual(order(live.engine));
     expect(aggregateTables(staged.driver)).toEqual(aggregateTables(live.driver));

@@ -106,7 +106,7 @@ describe("withIndex ranges", () => {
   test("the query plan seeks the key index (no table scan)", () => {
     const s = seeded(5);
     const plan = s.sql(
-      `EXPLAIN QUERY PLAN SELECT * FROM "messages" INDEXED BY "messages__by_channel" WHERE "_k_by_channel" >= ? AND "_k_by_channel" < ? ORDER BY "_k_by_channel" LIMIT 5`,
+      `EXPLAIN QUERY PLAN SELECT * FROM "messages" INDEXED BY "messages__by_channel" WHERE "_t_by_channel" >= ? AND "_t_by_channel" < ? ORDER BY "_t_by_channel" LIMIT 5`,
       encodeKey(["a"]),
       encodeKey(["b"]),
     );

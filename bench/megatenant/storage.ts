@@ -5,7 +5,7 @@
 //
 //   (cd bench/megatenant && bun run bench:storage)      writes evidence/storage.{json,md} (storage-run.ts)
 //
-// Environment: ROWS=50000 RUNS=5 SEED=251 FORMATS=compact3,compact2,classic. Run it alone, under the heavy lock (AGENTS.md).
+// Environment: ROWS=50000 RUNS=5 SEED=251 FORMATS=compact4,compact3,compact2,classic. Run it alone, under the heavy lock (AGENTS.md).
 // The bytes are deterministic: two runs that differ in them are an error. The times are a median over RUNS, each with
 // a database of its own, the formats taking turns.
 
@@ -18,10 +18,12 @@ import { ORG, storageData, storageSchema, TABLE } from "./storage-shape.ts";
 export const SHARD_LIMIT_BYTES = 10e9;
 
 export const FORMATS = {
-  /** New tables: compact format 3. */
-  compact3: "compact format 3 (new tables)",
+  /** New tables: compact format 4, whose keys leave out `_creationTime` and `_id` (`_t_*` columns). */
+  compact4: "compact format 4 (new tables)",
+  /** Tables made before format 4, and with `compactFormat: 3`. */
+  compact3: "compact format 3 (older tables)",
   /** Tables made before format 3: the `_k_by_creation_time` column is kept. */
-  compact2: "compact format 2 (older tables)",
+  compact2: "compact format 2 (older still)",
   /** What `ember import convex` makes: classic storage and Convex's ids (#216). */
   classic: "classic with Convex ids (imported tables)",
 } as const;
@@ -33,23 +35,24 @@ export const OPS = {
   unique: "`withIndex` on 2 fields, `.unique()`",
   take: "`withIndex` on 2 of 3 fields, `.take(50)`",
   page: "`paginate`, 50 per page, newest first",
+  live: "the same page again, by its `endCursor`, as a list on screen reads it after a change",
   patch: "`patch` that moves the row in 4 indexes",
 } as const;
 export type Op = keyof typeof OPS;
 const OP_NAMES = Object.keys(OPS) as Op[];
 export type Timing = { n: number; p50: number; p99: number };
 
-export type IndexBytes = { name: string; /** The B-tree, per document of the table. */ tree: number; /** The `_k_*` column in the row. */ column: number };
+export type IndexBytes = { name: string; /** The B-tree, per document of the table. */ tree: number; /** The key's column in the row. */ column: number };
 export interface StorageSize {
   rows: number;
   /** Everything the table takes: its B-tree and every index. */
   bytes: number;
   bytesPerDoc: number;
-  /** The table's own B-tree, `_k_*` columns included. */
+  /** The table's own B-tree, index key columns included. */
   tablePerDoc: number;
   /** What SQLite left empty in the table's pages: a row that does not fit goes to the next page, so this moves in steps. */
   tableUnusedPerDoc: number;
-  /** The rows themselves (the table's payload), `_k_*` columns included. */
+  /** The rows themselves (the table's payload), index key columns included. */
   rowPerDoc: number;
   /** Table and indexes without the empty space in their pages: what a format saves, whatever the rows' size. */
   usedPerDoc: number;
@@ -123,7 +126,7 @@ export function sizeOf(driver: NodeSqliteDriver, table: string): StorageSize {
 
 function open(format: Format, now: number): { engine: Engine; driver: NodeSqliteDriver } {
   const driver = createNodeSqliteDriver();
-  const engine = createEngine({ schema: storageSchema, driver, now: () => now, random: seededRandom(1), compactFormat: format === "compact2" ? 2 : 3, shardName: () => `org:${ORG}` });
+  const engine = createEngine({ schema: storageSchema, driver, now: () => now, random: seededRandom(1), compactFormat: format === "compact2" ? 2 : format === "compact3" ? 3 : 4, shardName: () => `org:${ORG}` });
   engine.migrate();
   return { engine, driver };
 }
@@ -192,9 +195,23 @@ export function runStorage(format: Format, o: { rows: number; seed: number; samp
       const r = query((ctx) => ctx.db.query(TABLE).withIndex("by_org_status_issued", (q: any) => q.eq("orgId", ORG).eq("status", "paid")).order("desc").paginate({ numItems: PAGE, cursor })) as { isDone: boolean; continueCursor: string };
       cursor = r.isDone ? null : r.continueCursor;
     });
+    // (Every page has rows on both sides, so both ends are cursors.)
+    const pages: Array<[string, string]> = [];
+    for (let at: string | null = null; pages.length < 200; ) {
+      const r = query((ctx) => ctx.db.query(TABLE).withIndex("by_org_status_issued", (q: any) => q.eq("orgId", ORG).eq("status", "paid")).order("desc").paginate({ numItems: PAGE, cursor: at })) as { isDone: boolean; continueCursor: string };
+      if (r.isDone) break;
+      if (at !== null) pages.push([at, r.continueCursor]);
+      at = r.continueCursor;
+    }
+    if (!pages.length) throw new Error(`${o.rows} rows give no page with rows on both sides: set more ROWS`);
+    let turn = 0;
+    const live = time(Math.ceil(samples / 4), () => {
+      const [from, to] = pages[turn++ % pages.length]!;
+      return query((ctx) => ctx.db.query(TABLE).withIndex("by_org_status_issued", (q: any) => q.eq("orgId", ORG).eq("status", "paid")).order("desc").paginate({ numItems: PAGE, cursor: from, endCursor: to }));
+    });
     // Moves the row in the four indexes on `status` and `issuedAt`. Last: it changes the data.
     const patch = time(samples, () => { const d = any(); return mutate((ctx) => ctx.db.patch(d._id, { status: pick() < 0.5 ? "open" : "paid", issuedAt: d.issuedAt as number + 1 })); });
-    return { format, hash: hash.sum, size, insertUs, times: { get, unique, take, page, patch } };
+    return { format, hash: hash.sum, size, insertUs, times: { get, unique, take, page, live, patch } };
   } finally {
     driver.close();
   }

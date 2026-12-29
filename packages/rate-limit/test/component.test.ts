@@ -360,9 +360,9 @@ describe("rateLimit GC (expired buckets)", () => {
     const { mutate, driver, runDue, advance, count, pending } = setup(defineApp().use(rateLimit, { config: { gc: { intervalMs: 1000 } } }));
     mutate("messages:send", { user: "legacy" });
     runDue();
-    // A row from before the GC: no expiresAt, and its index key starts with the undefined tag (0x01) instead of the
+    // A row from before the GC: no expiresAt, and its index key is the undefined tag (0x01) instead of the
     // 9-byte number (tag + 8 bytes), as a backfill of the new index would write it.
-    driver.exec(`UPDATE "rateLimit$rateLimits" SET expiresAt = NULL, "_k_by_expires" = CAST(X'01' || substr("_k_by_expires", 10) AS BLOB)`);
+    driver.exec(`UPDATE "rateLimit$rateLimits" SET expiresAt = NULL, "_t_by_expires" = X'01'`);
     advance(HOUR);
     mutate("messages:send", { user: "fresh" });
     advance(HOUR);

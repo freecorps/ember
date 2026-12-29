@@ -1,8 +1,8 @@
 // DO SQLite round-trips what the engine's write path assumes (engine.ts `keyChanged`, `writtenRow`): a TEXT value with
 // an embedded NUL comes back whole (no truncation at the NUL), and an empty BLOB stays an empty BLOB (not NULL). The
-// real engine over `DoSqlDriver`: insert, patch other fields, patch the indexed field, read back; stored `_k_*` checked.
+// real engine over `DoSqlDriver`: insert, patch other fields, patch the indexed field, read back; stored index key checked.
 import { runInDurableObject } from "cloudflare:test";
-import { createEngine, defineSchema, defineTable, docKey, indexFields, mutationGeneric, queryGeneric, v } from "@freecorps/ember-server";
+import { createEngine, defineSchema, defineTable, docKey, mutationGeneric, queryGeneric, storedKeys, v } from "@freecorps/ember-server";
 import { describe, expect, it } from "vitest";
 import { DoSqlDriver } from "../src/sql-driver.ts";
 import { shardStub } from "./helpers.ts";
@@ -27,7 +27,7 @@ describe("DO SQLite: NUL in TEXT, empty BLOB", () => {
     });
   });
 
-  it("engine: insert, patch other fields, patch the indexed field; value and _k_* stay right", async () => {
+  it("engine: insert, patch other fields, patch the indexed field; value and index key stay right", async () => {
     await runInDurableObject(shardStub(`nul-engine-${crypto.randomUUID()}`), async (_inst, state) => {
       const driver = new DoSqlDriver(state.storage);
       const engine = createEngine({ schema, driver, functions: {} });
@@ -38,8 +38,8 @@ describe("DO SQLite: NUL in TEXT, empty BLOB", () => {
       const check = (a: string, n: number) => {
         const row = stored();
         expect(row.a).toBe(a);
-        const fields = indexFields(engine.manifest.tables.nulprobe!, "by_a")!;
-        expect(new Uint8Array(row["_k_by_a"] as ArrayBuffer)).toEqual(docKey({ a, _creationTime: row._creationTime, _id: id } as any, fields));
+        const fields = storedKeys(engine.manifest.tables.nulprobe!, { v3: true, v4: true }).find((k) => k.column === "_t_by_a")!.fields;
+        expect(new Uint8Array(row["_t_by_a"] as ArrayBuffer)).toEqual(docKey({ a, _creationTime: row._creationTime, _id: id } as any, fields));
         expect(byA(a).map((d) => d.n)).toEqual([n]);
       };
 

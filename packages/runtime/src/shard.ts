@@ -2248,7 +2248,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /** `{ compactFormat }` when the config or the app sets one (`compactFormatOf`), else nothing (the engine's default). */
-  private compactFormatOpt(): { compactFormat?: 2 | 3 } {
+  private compactFormatOpt(): { compactFormat?: 2 | 3 | 4 } {
     const f = compactFormatOf(this.cfg);
     return f !== undefined ? { compactFormat: f } : {};
   }

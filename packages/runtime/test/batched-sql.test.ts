@@ -177,7 +177,7 @@ describe("batched SQL on DO SQLite", () => {
         if (c.value.done) break;
       }
       const sums = d.exec(`SELECT count(*) AS n, sum("count") AS c FROM "orders__per_shop"`).rows[0]!;
-      const keyed = Number(d.exec(`SELECT count(*) AS n FROM "orders" WHERE "_k_by_shop" IS NOT NULL`).rows[0]!.n);
+      const keyed = Number(d.exec(`SELECT count(*) AS n FROM "orders" WHERE "_t_by_shop" IS NOT NULL`).rows[0]!.n);
       return { steps, groups: Number(sums.n), counted: Number(sums.c), keyed };
     });
     const bySh = out.steps.filter((s) => s.index === "by_shop" && s.processed === 500);
