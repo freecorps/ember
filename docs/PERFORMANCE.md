@@ -329,18 +329,22 @@ Run either one alone, under the heavy lock (`mkdir /tmp/ember-heavy.lock` with y
 
 `bench/megatenant/import-run.ts`: `ember import convex` with 100,000 documents of the scale harness as a Convex snapshot, against a target that answers after 30 ms and stores nothing, up to 64 requests at once. Full table: [evidence/import.md](../bench/megatenant/evidence/import.md).
 
-| Commit `51261184dd`, Apple M3, one run | 1 shard | 100 shards | 5,000 shards |
-|---|---|---|---|
-| requests | 202 | 357 | 10,001 |
-| documents a request | 498 | 392 | 22.9 |
-| load, documents/s | 13,394 | 298,458 | 35,498 |
-| largest RSS | 386 MB | 413 MB | 455 MB |
+| Commit `471ab3005c`, Apple M3, one run | 1 shard | 100 shards | 5,000 shards | 4 M documents, 50,000 shards |
+|---|---|---|---|---|
+| requests | 202 | 357 | 10,001 | 100,001 |
+| documents a request | 498 | 392 | 22.9 | 80 |
+| load, documents/s | 13,487 | 300,246 | 35,575 | 121,098 |
+| the import as a whole | 7.9 s | 0.9 s | 6.5 s | 75 s |
+| `verify` | 0.8 s | 0.9 s | 3.6 s | 54 s |
+| largest RSS of the import | 380 MB | 418 MB | 449 MB | 1,384 MB |
 
-Into a real runtime (Miniflare, SQLite on disk, the same machine): 100,282 documents in 100 shards at 35,064 documents/s, 619 ms a request with 64 at once, and `verify` then finds no difference in 700 pairs of table and shard, in 2.4 s.
+Into a real runtime (Miniflare, SQLite on disk, the same machine): 100,282 documents in 100 shards at 35,224 documents/s, 647 ms a request with 64 at once, and `verify` then finds no difference in 700 pairs of table and shard, in 1.8 s.
+
+- **Memory levels off.** 12 million documents in 50,000 shards took 1.73 GB, in one run apart with a target that answers at once (72 s). What grows with the documents is what finds the shard of a parent, 17 to 34 bytes for each, while the plan is made: 3 million of them there. A snapshot with many times more was not tried.
 
 - **One shard is bound by the round trip**: its requests go one after another, 500 documents each.
 - **A small shard gets two requests**: its documents, of all its tables (`import/load`), and `finish`. With `begin` and one table in each request (commit `634a520ec2`) it was 15 a shard: 75,000 for the 5,000 shards, 3,007 documents/s, and 116,607 documents/s with 100 shards. The importer before that sent 123,159, one after another ([spike](spikes/import-at-scale/README.md)): an hour at 30 ms each, against 3.2 s here and 2.7 s for `finish`.
-- **Not measured**: a deployment, and millions of documents. **Deferred — full scale unmeasured** (#283).
+- **Not measured**: a deployment, and hundreds of millions of documents. **Deferred — full scale unmeasured** (#283).
 
 ## Auth shards: Worker routing (#217 c4a, local)
 
@@ -486,7 +490,7 @@ bun --conditions=@freecorps/ember-source run docs/spikes/local-bench/auth-shards
 (cd packages/auth && bun run bench:refresh-prune)
 # scale harness (#233): writes bench/megatenant/evidence/; env in the header of bench/megatenant/run.ts (RUNS, SCALE, MODES, MIX_RATES, STEP_RATES, ...)
 (cd bench/megatenant && bun run bench:storage)    # storage formats (#251): bytes per document; env in the header of storage.ts (ROWS, RUNS, FORMATS)
-(cd bench/megatenant && bun run bench:import)     # ember import convex (#223): requests, documents/s, memory; env in the header of import-run.ts (ROWS, SHARDS, RTT, REAL)
+(cd bench/megatenant && bun run bench:import)     # ember import convex (#223): requests, documents/s, memory; env in the header of import-run.ts (ROWS, SHARDS, RTT, REAL, LARGE)
 (cd bench/megatenant && bun run bench)            # RUNS=1; the baseline is RUNS=3 (see "Scale harness")
 ```
 

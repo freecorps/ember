@@ -149,7 +149,7 @@ Decided otherwise than planned at first:
 | Disk | 1.3 times the uncompressed tables, and more for parts above 64 MB |
 | One shard | One request after another: about 500 documents for each round trip and write. A shard of 10 GB is bound by that, and only splitting it helps |
 | 1 billion documents in 1.5 hours | With `parallel: true`: plan 15 to 20 minutes, load 70 minutes at 240,000 documents/s. In one thread the plan alone takes about an hour with Bun, and almost twice that with Node. What the network and shards do at that rate is unknown |
-| Verify no slower than load | It takes less time than the import in each case of `bench:import` (100,000 documents). Not measured at this size |
+| Verify no slower than load | It takes less time than the import in each case of `bench:import` (up to 4 million documents). Not measured at this size |
 
 A delta from a deployment (`--from-deployment`) is not part of this. It sorts what it sends, and otherwise stays as it is.
 
@@ -191,7 +191,7 @@ Tests:
 - **Order:** a shard gets each table by `(_creationTime, _id)`, also when its part was sorted in pieces.
 - **Requests:** at most two a shard for 5,000 small shards.
 - **Cut turns:** `import/load` has its entry in `packages/runtime/test/cut-turns.ts`.
-- **Memory:** a run of 10 M documents with routes and files stays under 2 GB. For the bench, not for CI.
+- **Memory:** a run of 10 M documents with routes stays under 2 GB (measured with 12 M). For the bench, not for CI.
 
 `bench/megatenant` gets `bench:import`: the CLI alone against a target that stores nothing, and a real import into workerd with bytes a document and time a batch.
 
