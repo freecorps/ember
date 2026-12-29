@@ -187,7 +187,7 @@ const moverOf = (i: Inst) => {
   const { host } = (i as unknown as { cold: { host: ColdHost } }).cold;
   return { host, store: host.store(), rule: host.rules().get("old")! };
 };
-const oldGroups = (i: Inst) => moverOf(i).store.read(moverOf(i).rule, Date.now(), null, 100, () => undefined).groups;
+const oldGroups = (i: Inst) => moverOf(i).store.read(moverOf(i).rule, Date.now(), null, { rows: 100, chars: 1e6 }, () => undefined).groups;
 const claims = (i: Inst) => moverOf(i).host.transaction(() => moverOf(i).store.claim(moverOf(i).rule, "c/x", Date.now()));
 /** The next group of the file leaves. */
 const moves = (i: Inst, all: ColdGroup[]) => {

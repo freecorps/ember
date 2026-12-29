@@ -13,7 +13,7 @@ const shards = { org: defineShard({ key: v.string() }) };
 const shop = defineSchema({
   shards,
   tables: {
-    orders: defineTable({ org: v.string(), status: v.string(), closedAt: v.optional(v.number()), n: v.optional(v.number()), scan: v.optional(v.file()) })
+    orders: defineTable({ org: v.string(), status: v.string(), closedAt: v.optional(v.number()), n: v.optional(v.number()), scan: v.optional(v.file()), text: v.optional(v.string()) })
       .shard("org", "org").index("by_status_closed", ["status", "closedAt"]).index("by_n", ["n"])
       .retain({ hot: "30d", by: "closedAt", where: { status: "closed" } }),
     lines: defineTable({ org: v.string(), order: v.id("orders"), qty: v.any() }).shard("org", "org").within("orders", "order"),
@@ -46,7 +46,7 @@ const hash = (all: Iterable<Record<string, unknown>>) => {
   for (const d of all) h.add(d);
   return { count: h.count, sum: h.sum };
 };
-const groupsNow = (t: T, rows = COLD_LIMITS.rows): ColdGroup[] => t.cold.read(t.rule, t.clock.now, null, rows, () => {}).groups;
+const groupsNow = (t: T, rows = COLD_LIMITS.rows): ColdGroup[] => t.cold.read(t.rule, t.clock.now, null, { rows, chars: Infinity }, () => {}).groups;
 /** Moves what is old, `turn` groups at a time; `stop`: only so many turns, as if the shard had died. Gives the changes and the file's text. */
 function archive(t: T, o: { turn?: number; stop?: number; groups?: ColdGroup[] } = {}) {
   const groups = o.groups ?? groupsNow(t);
@@ -132,6 +132,9 @@ test("a row whose parent left before the tables were a group stays, as frozen as
   const frozen = (table: string, row: string) => ({ code: "RetainedRowImmutable", data: { table, id: row, root: id } });
   expect([write((db) => db.patch(line, {})), write((db) => db.delete(line)), write((db) => db.patch(note, {}))]).toEqual([frozen("lines", line), frozen("lines", line), frozen("notes", note)]);
   expect(write((db) => writeRetained({ db }, () => db.insert("lines", { org: "a", order: id, qty: 1 })))).toMatchObject({ code: "RetainedRowImmutable", data: { id: null } });
+  // Nor is anything put below the row that stayed.
+  const under = (db: any) => db.insert("notes", { org: "a", line });
+  expect([write(under), write((db) => writeRetained({ db }, () => under(db)))]).toEqual([1, 2].map(() => ({ code: "RetainedRowImmutable", data: { table: "notes", id: null, root: id } })));
   expect(write((db) => writeRetained({ db }, () => (db.patch(line, { qty: 5 }), db.delete(note), db.delete(line))))).toBe("written");
   // One whose parent is simply gone is as free as before.
   const open = order(t, 0, 1);
@@ -146,7 +149,7 @@ test("an engine that was just made finds the rows, whichever way its first call 
   const id = order(t, 40 * DAY);
   const woken = () => createEngine({ schema: shop, driver: t.driver, now: () => NOW, shardName: () => "org:a" }).cold;
   expect(woken().next(t.rule, NOW)?.id).toBe(id);
-  const { groups } = woken().read(t.rule, NOW, null, 100, () => {});
+  const { groups } = woken().read(t.rule, NOW, null, { rows: 100, chars: Infinity }, () => {});
   expect(groups.map((g) => [g.id, g.lines.length])).toEqual([[id, 5]]);
   const file = t.driver.transaction(() => woken().claim(t.rule, "c/x", NOW));
   t.driver.transaction(() => woken().written(file, groups, 1, NOW));
@@ -273,11 +276,54 @@ test("pages of groups, and one that does not fit in a file stays", () => {
   const tooBig: string[] = [];
   const got: string[] = [];
   for (let cursor: Uint8Array | null = null; ; ) {
-    const page = t.cold.read(t.rule, NOW, cursor, 6, (id) => tooBig.push(id));
+    const page = t.cold.read(t.rule, NOW, cursor, { rows: 6, chars: Infinity }, (id) => tooBig.push(id));
     got.push(page.groups.map((g) => g.id).join());
     if (!(cursor = page.cursor)) break;
   }
   expect([got.filter(Boolean), tooBig]).toEqual([[`${ids[0]},${ids[1]}`, `${ids[2]},${ids[3]}`], [big]]);
+});
+
+describe.each(FORMATS)("large documents, %s", (_, opts) => {
+  /** The characters that each statement gave, by the most. */
+  const watched = (t: T) => {
+    const { exec } = t.driver;
+    const seen = { most: 0 };
+    t.driver.exec = (sql, ...p) => {
+      const r = exec.call(t.driver, sql, ...p);
+      seen.most = Math.max(seen.most, r.rows.reduce((n, row) => n + Object.values(row).reduce<number>((m, x) => m + (typeof x === "string" ? x.length : 0), 0), 0));
+      return r;
+    };
+    return seen;
+  };
+
+  test("are read a few at a time, and a page ends with them", () => {
+    const t = at(shop, opts);
+    const text = "x".repeat(400_000);
+    const ids = Array.from({ length: 12 }, (_, i) => order(t, (60 - i) * DAY, 1, { text }));
+    const seen = watched(t);
+    expect(t.cold.next(t.rule, NOW)!.id).toBe(ids[0]);
+    const page = t.cold.read(t.rule, NOW, null, { rows: 250, chars: 1_000_000 }, () => {});
+    expect(page.groups.map((g) => g.id)).toEqual(ids.slice(0, 3));
+    expect(seen.most).toBeLessThan(500_000);
+    const a = archive(t, { turn: 1 });
+    expect([a.file.upto, docs(t, "orders").length, inFile(a)[0]!.doc.text]).toEqual([36, 0, text]);
+  });
+
+  test("a group of too many characters is given up before it is all read", () => {
+    const t = at(shop, opts);
+    const big = t.tx((db: any) => {
+      const id = db.insert("orders", { org: "a", status: "open" });
+      for (let i = 0; i < 40; i++) db.insert("lines", { org: "a", order: id, qty: "x".repeat(400_000) });
+      db.patch(id, { status: "closed", closedAt: NOW - 50 * DAY });
+      return id;
+    }).value;
+    const other = order(t, 40 * DAY, 1);
+    const seen = watched(t);
+    const tooBig: string[] = [];
+    const first = t.cold.read(t.rule, NOW, null, { rows: 250, chars: 1_000_000 }, (id) => tooBig.push(id));
+    expect([first.groups, tooBig, seen.most < 500_000]).toEqual([[], [big], true]);
+    expect(t.cold.read(t.rule, NOW, first.cursor, { rows: 250, chars: 1_000_000 }, () => {}).groups.map((g) => g.id)).toEqual([other]);
+  });
 });
 
 test("files keep their references: from the archive, after a recount too", () => {
@@ -339,4 +385,10 @@ test("nothing is imported into a table that has an archive", () => {
   archive(t);
   for (const table of ["orders", "notes"]) expect(error(() => t.engine.importer.begin({ tables: [table] }))).toMatchObject({ code: "ImportConflict" });
   expect(error(() => t.engine.importer.begin({ tables: ["carts"] }))).toBe("written");
+  // Also once the schema no longer has them as a group, or has another one above it.
+  const { orders, lines, notes, ...rest } = shop.tables as Record<string, any>;
+  const plain = (extra: object = {}) => defineTable({ org: v.string(), order: v.id("orders"), qty: v.any(), ...extra }).shard("org", "org");
+  const loose = defineSchema({ shards, tables: { ...rest, orders: defineTable({ org: v.string(), status: v.string(), closedAt: v.optional(v.number()), n: v.optional(v.number()), scan: v.optional(v.file()), text: v.optional(v.string()) }).shard("org", "org"), lines: plain(), notes } });
+  const later = at(loose, { driver: t.driver });
+  for (const table of ["orders", "lines", "notes"]) expect([table, error(() => later.engine.importer.begin({ tables: [table] }))]).toMatchObject([table, { code: "ImportConflict" }]);
 });

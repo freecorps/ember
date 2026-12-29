@@ -1878,15 +1878,16 @@ class EngineImpl implements Engine {
      */
     const checkRetained = (table: string, id: string | undefined, fields: Record<string, unknown>): void => {
       const rule = this.retain.get(table);
-      if (!rule || tx.writesRetained) return;
       const w = this.manifest.tables[table]!.within;
+      if (!rule || (tx.writesRetained && (id !== undefined || !w))) return;
       let root: Record<string, unknown> | undefined = w ? undefined : fields;
       let above: unknown;
       if (w) groupRoot(this.manifest, table, fields, (_, parent) => ((above = parent), (root = read(parent)?.doc)));
-      // Its parent left before the table was put within it.
-      if (!root && id !== undefined && typeof above === "string" && this.cold.archived(above, tx.exec)) {
-        throw new EmberError("RetainedRowImmutable", `${id} cannot change: ${above}, above it, is in the archive of its shard (.retain())`, { table, id, root: above });
+      // A row above it left before the tables were a group. Nothing is put below an archived row, whoever asks.
+      if (!root && typeof above === "string" && this.cold.archived(above, tx.exec)) {
+        throw new EmberError("RetainedRowImmutable", `${id === undefined ? `${table}: nothing can be inserted` : `${id} cannot change`}: ${above}, above it, is in the archive of its shard (.retain())`, { table, id: id ?? null, root: above });
       }
+      if (tx.writesRetained) return;
       // (`undefined`: a row above is gone, so nothing says when this one goes.)
       if (!root || !rule.old(root, now)) return;
       const what = id === undefined ? `${table}: nothing can be inserted within ${String(root._id)}` : `${id} cannot change`;

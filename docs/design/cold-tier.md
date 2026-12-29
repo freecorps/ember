@@ -140,11 +140,11 @@ Two kinds of rows never leave: those whose parent is gone, and those of a table 
 |---|---|---|
 | `_ember_cold` | file | Its table, `by` and `where` as they were, its key, its state, the shape that its documents had, the first and last value of `by`, its number of rows, `upto`, the `DocSetHash` of the rows up to there, since when it has that state, and, inside a move, which rows are leaving |
 | `_ember_cold_ids` | archived document | 53 bits of a hash of its id, and its file. **A line of a file counts only if there is a row with its hash and that file** |
-| `_ember_cold_held` | group that has to stay | Until when, and why. `restored`: it may be written until then. `size`: it does not fit in a file. It is as frozen as before, and is measured again after 30 days |
+| `_ember_cold_held` | group that has to stay | Until when, and why. `restored`: it may be written until then. `size`: it is too large to leave in one transaction. It is as frozen as before, and is measured again after 30 days |
 | `_ember_cold_shapes` | shape of a group's documents | The document shape of each of its tables, once for all the files that have it |
 | `_ember_cold_refs` | stored file that archived documents name, archive file and move | How often. A recount of files adds it |
 
-A file is `c/<b64url(shard)>/<table>/<uuid>.ndjson.gz`: a line for each document, group after group, as `encodeJson` writes it. Up to 2,000 documents or 8 million characters, and a group is never divided. One that is larger than a file by itself stays in the shard, and `ember cold status` counts it. Files are read by what `_ember_cold` says of them and not by the schema, so a table that loses its `.retain()`, or gets another `by`, keeps its archive.
+A file is `c/<b64url(shard)>/<table>/<uuid>.ndjson.gz`: a line for each document, group after group, as `encodeJson` writes it. Up to 2,000 documents or 8 million characters, and a group is never divided. One of more than 2,000 documents or 4 million characters stays in the shard, and `ember cold status` counts it. Files are read by what `_ember_cold` says of them and not by the schema, so a table that loses its `.retain()`, or gets another `by`, keeps its archive.
 
 ### 7.4 Reading
 
@@ -167,15 +167,15 @@ A query stays synchronous (D6). It reads files from memory. When a file it needs
 
 One file at a time for each shard. Every step is safe to be cut, and to be done twice.
 
-1. **Read** the groups in the order of `by`, 250 rows at a time, with other work between. Groups in `_ember_cold_held` are passed over.
+1. **Read** the groups in the order of `by`, 250 rows or 500,000 characters at a time, with other work between. A row of more than 20,000 characters is read by itself, and a group that is too large is given up before it is all read, so a shard of large documents does not run out of memory here. Groups in `_ember_cold_held` are passed over.
 2. **Claim:** a row of `_ember_cold`, `writing`, with the file's name. The name is random, so no two attempts share a file.
 3. **Write** the file, and read it back. It must have the same bytes.
-4. **Delete** 250 rows at a time, whole groups. The transaction reads each group again and compares it with its lines. In the same transaction: their ids come, `upto` moves, the rows go, and subscribers and indexes hear of it as of any commit. Triggers do not run, and references to files stay. The writes come in that order, after a note of which rows are leaving: when an operator accepts what a transaction left that was saved halfway ([partial-writes.md](partial-writes.md) §5), the rows go if `upto` says that they have left, and otherwise their ids and references do. So no document is lost, or there twice (`finishMove`).
+4. **Delete** 250 rows or 500,000 characters at a time, whole groups. The transaction reads each group again and compares it with its lines. In the same transaction: their ids come, `upto` moves, the rows go, and subscribers and indexes hear of it as of any commit. Triggers do not run, and references to files stay. The writes come in that order, after a note of which rows are leaving: when an operator accepts what a transaction left that was saved halfway ([partial-writes.md](partial-writes.md) §5), the rows go if `upto` says that they have left, and otherwise their ids and references do. So no document is lost, or there twice (`finishMove`).
 5. **A group that is not as its lines say** (an operator, a restore, `writeRetained`, a longer `hot` since) ends the file there. What was moved stays moved.
 
 **When it runs.** Not at the ms at which a row is old: that would make a file for each row. It wakes when the oldest row that is not held is `linger` older than it has to be (a tenth of `hot`, at most 30 days), and then moves everything that is old. A held group counts from the end of its hold.
 
-**When it waits:** while an import runs; while the shard is not in the catalog; while the index it finds the rows by, or that of a `.within()` in the group, is being built, since it would leave rows behind; during an export of the shard, but for the file that is open, which it finishes (step 4); and with a growing pause after a failure. An import holds it for 15 minutes after each of its calls, or until it ends.
+**When it waits:** for an import; while the shard is not in the catalog; while the index it finds the rows by, or that of a `.within()` in the group, is being built, since it would leave rows behind; during an export of the shard, but for the file that is open, which it finishes (step 4); and with a growing pause after a failure. An import holds it until one day after its end, since `ember import verify` reads the rows of the shard, or for 7 days after its last call when nobody ends it. What it waits for, and why it last failed, is `oldRows` in the shard's status.
 
 **What it costs** (rows of 0.5 KB, two indexes each and the creation index, SQLite in memory on a laptop): the transaction that takes 250 rows out runs for 2 to 5 ms, and that of one group of 2,000 rows, the largest there is, for 13 ms at most. Reading 250 rows takes 1 to 6 ms. The bytes of a real disk are not in these numbers. Its changes are often over the change log's 128 KiB for one commit, so a client that was away during a move gets whole answers when it comes back, and not only what changed.
 
@@ -196,4 +196,4 @@ One file at a time for each shard. Every step is safe to be cut, and to be done 
 1. The declaration and the rule for writes. ✅
 2. The mover, with a crash at every step, and `get` of an archived id in a mutation. ✅ It is switched off in the runtime until step 3: a row that left before queries read the archive could not be read.
 3. Reading, and the marker of the runtime without which `ember deploy` refuses `.retain()`.
-4. Operators, the sweep of files that a recovery left without a name, `export`, erasing a tenant, the comparison of formats and the case of 1 million rows.
+4. Operators, `ember import verify` of a shard with an archive, the sweep of files that a recovery left without a name, `export`, erasing a tenant, the comparison of formats and the case of 1 million rows.

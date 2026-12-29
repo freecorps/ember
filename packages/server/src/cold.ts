@@ -12,7 +12,8 @@ import { childrenOf, type WithinManifest } from "./groups.ts";
 import { stableHash } from "./hash.ts";
 import { DocSetHash } from "./importer.ts";
 import { fieldOf } from "./layout.ts";
-import { sqlScan, type ScannedRow, type TableRuntime } from "./query.ts";
+import type { PushedFilter } from "./pushdown.ts";
+import { sqlScan, type TableRuntime } from "./query.ts";
 import type { RetainRule } from "./retain.ts";
 import type { SchemaManifest } from "./schema.ts";
 import type { Doc, RowChange } from "./types.ts";
@@ -54,7 +55,11 @@ export const COLD_LIMITS = {
   /** Documents in a file, and characters of their lines. A group that does not fit stays in the shard. */
   rows: 2000,
   chars: 8_000_000,
+  /** Of one group, which leaves in one transaction: its rows are in memory, their lines, and what subscribers and the change log hear. */
+  group: 4_000_000,
 };
+/** Rows read at a time, and characters of one above which it is read by itself: how much one statement gives is then known. */
+const SCAN = { rows: 50, chars: 20_000 };
 
 /**
  * - `writing`: its name is taken. R2 may have it or not, and no row has left.
@@ -189,11 +194,12 @@ export class ColdStore {
     if (!this.hasTables()) return [];
     return this.rows(`SELECT * FROM ${COLD_FILES} WHERE state IN (${states.map(() => "?").join(", ")}) ORDER BY id`, ...states).map((r) => this.fileOf(r));
   }
-  /** Whether rows of `table`, or of its group, are in the archive. */
+  /** Whether rows of `table`, or of its group, are in the archive: of the group as it is now, or as it was when they left. */
   holds(table: string): boolean {
     if (!this.hasTables()) return false;
-    const rule = this.d.rules.get(table);
-    return this.rows(`SELECT 1 AS x FROM ${COLD_FILES} WHERE tbl = ? AND upto > 0 AND state != 'gone' LIMIT 1`, rule?.table ?? table).length > 0;
+    const top = this.d.rules.get(table)?.table ?? table;
+    const files = `FROM ${COLD_FILES} AS f JOIN ${COLD_SHAPES} AS s ON s.id = f.shape WHERE f.upto > 0 AND f.state != 'gone'`;
+    return this.rows(`SELECT 1 AS x ${files} AND (f.tbl = ? OR EXISTS (SELECT 1 FROM json_each(s.shape) AS t WHERE t.key = ?)) LIMIT 1`, top, table).length > 0;
   }
   /** Whether a document with this id was archived. (One in 10^9 that never was may be taken for one: the file says.) */
   archived(id: string, exec: (sql: string, ...p: SqlValue[]) => SqlRow[] = this.rows): boolean {
@@ -226,64 +232,77 @@ export class ColdStore {
     const held = this.held(now);
     let first: { at: number; id: string } | null = null;
     for (const [id, until] of held) if (!first || until < first.at) first = { at: until, id };
-    for (let from = lo, limit = held.size ? 100 : 1; ; ) {
-      const rows = this.scan(rule.table, rule.spec.index, from, hiAll, limit);
-      const row = rows.find((r) => !held.has(r.doc._id));
-      if (row) {
-        const at = rule.at(row.doc)!;
-        return !first || at < first.at ? { at, id: row.doc._id } : first;
+    for (const { id, load } of this.scan(rule.table, rule.spec.index, lo, hiAll, held.size ? SCAN.rows : 1)) {
+      if (held.has(id)) continue;
+      const at = rule.at(load().doc)!;
+      return !first || at < first.at ? { at, id } : first;
+    }
+    return first;
+  }
+
+  /** The rows of a range, one after the other. No statement gives more than `SCAN` allows, but for one large row by itself, on `load`. */
+  private *scan(table: string, index: string, lo: Uint8Array, hi: Uint8Array, limit = SCAN.rows): Generator<{ id: string; key: Uint8Array; load: () => GroupRow }> {
+    const t = this.d.table(table);
+    const large = t.layout.dataColumns.filter((c) => c === "_json" || ["text", "bytes", "json"].includes(t.layout.column(c)?.spec.cls ?? ""));
+    const filter: PushedFilter | undefined = large.length ? { sql: `(${large.map((c) => `coalesce(length(${q(c)}), 0)`).join(" + ")}) <= ?`, params: [SCAN.chars], hide: true } : undefined;
+    for (let from = lo; ; ) {
+      const page = sqlScan(this.rows, t, index, from, hi, true, limit, "row", { filter });
+      for (const r of page) {
+        const id = String(r.row!._id);
+        yield { id, key: r.key, load: () => (r.match === false ? this.d.row(table, id)! : { table, row: r.row!, doc: r.doc }) };
       }
-      if (rows.length < limit) return first;
-      from = keySuccessor(rows.at(-1)!.key);
+      if (page.length < limit) return;
+      from = keySuccessor(page.at(-1)!.key);
     }
   }
 
-  private scan(table: string, index: string, lo: Uint8Array, hi: Uint8Array, limit: number): ScannedRow[] {
-    return sqlScan(this.rows, this.d.table(table), index, lo, hi, true, limit, "row");
-  }
-
-  /** The row `top` and every row below it, parents first; null: more than fits in a file. */
-  private group(table: string, top: { row: SqlRow; doc: Doc }): GroupRow[] | null {
-    const out: GroupRow[] = [{ table, ...top }];
+  /** The row `top` and every row below it, parents first, with their lines; null: too much for one group, found without reading on. */
+  private group(top: GroupRow): { rows: GroupRow[]; lines: string[]; chars: number } | null {
+    const out: GroupRow[] = [];
+    const lines: string[] = [];
+    let chars = 0;
+    /** Whether there was room for it. */
+    const add = (r: GroupRow): boolean => {
+      const line = lineOf(r.table, r.doc);
+      if (out.length === COLD_LIMITS.rows || (chars += line.length + 1) > COLD_LIMITS.group) return false;
+      out.push(r);
+      lines.push(line);
+      return true;
+    };
+    if (!add(top)) return null;
     // (`out` grows as it is walked, so a row's children come after all rows of its level: parents first all the same.)
     for (let i = 0; i < out.length; i++) {
       for (const c of this.below.get(out[i]!.table) ?? []) {
         const { lo, hi } = rangeFor([out[i]!.doc._id]);
-        const room = COLD_LIMITS.rows - out.length;
-        const rows = this.scan(c.child, c.index, lo, hi, room + 1);
-        if (rows.length > room) return null;
-        for (const r of rows) out.push({ table: c.child, row: r.row!, doc: r.doc });
+        for (const r of this.scan(c.child, c.index, lo, hi)) if (!add(r.load())) return null;
       }
     }
-    return out;
+    return { rows: out, lines, chars };
   }
 
   /**
-   * The next groups that are old enough at `until`, in the order of `by`: until they have `rows` documents. One that does not fit in a
-   * file is passed over and said to `tooBig`. Reads only, so the caller may stop between two pages: such rows cannot change.
+   * The next groups that are old enough at `until`, in the order of `by`: until they have `rows` documents, or `chars` characters. One
+   * that is too large is passed over and said to `tooBig`. Reads only, so the caller may stop between two pages: such rows cannot change.
    */
-  read(rule: RetainRule, until: number, cursor: Uint8Array | null, rows: number, tooBig: (id: string) => void): ColdPage {
+  read(rule: RetainRule, until: number, cursor: Uint8Array | null, most: { rows: number; chars: number }, tooBig: (id: string) => void): ColdPage {
     this.d.ensureMigrated();
     const { lo, hiNow } = rule.keys(until);
     const held = this.held(until);
     const groups: ColdGroup[] = [];
-    let n = 0;
-    for (let from = cursor ?? lo; ; ) {
-      const page = this.scan(rule.table, rule.spec.index, from, hiNow, 50);
-      for (const r of page) {
-        from = keySuccessor(r.key);
-        if (held.has(r.doc._id)) continue;
-        const all = this.group(rule.table, { row: r.row!, doc: r.doc });
-        const lines = all?.map((x) => lineOf(x.table, x.doc));
-        if (!lines || lines.reduce((sum, l) => sum + l.length + 1, 0) > COLD_LIMITS.chars) {
-          tooBig(r.doc._id);
-          continue;
-        }
-        groups.push({ id: r.doc._id, by: fieldOf(r.doc, rule.spec.by) as number, lines });
-        if ((n += lines.length) >= rows) return { groups, cursor: from };
-      }
-      if (page.length < 50) return { groups, cursor: null };
+    let rows = 0;
+    let chars = 0;
+    for (const r of this.scan(rule.table, rule.spec.index, cursor ?? lo, hiNow)) {
+      if (held.has(r.id)) continue;
+      const top = r.load();
+      const all = this.group(top);
+      if (all) {
+        groups.push({ id: r.id, by: fieldOf(top.doc, rule.spec.by) as number, lines: all.lines });
+        rows += all.lines.length;
+        chars += all.chars;
+      } else tooBig(r.id);
+      if (!all || rows >= most.rows || chars >= most.chars) return { groups, cursor: keySuccessor(r.key) };
     }
+    return { groups, cursor: null };
   }
 
   // ---------------------------------------------------------------------------------------------- moving, each in the caller's transaction
@@ -324,12 +343,12 @@ export class ColdStore {
     let ended = false;
     for (const g of groups) {
       const top = rule?.table === file.table && !held.has(g.id) ? this.d.row(file.table, g.id) : undefined;
-      const all = top && rule!.old(top.doc, now) ? this.group(file.table, top) : null;
-      if (!all || all.length !== g.lines.length || all.some((x, i) => lineOf(x.table, x.doc) !== g.lines[i])) {
+      const all = top && rule!.old(top.doc, now) ? this.group(top) : null;
+      if (!all || all.lines.length !== g.lines.length || all.lines.some((l, i) => l !== g.lines[i])) {
         ended = true;
         break;
       }
-      for (const x of all) sum.addDigest(digests[out.push(x) - 1]!);
+      for (const x of all.rows) sum.addDigest(digests[out.push(x) - 1]!);
       hi = g.by;
     }
     if (!out.length) return { changes: [], moved: 0, ended };

@@ -814,6 +814,8 @@ export interface ShardStatus {
   authSessions?: SessionStatus;
   /** Bodies of `v.blob()` fields wait for their copy to R2, and take over half of what may wait: past `limit`, writes of bodies are refused. */
   blobBacklog?: BlobWaiting & { lastError: string | null };
+  /** Old rows (`.retain()`) that cannot go to R2 now: what they wait for, or why the last try failed. */
+  oldRows?: { waitsFor: string | null; lastError: string | null };
 }
 
 export interface ShardInspection {
@@ -1572,7 +1574,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       setMeta: (k, v) => this.setMeta(k, v),
       deleteMeta: (k) => this.deleteMeta(k),
       runs: () => !this.refused && !this.readOnlyStop,
-      mayMove: () => this.restoring === null && !!this.shardName && !this.importNow() && !this.gatedOnCatalog(),
+      blocked: () => (this.restoring !== null ? "a restore" : !this.shardName || this.gatedOnCatalog() ? "the shard's registration in the catalog" : null),
       transaction: (fn) => this.driver.transaction(fn),
       commit: (fn) => this.commitCold(fn),
       restoreHold: (ms) => this.blobs.restoreHold(r2BucketOf(this.env) as unknown as BlobBucket, ms),
@@ -9943,7 +9945,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       ...(this.hasInbox() ? { authInbox: { stuckProfileSync: inboxStuck(this.driver), stuck: inboxStuckCount(this.driver) } } : {}),
       ...(this.hasSessions() ? { authSessions: sessionStatus(this.driver) } : {}),
       ...(this.hasAuthCommands() ? { authCommands: this.authCommandsStatus() } : {}),
-      ...(ahead ? {} : this.blobBacklogHigh()),
+      ...(ahead ? {} : { ...this.blobBacklogHigh(), ...this.cold.trouble() }),
     };
   }
 
@@ -10148,11 +10150,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   };
 
   /**
-   * Whether this shard, or a state that it can be restored to, may have a body, or a file of old rows (`.retain()`): what is in R2 and named only here. The tables of bodies are made with the first one and never
-   * dropped, so without them no earlier state of this history had one. A shard that was restored has another history too: it does not know that one.
+   * Whether this shard, or a state that it can be restored to, may have a body, or a file of old rows (`.retain()`): what is in R2 and named
+   * only here. The tables of both are made with the first one and never dropped, so without them no earlier state of this history had one. A shard that was restored has another history too: it does not know that one.
    */
   private mayHaveBlobs(): boolean {
-    if (Object.values(this.cfg.schema.manifest.tables).some((t) => t.retain || blobFields(t.document).length > 0)) return true;
+    if (Object.values(this.cfg.schema.manifest.tables).some((t) => blobFields(t.document).length > 0)) return true;
     try {
       return this.engine.cold.hasTables() || this.bodies.isWaiting() !== null || this.blobRestores.lastAt() !== null;
     } catch {

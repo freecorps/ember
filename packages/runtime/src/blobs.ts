@@ -143,14 +143,14 @@ export class BlobMover {
     const { restores } = this.host;
     if (!bucket) {
       if (!restores.mayHaveBlobs()) return;
-      throw new EmberError("StorageError", "this shard has, or had, bodies of v.blob() fields and this deployment has no files bucket (resources.files in ember.json) to leave the mark of this restore in, without which bodies could be deleted after it; nothing was scheduled");
+      throw new EmberError("StorageError", "this shard has, or had, bodies of v.blob() fields or files of old rows (.retain()), and this deployment has no files bucket (resources.files in ember.json) to leave the mark of this restore in, without which they could be deleted after it; nothing was scheduled");
     }
     try {
       await withTimeout(bucket.put(restores.prefix() + nonce, new Uint8Array(0)), BLOB_MOVER.timeoutMs, "R2 (put of a restore's mark)");
     } catch (e) {
       const why = messageOf(e);
-      if (!restores.mayHaveBlobs()) return console.warn(`ember: R2 did not take the mark of a restore (this shard has no v.blob() bodies): ${why}`);
-      throw new EmberError("StorageError", `the files bucket did not take the mark of this restore, without which bodies of v.blob() fields could be deleted after it; nothing was scheduled, retry (${why})`);
+      if (!restores.mayHaveBlobs()) return console.warn(`ember: R2 did not take the mark of a restore (this shard has nothing there that it could need): ${why}`);
+      throw new EmberError("StorageError", `the files bucket did not take the mark of this restore, without which bodies of v.blob() fields, or files of old rows, could be deleted after it; nothing was scheduled, retry (${why})`);
     }
   }
 

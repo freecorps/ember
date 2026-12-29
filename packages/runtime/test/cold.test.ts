@@ -2,7 +2,7 @@
 // at each step leaves, and what makes them wait. That a row is on one side only, and which groups go, is server `test/cold.test.ts`; the
 // cuts inside the transactions are test/turn-guard.test.ts.
 import { createExecutionContext, env, runInDurableObject } from "cloudflare:test";
-import { coldPrefix, defineApp, defineSchema, defineShard, defineTable, DocSetHash, makeIdMicros, mutationGeneric as mutation, queryGeneric as query, readLine, v } from "@freecorps/ember-server";
+import { COLD_LIMITS, coldPrefix, defineApp, defineSchema, defineShard, defineTable, DocSetHash, makeIdMicros, mutationGeneric as mutation, queryGeneric as query, readLine, v } from "@freecorps/ember-server";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { COLD_MOVER, linesOfFile, type ColdBucket } from "../src/cold.ts";
 import { setEmberConfig } from "../src/config.ts";
@@ -63,12 +63,16 @@ const call = async (kind: "query" | "mutation", shard: string, fn: string, args:
 
 const seed = (shard: string, o: { days: number[]; lines: number }) => call("mutation", shard, "seed", { org: shard.slice(4), ...o });
 
-type Inst = Pick<Shard, "inspect" | "importBegin" | "importBatch" | "importFinish"> & { env: Record<string, unknown>; cold: { running: boolean; retry: { until: number }; notBefore: number; lastError: string | null; changed(): void; nextAt(now: number): number[] }; commitCold(fn: () => unknown[]): void; armAlarm(): void };
+type Inst = Pick<Shard, "inspect" | "status" | "importBegin" | "importBatch" | "importFinish"> & { env: Record<string, unknown>; cold: { running: boolean; retry: { until: number }; wait: { until: number }; lastError: string | null; changed(): void; nextAt(now: number): number[] }; commitCold(fn: () => unknown[]): void; armAlarm(): void };
 const inside = <T>(shard: string, f: (i: Inst, s: DurableObjectState) => T | Promise<T>): Promise<T> => runInDurableObject(shardStub(shard), (i, s) => f(i as unknown as Inst, s));
 const real = env.EMBER_FILES as unknown as ColdBucket & R2Bucket;
 const bucket = (shard: string, b: Partial<ColdBucket>) =>
   inside(shard, (i) => void (i.env = { ...i.env, EMBER_FILES: { put: (...a: Parameters<ColdBucket["put"]>) => real.put(...a), get: (k: string) => real.get(k), delete: (k: string[]) => real.delete(k), list: (o: R2ListOptions) => real.list(o), ...b } }));
 const kill = (shard: string) => shardStub(shard).restoreAbort().catch(() => undefined);
+const later = (days: number) => {
+  const now = Date.now;
+  vi.spyOn(Date, "now").mockImplementation(() => now.call(Date) + days * DAY);
+};
 const never = () => new Promise<never>(() => undefined);
 let n = 0;
 const fresh = () => `org:cold${++n}-${crypto.randomUUID().slice(0, 8)}`;
@@ -92,7 +96,7 @@ const everything = async (shard: string) => {
 const moved = (shard: string) =>
   expect.poll(async () => {
     await inside(shard, (i) => {
-      i.cold.retry.until = i.cold.notBefore = 0;
+      i.cold.retry.until = i.cold.wait.until = 0;
       i.armAlarm();
     }).catch(() => undefined);
     await runAlarm(shardStub(shard)).catch(() => undefined);
@@ -243,34 +247,64 @@ describe("they wait", () => {
     const gated = (yes: boolean) => inside(shard, (i) => (Object.assign(i, { gatedOnCatalog: () => yes }), i.cold.changed(), i.armAlarm()));
     await gated(true);
     await runAlarm(shardStub(shard));
-    await expect.poll(() => inside(shard, (i) => i.cold.notBefore), { timeout: 10_000 }).toBeGreaterThan(Date.now());
+    await expect.poll(() => inside(shard, (i) => i.cold.wait.until), { timeout: 10_000 }).toBeGreaterThan(Date.now());
     expect(await filesOf(shard)).toEqual([]);
     await gated(false);
     await moved(shard);
     expect(await filesOf(shard)).toMatchObject([{ state: "done", upto: 2 }]);
   });
 
-  it("while an import runs", async () => {
+  /** Days until the mover is to start. */
+  const starts = (shard: string) => inside(shard, (i) => (i.armAlarm(), i.cold.nextAt(Date.now()).map((at) => Math.round(((at - Date.now()) / DAY) * 10) / 10)));
+  const waitsFor = (shard: string) => inside(shard, async (i) => (await i.status(shard)).oldRows?.waitsFor);
+
+  it("while an import runs, for 7 days after its last call, and for one day after its end", async () => {
     const shard = fresh();
     await call("query", shard, "all", {});
     // Its orders come first, and have been old for long: they must not leave before their lines are there.
     const at = Date.now() - 40 * DAY;
-    const order = { _id: makeIdMicros("orders", at * 1000, Math.random), _creationTime: at, org: shard.slice(4), status: "closed", closedAt: at };
+    const docs = () => ({ _id: makeIdMicros("orders", at * 1000, Math.random), _creationTime: at, org: shard.slice(4), status: "closed", closedAt: at });
     const batch = (table: string, docs: unknown[]) => inside(shard, async (i) => expect(await i.importBatch(shard, { table, docs })).toMatchObject({ ok: true }));
     await inside(shard, async (i) => expect(await i.importBegin(shard, { tables: ["orders", "lines"] })).toMatchObject({ ok: true }));
+    const order = docs();
     await batch("orders", [order]);
-    // An alarm in the middle of it, whatever for.
-    await inside(shard, (i) => (i.cold.changed(), i.armAlarm()));
-    await runAlarm(shardStub(shard));
-    await expect.poll(() => inside(shard, (i) => i.cold.notBefore), { timeout: 10_000 }).toBeGreaterThan(Date.now());
-    expect(await filesOf(shard)).toEqual([]);
+    expect(await starts(shard)).toEqual([7]);
+    expect(await waitsFor(shard)).toBe("an import");
+    later(6);
     await batch("lines", [{ _id: makeIdMicros("lines", at * 1000, Math.random), _creationTime: at, org: shard.slice(4), order: order._id, text: "x" }]);
+    expect(await starts(shard)).toEqual([7]);
     await inside(shard, async (i) => expect(await i.importFinish(shard)).toMatchObject({ ok: true }));
+    expect(await starts(shard)).toEqual([1]);
+    await moved(shard);
+    expect(await filesOf(shard)).toEqual([]);
+    vi.restoreAllMocks();
+    later(7.1);
+    expect(await waitsFor(shard)).toBeUndefined();
     await moved(shard);
     expect(await filesOf(shard)).toMatchObject([{ state: "done", upto: 2 }]);
   });
 
-  it("while an import runs that began when R2 was writing their file", async () => {
+  it("but not for ever for an import that nobody ends", async () => {
+    const shard = fresh();
+    await seed(shard, { days: [40], lines: 1 });
+    // One so large that the shard does not end it by itself (`settle`).
+    await inside(shard, async (i, s) => {
+      expect(await i.importBegin(shard, { tables: ["orders", "lines"] })).toMatchObject({ ok: true });
+      s.storage.sql.exec("INSERT INTO _ember_meta (key, value) VALUES ('import_open', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", JSON.stringify({ since: 1, last: 1, tooLarge: true }));
+    });
+    await kill(shard);
+    later(7.1);
+    await moved(shard);
+    expect(await filesOf(shard)).toMatchObject([{ state: "done", upto: 2 }]);
+  });
+
+  type Any = Record<string, any>;
+  const begins: Record<string, [why: string, begin: (i: Any, shard: string) => unknown, end: (i: Any, shard: string) => unknown]> = {
+    import: ["an import", (i, shard) => i.importBegin(shard, { tables: ["orders", "lines"] }), (i) => (i.deleteMeta("cold_import"), i.cold.changed())],
+    index: ["an index that is being built", (i) => (i.engine.cold.ready = () => false), (i) => delete i.engine.cold.ready],
+    restore: ["a restore", (i) => (i.restoring = {}), (i) => (i.restoring = null)],
+  };
+  it.each(Object.entries(begins))("for what begins while R2 writes their file: %s", async (_, [why, begin, end]) => {
     const shard = fresh();
     await call("query", shard, "all", {});
     let arrived = () => {};
@@ -279,16 +313,68 @@ describe("they wait", () => {
     await seed(shard, { days: [40], lines: 1 });
     await runAlarm(shardStub(shard));
     await expect.poll(() => asked, { timeout: 10_000 }).toBe(1);
-    await inside(shard, async (i) => expect(await i.importBegin(shard, { tables: ["orders", "lines"] })).toMatchObject({ ok: true }));
-    await inside(shard, () => arrived());
+    await inside(shard, async (i) => (await begin(i, shard), arrived()));
     await expect.poll(() => inside(shard, (i) => i.cold.running), { timeout: 10_000 }).toBe(false);
+    expect(await waitsFor(shard)).toBe(why);
     expect(await inside(shard, (i) => i.cold.lastError)).toBeNull();
     expect((await call("query", shard, "all", {})).length).toBe(2);
-    await inside(shard, async (i) => expect(await i.importFinish(shard)).toMatchObject({ ok: true }));
+    await inside(shard, (i) => end(i, shard) as never);
     await bucket(shard, {});
     await moved(shard);
+    expect(await waitsFor(shard)).toBeUndefined();
     expect(await filesOf(shard)).toMatchObject([{ state: "gone" }, { state: "done", upto: 2 }]);
   });
+
+  it("longer after each failure", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const shard = fresh();
+    await call("query", shard, "all", {});
+    let asked = 0;
+    await bucket(shard, { put: async () => (asked++, Promise.reject(new Error("R2 failed (test)"))) });
+    await seed(shard, { days: [40], lines: 1 });
+    const pauses: number[] = [];
+    for (let n = 1; n <= 3; n++) {
+      if (n > 1) later(n);
+      await runAlarm(shardStub(shard));
+      await expect.poll(() => asked, { timeout: 10_000 }).toBe(n);
+      await expect.poll(() => inside(shard, (i) => i.cold.running), { timeout: 10_000 }).toBe(false);
+      pauses.push(await inside(shard, (i) => Math.min(...i.cold.nextAt(Date.now())) - Date.now()));
+      vi.restoreAllMocks();
+      vi.spyOn(console, "error").mockImplementation(() => undefined);
+    }
+    // (5, 10 and 20 s, less up to a fifth.)
+    pauses.forEach((ms, i) => expect([ms > 3500 * 2 ** i, ms <= 5000 * 2 ** i]).toEqual([true, true]));
+  });
+
+  it("30 days for a group that is too large, while the others leave", async () => {
+    const shard = fresh();
+    const rows = COLD_LIMITS.rows;
+    COLD_LIMITS.rows = 4;
+    try {
+      await seed(shard, { days: [41], lines: 4 });
+      await seed(shard, { days: [40], lines: 3 });
+      await moved(shard);
+      expect(await starts(shard)).toEqual([33]);
+    } finally {
+      COLD_LIMITS.rows = rows;
+    }
+    expect(await filesOf(shard)).toMatchObject([{ state: "done", upto: 4 }]);
+    expect((await call("query", shard, "all", {})).length).toBe(5);
+  });
+});
+
+it("a restore of a shard with .retain() asks for no files bucket until a row has left", async () => {
+  const shard = fresh();
+  await call("query", shard, "all", {});
+  const mark = () => inside(shard, async (i) => {
+    i.env = { ...i.env, EMBER_FILES: undefined };
+    return (i as unknown as { blobs: { markRestore(nonce: string): Promise<void> } }).blobs.markRestore("n").then(() => "marked", (e: Error) => e.message);
+  });
+  expect(await mark()).toBe("marked");
+  await bucket(shard, {});
+  await seed(shard, { days: [40], lines: 1 });
+  await moved(shard);
+  expect(await mark()).toMatch(/files of old rows \(\.retain\(\)\), and this deployment has no files bucket/);
 });
 
 describe("a file that nothing names", () => {
@@ -305,10 +391,6 @@ describe("a file that nothing names", () => {
     const [gone, kept] = await filesOf(shard);
     expect([gone, kept]).toMatchObject([{ state: "gone" }, { state: "done" }]);
     return { shard, gone: gone!, kept: kept! };
-  };
-  const later = (days: number) => {
-    const now = Date.now;
-    vi.spyOn(Date, "now").mockImplementation(() => now.call(Date) + days * DAY);
   };
   const there = async (f: File) => (await real.head(f.key)) !== null;
 

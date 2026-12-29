@@ -780,7 +780,7 @@ function scanStatement(t: TableRuntime, cols: readonly string[], tail: readonly 
 }
 
 /** Column classes worth not handing to JS for a row a pushed filter rejects. */
-const HEAVY = new Set(["text", "bytes", "int64"]);
+const HEAVY = new Set(["text", "bytes", "json", "int64"]);
 
 /**
  * A scanned SQL row whose document is decoded on first use: a `.filter()` scan that stops at its n-th match never
@@ -879,7 +879,7 @@ function scanSql(t: TableRuntime, index: string, asc: boolean, dataOnly: boolean
         ? `FROM ${q(t.name)} WHERE "_rowid" >= ? AND "_rowid" <= ? AND ${col} >= ? AND ${col} < ? ORDER BY "_rowid" ${dir} LIMIT ?`
         : `FROM ${q(t.name)} INDEXED BY ${q(indexObject(t.name, index, t.alt))} WHERE ${sparse}${pairs & 1 ? `${pair} >= (?, ? COLLATE BINARY)` : `${col} >= ?`} AND ${pairs & 2 ? `${pair} <= (?, ? COLLATE BINARY)` : `${col} < ?`} ORDER BY ${col} ${dir}${t.v4 ? `, "_rowid" ${dir}` : ""} LIMIT ?`;
     if (!dataOnly) return `SELECT * ${rest}`;
-    return scanStatement(t, dataOnly === "row" ? ["_rowid", ...t.layout.dataColumns] : t.layout.dataColumns, [kc], filter, dataOnly === true, rest);
+    return scanStatement(t, dataOnly === "row" ? ["_rowid", ...t.layout.dataColumns] : t.layout.dataColumns, [kc], filter, dataOnly === true || filter?.hide === true, rest);
   });
 }
 
@@ -978,13 +978,13 @@ const creationSqlCache = new WeakMap<TableRuntime, Map<string, string>>();
 
 function creationSql(t: TableRuntime, asc: boolean, dataOnly: boolean | "row", lo: CreationBound, hi: CreationBound, filter: PushedFilter | undefined): string {
   // "row" selects what `true` does (`_rowid` is there already), unless a pushed filter hides rejected rows' columns.
-  const k = `${asc ? 1 : 0}${dataOnly ? 1 : 0}${lo.strict ? 1 : 0}${hi.strict ? 1 : 0}${filter ? `${dataOnly === true ? 1 : 0}\u0000${filter.sql}` : ""}`;
+  const k = `${asc ? 1 : 0}${dataOnly ? 1 : 0}${lo.strict ? 1 : 0}${hi.strict ? 1 : 0}${filter ? `${dataOnly === true || filter.hide ? 1 : 0}\u0000${filter.sql}` : ""}`;
   return cached(creationSqlCache, t, k, () => {
     const rest =
       `FROM ${q(t.name)} WHERE "_rowid" >= ? AND "_rowid" <= ? ` +
       `AND "_creationTime" ${lo.strict ? ">" : ">="} ? AND "_creationTime" ${hi.strict ? "<" : "<="} ? ORDER BY "_rowid" ${asc ? "ASC" : "DESC"} LIMIT ?`;
     // `_rowid` (the loop below continues from the last one) and what the document needs: no `_k_*` BLOBs.
-    return dataOnly ? scanStatement(t, ["_rowid", ...t.layout.dataColumns], [], filter, dataOnly === true, rest) : `SELECT * ${rest}`;
+    return dataOnly ? scanStatement(t, ["_rowid", ...t.layout.dataColumns], [], filter, dataOnly === true || filter?.hide === true, rest) : `SELECT * ${rest}`;
   });
 }
 

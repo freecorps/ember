@@ -11,11 +11,10 @@ import { COLD_LIMITS, coldPrefix, fileText, groupsOfLines, readLine, type ColdFi
 import { encodeJsonStable } from "@freecorps/ember-values";
 import { Backoff } from "./blobs.ts";
 import { withTimeout } from "./directory-merge.ts";
-import { DUE_IMPORT_HOLD_MS } from "./due.ts";
 import { pipe } from "./replicated-publish.ts";
 
 const DAY_MS = 86_400_000;
-/** Meta: until when an import that is under way holds the mover. */
+/** Meta: until when an import holds the mover. */
 const IMPORT = "cold_import";
 
 export const COLD_MOVER = {
@@ -32,8 +31,11 @@ export const COLD_MOVER = {
   netMs: 60_000,
   retryMs: 5000,
   retryMaxMs: 3_600_000,
-  /** While an import runs, an index is built, or the shard is not in the catalog. */
+  /** While an index is built, or the shard is not in the catalog: longer each time, up to `retryMaxMs`. */
   waitMs: 60_000,
+  /** After the last call of an import that has not ended, and after the end of one: what verifies it reads the shard's rows. */
+  importMs: 7 * DAY_MS,
+  importedMs: DAY_MS,
   /** How much older than it has to be the oldest row is when the mover starts: a part of `hot`, up to this. It moves all that is old then. */
   lingerMaxMs: 30 * DAY_MS,
   lingerPart: 0.1,
@@ -58,8 +60,8 @@ export interface ColdHost {
   getMeta(key: string): string | null;
   setMeta(key: string, value: string): void;
   deleteMeta(key: string): void;
-  /** Whether rows may leave now: no import is open, the shard is in the catalog, and it is not about to be restored. */
-  mayMove(): boolean;
+  /** Why no row may leave now; null: they may. */
+  blocked(): string | null;
   transaction<T>(fn: () => T): T;
   /** Commits what `fn` changes, as a mutation is. */
   commit(fn: () => RowChange[]): void;
@@ -71,7 +73,7 @@ export interface ColdHost {
   readonly stats: { coldRows: number; coldFiles: number };
 }
 
-/** Rows may not leave now. Not a failure: the mover looks again later. */
+/** Rows may not leave now, and why. Not a failure: the mover looks again later. */
 class NotNow extends Error {}
 /** Lets the object do other work. */
 const breathe = (): Promise<void> => new Promise((next) => setTimeout(next, 0));
@@ -107,31 +109,48 @@ export class ColdMover {
   /** The alarm behind a run. It stays where it is until it has fired. */
   private net: number | null = null;
   private readonly retry = new Backoff(() => COLD_MOVER.retryMs, () => COLD_MOVER.retryMaxMs);
-  /** Until then rows may not leave, or no object may be deleted. */
-  private notBefore = 0;
+  /** As `retry`, when something else has to end first. */
+  private readonly wait = new Backoff(() => COLD_MOVER.waitMs, () => COLD_MOVER.retryMaxMs);
+  /** Meta `IMPORT`; undefined: read it again. */
+  private importUntil: number | undefined;
+  /** Until then no object may be deleted. */
   private notDeleting = 0;
   /** By table, its first row to leave; undefined: read it again. */
   private readonly heads = new Map<string, { at: number; id: string } | null>();
   /** Whether a file is open, and when the next object is to be deleted; undefined: read it again. */
   private files: { open: boolean; deleteAt: number | null } | undefined;
-  /** Why the last run failed, until one goes well. For whoever inspects the shard. */
+  /** Why the last run failed, or what it waits for, until one goes well. For whoever inspects the shard. */
   lastError: string | null = null;
+  waitsFor: string | null = null;
 
   constructor(private readonly host: ColdHost) {}
 
   /** Rows were written by something else than a commit, or an index is ready. */
   changed(): void {
     this.heads.clear();
-    this.files = undefined;
+    this.files = this.importUntil = undefined;
   }
 
-  /** A call of an import: a group whose children are still to come would leave without them, and they could not follow. */
+  /**
+   * A call of an import: a group whose children are still to come would leave without them, and they could not follow. It is written again
+   * once an hour, not at each call.
+   */
   holdForImport(): void {
-    if (this.host.rules().size) this.host.setMeta(IMPORT, String(Date.now() + DUE_IMPORT_HOLD_MS));
+    const until = Date.now() + COLD_MOVER.importMs;
+    if (this.host.rules().size && this.importHold() < until - 3_600_000) this.host.setMeta(IMPORT, String((this.importUntil = until)));
   }
   releaseImport(): void {
-    if (this.host.rules().size && this.host.getMeta(IMPORT) !== null) this.host.deleteMeta(IMPORT);
-    this.notBefore = 0;
+    if (this.host.rules().size) this.host.setMeta(IMPORT, String((this.importUntil = Date.now() + COLD_MOVER.importedMs)));
+  }
+  private importHold(): number {
+    return (this.importUntil ??= Number(this.host.getMeta(IMPORT) ?? 0));
+  }
+
+  /** What keeps old rows in the shard, for its status. */
+  trouble(): { oldRows?: { waitsFor: string | null; lastError: string | null } } {
+    if (this.idle) return {};
+    const waitsFor = this.importHold() > Date.now() ? "an import" : this.waitsFor;
+    return waitsFor === null && this.lastError === null ? {} : { oldRows: { waitsFor, lastError: this.lastError } };
   }
 
   onChanges(changes: readonly RowChange[]): void {
@@ -175,8 +194,10 @@ export class ColdMover {
     if (this.idle) return [];
     if (this.running) return [(this.net ??= now + COLD_MOVER.netMs)];
     const at: number[] = [];
+    // (An import does not say what it writes: `onChanges` hears of commits.)
+    if (this.importHold() > now) this.heads.clear();
     const move = this.moveAt(now);
-    if (move !== null) at.push(Math.max(move, this.retry.until, this.notBefore));
+    if (move !== null) at.push(Math.max(move, this.retry.until, this.wait.until, this.importHold()));
     const { deleteAt } = this.look();
     if (deleteAt !== null) at.push(Math.max(deleteAt, this.retry.until, this.notDeleting));
     return at;
@@ -192,10 +213,11 @@ export class ColdMover {
         .then(
           () => {
             this.retry.went();
-            this.lastError = null;
+            this.wait.went();
+            this.lastError = this.waitsFor = null;
           },
           (e: unknown) => {
-            if (e instanceof NotNow) return void (this.notBefore = Date.now() + COLD_MOVER.waitMs);
+            if (e instanceof NotNow) return void (this.wait.failed(), (this.waitsFor = e.message));
             console.error(`ember: ${this.host.shard()}: old rows could not go to R2 (they stay in the shard, and it is tried again)`, e);
             this.lastError = messageOf(e);
             this.retry.failed();
@@ -213,8 +235,9 @@ export class ColdMover {
   /** After each wait: what stops the mover may have begun. */
   private check(top?: string): ColdBucket {
     const bucket = this.host.bucket();
-    if (!bucket || !this.host.runs() || !this.host.mayMove() || Number(this.host.getMeta(IMPORT) ?? 0) > Date.now() || (top !== undefined && !this.host.store().ready(top))) throw new NotNow();
-    return bucket;
+    const why = !bucket || !this.host.runs() ? "the shard stopped" : this.importHold() > Date.now() ? "an import" : top !== undefined && !this.host.store().ready(top) ? "an index that is being built" : this.host.blocked();
+    if (why !== null) throw new NotNow(why);
+    return bucket!;
   }
 
   /** `until`: rows that are old enough then go, so that a run ends. */
@@ -242,7 +265,7 @@ export class ColdMover {
     for (let cursor: Uint8Array | null = null; ; await breathe()) {
       this.check(rule.table);
       const tooBig: string[] = [];
-      const page = this.host.store().read(rule, until, cursor, COLD_MOVER.slice, (id) => tooBig.push(id));
+      const page = this.host.store().read(rule, until, cursor, { rows: COLD_MOVER.slice, chars: COLD_MOVER.chars }, (id) => tooBig.push(id));
       if (tooBig.length) this.host.transaction(() => tooBig.forEach((id) => this.host.store().hold(id, Date.now() + COLD_MOVER.tooBigMs, "size")));
       for (const g of page.groups) {
         rows += g.lines.length;
@@ -295,7 +318,11 @@ export class ColdMover {
     let ended = false;
     while (i < groups.length && !ended) {
       const from = i;
-      for (let n = 0; i < groups.length && (i === from || n + groups[i]!.lines.length <= COLD_MOVER.slice); i++) n += groups[i]!.lines.length;
+      for (let rows = 0, chars = 0; i < groups.length; i++) {
+        rows += groups[i]!.lines.length;
+        for (const l of groups[i]!.lines) chars += l.length;
+        if (i > from && (rows > COLD_MOVER.slice || chars > COLD_MOVER.chars)) break;
+      }
       const slice = groups.slice(from, i);
       const digests = await Promise.all(slice.flatMap((g) => g.lines).map(async (l) => new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(encodeJsonStable(readLine(l).doc))))));
       await breathe();
