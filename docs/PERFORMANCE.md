@@ -333,11 +333,11 @@ Run either one alone, under the heavy lock (`mkdir /tmp/ember-heavy.lock` with y
 |---|---:|---:|
 | rows that left | 958,905 (95.9%), 480 files, 29 bytes a row in R2 | the same |
 | the shard, before / after | 283.4 / 51.5 MB | the same |
-| the move | 59 s | 90 s |
-| **no turn of the mover is longer than** (11,959 times from one of its timers to the next) | **33 ms** | **67 ms**, the only one over 50 |
-| a query of one row meanwhile, p50 / p99 / slowest | 18.8 / 35.9 / 55.5 ms | 29.5 / 52.1 / 113.9 ms |
-| the same query at rest | 1.5 / 2.8 / 8.6 ms | 1.5 / 2.9 / 9.3 ms |
-| a page of 500 orders, before / after, p50 | 4 / 18.7 ms | 4 / 20.1 ms |
+| the move | 59 s | 88 s |
+| **no turn of the mover is longer than** (11,986 times from one of its timers to the next) | **31 ms** | **42 ms**; three earlier runs had one of 67 to 87 each |
+| a query of one row meanwhile, p50 / p99 / slowest | 18.6 / 35.4 / 69.7 ms | 28.9 / 49.5 / 81.4 ms |
+| the same query at rest | 1.6 / 2.6 / 7.6 ms | 1.6 / 2.8 / 7.3 ms |
+| a page of 500 orders, before / after, p50 | 4.1 / 18.7 ms | 4 / 20 ms |
 | reads of R2 for a page of 50 old orders, first / again / after a restart | 2 / 0 / 0 | 2 / 0 / 0 |
 
 ## Import from Convex (#223, local)
