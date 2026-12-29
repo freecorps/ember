@@ -1,6 +1,6 @@
 # Key format 4: index keys without their tiebreakers and without the shard key (#212, #213, #214)
 
-> **Status:** decided on 2026-12-28 (§9). Built: the helper, and `_t_*` for new tables. Next: `_s_*`, then the upgrade. Numbers: [docs/spikes/index-storage](../spikes/index-storage/README.md).
+> **Status:** decided on 2026-12-28 (§9). Built, for new tables: the helper, `_t_*` and `_s_*`. Next: the upgrade. Numbers: [docs/spikes/index-storage](../spikes/index-storage/README.md).
 
 ## 1. The format
 
@@ -30,11 +30,14 @@ The column's name says what is in it, so the `CREATE TABLE` text is still the on
 | `_s_<index>` | `[fields…]` without the leading shard key | format 4, `.shard()` table, index led by that field |
 
 - A sparse index keeps `NULL` for "not in the index", and its partial SQLite index.
-- An index on the shard key alone has nothing left. It gets no column and no SQLite index: the primary key is its order. That is one row less written per insert.
+- An index on the shard key alone has nothing left. It gets no column and no SQLite index: the primary key is its order. That is one row less written per insert, and nothing to build when it is added.
+- **The table says what its keys leave out**, in a virtual column: `"_own_orgId" BLOB GENERATED ALWAYS AS (x'076100') VIRTUAL`, the encoded key of the shard `org:a`. It takes no bytes in a row. Every reader completes the keys from it and none asks for the shard's name, which an alarm or a tool may not know. A new `.shard()` table has it also without an index, so that one added later is `_s_*`.
 - An index added to an existing table takes the form of the table's other indexes, so an ordinary schema change never moves a shard to a new format.
-- `_ember_meta.storage` becomes `"4"` in the transaction that creates the first such column. Older runtimes then refuse the shard with `StorageFormatTooNew`, as they do for format 3.
+- `_ember_meta.storage` becomes `"4"` in the transaction that creates the first such column, `_own_*` too. Older runtimes then refuse the shard with `StorageFormatTooNew`, as they do for format 3.
 
-**The shard key may be left out only when all of these hold.** The key's validator takes strings alone. The engine knows its shard's name. A scan found that every row holds exactly that string (a new table has none to scan). From then on a write must hold it too, compared with `===`.
+**The shard key may be left out only when all of these hold.** The key's validator takes strings alone. The engine knows its shard's name. The key has no NUL and no half of a surrogate pair, which SQLite may give back as another text. A scan found that every row holds exactly that string (a new table has none to scan). From then on a write must hold it too, compared with `===`.
+
+A new shard makes its tables before its first request says its name. The migration takes it from the Durable Object's own (`ctx.id.name`, the engine's `bornAs`); without either, the table gets `_t_*`.
 
 ## 3. Where the key lives: alternatives
 
@@ -97,7 +100,7 @@ Before step 4, stopping drops the new columns and leaves the table as it was. Af
 
 Live subscriptions see nothing: read sets, versions and cursors are logical, and no document changes.
 
-**Taking `.shard()` off, or naming another field,** uses the same steps from `_s_*` to `_t_*` (or another `_s_*`). Until step 4, a write with another key is still refused, because the stored keys could not say it. That differs from [shard-key.md §2](shard-key.md), where taking it off is immediate; it stays immediate for tables that are not format 4 `_s_*`.
+**Taking `.shard()` off, or giving it another kind, field or a type that is not strings alone,** is a change of every index led by the shard key. The migration drops `_s_*` and `_own_*`, and makes those indexes again as `_t_*`, like any index whose fields change: over few rows in the same transaction, else staged, and a query on one waits until it is built. The table's other indexes stay. A table that is not `_s_*` changes nothing ([shard-key.md §2](shard-key.md)). Putting `.shard()` back does not leave the key out again, because a row may be of another shard by then: that is for the upgrade.
 
 ## 7. Compatibility
 

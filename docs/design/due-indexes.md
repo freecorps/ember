@@ -249,6 +249,8 @@ In a table of storage format 4 ([key-format-4.md](key-format-4.md)) the stored k
 fields. When the due field is the `_creationTime` that every index ends in, and not one that the index names, the key
 does not have the due time: due rows are then the group `_t_<index> = P` up to a `_rowid` and a `_creationTime`
 (`DueStore.due`), and a row's key is completed from its `_creationTime` before `dueKeys` judges it (`keyOf`).
+In a `.shard()` table the key may also leave out the shard key that leads it (`_s_<index>`, or no column for an index on
+nothing else): `where` then names this shard's key, or the binding has no row here.
 
 A retry entry exists only while its row's due value is the one it was charged at (§5.4), so its `next_at` is at or
 after the row's due time. Parked and leased entries never count. The first query walks past at most the binding's
