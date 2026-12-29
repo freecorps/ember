@@ -2339,9 +2339,7 @@ class EngineImpl implements Engine {
   /** A row was written at a place that its id names. (Without a known top the next generated insert reads it, this row included.) */
   private placed(table: string, rowid: number): void {
     const at = this.topRowid.get(table);
-    if (!at || rowid <= at.top) return;
-    if (rowid < at.above) this.topRowid.set(table, { top: rowid, above: at.above });
-    else this.topRowid.delete(table);
+    if (at && rowid > at.top && rowid < at.above) this.topRowid.set(table, { top: rowid, above: at.above });
   }
 
   private blobReader(st: { tx: TxState; now: number }): BlobReader {

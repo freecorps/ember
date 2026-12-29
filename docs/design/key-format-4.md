@@ -25,7 +25,7 @@ The column's name says what is in it, so the `CREATE TABLE` text is still the on
 
 | Column | Holds | Used by |
 |---|---|---|
-| `_k_<index>` | `[fields…, _creationTime, _id]` | classic tables (Convex imports until #216, copies of `.replicated()` tables, offline SQLite), compact formats 2 and 3 |
+| `_k_<index>` | `[fields…, _creationTime, _id]` | classic tables (Convex imports from before #216, copies of `.replicated()` tables, offline SQLite), compact formats 2 and 3 |
 | `_t_<index>` | `[fields…]` | format 4 |
 | `_s_<index>` | `[fields…]` without the leading shard key | format 4, `.shard()` table, index led by that field |
 
@@ -110,7 +110,8 @@ What an upgraded table is, byte for byte, is what a new one is. The indexes of t
 | A row holds another value than the shard's key | The keys keep the shard key (`_t_*`), and the dry run names the rows. |
 | The copy is not the table (step 3), or a step throws | The table stays as it is, with the reason in the answer of the endpoint. Asking again tries again. |
 | An import replaces the table | The upgrade ends. |
-| The table is classic (Convex ids until #216, copies of another shard's rows) | Skipped, and said. |
+| The table is classic (an import from before #216) | Up to 100,000 rows: one step makes it a table for imported documents ([compact-import.md](compact-import.md) §5). |
+| It is classic and larger, or has copies of another shard's rows | Skipped, and said. |
 
 Live subscriptions see nothing: read sets, versions and cursors are logical, and no document changes.
 

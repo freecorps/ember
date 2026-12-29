@@ -209,14 +209,32 @@ export function readStorage(exec: (sql: string, ...params: SqlValue[]) => SqlRow
  * so the index key BLOBs are not copied out).
  */
 export function selectById<R = SqlRow>(exec: (sql: string, ...params: SqlValue[]) => R[], table: string, storage: TableStorage, id: string, columns = "*"): R | undefined {
-  if (!storage.compact) return exec(`SELECT ${columns} FROM ${q(table)} WHERE "_id" = ?`, id)[0];
-  const rowid = rowidOfId(storage, id);
-  if (rowid !== undefined) {
-    const row = exec(`SELECT ${columns} FROM ${q(table)} WHERE "_rowid" = ? AND "_id" = ?`, rowid, id)[0];
+  const { byId, byRowid } = byIdSql(table, storage, columns);
+  if (byRowid !== undefined) {
+    const rowid = rowidOfId(storage, id);
+    const row = rowid === undefined ? undefined : exec(byRowid, rowid, id)[0];
     if (row) return row;
   }
-  if (!storage.legacy) return undefined;
-  return exec(`SELECT ${columns} FROM ${q(table)} INDEXED BY ${q(legacyIdIndex(table, storage.alt))} WHERE "_id" = ? AND "_legacy" IS NOT NULL`, id)[0];
+  return byId === undefined ? undefined : exec(byId, id)[0];
+}
+
+type ByIdSql = { /** Compact: by the place that the id names. */ byRowid?: string; /** By an index of ids. Absent: every id names a place. */ byId?: string };
+/** The statements of `selectById`: made once, since each `ctx.db.get` asks for them. */
+const byIdSqls = new WeakMap<TableStorage, Map<string, Map<string, ByIdSql>>>();
+function byIdSql(table: string, storage: TableStorage, columns: string): ByIdSql {
+  let tables = byIdSqls.get(storage);
+  if (!tables) byIdSqls.set(storage, (tables = new Map()));
+  let lists = tables.get(table);
+  if (!lists) tables.set(table, (lists = new Map()));
+  let sql = lists.get(columns);
+  if (!sql) {
+    const from = `SELECT ${columns} FROM ${q(table)}`;
+    sql = !storage.compact
+      ? { byId: `${from} WHERE "_id" = ?` }
+      : { byRowid: `${from} WHERE "_rowid" = ? AND "_id" = ?`, ...(storage.legacy ? { byId: `${from} INDEXED BY ${q(legacyIdIndex(table, storage.alt))} WHERE "_id" = ? AND "_legacy" IS NOT NULL` } : {}) };
+    lists.set(columns, sql);
+  }
+  return sql;
 }
 
 /**

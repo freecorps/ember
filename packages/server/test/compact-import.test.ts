@@ -193,6 +193,19 @@ describe("begin", () => {
       expect(t.ask("total", { s: "new" })).toMatchObject({ count: batch ? 43 : 41 });
     }
   });
+
+  test("the keys keep the shard key while the index that would tell of a row with another one is still to be filled", () => {
+    const o = { shardName: () => "org:a" };
+    const [shards, base] = [{ org: defineShard({ key: v.string() }) }, () => defineTable({ s: v.string(), n: v.number() })];
+    const s = open(undefined, defineSchema({ shards, tables: { notes: base(), other: defineTable({ n: v.number() }) } }), o);
+    for (const x of ["a", "b", "a"]) s.run("insert", { t: "notes", doc: { s: x, n: 1 } });
+    const sharded = defineSchema({ shards, tables: { notes: (base() as any).shard("org", "s").index("by_s", ["s", "n"]), other: defineTable({ n: v.number() }) } });
+    const t = open(s.driver, sharded, o);
+    expect(t.sql(`SELECT name FROM _ember_indexes`)).toEqual([{ name: "by_s" }]);
+    t.begin();
+    t.fill();
+    expect([t.storage().own, t.storage().perMs, t.ask("byS", { s: "a" }).length, t.ask("byS", { s: "b" }).length]).toEqual([undefined, FINE, 2, 1]);
+  });
 });
 
 describe("a batch", () => {
@@ -263,6 +276,11 @@ describe("a batch", () => {
       for (let i = 0; i < docs.length; i += 40) s.put(docs.slice(i, i + 40));
       expect(hashOf(s.engine)).toEqual(hashed(docs));
       for (const d of docs) expect(s.ask("get", { id: d._id })).toMatchObject({ s: d.s, n: d.n });
+      // One batch is sorted by the shard.
+      const t = open();
+      t.begin();
+      t.put(docs);
+      expect(t.ask("all", { t: "notes" }).map((d: Doc) => d._id)).toEqual(sorted(docs).map((d) => d._id));
     }
   });
 
@@ -434,6 +452,13 @@ describe("the app after an import", () => {
     const [id] = s.run("many", { n: 1 });
     expect(statements).toBeLessThan(60);
     expect(s.ask("get", { id })._creationTime).toBeGreaterThan(timeOf({ perMs: FINE }, start + n - 1));
+    // Also when the clock went back, and the shard goes on from its last document.
+    const last = rowidOf({ perMs: FINE }, s.ask("get", { id })._creationTime);
+    s.put(Array.from({ length: n }, (_, i) => doc(timeOf({ perMs: FINE }, last + 1 + i))));
+    s.clock.now = NOW - 60_000;
+    statements = 0;
+    expect(s.ask("get", { id: s.run("many", { n: 1 })[0] })._creationTime).toBeGreaterThan(timeOf({ perMs: FINE }, last + n));
+    expect(statements).toBeLessThan(60);
   });
 
   test("a batch between two mutations of one isolate: the next document does not take a place that the import took", () => {
