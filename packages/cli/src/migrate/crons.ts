@@ -145,6 +145,8 @@ interface Handler {
 interface TableInfo {
   /** The tables its documents hold ids of. */
   refs: Set<string>;
+  /** By field, the table of a required top-level `v.id("table")`. */
+  ids: Map<string, string>;
   indexes: Map<string, string[]>;
   /** Fields that may be absent or null. */
   optional: Set<string>;
@@ -170,16 +172,16 @@ const ABSENT = ts.factory.createIdentifier("undefined");
 const NO_ARGS = ts.factory.createObjectLiteralExpression([]);
 const ROOT: Frame = { bind: new Map(), loop: false, scheduled: false, again: false, stack: [], site: "" };
 
-const methodOf = (n: ts.CallExpression): { name: string; on: ts.Expression } | undefined => {
+export const methodOf = (n: ts.CallExpression): { name: string; on: ts.Expression } | undefined => {
   const c = skipOuter(n.expression);
   return ts.isPropertyAccessExpression(c) ? { name: c.name.text, on: skipOuter(c.expression) } : undefined;
 };
-const strip = (e: ts.Expression): ts.Expression => {
+export const strip = (e: ts.Expression): ts.Expression => {
   for (e = skipOuter(e); ts.isAwaitExpression(e); ) e = skipOuter(e.expression);
   return e;
 };
 /** `ctx.db`, `db`, `x.db`: the receiver of a database call. */
-const isDb = (e: ts.Expression): boolean => (ts.isIdentifier(e) ? e.text === "db" : ts.isPropertyAccessExpression(e) && e.name.text === "db");
+export const isDb = (e: ts.Expression): boolean => (ts.isIdentifier(e) ? e.text === "db" : ts.isPropertyAccessExpression(e) && e.name.text === "db");
 const outer = (n: ts.Node): ts.Node => {
   while (ts.isParenthesizedExpression(n.parent) || ts.isAsExpression(n.parent) || ts.isNonNullExpression(n.parent)) n = n.parent;
   return n;
@@ -866,7 +868,7 @@ interface Lookup {
 }
 
 /** `internal.module.fn` and the schema's tables, looked up in the program. */
-class References {
+export class References {
   private readonly tables = new Map<string, TableInfo>();
   private readonly modules = new Map<string, ts.SourceFile>();
   private readonly a: Analysis;
@@ -1028,7 +1030,8 @@ class References {
     };
     visit(sf);
   }
-  private valueOf(e: ts.Expression): ts.Expression {
+  /** What a name of constants holds, through them. */
+  valueOf(e: ts.Expression): ts.Expression {
     for (let i = 0; i < MAX_DEPTH; i++) {
       e = skipOuter(e);
       const init = ts.isIdentifier(e) ? this.a.constInit(e) : undefined;
@@ -1052,7 +1055,7 @@ class References {
     }
   }
   private readTable(name: string, e: ts.Expression): void {
-    const t: TableInfo = { indexes: new Map(), optional: new Set(), refs: new Set() };
+    const t: TableInfo = { indexes: new Map(), optional: new Set(), refs: new Set(), ids: new Map() };
     for (let x = this.valueOf(e); ts.isCallExpression(x); ) {
       const m = methodOf(x);
       if (!m) {
@@ -1062,6 +1065,8 @@ class References {
           for (const p of doc.properties) {
             if (!ts.isPropertyAssignment(p) || !(ts.isIdentifier(p.name) || ts.isStringLiteral(p.name))) continue;
             const v = this.valueOf(p.initializer);
+            const of = ts.isCallExpression(v) && methodOf(v)?.name === "id" ? v.arguments[0] : undefined;
+            if (of && ts.isStringLiteralLike(of)) t.ids.set(p.name.text, of.text);
             if (ts.isCallExpression(v) && (methodOf(v)?.name === "optional" || /\bv\.null\(\)/.test(v.getText()))) t.optional.add(p.name.text);
           }
         }

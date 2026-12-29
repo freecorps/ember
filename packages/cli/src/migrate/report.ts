@@ -6,6 +6,7 @@ import type { CronClass, CronReport } from "./crons.ts";
 import { librarySection } from "./deps.ts";
 import type { MigrateOptions, MigrateResult } from "./index.ts";
 import { WORK } from "./records.ts";
+import type { WithinCandidate } from "./within.ts";
 
 const esc = (s: string) => s.replace(/\|/g, "\\|");
 /** Root causes listed in the markdown (all of them are in `--json`). */
@@ -38,6 +39,23 @@ function cronSection(crons: CronReport[]): string[] {
   const kept = of("global");
   if (kept.length) out.push("### Crons kept on global:main", "", ...kept.map((c) => `- ${c.name} (\`${c.file}:${c.line}\`, \`${c.fn}\`): ${c.reason}`), "");
   return out;
+}
+
+/** The "Rows that belong together" section (within.ts, docs/design/within.md). */
+function withinSection(within: WithinCandidate[]): string[] {
+  if (!within.length) return [];
+  return [
+    "## Rows that belong together",
+    "",
+    "Suggestions: nothing here was applied. A mutation inserts the parent and the child together, so the child may belong within it: " +
+      "`.within(parent, field)` on its table refuses a child whose parent is not there, can delete the children with their parent (`{ onDelete: \"cascade\" }`), and keeps them in one object if a tenant is ever split over several. " +
+      "The field cannot change afterwards, and a table has one parent. Leave it out where the parent is the tenant itself (an organization and its members): all of the tenant's rows would be one group, which cannot be split.",
+    "",
+    "| Table | Add | Written together at |",
+    "|---|---|---|",
+    ...within.map((w) => `| \`${w.table}\` | \`.within("${w.parent}", "${w.field}")\` | ${w.at.map((x) => `\`${x}\``).join(", ")} |`),
+    "",
+  ];
 }
 
 export function renderReport(r: Omit<MigrateResult, "report">, options: MigrateOptions): string {
@@ -88,6 +106,7 @@ export function renderReport(r: Omit<MigrateResult, "report">, options: MigrateO
   if (review.length) out.push("## To review", "", review.map((f) => item(f, false)).join("\n"), "");
   if (useNode.length) out.push('## "use node" files (PLAN §22 L13)', "", "| File | Imports |", "|---|---|", ...useNode.map((f) => `| \`${f.file}\` | ${esc(f.message.replace(/^.*imports: /, ""))} |`), "");
   out.push(...cronSection(r.crons));
+  out.push(...withinSection(r.within));
   out.push(...librarySection(r.libraries));
   if (r.errors.length) {
     out.push("## Errors (`errors.ts`)", "", "| Code | From | Sites |", "|---|---|---|");

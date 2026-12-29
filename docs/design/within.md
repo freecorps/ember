@@ -1,6 +1,6 @@
 # Rows that stay with their parent: `.within(parent, field)` (#224)
 
-> **Status:** the declaration, the engine's rules, the planner of cuts and the import's routing are implemented. Still to come in #224: the codemod's suggestions.
+> **Status:** the declaration, the engine's rules, the planner of cuts, the import's routing and the codemod's suggestions are implemented.
 
 ```ts
 orders: defineTable({ orgId: v.string(), total: v.number() }).shard("org", "orgId"),
