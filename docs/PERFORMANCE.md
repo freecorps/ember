@@ -464,6 +464,7 @@ bun --conditions=@freecorps/ember-source run docs/spikes/local-bench/auth-shards
 (cd packages/auth && bun run bench:refresh-prune)
 # scale harness (#233): writes bench/megatenant/evidence/; env in the header of bench/megatenant/run.ts (RUNS, SCALE, MODES, MIX_RATES, STEP_RATES, ...)
 (cd bench/megatenant && bun run bench:storage)    # storage formats (#251): bytes per document; env in the header of storage.ts (ROWS, RUNS, FORMATS)
+(cd bench/megatenant && bun run bench:import)     # ember import convex (#223): requests, documents/s, memory; env in the header of import-run.ts (ROWS, SHARDS, RTT, REAL)
 (cd bench/megatenant && bun run bench)            # RUNS=1; the baseline is RUNS=3 (see "Scale harness")
 ```
 

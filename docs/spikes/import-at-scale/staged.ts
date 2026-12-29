@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { encodeJson } from "../../../packages/values/src/index.ts";
 import { loadProject } from "../../../packages/cli/src/config.ts";
 import { loadImport, makePipeline, openConvexSnapshot } from "../../../packages/cli/src/import-convex.ts";
-import { snapshot } from "./snapshot.ts";
+import { snapshot } from "../../../bench/megatenant/import-snapshot.ts";
 
 const env = (k: string, d: number) => Number(process.env[k] ?? d);
 const [ROWS, SHARDS, RTT, WINDOW, PARTS] = [env("ROWS", 100_000), env("SHARDS", 5000), env("RTT", 30), env("WINDOW", 64), env("PARTS", 64)];

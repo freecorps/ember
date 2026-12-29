@@ -13,18 +13,17 @@ const QUEUE_BYTES = 128 * MB;
 const ACTIVE_BYTES = 256 * MB;
 /** Of parts that are open. */
 const PART_MEMORY = 384 * MB;
-/** Requests of one shard that wait before its part's reader does. */
-const LANE = 2;
+/** Of requests of one shard that wait: two at least, however large. A small shard's one request a table all fit, so that its part's reader goes on to the next shard. */
+const LANE_BYTES = 3 * MB;
 
 /**
  * Requests go out as they come, at most `size` at once and one for each shard, in the order that the shard got them. After the first
  * error no other one starts, and `end` throws it once those under way have ended.
  */
 export class Window<R extends { shard: string; bytes: number; bodyBytes: number }> {
-  private readonly lanes = new Map<string, R[]>();
+  private readonly lanes = new Map<string, { list: R[]; bytes: number }>();
   private readonly ready: string[] = [];
   private wake: Array<() => void> = [];
-  private waiting = 0;
   private queued = 0;
   private active = 0;
   private activeBytes = 0;
@@ -50,15 +49,20 @@ export class Window<R extends { shard: string; bytes: number; bodyBytes: number 
   /** Returns when there is room for the next one. */
   async push(r: R): Promise<void> {
     const lane = this.lanes.get(r.shard);
-    if (lane) lane.push(r);
+    if (lane) lane.list.push(r), (lane.bytes += r.bytes);
     else {
-      this.lanes.set(r.shard, [r]);
+      this.lanes.set(r.shard, { list: [r], bytes: r.bytes });
       this.ready.push(r.shard);
     }
-    this.waiting++;
     this.queued += r.bytes;
     this.pump();
-    while (!this.over && ((this.lanes.get(r.shard)?.length ?? 0) >= LANE || this.queued > QUEUE_BYTES || this.waiting > 2 * this.size)) await new Promise<void>((f) => this.wake.push(f));
+    // `ready`: shards, not requests. Else a few shards with many small tables keep the others out.
+    while (!this.over && (this.full(r.shard) || this.queued > QUEUE_BYTES || this.ready.length > this.size)) await new Promise<void>((f) => this.wake.push(f));
+  }
+
+  private full(shard: string): boolean {
+    const lane = this.lanes.get(shard);
+    return lane !== undefined && lane.list.length > 1 && lane.bytes > LANE_BYTES;
   }
 
   /** The target said that it has too much: half as many at once for now. (Many answers of one moment count once.) */
@@ -74,7 +78,7 @@ export class Window<R extends { shard: string; bytes: number; bodyBytes: number 
   }
 
   async end(): Promise<void> {
-    while (this.active || (!this.over && this.waiting)) await new Promise<void>((f) => this.wake.push(f));
+    while (this.active || (!this.over && this.ready.length)) await new Promise<void>((f) => this.wake.push(f));
     if (this.error) throw this.error.e;
   }
 
@@ -86,12 +90,13 @@ export class Window<R extends { shard: string; bytes: number; bodyBytes: number 
 
   private pump(): void {
     while (!this.over && this.ready.length && this.active < Math.floor(this.limit)) {
-      const next = this.lanes.get(this.ready[0]!)![0]!;
+      const lane = this.lanes.get(this.ready[0]!)!;
+      const next = lane.list[0]!;
       const cost = next.bytes + next.bodyBytes;
       if (this.active && this.activeBytes + cost > ACTIVE_BYTES) return;
       this.ready.shift();
-      this.lanes.get(next.shard)!.shift();
-      this.waiting--;
+      lane.list.shift();
+      lane.bytes -= next.bytes;
       this.queued -= next.bytes;
       this.active++;
       this.activeBytes += cost;
@@ -108,7 +113,7 @@ export class Window<R extends { shard: string; bytes: number; bodyBytes: number 
     }
     this.active--;
     this.activeBytes -= cost;
-    if (this.lanes.get(r.shard)!.length) this.ready.push(r.shard);
+    if (this.lanes.get(r.shard)!.list.length) this.ready.push(r.shard);
     else this.lanes.delete(r.shard);
     this.pump();
     this.notify();

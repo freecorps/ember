@@ -34,7 +34,7 @@ const MAX_PARTS = 1024;
 const SORT_BYTES = 64 * MB;
 
 /** How many parts for so many bytes of documents. */
-export const partsFor = (bytes: number): number => Math.min(MAX_PARTS, Math.max(1, Math.ceil(bytes / PART_BYTES)));
+export const partsFor = (bytes: number, each = PART_BYTES): number => Math.min(MAX_PARTS, Math.max(1, Math.ceil(bytes / each)));
 
 /** A number that says nothing but which shard it is of, the same on every machine. */
 export const shardHash = (shard: string): number => createHash("sha256").update(shard).digest().readUInt32BE(0);
@@ -57,7 +57,8 @@ export class PlanWriter {
   constructor(dir: string, parts: number) {
     this.dir = dir;
     rmSync(dir, { recursive: true, force: true });
-    mkdirSync(dir, { recursive: true });
+    // (It has the documents themselves.)
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
     this.buffer = Math.min(MB, Math.floor(BUFFERS / parts));
     this.parts = Array.from({ length: parts }, () => ({ lines: [], bytes: 0, docs: 0, size: 0, hash: createHash("sha256"), bodies: [], bodyBytes: 0, bodySize: 0 }));
   }

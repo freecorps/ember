@@ -18,8 +18,11 @@ export class ImportLog {
   private next: Promise<void> | null = null;
   private readonly fd: number;
 
-  private constructor(fd: number) {
+  private readonly looks: boolean;
+
+  private constructor(fd: number, looks = false) {
     this.fd = fd;
+    this.looks = looks;
   }
 
   static create(path: string, plan: string): ImportLog {
@@ -54,7 +57,7 @@ export class ImportLog {
       rest = b.subarray(from);
     }
     if (first) return null;
-    const log = new ImportLog(openSync(path, look ? "r" : "r+"));
+    const log = new ImportLog(openSync(path, look ? "r" : "r+"), look);
     if (!look) ftruncateSync(log.fd, size);
     log.size = size;
     return log;
@@ -83,6 +86,11 @@ export class ImportLog {
   /** No request may be under way. */
   async close(): Promise<void> {
     await (this.next ?? this.syncing)?.catch(() => {});
-    closeSync(this.fd);
+    if (this.looks) return closeSync(this.fd);
+    try {
+      fsyncSync(this.fd);
+    } finally {
+      closeSync(this.fd);
+    }
   }
 }

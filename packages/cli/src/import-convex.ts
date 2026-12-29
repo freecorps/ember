@@ -80,6 +80,9 @@ export interface ConvexImportOptions {
   patienceMs?: number;
   /** Tests: stop (as a crash would) after this many batches. */
   stopAfterBatches?: number;
+  /** Tests: how large a part of the plan is meant to be, and how much of one is sorted at once. */
+  partBytes?: number;
+  sortBytes?: number;
 }
 
 export type TableReport = {
@@ -750,7 +753,7 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
       const window = new Window<LoadRequest>(concurrency, send, () => o.stopAfterBatches !== undefined && batches >= o.stopAfterBatches);
       admin.onBusy = () => window.busy();
       const cut = { docs: o.batchDocs ?? 500, bytes: o.batchBytes ?? 1_500_000, bodyBytes: BODY_BUFFER };
-      await loadParts(live.dir, live.left(), window, cut, (s, t) => live.done(s, live.meta.tables[t]!), concurrency);
+      await loadParts(live.dir, live.left(), window, cut, (s, t) => live.done(s, live.meta.tables[t]!), concurrency, o.sortBytes);
       await window.end();
       if (live.left().length) {
         // As a crash would leave it.
@@ -769,17 +772,50 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
       log(`${t}: ${r.read} read, ${r.imported} imported, ${r.invalid} invalid, ${r.skipped} skipped${r.orphans ? `, ${r.orphans} without a parent` : ""}, ${Object.keys(r.shards).length} shard(s)`);
     }
 
-    // ---- files
-    /** (As the run began: a shard that got its first documents now got their bodies with them.) */
-    const again = new Set<string>(state.again);
+    // ---- files, and the end of each shard
     const shards = new Set(report.shards);
     const open = new Set(state.open);
-    for (const shard of await fileShards(o, snap, config, refs, state, again)) open.add(shard);
-    if (open.size > state.open.length) {
+    const lacking = new Set(state.again);
+    let lacks = new Map<string, string>();
+    let saved = Date.now();
+    const progress = () => {
       state.open = [...open].sort();
+      state.again = [...lacking].sort();
+      saved = Date.now();
       save();
-    }
-    await importFiles(o, snap, config, refs, report, shards, state, save, admin, begin, log, again);
+    };
+    /** `again`: the shards that lack files which an earlier run had sent, or had no shard for. */
+    const sendFiles = async (again: ReadonlySet<string>) => {
+      const before = open.size;
+      for (const shard of await fileShards(o, snap, config, refs, state, again)) open.add(shard);
+      if (open.size > before) progress();
+      report.files = { entries: 0, imported: 0, skipped: 0, missingBytes: 0, shaMismatch: 0, uploads: report.files.uploads };
+      await importFiles(o, snap, config, refs, report, shards, state, save, admin, begin, log, again);
+    };
+    const finish = async () => {
+      if (!open.size) return;
+      lacks = new Map();
+      const window = new Window<{ shard: string; bytes: number; bodyBytes: number }>(concurrency, async ({ shard }) => {
+        const missing = await finishImport(admin, shard);
+        if (missing) lacks.set(shard, missing);
+        // (Where nothing goes now, only copies are left that `--fresh` has named: no later run brings what they lack.)
+        if (missing && shards.has(shard)) lacking.add(shard);
+        else {
+          lacking.delete(shard);
+          open.delete(shard);
+        }
+        // (Not for each: the state names every shard that is open. One that is finished twice is as it was.)
+        if (Date.now() - saved > 1000) progress();
+      });
+      try {
+        for (const shard of [...open].sort()) if (!window.over) await window.push({ shard, bytes: 0, bodyBytes: 0 });
+        await window.end();
+      } finally {
+        progress();
+      }
+    };
+    const [had, went] = [new Set(state.again), state.files.line > 0 || state.files.done];
+    await sendFiles(had);
     const [dead, here] = [new Map<string, string[]>(), new Map<string, string[]>()];
     for (const [shard, ids] of await unlistedByShard(snap, refs)) {
       // (Not to a shard that no document was sent to: `--only`.)
@@ -793,46 +829,25 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
     }
     warn(report, log, unlistedText(dead, ", and their shards do not have them: the documents keep the ids, for which `getUrl` answers null. A file that was deleted in Convex while a document named it looks like this"));
     warn(report, log, unlistedText(here, ", but their shards have them, from an earlier import or another source: they stay as they are"));
-    report.shards = [...shards].sort();
-
-    // ---- finish
-    const lacking = new Set(state.again);
-    const lacks = new Map<string, string>();
-    let saved = Date.now();
-    const progress = () => {
-      state.open = [...open].sort();
-      state.again = [...lacking].sort();
-      saved = Date.now();
-      save();
-    };
-    const finish = new Window<{ shard: string; bytes: number; bodyBytes: number }>(concurrency, async ({ shard }) => {
-      const missing = await finishImport(admin, shard);
-      if (missing) {
-        lacks.set(shard, missing);
-        lacking.add(shard);
-      } else {
-        lacking.delete(shard);
-        open.delete(shard);
-      }
-      // (Not for each: the state names every shard that is open. One that is finished twice is as it was.)
-      if (Date.now() - saved > 1000) progress();
-    });
-    if (open.size) {
-      try {
-        for (const shard of [...open].sort()) if (!finish.over) await finish.push({ shard, bytes: 0, bodyBytes: 0 });
-        await finish.end();
-      } finally {
-        progress();
-      }
+    await finish();
+    // Files went before some of these documents did, which had no shard then.
+    const late = new Set([...lacking].filter((s) => !had.has(s)));
+    if (went && late.size) {
+      await sendFiles(late);
+      await finish();
     }
+    report.shards = [...shards].sort();
     for (const [, missing] of [...lacks].sort(([a], [b]) => (a < b ? -1 : 1))) warn(report, log, missing);
     if (lacking.size) report.missing = [...lacking].sort();
     if (state.left) warn(report, log, leftText(state.left));
     return report;
   } finally {
-    await (opened as Opened | null)?.close();
-    release();
-    await snap.zip.close();
+    try {
+      await (opened as Opened | null)?.close();
+    } finally {
+      release();
+      await snap.zip.close();
+    }
   }
 }
 
@@ -897,7 +912,7 @@ async function passOver(x: {
   const dir = dry || !files ? null : files.plan(id);
   const out: Pass = { tables: {}, warnings: [], refs: new Map(), plan: null };
   const bytes = x.sends.reduce((n, t) => n + snap.tables.get(t)!.size, 0);
-  const writer = dir === null ? null : new PlanWriter(dir, partsFor(bytes));
+  const writer = dir === null ? null : new PlanWriter(dir, partsFor(bytes, o.partBytes));
   let planned: SentRecord | null = null;
   let next: SentRecord | null = null;
   try {
@@ -948,8 +963,7 @@ async function passOver(x: {
           s.add(shard);
         }
         if (!dry && !sending) continue;
-        // (Known, and with no shard then: a run of an older ember, which counted it with the others.)
-        const sent = has?.has(line) === true && !(was && was[0] === null);
+        const sent = has?.has(line) === true;
         if (sent && !(resend && again.has(shard))) {
           planned?.add(table, line, [null]);
           continue;
@@ -1035,8 +1049,9 @@ async function startPlan(at: ImportPaths, was: Opened, found: Pass, url: string,
   if (next && existsSync(next)) {
     was.places?.close();
     renameSync(next, at.sent);
-    syncFolder(found.plan!.dir);
+    // (Where it is now, first: a power cut in between may leave it in both, and never in none.)
     syncFolder(at.dir);
+    syncFolder(found.plan!.dir);
     was.places = await SentRecord.open(at.sent);
   }
 }

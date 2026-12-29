@@ -102,11 +102,11 @@ class World {
       const path = new URL(String(input)).pathname.split("/").at(-1)!;
       const b = JSON.parse(typeof init!.body === "string" ? init!.body : new TextDecoder().decode(init!.body as Uint8Array)) as { shard: string; table: string; docs: Doc[]; deletes?: string[] };
       if (b.deletes) throw new Error("a delete");
-      this.requests.push(path);
+      const n = this.requests.push(path);
       const { during } = this;
       this.during = null;
       await during?.();
-      const stops = this.stopAt?.n === this.requests.length;
+      const stops = this.stopAt?.n === n;
       const value = stops && !this.stopAt!.done ? null : this.answer(path, b);
       return stops ? new Response("stopped", { status: 400 }) : Response.json({ ok: true, value });
     }) as typeof fetch,

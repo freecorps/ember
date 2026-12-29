@@ -1,6 +1,6 @@
 # Import at scale: plan, load, verify (#223)
 
-> **Status:** decided on 2026-12-29. Not implemented yet. The CLI's part does not depend on format 4; both ship in one release, because imported tables need documents in the order of time ([compact-import.md](compact-import.md) §4).
+> **Status:** decided on 2026-12-29. The plan, the log, the state and the parallel load are implemented (§9, first pull request), over `import/begin` and `import/batch`. The CLI's part does not depend on format 4; both ship in one release, because imported tables need documents in the order of time ([compact-import.md](compact-import.md) §4).
 
 `ember import convex` reads the snapshot once and sends as it reads. That is right and simple, and too slow for a large app: with 5,000 shards it sends 1.4 documents a request, one request after another ([measured](../spikes/import-at-scale/README.md)). A billion documents would take months.
 
@@ -21,7 +21,7 @@ finish   each shard, in parallel
 4. **A shard writes a request once.** Requests have numbers, and one that comes again or late is recognized. So a resumed import never writes over what the app changed since.
 5. **`import.config.ts` runs as today:** in one thread, line by line, in the same order of tables.
 
-Nothing changes in the command, `import.config.ts` or the result. New options, none of them needed:
+Nothing changes in the command, `import.config.ts` or the result. New options, none of them needed (`--concurrency` is there; the others come with the fourth pull request):
 
 | Option | Default | |
 |---|---|---|
@@ -32,7 +32,7 @@ Nothing changes in the command, `import.config.ts` or the result. New options, n
 
 ## 2. Plan
 
-**One line at a time.** The pipeline of today (Convex values, `transform`, `route` or the parent's shard, bodies, files, the check of the document) appends each document to a file, with its line number in the snapshot. This is about 280,000 documents a second.
+**One line at a time.** The pipeline of today (Convex values, `transform`, `route` or the parent's shard, bodies, files) appends each document to a file, with its line number in the snapshot. This is about 280,000 documents a second. The shard checks each document against the schema, as today: the plan's `invalid` are the ones that the config or the pipeline refuses.
 
 A config may keep state: a `transform` that fills a `Map` from `users`, and a `route` that reads it for `posts`. That works today, so it goes on working. Only a config that says `parallel: true` is run by worker threads, each with its own copy of it. One thread then inflates and hands out blocks of whole lines.
 
@@ -50,12 +50,12 @@ A config may keep state: a `transform` that fills a `Map` from `users`, and a `r
 
 **What it prints** before the first request: totals, the largest shards, what is invalid, skipped or without a parent, and
 
-- a warning for each shard expected above 8 GB. The estimate is the bytes of its documents and keys, times a factor from `bench:storage`. Where shards can split (#225), split points are made here;
+- a warning for each shard expected above 8 GB. The estimate is now the size of its documents as JSON, which says too little: keys are most of a row with many indexes. The third pull request adds a factor from `bench:storage`. Where shards can split (#225), split points are made here;
 - the disk that is missing. A plan takes about 1.3 times the *uncompressed* tables, which the ZIP's directory tells before it starts. Files of `_storage` do not count. A part larger than 64 MB takes its size once more while it is merged.
 
 The issue proposed a sample of 1%. The whole pass is needed for the sort, and gives exact numbers.
 
-**When a plan is used again.** When it was sent from, covers the tables of this run, and the ZIP, the schema and the text of the config are the same. Or when `--digest` names it. Then no pass is needed, and the run says when the plan was made. If the config reads a file that has changed since, that has no effect: every document goes where the plan says.
+**When a plan is used again.** When it was sent from, sends the same tables as this run, and the ZIP, the schema and the app's code are the same. Or when `--digest` names it. Then no pass is needed, and the run says when the plan was made. If the config reads a file that has changed since, that has no effect: every document goes where the plan says.
 
 In every other case a new pass makes a new plan, with what is left to send. So these need no `--fresh`: a `route` fixed after `--plan`, a new table, a comment, a `transform` fixed after a `--strict` stop, or `--only` before a full run. The same command after a finished import reads the ZIP, as today, and sends nothing.
 
@@ -84,11 +84,11 @@ Tables are prepared on the way, and the engine takes in the map of table numbers
 
 **Bodies** are sent before the request that names them, through `import/bodies` as today, in the shard's own turn. Their bytes count in the window.
 
-**The window** holds at most `--concurrency` requests and 256 MB. Shards of the next part start before the last ones of a part end.
+**The window** holds at most `--concurrency` requests and 256 MB. Shards of the next part start before the last ones of a part end. What waits is counted in shards and bytes, never in requests: a shard of the plan has one request for each of its tables, one after another, so a queue that is short in requests is full of one or two shards, and the window stays empty. (`bench:import` found that: 40 batches a second, where 100 shards now get 950.)
 
 **Errors.** 429, 5xx and a lost connection are repeated with a growing wait, for up to five minutes a request. (Today a 429 is final, and a 5xx is after 3.5 seconds.) When several shards answer that way at once, the window halves, and grows again. An error in the shard's own format means that its transaction was rolled back, and is logged as refused. After any final error no new request starts, those under way are waited for and logged, and the run ends with the command to go on.
 
-**Storms.** In the bucketed catalog (#218) a new shard registers once and writes no row to D1. In the older `global` layout each new shard writes one, so the plan warns above 10,000 new shards and names `ember shards directory migrate`.
+**Storms.** In the bucketed catalog (#218) a new shard registers once and writes no row to D1. In the older `global` layout each new shard writes one, so the plan warns above 10,000 new shards and names `ember shards directory migrate` (with the third pull request).
 
 ## 4. State
 
@@ -162,10 +162,10 @@ A delta from a deployment (`--from-deployment`) is not part of this. It sorts wh
 
 Four pull requests:
 
-1. **Plan, log and load** in the CLI, over today's `begin` and `batch`, with the state of §4 and the errors of §3. This alone removes the nearly empty batches.
+1. **Plan, log and load** in the CLI, over today's `begin` and `batch`, with the state of §4 and the errors of §3. `finish` is parallel already. A request has one table, and each table of a shard one `begin` more: with 5,000 shards of 7 tables that is 15 requests a shard, against 25 before, and one round trip after another in each shard. The second pull request brings the two.
 2. **`import/load`, and `import/hash` for several tables,** in the runtime, with the CLI using them. After format 4, since it writes the same files.
-3. **Files, finish and verify** in parallel, and routes and files on disk.
-4. **`parallel: true` and `--partition`.**
+3. **Files and verify** in parallel, routes and files on disk, and the two warnings of §2 and §3 about large shards and D1.
+4. **`parallel: true`, `--partition`, and `--plan` with `--digest`.**
 
 Tests:
 

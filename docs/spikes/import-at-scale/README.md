@@ -1,16 +1,18 @@
 # Spike: import at scale (#223)
 
-Evidence for [docs/design/import-at-scale.md](../../design/import-at-scale.md). The documents are `bench/megatenant`'s (#233), about 280 bytes each as JSON, written as a Convex snapshot by `snapshot.ts`: Convex ids, each table in the order of its ids. Take the heavy lock first.
+Evidence for [docs/design/import-at-scale.md](../../design/import-at-scale.md). The documents are `bench/megatenant`'s (#233), about 280 bytes each as JSON, written as a Convex snapshot by [`import-snapshot.ts`](../../../bench/megatenant/import-snapshot.ts): Convex ids, each table in the order of its ids. Take the heavy lock first.
 
 ```sh
-bun --conditions=@freecorps/ember-source docs/spikes/import-at-scale/baseline.ts   # the importer as it is; ROWS, SHARDS=1,100,5000
+bun --conditions=@freecorps/ember-source docs/spikes/import-at-scale/baseline.ts   # the importer as it was at 4a8450ba2; ROWS, SHARDS=1,100,5000
 bun --conditions=@freecorps/ember-source docs/spikes/import-at-scale/staged.ts     # the prototype; ROWS, SHARDS, RTT, WINDOW, PARTS
 bun --conditions=@freecorps/ember-source docs/spikes/import-at-scale/read.ts       # what bounds the plan step; ROWS
 ```
 
 Both importers send to a target that stores nothing, so these are numbers of the CLI and of the protocol, not of shards. Apple silicon laptop, Bun 1.4.2, 2026-12-29, one run of each.
 
-## The importer as it is
+## The importer as it was
+
+At commit `4a8450ba2`, before the plan. (The command measures the importer of the commit that it runs in; `bun run bench:import` in `bench/megatenant` is what measures it from now on.)
 
 The target answers at once.
 

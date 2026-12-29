@@ -25,7 +25,7 @@ export type ImportState = {
   files: { line: number; done: boolean; imported: number };
   /** Shards that something was written to since their last `import/finish`. */
   open: string[];
-  /** The name of the file with the lines that were sent. */
+  /** The name of the file with the lines whose documents were sent. (One without a shard is not among them.) */
   known?: string;
   /** The id of the plan that is being loaded. */
   plan?: string;
@@ -242,9 +242,9 @@ export class LivePlan {
     return new Set([...this.sent.values()].map((x) => x.shard));
   }
 
-  /** The lines of the snapshot whose documents have an answer, and those that were sent. null: all of the plan. */
-  async lines(): Promise<{ done: Known; tried: Known } | null> {
-    if (!this.left().length) return null;
+  /** The lines of the snapshot whose documents have an answer, and those that were sent. null: all that the plan has. */
+  async lines(): Promise<{ done: Known | null; tried: Known | null }> {
+    if (!this.left().length) return { done: null, tried: null };
     const [done, tried]: Known[] = [new Map(), new Map()];
     const touched = new Set([...this.sent.values()].filter((x) => x.tried).map((x) => shardHash(x.shard) % this.meta.parts.length));
     for (const n of touched) {
@@ -334,8 +334,8 @@ export async function openImport(at: ImportPaths, { look, fresh }: { look: boole
       const next = join(dir, "sent.jsonl");
       if (existsSync(next) && !look) {
         renameSync(next, at.sent);
-        syncFolder(dir);
         syncFolder(at.dir);
+        syncFolder(dir);
         rmSync(at.invalid, { force: true });
       }
       if (look && existsSync(next)) record = await SentRecord.open(next, true);
@@ -354,7 +354,11 @@ export async function openImport(at: ImportPaths, { look, fresh }: { look: boole
     if (raw?.version === 1) {
       const { begun, finished, prepared, tables, ...rest } = raw;
       if (!fresh) check((prepared ?? []).map((k) => ({ shard: k.slice(0, k.lastIndexOf(" ")), table: k.slice(k.lastIndexOf(" ") + 1) })));
-      for (const [t, x] of Object.entries(tables)) for (let line = 1; line <= x.line; line++) linesOf(known, t).add(line);
+      for (const [t, x] of Object.entries(tables)) {
+        const place = record?.reader(t);
+        // (Not those that had no shard: nothing was sent of them.)
+        for (let line = 1; line <= x.line; line++) if (place?.(line)?.[0] !== null) linesOf(known, t).add(line);
+      }
       const over = new Set(finished);
       state = { ...rest, version: 2, tables: Object.fromEntries(Object.entries(tables).map(([t, { line: _l, ...x }]) => [t, x])), open: begun.filter((s) => !over.has(s)) };
       gap = record ? Object.entries(tables).some(([t, x]) => !record!.covers(t, x.line)) : begun.length > 0;
@@ -367,7 +371,11 @@ export async function openImport(at: ImportPaths, { look, fresh }: { look: boole
       }
     } else if (raw) {
       state = raw;
-      if (state.known && !fresh) known = readKnown(join(at.dir, state.known));
+      try {
+        if (state.known) known = readKnown(join(at.dir, state.known));
+      } catch (e) {
+        if (!fresh) throw e;
+      }
     }
     if (!look) {
       for (const x of at.ids()) {
@@ -384,8 +392,7 @@ export async function openImport(at: ImportPaths, { look, fresh }: { look: boole
     let places: Places | null = record;
     if (live && look) {
       const plan = await SentRecord.open(join(live.dir, "places.jsonl"), true);
-      const lines = await triedOf(live, fresh);
-      places = withPlan(record, plan, lines?.tried ?? null);
+      places = withPlan(record, plan, (await linesFor(live, fresh)).tried);
     }
     const out: Opened = {
       state, known, places, live, gap,
@@ -402,8 +409,8 @@ export async function openImport(at: ImportPaths, { look, fresh }: { look: boole
   }
 }
 
-/** (With `--fresh` a plan that cannot be read counts as sent whole: its documents may be there.) */
-const triedOf = (live: LivePlan, fresh: boolean) => (fresh ? live.lines().catch(() => null) : live.lines());
+/** (With `--fresh` a plan that cannot be read is no end: all of its documents may be there, and none is known to be.) */
+const linesFor = (live: LivePlan, fresh: boolean): ReturnType<LivePlan["lines"]> => (fresh ? live.lines().catch(() => ({ done: new Map(), tried: null })) : live.lines());
 
 /**
  * Ends the plan of `o`: what was sent of it goes to the known set and the record, and then the state file no longer names it. A stop before
@@ -415,13 +422,13 @@ export async function settle(at: ImportPaths, o: Opened, { done = false, fresh =
   const plan = await SentRecord.open(join(live.dir, "places.jsonl"), true);
   const next = `${at.sent}.tmp`;
   try {
-    const lines = await triedOf(live, fresh);
+    const { done: answered, tried } = await linesFor(live, fresh);
     for (const t of plan.tables()) {
-      const place = lines ? null : plan.reader(t);
-      const from = lines?.done.get(t);
-      for (let line = 1, end = lines ? (from?.last ?? 0) : plan.end(t); line <= end; line++) if (from ? from.has(line) : (place!(line)?.[0] ?? null) !== null) linesOf(o.known, t).add(line);
+      const place = plan.reader(t);
+      const has = answered?.get(t);
+      for (let line = 1, end = answered ? (has?.last ?? 0) : plan.end(t); line <= end; line++) if (answered ? has!.has(line) : (place(line)?.[0] ?? null) !== null) linesOf(o.known, t).add(line);
     }
-    const places = withPlan(o.places, plan, lines?.tried ?? null);
+    const places = withPlan(o.places, plan, tried);
     const record = SentRecord.create(next, true);
     try {
       for (const t of places.tables()) {
