@@ -3141,7 +3141,7 @@ export default defineImport({
   transform: (table, doc) => doc,                       // final adjustment before validation and routing; null = skip
 })
 ```
-Parents are read before children (topological order of `via`; cycle → error) and the CLI keeps `id → shard` only for parent tables. A child whose parent was skipped or does not exist is skipped and counted (`orphans`). `transform` runs on every execution, so verify sees the exact same documents.
+A table `.within(parent, field)` in the schema has the `via` entry `{ child: field }` without declaring it (#224); one in the config overrides it. Parents are read before children (topological order of `via`; cycle → error) and the CLI keeps `id → shard` only for parent tables. A child whose parent was skipped or does not exist is skipped and counted (`orphans`). `transform` runs on every execution, so verify sees the exact same documents.
 
 **Endpoints** (`/api/_ember/import/*`, admin token, `ADMIN_API_LEVEL` 8; `meta` and `export` since level 9). Everything here is admin-only: no triggers (L2), no rate limit, no per-transaction limits; documents are validated against the schema.
 | Endpoint | Purpose |

@@ -330,7 +330,9 @@ function idTablesOf(shape: Shape | undefined): string[] {
 
 export function makePipeline(m: SchemaManifest, config: ImportConfig, tables: string[], store?: RouteStore, tableOfId?: (id: string) => string | undefined): Pipeline {
   const via = new Map<string, { field: string; parents: string[] }>();
-  for (const [child, field] of Object.entries(config.via ?? {})) {
+  // `.within(parent, field)` of the schema says the same as `via: { child: field }`, which overrides it.
+  const within = Object.entries(m.tables).flatMap(([t, x]) => (x.within && !t.includes("$") ? [[t, x.within.field] as const] : []));
+  for (const [child, field] of Object.entries({ ...Object.fromEntries(within), ...config.via })) {
     if (typeof field !== "string") continue;
     if (!m.tables[child]) throw new Error(`import.config via: ${child} is not a table of the schema`);
     const parents = idTablesOf(m.tables[child]!.document.fields[field]?.shape);

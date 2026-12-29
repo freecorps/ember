@@ -218,6 +218,35 @@ describe("convex values and the zip reader", () => {
     expect(Object.keys(row({ kind: "text", x: "7", owner: team }).doc)).toEqual(["_id", "_creationTime", "kind", "x", "owner"]);
   });
 
+  it("a table within another follows its parent without `via`, as with it; `via` overrides", () => {
+    const tables = (within: boolean) => {
+      const tasks = defineTable({ projectId: v.id("projects"), reviewId: v.id("reviews") });
+      return { projects: defineTable({ org: v.string() }), reviews: defineTable({ org: v.string() }), tasks: within ? tasks.within("projects", "projectId") : tasks, notes: within ? defineTable({ taskId: v.id("tasks") }).within("tasks", "taskId") : defineTable({ taskId: v.id("tasks") }) };
+    };
+    const [plain, grouped] = [defineSchema({ tables: tables(false) }).manifest, defineSchema({ tables: tables(true) }).manifest];
+    const random = seededRandom(9);
+    const ids = Object.fromEntries(["projects", "reviews", "tasks", "notes"].map((t) => [t, Array.from({ length: 20 }, () => makeId(t, 1000, random))])) as Record<string, string[]>;
+    const pick = (t: string) => ids[t]![Math.floor(random() * 20)]!;
+    const rows: Record<string, Record<string, unknown>[]> = {
+      projects: ids.projects!.slice(2).map((_id, i) => ({ _id, org: i % 7 ? `o${i % 5}` : "skipped" })), // two are missing
+      reviews: ids.reviews!.map((_id) => ({ _id, org: "r" })),
+      tasks: ids.tasks!.map((_id) => ({ _id, projectId: pick("projects"), reviewId: pick("reviews") })),
+      notes: ids.notes!.map((_id) => ({ _id, taskId: pick("tasks") })),
+    };
+    const routes = (m: typeof plain, via?: Record<string, string | undefined>) => {
+      const route = (t: string, d: Record<string, unknown>) => (d.org === "skipped" ? null : `org:${String(d.org ?? t)}`);
+      const pipe = makePipeline(m, defineImport<string>({ route, ...(via ? { via: via as Record<string, string> } : {}) }), ["notes", "projects", "reviews", "tasks"]);
+      return pipe.order.map((t) => [t, rows[t]!.map((r) => (({ shard, why }) => [shard, why])(pipe.route(t, { _creationTime: 1, ...r })))]);
+    };
+    const via = { tasks: "projectId", notes: "taskId" };
+    const want = routes(plain, via);
+    expect(routes(grouped)).toEqual(want);
+    // Of every kind: with its parent, and without one because it was skipped or is missing.
+    expect(new Set(want.flatMap(([, r]) => (r as unknown[][]).map(([shard, why]) => why ?? typeof shard)))).toEqual(new Set(["string", "skipped", "orphan"]));
+    expect(routes(grouped, { tasks: "reviewId" })).toEqual(routes(plain, { ...via, tasks: "reviewId" }));
+    expect(routes(grouped, { tasks: undefined })).toEqual(routes(plain, { notes: "taskId" }));
+  });
+
   it("a row that several variants read as different types is told, with the field and the count and never the value", async () => {
     const dir = join(root, "unsure");
     mkdirSync(join(dir, "ember"), { recursive: true });

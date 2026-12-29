@@ -7,7 +7,7 @@ export type ImportDoc = Record<string, unknown> & { _id: string; _creationTime: 
 export interface ImportConfig<Table extends string = string> {
   /**
    * The shard of a document (`"org:<id>"`, `"global:main"`, ...), or null to skip it (counted in the report). Tables
-   * listed in `via` are not routed here. `_storage` entries no document references are routed with table
+   * that follow a parent (`.within()` in the schema, or `via`) are not routed here. `_storage` entries no document references are routed with table
    * `"_storage"` (null: not imported). A `.replicated()` table's documents go to `"global:main"`, which sends them to
    * the other shards: any other shard stops the import.
    */
@@ -16,6 +16,10 @@ export interface ImportConfig<Table extends string = string> {
    * Child tables without the tenant field: `{ childTable: "parentIdField" }`. A child goes to the shard of the parent
    * document its field points at (its table is the field's `v.id(...)` table); parents are imported first. A child
    * whose parent was skipped or is missing is skipped too.
+   *
+   * A table that is `.within(parent, field)` in the schema needs no entry. One here overrides it, and `undefined` sends
+   * the table to `route`.
+   * @deprecated Declare `.within(parent, field)` in the schema.
    */
   via?: Partial<Record<Table, string>>;
   /** Snapshot tables not imported at all. */
