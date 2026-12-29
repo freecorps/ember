@@ -394,7 +394,9 @@ test("a group that is still in the shard is held by any of its rows, and one hel
   const cart = t.insert("carts", { org: "a" });
   expect([hold(young, NOW + DAY), hold(cart, NOW + DAY), hold("orders_none", NOW + DAY), hold("x", NOW + DAY)]).toEqual([null, null, null, null]);
   expect(error(() => t.patch(id, { n: 1 }))).toMatchObject({ code: "RetainedRowImmutable" });
-  expect([hold(note._id, NOW + DAY), hold(id, NOW + 2 * DAY)]).toEqual([id, id]);
+  expect(hold(note._id, NOW + DAY)).toBe(id);
+  t.patch(id, { n: 0 });
+  expect(hold(id, NOW + 2 * DAY)).toBe(id);
   t.clock.now += 1.5 * DAY;
   t.patch(id, { n: 1 });
   expect(groupsNow(t)).toEqual([]);
@@ -408,7 +410,7 @@ test("a table that the schema has no more: its files are checked as any other, a
   const a = archive(t);
   const next = at(defineSchema({ shards, tables: { users: defineTable({ org: v.string() }).shard("org", "org") } }) as never, { driver: t.driver }) as T;
   expect(next.cold.wrong(next.cold.file(a.file.id)!, inFile(a).map((x) => ({ table: x.table, id: x.doc._id })))).toBeUndefined();
-  expect(error(() => back(next, a))).toMatchObject({ code: "ValidationError" });
+  expect(() => back(next, a)).toThrow("the schema has no table orders any more");
   expect(next.cold.file(a.file.id)!.back).toBe(0);
 });
 

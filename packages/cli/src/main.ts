@@ -201,7 +201,8 @@ Commands:
                                           Store the tables of shards that exist in key format 4 (about a third to
                                           two thirds of the bytes), while they serve. --dry-run: what it would save
                                           and write; --stop: end the upgrades that have not switched yet
-  cold status|verify <kind:key> | --kind k | --all [--rate N] [--json] [--env name | --url URL] [--admin-token T]
+  cold status|verify <kind:key> | --kind k | --all [--rate N] [--json]
+       [--env name | --url URL] [--admin-token T] [--force]
                                           The old rows that .retain() moved to R2: how many, from when, and why
                                           more do not leave. verify: read every file and compare it with the shard
   cold restore <kind:key> --id ID | --table T --from DATE --to DATE [--for 7d] [--yes] [--json]
