@@ -1,6 +1,6 @@
 # Storage benchmark (#251): `entries`, 50,000 rows, 14 indexes
 
-Commit `06ae3f0a3e`, 2026-12-29; Apple M3, Node v24.22.1, SQLite 3.54.1, in memory, 4 KiB pages. Seed 251. Bytes are the same in every run; times are the median (min–max) of 3 runs' medians, in µs.
+Commit `06f8ccbf6d`, 2026-12-29; Apple M3, Node v24.22.1, SQLite 3.54.1, in memory, 4 KiB pages. Seed 251. Bytes are the same in every run; times are the median (min–max) of 5 runs' medians, in µs.
 
 | | compact format 4 (new tables) | compact format 3 (older tables) | compact format 2 (older still) | classic with Convex ids (imported tables) |
 |---|---|---|---|---|
@@ -13,12 +13,13 @@ Commit `06ae3f0a3e`, 2026-12-29; Apple M3, Node v24.22.1, SQLite 3.54.1, in memo
 | bytes per document without the empty space of pages | 1,864.8 | 3,091.7 | 3,137.7 | 3,087.9 |
 | index bytes (both) ÷ the rest of the row | 4.22× | 7.44× | 7.54× | 7.48× |
 | **documents in 10 GB** | **4,627,907** | **2,708,220** | **2,708,220** | **2,717,141** |
-| insert, per document (batches of 100) | 31.4 (31.4–32) | 38.3 (37.9–39) | 39.2 (38.8–40.1) | 104.6 (104.6–105) |
-| `db.get` | 6.6 (6.5–6.7) | 6.4 (6.2–6.8) | 6.3 (6.3–6.5) | 7.3 (7.1–7.5) |
-| `withIndex` on 2 fields, `.unique()` | 19.6 (19.3–20.2) | 18.9 (18.6–19.5) | 19 (19–19.3) | 18.7 (18.3–19.2) |
-| `withIndex` on 2 of 3 fields, `.take(50)` | 123.9 (122.8–125.8) | 122.1 (122–124.7) | 121.7 (121.5–123.3) | 119.5 (118–119.5) |
-| `paginate`, 50 per page, newest first | 151.2 (150.4–154.8) | 142.8 (141.4–144.1) | 142.7 (142.3–143) | 139.9 (138.2–140.5) |
-| `patch` that moves the row in 4 indexes | 32.2 (30.3–33) | 34.4 (34.4–34.7) | 33.6 (33.1–34.2) | 35.3 (35.2–37.5) |
+| insert, per document (batches of 100) | 31.3 (31.1–32.1) | 37.9 (37.3–38.3) | 38.5 (37.8–39.3) | 104.4 (104–105.1) |
+| `db.get` | 6.7 (6.2–6.8) | 6.5 (6.2–6.7) | 6.8 (6.2–7) | 7.4 (7–7.7) |
+| `withIndex` on 2 fields, `.unique()` | 19.7 (19–20.8) | 19 (18.7–19.3) | 18.8 (18.3–19.6) | 18.6 (18.1–19.4) |
+| `withIndex` on 2 of 3 fields, `.take(50)` | 125.5 (124.3–128.4) | 123.7 (121.7–125) | 123.3 (122.6–125.7) | 121 (119.9–121.7) |
+| `paginate`, 50 per page, newest first | 149.8 (147.4–154.9) | 144.1 (141.8–144.7) | 143.9 (141.7–146.8) | 142.1 (139.5–143.2) |
+| the same page again, by its `endCursor`, as a list on screen reads it after a change | 144.5 (138.6–152.8) | 135.3 (133.3–135.9) | 135.8 (130.5–139.6) | 132.4 (128.5–138.5) |
+| `patch` that moves the row in 4 indexes | 31.7 (30.6–33) | 34.4 (33.8–36.2) | 34.7 (33.8–36) | 37.1 (34.6–38.6) |
 
 Imported tables are loaded through the importer, which reads each id first, and the others through mutations: compare inserts only between the compact formats. A page of 4 KiB holds whole rows only, so the table's bytes move in steps (rows of 1.4 to 2 KB all cost 2 KB); the line without the empty space does not.
 
