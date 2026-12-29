@@ -10,7 +10,7 @@ import { resolvedCrons, type EmberConfig, type EmberEnv } from "./config.ts";
 import { type FileRpc, readBody, ORPHAN_DELETE_MAX, ORPHAN_GRACE_MS, ORPHAN_PAGE_MAX, type OrphanDeleteResult, type OrphanSweepOptions, type OrphanSweepPage, type FileResult, type StuckCollectResult, putContent } from "./files.ts";
 import { ADMIN_MODULE, schemaSummary } from "./admin-data.ts";
 import { DUE_PARKED_PAGE, type DueListed, type DueParkedPage } from "./due.ts";
-import type { ColdRestoreAnswer, ColdRestoreRequest, ColdStatusAnswer, ColdVerifyAnswer } from "./cold.ts";
+import type { ColdEraseAnswer, ColdEraseRequest, ColdRestoreAnswer, ColdRestoreRequest, ColdStatusAnswer, ColdVerifyAnswer } from "./cold.ts";
 import type { SqlParam, SqlQueryInput, SqlQueryOutcome } from "./admin-sql.ts";
 import type { ProfileResult, ReactivityReport } from "./reactivity.ts";
 import { revokeMatchError, revokeMsOf, type RevokeMatch } from "./shard.ts";
@@ -31,7 +31,7 @@ import { parse } from "./wire.ts";
 import { validate, withDefaults } from "@freecorps/ember-values";
 
 /** Bumped whenever an admin endpoint is added or changes shape. */
-export const ADMIN_API_LEVEL = 51;
+export const ADMIN_API_LEVEL = 52;
 
 /** Issuer of the identities the dashboard runs functions as ("act as user"): functions can tell them apart. */
 export const DASHBOARD_ISSUER = "ember-dashboard";
@@ -265,6 +265,8 @@ export const ADMIN_FEATURES = [
   "cold",
   "cold/verify",
   "cold/restore",
+  // level 52 (#222): `POST cold/erase { shard, id | table + from + to | all, after? }`, old rows deleted for good
+  "cold/erase",
 ] as const;
 
 /** `POST storage/upgrade`. `working`: an upgrade, or the deletion of what one left, goes on. */
@@ -395,6 +397,7 @@ export interface AdminShardRpc {
   coldStatus(shard: string): Promise<FileResult<ColdStatusAnswer>>;
   coldVerify(shard: string, after: number): Promise<FileResult<ColdVerifyAnswer>>;
   coldRestore(shard: string, o: ColdRestoreRequest): Promise<FileResult<ColdRestoreAnswer>>;
+  coldErase(shard: string, o: ColdEraseRequest): Promise<FileResult<ColdEraseAnswer>>;
 }
 
 /**
@@ -1576,7 +1579,7 @@ async function handleOps(request: Request, url: URL, deps: AdminDeps, reply: (r:
     if (!deps.validShard(shard)) return deps.error(400, "bad_shard", `invalid shard ${JSON.stringify(b.shard)}`);
     return Response.json({ ok: true, shard, ...(await deps.stub(shard).dueArm(shard)) });
   }
-  if (p === "/api/_ember/cold" || p === "/api/_ember/cold/verify" || p === "/api/_ember/cold/restore") return coldEndpoint(p.slice("/api/_ember/cold".length), request, url, deps);
+  if (["", "/verify", "/restore", "/erase"].some((x) => p === `/api/_ember/cold${x}`)) return coldEndpoint(p.slice("/api/_ember/cold".length), request, url, deps);
   if (p === "/api/_ember/storage/upgrade") {
     if (request.method !== "POST") return deps.error(405, "method_not_allowed", "use POST");
     const b = await jsonBody(request);
@@ -1720,7 +1723,7 @@ async function handleOps(request: Request, url: URL, deps: AdminDeps, reply: (r:
 /** `ember cold`: old rows (`.retain()`) that left a shard for its archive. */
 async function coldEndpoint(what: string, request: Request, url: URL, deps: AdminDeps): Promise<Response> {
   const done = (r: FileResult<unknown>) => (r.ok ? deps.json({ ok: true, value: r.value }) : deps.json({ ok: false, error: { code: r.code, message: r.message } }, r.code === "Unavailable" ? 503 : statusOf(r.code)));
-  if (what !== "/restore") {
+  if (what !== "/restore" && what !== "/erase") {
     if (request.method !== "GET") return deps.error(405, "method_not_allowed", "use GET");
     const shard = url.searchParams.get("shard") ?? "";
     if (!deps.validShard(shard)) return deps.error(400, "bad_shard", `invalid shard ${JSON.stringify(shard)}`);
@@ -1730,10 +1733,15 @@ async function coldEndpoint(what: string, request: Request, url: URL, deps: Admi
   const b = await jsonBody(request);
   const shard = typeof b?.shard === "string" ? b.shard : "";
   if (!deps.validShard(shard)) return deps.error(400, "bad_shard", `invalid shard ${JSON.stringify(b?.shard)}`);
-  const { id, table, from, to, holdMs, after = 0 } = b!;
+  const { id, table, from, to, all, holdMs, after = 0 } = b!;
   const finite = (x: unknown): x is number => typeof x === "number" && Number.isFinite(x);
   // One document, or a range with both its ends: what is left out is never taken for everything.
   const which = typeof id === "string" && id && table === undefined ? { id } : id === undefined && typeof table === "string" && table && finite(from) && finite(to) && from < to ? { table, from, to } : null;
+  if (what === "/erase") {
+    const whole = all === true && [id, table, from, to].every((x) => x === undefined) ? { all: true as const } : null;
+    if ((all !== undefined && !whole) || !(whole ?? which) || !finite(after)) return deps.error(400, "bad_request", "body must be { shard, id }, { shard, table, from, to } or { shard, all: true }, with after: the next of the answer before");
+    return done(await deps.stub(shard).coldErase(shard, { ...(whole ?? which)!, after }));
+  }
   if (!which || !finite(holdMs) || holdMs < 0 || !finite(after)) return deps.error(400, "bad_request", "body must be { shard, id, holdMs } or { shard, table, from, to, holdMs }, with after: the next of the answer before");
   return done(await deps.stub(shard).coldRestore(shard, { ...which, holdMs, after }));
 }

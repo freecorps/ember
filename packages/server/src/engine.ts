@@ -1000,6 +1000,7 @@ class EngineImpl implements Engine {
       has: (table, id) => selectById((sql, ...p) => this.driver.exec(sql, ...p).rows, table, this.table(table).storage, id, "1") !== undefined,
       takeOut: (rows, now) => this.takeOut(rows, now),
       putBack: (rows, now) => this.putBack(rows, now),
+      erase: (rows, refs, now) => this.eraseArchived(rows, refs, now),
     });
     this.importer = new Importer({
       driver: this.driver,
@@ -2980,6 +2981,12 @@ class EngineImpl implements Engine {
     const out = this.writer(this.tx(null, uncounted(this.limits)), now, this.random, changes)[TAKE_OUT];
     for (const r of rows) out(r);
     return this.changesOf({ changes });
+  }
+
+  /** Documents of the archive that no longer exist. The aggregates and indexes lost them when they left, and no trigger runs. */
+  private eraseArchived(rows: readonly ColdLine[], refs: ReadonlyMap<string, number>, now: number): RowChange[] {
+    if (refs.size) new FileStore((sql, ...p) => this.driver.exec(sql, ...p).rows, this.storageOpts).adjust(new Map([...refs].map(([id, n]) => [id, -n])), now);
+    return rows.filter((x) => this.tables.has(x.table)).map(({ table, doc }) => ({ table, id: doc._id, before: doc, after: null }));
   }
 
   private changesOf(st: Pick<MutationState, "changes">): RowChange[] {

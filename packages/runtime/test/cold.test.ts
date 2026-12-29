@@ -515,7 +515,71 @@ describe("operators", () => {
     later(8);
     await moved(shard);
     expect((await everything(shard)).hash).toEqual(before.hash);
-    expect((await filesOf(shard)).map((f) => [f.state, f.upto, f.back])).toEqual([["done", 10, 5], ["done", 10, 0], ["done", 5, 0]]);
+    // The file that it was in first was written again without it, so no line is in R2 that does not count, but in what waits to be deleted.
+    expect((await filesOf(shard)).map((f) => [f.state, f.rows, f.upto, f.back])).toEqual([["done", 5, 5, 0], ["done", 10, 10, 0], ["done", 5, 5, 0], ["gone", 0, 0, 0]]);
+    expect((await admin("GET", `cold/verify?shard=${shard}`)).value).toMatchObject({ documents: 20, wrong: [] });
+  });
+
+  const text = async (key: string) => (await linesOfFile(await (await real.get(key))!.arrayBuffer())).join("\n");
+
+  it("erase a group for good: no file that is read has it, and R2 has the one of before for 30 days", async () => {
+    const { shard, orders, before } = await archived();
+    const [old] = await filesOf(shard);
+    const line = readLine((await text(old!.key)).split("\n").find((l) => l.includes(orders[0]!) && l.startsWith('["lines"'))!).doc;
+    expect(await admin("POST", "cold/erase", { shard, id: line._id })).toMatchObject({ status: 400, error: { code: "ValidationError", message: expect.stringContaining(`in the group of ${orders[0]}, which is erased as a whole`) } });
+    expect(await admin("POST", "cold/erase", { shard, id: orders[0] })).toMatchObject({ status: 200, value: { groups: 1, documents: 5, next: null } });
+    const [now, , gone] = await filesOf(shard);
+    expect([now, gone]).toMatchObject([{ state: "done", rows: 5, upto: 5 }, { state: "gone", key: old!.key }]);
+    expect([(await text(now!.key)).includes(orders[0]!), (await text(now!.key)).includes(orders[1]!), (await text(old!.key)).includes(orders[0]!)]).toEqual([false, true, true]);
+    expect(await everything(shard)).toMatchObject({ hot: before.hot, cold: before.cold - 5 });
+    expect((await admin("GET", `cold/verify?shard=${shard}`)).value).toMatchObject({ documents: 15, wrong: [] });
+    expect((await admin("POST", "cold/erase", { shard, id: orders[0] })).value).toEqual({ groups: 0, documents: 0, next: null });
+    later(31);
+    await moved(shard);
+    await expect.poll(async () => (await real.head(old!.key)) === null, { timeout: 10_000 }).toBe(true);
+    expect((await filesOf(shard)).some((f) => f.key === now!.key && f.state === "done")).toBe(true);
+  });
+
+  it("erase a time, or all there is, one file for a request, and the rows of the shard stay", async () => {
+    const { shard, before } = await archived();
+    const { to } = (await admin("GET", `cold?shard=${shard}`)).value.tables[0];
+    const erase = async (body: object) => (await admin("POST", "cold/erase", { shard, ...body })).value;
+    const range = { table: "orders", from: ago(46), to };
+    expect([await erase(range), await erase({ ...range, after: 1 })]).toEqual([{ groups: 1, documents: 5, next: 1 }, { groups: 1, documents: 5, next: null }]);
+    expect(await everything(shard)).toMatchObject({ hot: before.hot, cold: before.cold - 10 });
+    expect([await erase({ all: true }), await erase({ all: true, after: 1 })]).toEqual([{ groups: 1, documents: 5, next: 1 }, { groups: 1, documents: 5, next: null }]);
+    expect(await everything(shard)).toMatchObject({ hot: before.hot, cold: 0 });
+    expect((await admin("GET", `cold?shard=${shard}`)).value.tables).toEqual([]);
+    for (const body of [{}, { all: false }, { all: true, id: "x" }, { all: true, table: "orders" }, { table: "orders" }, { table: "orders", from: 1 }]) expect(await admin("POST", "cold/erase", { shard, ...body }), JSON.stringify(body)).toMatchObject({ status: 400 });
+  });
+
+  it("erase from a file that still moves, whose other rows leave by the next one", async () => {
+    const shard = fresh();
+    const [order] = await seed(shard, { days: [41, 40], lines: 9 });
+    const before = await everything(shard);
+    await oneTurn(shard, { n: 0 });
+    expect((await admin("POST", "cold/erase", { shard, id: order })).value).toMatchObject({ documents: 10 });
+    await moved(shard);
+    expect(await everything(shard)).toMatchObject({ hot: 0, cold: before.hot - 10 });
+  });
+
+  it("erase nothing when R2 fails, the shard dies, or the file is not as it was written", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const { shard, orders, before } = await archived();
+    const erase = () => admin("POST", "cold/erase", { shard, id: orders[0] });
+    await bucket(shard, { put: async () => Promise.reject(new Error("R2 failed (test)")) });
+    expect((await erase()).status).toBe(500);
+    let put = 0;
+    await bucket(shard, { put: async (...a) => (await real.put(...a), put++, never()) });
+    const lost = erase().catch(() => "died");
+    await expect.poll(() => put, { timeout: 10_000 }).toBe(1);
+    await kill(shard);
+    await lost;
+    expect(await everything(shard)).toEqual(before);
+    const [a, b] = await filesOf(shard);
+    await real.put(a!.key, await (await real.get(b!.key))!.arrayBuffer());
+    expect(await erase()).toMatchObject({ status: 500, error: { message: expect.stringContaining("see ember cold verify") } });
+    expect((await filesOf(shard)).slice(0, 2)).toEqual([a, b]);
   });
 
   it("get a time back, one file for a request", async () => {
@@ -571,6 +635,35 @@ describe("operators", () => {
     expect(await everything(shard)).toEqual({ ...all, hot: before.hot + 5, cold: before.cold - 5 + 10 });
     // The file that was being written took no row.
     expect((await filesOf(shard)).map((f) => [f.state, f.upto, f.back])).toEqual([["done", 10, 5], ["done", 10, 0], ["gone", 0, 0], ["done", 10, 0]]);
+  });
+});
+
+describe("after a restore to a point in time", () => {
+  it("files that the shard does not know of are deleted 30 days later, once, and no other", async () => {
+    const shard = fresh();
+    await seed(shard, { days: [40], lines: 1 });
+    await moved(shard);
+    const [mine] = await filesOf(shard);
+    const nobodys = `${coldPrefix(shard)}orders/${crypto.randomUUID()}.ndjson.gz`;
+    const others = `${coldPrefix(`${shard}x`)}orders/x.ndjson.gz`;
+    for (const key of [nobodys, others]) await real.put(key, "x");
+    const restored = (at: number) => inside(shard, (_i, s) => void s.storage.sql.exec("INSERT OR REPLACE INTO _ember_rt_meta (k, v) VALUES ('blob_restored:x', ?)", JSON.stringify({ at })));
+    const there = async () => (await Promise.all([nobodys, others, mine!.key].map((k) => real.head(k)))).map((x) => x !== null);
+    await restored(Date.now());
+    await kill(shard);
+    later(29);
+    await moved(shard);
+    expect(await there()).toEqual([true, true, true]);
+    vi.restoreAllMocks();
+    later(31);
+    await moved(shard);
+    await expect.poll(there, { timeout: 10_000 }).toEqual([false, true, true]);
+    await expect.poll(() => inside(shard, (i) => i.cold.nextAt(Date.now())), { timeout: 10_000 }).toEqual([]);
+    let lists = 0;
+    await bucket(shard, { list: async (o) => (lists++, real.list(o)) });
+    await inside(shard, (i) => i.cold.changed());
+    await moved(shard);
+    expect(lists).toBe(0);
   });
 });
 

@@ -2,7 +2,7 @@
 // (turn-guard.test.ts) and the sweep of what an operator accepts (accept-sweep.ts) run the same ones.
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { expect } from "vitest";
-import { action, createEngine, defineApp, defineSchema, defineTable, docDigest, DUE_DDL, dueArgs, internalMutation, makeConvexId, mutation, newImportKey, query, readLine, seededRandom, unsafeRef, v, type ColdGroup, type ReplicaTableSpec } from "@freecorps/ember-server";
+import { action, createEngine, defineApp, defineSchema, defineTable, docDigest, DocSetHash, DUE_DDL, dueArgs, internalMutation, makeConvexId, mutation, newImportKey, query, readLine, seededRandom, unsafeRef, v, type ColdGroup, type ReplicaTableSpec } from "@freecorps/ember-server";
 import { ADMIN_MODULE } from "../src/admin-data.ts";
 import { getEmberConfig } from "../src/config.ts";
 import type { AcceptAnswer } from "../src/accept.ts";
@@ -222,6 +222,24 @@ export const oldRowsWhole = (d: string): boolean => {
   const upto = Number(file?.[11] ?? 0) - back;
   const refs = rowsOf(d, "_ember_cold_refs").reduce((n, r) => n + Number(r[3]), 0);
   return count("old") + count("oldParts") + upto === 6 && count("_ember_cold_ids") === upto && refs === upto / 2 && count("_ember_cold_held") === back / 2 && (file?.[14] ?? null) === null;
+};
+/** The first group of a file that has ended is erased: the file is written again with the second one. */
+const erased = (i: Inst) => {
+  const { host, store } = moverOf(i);
+  const [file, to] = [store.files("done")[0]!, store.files("writing")[0]!];
+  const [gone, kept] = leaving.groups;
+  const hash = new DocSetHash();
+  for (const l of kept!.lines) hash.add(readLine(l).doc);
+  host.commit(() => store.rewritten(file, to, [kept!], [gone!], { bytes: 1, size: 1, sum: hash.sum }, Date.now()).changes);
+};
+/** The erased rows count, or they are gone from all there is; and what is read has a name that nothing deletes. */
+export const erasedWhole = (d: string): boolean => {
+  const files = rowsOf(d, "_ember_cold");
+  const file = files[0]!;
+  const upto = Number(file[11]) - Number(file[15]);
+  const refs = rowsOf(d, "_ember_cold_refs").reduce((n, r) => n + Number(r[3]), 0);
+  const named = [upto, refs].join();
+  return (named === "4,2" || named === "2,1") && rowsOf(d, "_ember_cold_ids").length === upto && file[4] === "done" && file[14] === null;
 };
 /** Fills this shard's copies, as their sources do. */
 export const fillCopies = async (i: Inst, shard: string, role: unknown, value: unknown): Promise<void> => {
@@ -890,6 +908,17 @@ export const turns: Record<string, Turn> = {
     setup: leaving.setup,
     run: (i) => moves(i, leaving.groups),
     pair: oldRowsWhole,
+  },
+  "old rows that are erased": {
+    from: retained,
+    setup: async (i, s, shard) => {
+      await leaving.setup(i, s, shard);
+      moves(i, leaving.groups);
+      const { host, store } = moverOf(i);
+      host.transaction(() => (store.end(store.files("moving")[0]!, Date.now()), store.claimAgain(store.files("done")[0]!, "c/y", Date.now())));
+    },
+    run: erased,
+    pair: erasedWhole,
   },
   "old rows that come back from their file": {
     from: retained,

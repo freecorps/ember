@@ -149,7 +149,7 @@ import {
 } from "./protocol.ts";
 import { tokenKeysOf } from "./tokens.ts";
 import { Backoff, BlobMover, type BlobBucket, type BlobRestores } from "./blobs.ts";
-import { ColdMover, type ColdBucket, type ColdRestoreAnswer, type ColdRestoreRequest, type ColdStatusAnswer, type ColdVerifyAnswer } from "./cold.ts";
+import { ColdMover, type ColdBucket, type ColdEraseAnswer, type ColdEraseRequest, type ColdRestoreAnswer, type ColdRestoreRequest, type ColdStatusAnswer, type ColdVerifyAnswer } from "./cold.ts";
 import { COLD_FILES, ColdFiles } from "./cold-read.ts";
 import { blobUrlsFromEnv, fileSignerFromEnv, IMPORT_OBJECT_MS, r2BucketOf, ORPHAN_GRACE_MS, type FileResult, type FileRpc, type StuckCollectResult } from "./files.ts";
 import { DoSqlDriver, type SqlCounters } from "./sql-driver.ts";
@@ -1583,7 +1583,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       runs: () => !this.refused && !this.readOnlyStop,
       blocked: () => (this.restoring !== null ? "a restore" : !this.shardName || this.gatedOnCatalog() ? "the shard's registration in the catalog" : null),
       transaction: (fn) => this.driver.transaction(fn),
-      commit: (fn) => this.commitCold(fn),
+      commit: (fn, files) => this.commitCold(fn, files),
+      restoredAt: () => this.blobRestores.lastAt(),
       restoreHold: (ms) => this.blobs.restoreHold(r2BucketOf(this.env) as unknown as BlobBucket, ms),
       arm: () => this.armAlarm(),
       background: (p) => this.ctx.waitUntil(p),
@@ -6007,8 +6008,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /** Rows leave for the archive: a commit like any other, but of no function. */
-  private commitCold(fn: () => RowChange[]): void {
+  private commitCold(fn: () => RowChange[], files = false): void {
     this.warmAll();
+    if (files) this.nextFilesAt = undefined;
     let committed: { v: number; changes: RowChange[] };
     try {
       committed = this.committing(() => this.driver.transaction(() => {
@@ -8438,6 +8440,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /** RPC (admin `POST /api/_ember/cold/restore`): old rows are rows of the shard again, those of one file at a time. */
   async coldRestore(shard: string, o: ColdRestoreRequest): Promise<FileResult<ColdRestoreAnswer>> {
     return this.coldOp(shard, () => this.cold.restore(o));
+  }
+  /** RPC (admin `POST /api/_ember/cold/erase`): old rows are deleted for good, those of one file at a time. */
+  async coldErase(shard: string, o: ColdEraseRequest): Promise<FileResult<ColdEraseAnswer>> {
+    return this.coldOp(shard, () => this.cold.erase(o));
   }
   private async coldOp<T>(shard: string, fn: () => Promise<T>): Promise<FileResult<T>> {
     this.setShardName(shard);
@@ -11340,6 +11346,7 @@ export const SHARD_ENTRY_POINTS = [
   "coldStatus",
   "coldVerify",
   "coldRestore",
+  "coldErase",
   "status",
   "browse",
   "inspect",

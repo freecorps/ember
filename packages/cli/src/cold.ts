@@ -26,6 +26,7 @@ export interface ColdStatusAnswer {
 }
 type WrongFile = { file: number; key: string; table: string; problem: string };
 type VerifyAnswer = { files: number; documents: number; bytes: number; wrong: WrongFile[]; next: number | null };
+type EraseAnswer = { groups: number; documents: number; next: number | null };
 type RestoreAnswer = { groups: number; documents: number; moved: number; next: number | null };
 
 export interface ColdOptions {
@@ -42,6 +43,13 @@ export interface ColdOptions {
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
   log?: (line: string) => void;
+}
+export interface ColdEraseOptions extends ColdOptions {
+  shard: string;
+  /** One group, by the id of its top row, those of a table whose time is in `[from, to)`, or everything. */
+  which: { id: string } | { table: string; from: number; to: number } | { all: true };
+  yes?: boolean;
+  confirm?: (question: string) => Promise<boolean>;
 }
 export interface ColdRestoreOptions extends ColdOptions {
   shard: string;
@@ -66,7 +74,7 @@ async function request<T>(o: ColdOptions, method: "GET" | "POST", path: string, 
   try {
     return (await adminRequest<{ value: T }>({ ...o.target, timeoutMs: o.target.timeoutMs ?? TIMEOUT_MS }, method, `/api/_ember/${path}`, body)).value;
   } catch (e) {
-    if (e instanceof AdminApiError && e.status === 404) throw new Error("the deployed runtime has no command for old rows (it needs admin API level 51): deploy a newer one");
+    if (e instanceof AdminApiError && e.status === 404) throw new Error(`the deployed runtime has no such command for old rows (it needs admin API level ${path === "cold/erase" ? 52 : 51}): deploy a newer one`);
     throw e;
   }
 }
@@ -169,6 +177,44 @@ export async function coldVerify(o: ColdOptions): Promise<boolean> {
       ].join("\n"),
     );
   return complete(r) && !wrong.length;
+}
+
+/** Deletes old rows for good, one file for each request. */
+export async function coldErase(o: ColdEraseOptions): Promise<boolean> {
+  const log = o.log ?? ((l: string) => console.log(l));
+  if (o.json && !o.yes) throw new Error("cold erase --json needs --yes: it prints the answer only, not what it is about to do");
+  await known(o);
+  const { which } = o;
+  const what = "all" in which ? "every old row" : "id" in which ? `${which.id}, with the rows of its group` : `the groups of ${which.table} from ${time(which.from)} to ${time(which.to)} (UTC)`;
+  if (!o.yes) {
+    const status = await request<ColdStatusAnswer>(o, "GET", `cold?shard=${encodeURIComponent(o.shard)}`);
+    const tables = status.tables.filter((t) => !("table" in which) || t.table === which.table);
+    if (!tables.length) {
+      log(`${o.shard} has no old rows${"table" in which ? ` of ${which.table}` : ""} in R2`);
+      return false;
+    }
+    log(`${o.shard} has ${count(tables.reduce((n, t) => n + t.documents, 0), "document")} in R2. No command brings back what is erased. For 30 days a restore of the whole shard to a time before does, and R2 keeps the files of before for that. Rows that are still in the shard are not touched.`);
+    if (!(await (o.confirm ?? promptYesNo)(`Erase ${what} from the archive of ${o.shard}?`))) {
+      log("cancelled");
+      return false;
+    }
+  }
+  const all = { groups: 0, documents: 0 };
+  const said = () => `${count(all.documents, "document")} in ${count(all.groups, "group")}`;
+  for (let after: number | null = 0; after !== null; ) {
+    let a: EraseAnswer;
+    try {
+      a = await request<EraseAnswer>(o, "POST", "cold/erase", { shard: o.shard, ...which, after });
+    } catch (e) {
+      if (all.documents && !o.json) log(`${said()} are erased; the same command goes on with the others`);
+      throw e;
+    }
+    for (const k of ["groups", "documents"] as const) all[k] += a[k];
+    after = a.next;
+  }
+  if (o.json) log(JSON.stringify({ shard: o.shard, ...all }, null, 2));
+  else log(all.documents ? `${said()} erased from the archive of ${o.shard}` : `nothing of it is in R2 (${"id" in which ? "it is in the shard, or nowhere" : "no group of that time"})`);
+  return all.documents > 0;
 }
 
 /** Puts rows back into their shard, one file for each request. */
