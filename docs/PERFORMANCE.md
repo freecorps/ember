@@ -327,17 +327,18 @@ Run either one alone, under the heavy lock (`mkdir /tmp/ember-heavy.lock` with y
 
 ## Old rows to R2 (#222, local)
 
-`bench/megatenant/cold-run.ts`: a shard of 1,000,000 rows (orders with four lines, two years, `hot: "30d"`) on Miniflare, SQLite and R2 in memory; AMD Ryzen 7 9800X3D in WSL, one run ([evidence/cold.md](../bench/megatenant/evidence/cold.md); what it means: [cold-tier.md](design/cold-tier.md) §7.8).
+`bench/megatenant/cold-run.ts`: a shard of 1,000,000 rows (orders with four lines, two years, `hot: "30d"`) on Miniflare; AMD Ryzen 7 9800X3D in WSL, one run with SQLite and R2 [in memory](../bench/megatenant/evidence/cold.md) and one with them [on its disk](../bench/megatenant/evidence/cold-disk.md). What it means: [cold-tier.md](design/cold-tier.md) §7.8.
 
-| | |
-|---|---:|
-| rows that left | 958,000 (95.8%), 479 files, 29 bytes a row in R2 |
-| the shard, before / after | 283.4 / 51.5 MB |
-| the move | 61 s, 70 µs of workerd's CPU a row |
-| **the mover's longest turn**, of 10,057 | **28.3 ms** |
-| a query of one row meanwhile, p50 / p99 / slowest | 19.1 / 36.9 / 61.7 ms (at rest 1.6 / 2.7 / 9.3) |
-| a page of 500 orders, before / after, p50 | 4 / 18.6 ms |
-| reads of R2 for a page of 50 old orders, first / again / after a restart | 2 / 0 / 0 |
+| | in memory | on disk |
+|---|---:|---:|
+| rows that left | 958,905 (95.9%), 480 files, 29 bytes a row in R2 | the same |
+| the shard, before / after | 283.4 / 51.5 MB | the same |
+| the move | 59 s | 90 s |
+| **no turn of the mover is longer than** (11,959 times from one of its timers to the next) | **33 ms** | **67 ms**, the only one over 50 |
+| a query of one row meanwhile, p50 / p99 / slowest | 18.8 / 35.9 / 55.5 ms | 29.5 / 52.1 / 113.9 ms |
+| the same query at rest | 1.5 / 2.8 / 8.6 ms | 1.5 / 2.9 / 9.3 ms |
+| a page of 500 orders, before / after, p50 | 4 / 18.7 ms | 4 / 20.1 ms |
+| reads of R2 for a page of 50 old orders, first / again / after a restart | 2 / 0 / 0 | 2 / 0 / 0 |
 
 ## Import from Convex (#223, local)
 

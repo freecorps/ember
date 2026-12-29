@@ -242,18 +242,19 @@ One file at a time for each shard. Every step is safe to be cut, and to be done 
 
 ### 7.8 One million rows
 
-`bench/megatenant/cold-run.ts`: 200,000 orders with four lines each, closed evenly over two years, `hot: "30d"`, on Miniflare. AMD Ryzen 7 9800X3D in WSL, one run, SQLite and R2 in memory ([evidence](../../bench/megatenant/evidence/cold.md)).
+`bench/megatenant/cold-run.ts`: 200,000 orders with four lines each, closed evenly over two years, `hot: "30d"`, on Miniflare. AMD Ryzen 7 9800X3D in WSL, one run with SQLite and R2 [in memory](../../bench/megatenant/evidence/cold.md) and one with them [on its disk](../../bench/megatenant/evidence/cold-disk.md).
 
 | What #222 asks for | Measured |
 |---|---|
-| The shard is smaller by the share that left | 95.8% of the rows left, and the file went from 283.4 to 51.5 MB (81.8%). The two tables and their indexes were 12.8 MB of it, 4.5% of what the file was |
-| No turn of the mover over 50 ms | The longest of 10,057 was 28.3 ms. Those that take rows out: 9.3 ms at the median, 12.3 at p99 |
-| The same rows in the same order | 200,000 orders through `paginate`, the same hash before and after |
+| The shard is smaller by the share that left | **Not to the letter:** 95.9% of the rows left, and the file went from 283.4 to 51.5 MB, 81.8% less. The two tables and their indexes are 12.8 MB of it, 4.5% of what the file was; the rest is below |
+| No turn of the mover over 50 ms | **In memory** none is over 33 ms, of all 3,828 that take rows out none over 30. **On this disk** one may be: 67 ms, of 11,959 |
+| The same rows in the same order | 200,000 orders, the same hash before and after, through `paginate` and through the client's `watchPaginatedQuery`, which `usePaginatedQuery` is made of |
 | `DocSetHash` of shard and archive | As before the move, in both tables |
 | A page read again reads no R2 | 2 reads the first time, 0 after it, and 0 after a restart (the data center's cache) |
 
-- **What stays in the shard for the old rows:** 17 bytes each in `_ember_cold_ids`, and 2 for the times of the files. Beside them the file had 20 MB of the change log, which has the last 256 commits, of 128 KiB at most: a move fills it, and it does not grow with the archive. A shard of a few thousand rows can therefore be larger after its first move.
-- **How long a turn is** comes from V8's profiler, as no clock moves inside one. A run with test suites beside it had one of 54 ms, among those that hash, pack or compare, and none over 37 ms that takes rows out.
-- **What an app sees meanwhile** (61 s): a query of one row takes 19 ms at the median and 48 at p99.9, at most 62, instead of 1.6 and 4.5. It waits for the turns before it. With SQLite and R2 on this machine's disk, which confirms each turn before an answer leaves, a run took 92 s, and such a query 30 ms at the median, 73 at p99.9 and at most 105.
+- **What stays in the shard for the old rows:** 17 bytes each in `_ember_cold_ids` (16.6 MB), and 2 for the times of the files. They are what lets a read know what is in R2 without asking it. Beside them the file has 20 MB of the change log, which has the last 256 commits, of 128 KiB at most: a move fills it, and it does not grow with the archive. A shard of a few thousand rows can therefore be larger after its first move.
+- **How long a turn is** cannot be read in workerd, whose clocks stand still in one. But a timer starts a turn, and the mover waits for one after each piece of work. So the time from one to the next holds each of its turns whole, and what else ran or was waited for: it is never shorter than the turn. A turn made to be long is seen by it in each run.
+- **The one over 50 ms** came in each of three runs on the disk, and in none of three in memory: 67 ms where a file is written to R2 and compared, or rows are hashed (the evidence), and 73 where rows are taken out and 87 (two earlier runs, whose output was not kept). The next longest was 42 to 45. The same work in memory has none, so the disk is the likely cause and not the size of a slice, but nothing shows it directly.
+- **What an app sees meanwhile:** a query of one row takes 19 ms at the median and 48 at p99.9, at most 56, instead of 1.5 and 6. It waits for the turns before it. On the disk, which confirms each turn before an answer leaves, 30 ms at the median, 69 at p99.9 and at most 114. The move takes 59 s, and 90 with the disk.
 - **The pages of an archive are slower:** 500 orders take 19 ms instead of 4 at the median.
-- It has not run on Cloudflare.
+- **Not measured:** Cloudflare, and a shard with subscribers. Each commit of the mover runs the queries that it affects again in the same turn, which makes it longer.
