@@ -58,7 +58,7 @@ Worker`, and no request of the evidence failed. Twelve small runs, to find the c
 20,000 each.
 
 Listed after the last run: no Worker, queue, bucket, database or namespace of this bench is left. The full run's own teardown left its
-bucket, which `ember destroy` keeps while it has files (`left` in the evidence); it was emptied and deleted by hand, and the driver
-does so by itself since.
+bucket, which `ember destroy` keeps while it has files (`left` in the evidence); it was emptied and deleted by hand. The driver does so by
+itself now, which no run has tried yet.
 
 Evidence: [`evidence/import-scale.json`](evidence/import-scale.json).

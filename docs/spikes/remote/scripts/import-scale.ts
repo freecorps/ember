@@ -249,7 +249,11 @@ hidden = [...hidden, [token, "<token>"], [account, "<ACCOUNT_ID>"], [subdomain, 
 const url = `https://${WORKER}.${subdomain}.workers.dev`;
 const refresh = () => {
   // (A run may outlive the token of `wrangler login`. One from the environment stays.)
-  if (!process.env.CLOUDFLARE_API_TOKEN && !process.env.CF_API_TOKEN) token = resolveToken();
+  try {
+    token = resolveToken();
+  } catch {
+    // The one at hand may still be good.
+  }
   hidden.push([token, "<token>"]);
   cf = new CfClient({ accountId: account, token });
 };
@@ -332,7 +336,19 @@ say(`import scale: ${phases.join(" ")} on "${accountName}", Worker ${WORKER}`);
 let failure: unknown;
 const start = Date.now();
 let ending: Promise<void> | undefined;
-const end = () => (ending ??= teardown());
+// (Work that a signal finds under way can put something there after the first teardown: it is done again until the listing is empty.)
+const end = () =>
+  (ending ??= (async () => {
+    for (let i = 1; ; i++) {
+      try {
+        return await teardown();
+      } catch (e) {
+        if (i === 4) throw e;
+        say(`teardown ${i}: ${(e as Error).message}: again in 10 s`);
+        await new Promise((f) => setTimeout(f, 10_000));
+      }
+    }
+  })());
 for (const signal of ["SIGINT", "SIGTERM"] as const) process.on(signal, () => (say(`${signal}: tearing down`), void (phases.includes("deploy") ? end() : Promise.resolve()).then(() => process.exit(130), (e: Error) => (say(`TEARDOWN FAILED: ${e.stack}`), process.exit(1)))));
 try {
   if (phases.includes("deploy")) {

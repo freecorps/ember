@@ -346,7 +346,7 @@ Into a real runtime (Miniflare, SQLite on disk, the same machine): 100,282 docum
 
 - **One shard is bound by the round trip**: its requests go one after another, 500 documents each.
 - **A small shard gets two requests**: its documents, of all its tables (`import/load`), and `finish`. With `begin` and one table in each request (commit `634a520ec2`) it was 15 a shard: 75,000 for the 5,000 shards, 3,007 documents/s, and 116,607 documents/s with 100 shards. The importer before that sent 123,159, one after another ([spike](spikes/import-at-scale/README.md)): an hour at 30 ms each, against 3.2 s here and 2.7 s for `finish`.
-- **On Cloudflare, small** ([R31](spikes/remote/import-scale.md), from a laptop in Brazil to shards in `enam`): 358 to 577 ms (p50) a request, 28,414 documents/s with 64 shards and as many requests at once (perhaps the laptop's upload: 6.4 MB/s), about 3.15 rows written a document and 390 a new shard.
+- **On Cloudflare, small** ([R31](spikes/remote/import-scale.md), from a laptop in Brazil to shards in `enam`): 358 to 577 ms (p50) a request, 28,414 documents/s with 64 shards and as many requests at once (perhaps the laptop's upload: 6.4 MB/s), about 3.15 rows written a document and 390 a new shard with these tables.
 - **Not measured**: hundreds of millions of documents. **Deferred — full scale unmeasured** (#283).
 
 ## Auth shards: Worker routing (#217 c4a, local)
