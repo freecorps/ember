@@ -19,7 +19,7 @@ import type { RetainRule } from "./retain.ts";
 import { blindIndexField, storedDocument, type E2eeManifest } from "./e2ee.ts";
 import { shapeHasFiles } from "./files.ts";
 import { movedOf, putMoved } from "./fine.ts";
-import { shapeAccepts } from "./migrate.ts";
+import { shapeAccepts, type E2eeRefusal } from "./migrate.ts";
 import type { SchemaManifest, TableManifest } from "./schema.ts";
 import type { Doc, RowChange } from "./types.ts";
 import { sum } from "./upgrade.ts";
@@ -260,9 +260,10 @@ export function archiveRefusals(driver: SqlDriver, next: SchemaManifest): Archiv
   const out = new Map<string, ArchiveRefusal>();
   const refuse = (table: string, field: string | undefined, reason: string, e2ee?: ArchiveRefusal["e2ee"]) =>
     // (One that a flag relaxes does not stand for one that none does.)
-    out.set(`${table}.${field ?? ""}.${e2ee ?? ""}`, { table, ...(field === undefined ? {} : { field }), ...(e2ee ? { e2ee } : {}), reason });
+    out.set(`${table}.${field ?? ""}.${e2ee ?? ""}`, { archive: true, table, ...(field === undefined ? {} : { field }), ...(e2ee ? { e2ee } : {}), reason });
   const until = "as long as the archive of .retain() has documents of this table";
-  for (const r of driver.exec(`SELECT DISTINCT s.shape AS shape ${NAMED_SHAPES}`).rows) {
+  for (const r of driver.exec(`SELECT DISTINCT s.id AS id, s.shape AS shape ${NAMED_SHAPES}`).rows) {
+    const namesFiles = () => driver.exec(`SELECT 1 AS x FROM ${COLD_REFS} AS r JOIN ${COLD_FILES} AS f ON f.id = r.file WHERE f.shape = ? AND f.state != 'gone' LIMIT 1`, Number(r.id)).rows.length > 0;
     for (const [table, was] of Object.entries(JSON.parse(String(r.shape)) as Record<string, ArchivedShape>)) {
       const t = Object.hasOwn(next.tables, table) ? next.tables[table]! : undefined;
       if (!t) continue;
@@ -275,12 +276,12 @@ export function archiveRefusals(driver: SqlDriver, next: SchemaManifest): Archiv
       }
       if (was.e2ee) {
         const now = sealedBy(t);
-        if (!now) refuse(table, "_e2ee", `archived documents may be encrypted: .e2ee() has to stay ${until}`);
-        else sealedRefusals(was.e2ee, now, from, to, (field, why, e2ee) => refuse(table, field, `${why} ${until}`, e2ee));
+        if (!now) refuse(table, "_e2ee", `archived documents may be encrypted: .e2ee() has to stay ${until}`, "remove");
+        else sealedRefusals(was.e2ee, now, from, to, namesFiles, (field, why, e2ee) => refuse(table, field, `${why} ${until}`, e2ee));
       }
       for (const [field, f] of Object.entries(to.fields)) {
         const had = Object.hasOwn(from.fields, field) ? from.fields[field]! : undefined;
-        if (!had ? !f.optional : had.optional && !f.optional) refuse(table, field, `archived documents may not have ${field}: it has to be v.optional(...) ${until}`);
+        if (!had ? !f.optional : had.optional && !f.optional) refuse(table, field, `archived documents may not have ${field}: it has to be v.optional(...) ${until}`, field === "_e2ee" ? "encrypt" : undefined);
         else if (had && !shapeAccepts(had.shape, f.shape)) refuse(table, field, `archived documents may have a value in ${field} that its new type does not allow: it has to allow those of before ${until} (or add another field)`);
       }
     }
@@ -288,34 +289,31 @@ export function archiveRefusals(driver: SqlDriver, next: SchemaManifest): Archiv
   return [...out.values()];
 }
 
-/** `e2ee`: the flag of a deploy that relaxes it is that of rows in the shard (migrate.ts `E2EE_RELAXED_BY`). */
-export type ArchiveRefusal = { table: string; field?: string; e2ee?: "downgrade" | "wkm"; reason: string };
+/** `archive`, `e2ee`: as of a step of the plan (migrate.ts `MigrationStep`). */
+export type ArchiveRefusal = { archive: true; table: string; field?: string; e2ee?: E2eeRefusal; reason: string };
 
 /**
- * What planTable (migrate.ts) refuses of encrypted rows, for those of the archive. `ember e2ee migrate` does not reach them, so what a deploy
- * may do with `--allow-e2ee-migration` it may not here. Whether one is encrypted nobody looks up: with "optional", it may be.
+ * What planTable (migrate.ts) refuses of encrypted rows, for those of the archive. Whether one is encrypted nobody looks up: with "optional", it
+ * may be. A sealed field that the schema has no more is no reason, as one in clear is none: it may only come back as something that it was.
  */
-function sealedRefusals(was: Sealed, now: Sealed, from: ObjectShape, to: ObjectShape, refuse: (field: string, why: string, e2ee?: ArchiveRefusal["e2ee"]) => void): void {
-  for (const field of Object.keys(was.fields)) {
-    if (Object.hasOwn(now.fields, field)) continue;
-    const clear = Object.hasOwn(to.fields, field);
-    refuse(field, `encrypted documents of the archive have ${field} sealed in _e2ee: it has to stay an encrypted field`, clear ? "downgrade" : undefined);
-  }
-  if (encodeJsonStable(was.scope) !== encodeJsonStable(now.scope)) refuse("_e2ee", "encrypted documents of the archive are sealed under the scope of before: .e2ee({ scope }) cannot change");
+function sealedRefusals(was: Sealed, now: Sealed, from: ObjectShape, to: ObjectShape, namesFiles: () => boolean, refuse: (field: string, why: string, e2ee: E2eeRefusal) => void): void {
+  for (const field of Object.keys(was.fields))
+    if (!Object.hasOwn(now.fields, field) && Object.hasOwn(to.fields, field)) refuse(field, `encrypted documents of the archive have ${field} sealed in _e2ee: it has to stay an encrypted field`, "downgrade");
+  if (encodeJsonStable(was.scope) !== encodeJsonStable(now.scope)) refuse("_e2ee", "encrypted documents of the archive are sealed under the scope of before: .e2ee({ scope }) cannot change", "scope");
   const gone = was.wkms.filter((w) => !now.wkms.includes(w));
   if (gone.length) refuse("_e2ee", `encrypted documents of the archive may be sealed with ${gone.join(", ")}: .e2ee({ wkms }) has to list it`, "wkm");
   if (was.mode === "required" && now.mode === "optional") refuse("_e2ee", `the archive has encrypted documents: .e2ee({ mode }) has to stay "required"`, "downgrade");
-  if (was.files && !now.files) refuse("_e2ee", "encrypted documents of the archive may name files: a file field has to stay");
+  if (was.files && !now.files && namesFiles()) refuse("_e2ee", "documents of the archive name files, which encrypted ones do in _e2ee: a file field has to stay", "files");
   for (const [field, f] of Object.entries(now.fields)) {
     const had = Object.hasOwn(was.fields, field) ? was.fields[field]! : undefined;
-    if (!had && Object.hasOwn(from.fields, field)) refuse(field, `encrypted documents of the archive may have ${field} in clear beside _e2ee: it cannot become encrypted`);
-    else if (!f.optional && (!had || had.optional)) refuse(field, `encrypted documents of the archive may not hold ${field}: it has to be v.optional(...)`);
-    else if (had && !shapeAccepts(had.shape, f.shape)) refuse(field, `encrypted documents of the archive may hold a value in ${field} that its new type does not allow: it has to allow those of before`);
+    if (!had && Object.hasOwn(from.fields, field)) refuse(field, `encrypted documents of the archive may have ${field} in clear beside _e2ee: it cannot become encrypted`, "field");
+    else if (!f.optional && (!had || had.optional)) refuse(field, `encrypted documents of the archive may not hold ${field}: it has to be v.optional(...)`, "field");
+    else if (had && !shapeAccepts(had.shape, f.shape)) refuse(field, `encrypted documents of the archive may hold a value in ${field} that its new type does not allow: it has to allow those of before`, "field");
   }
   // (No sealed bodies: a table with a v.blob() has no .retain().)
   for (const [name, b] of Object.entries(was.blindIndexes ?? {})) {
     const other = now.blindIndexes?.[name];
-    if (other && (other.field !== b.field || other.normalize !== b.normalize)) refuse(blindIndexField(name), `encrypted documents of the archive have the blind index ${name} as it was computed before: it cannot change`);
+    if (other && (other.field !== b.field || other.normalize !== b.normalize)) refuse(blindIndexField(name), `encrypted documents of the archive have the blind index ${name} as it was computed before: it cannot change`, "blindIndex");
   }
 }
 
