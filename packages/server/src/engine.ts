@@ -1874,12 +1874,13 @@ class EngineImpl implements Engine {
     };
     /**
      * `.retain()` (retain.ts): refuses a write to a row whose group is old enough to leave the shard. `fields`: a row as it is
-     * stored, or one about to be inserted (`id` undefined). Reads the rows above it, up to the group's root.
+     * stored, or one about to be inserted (`id` undefined). Reads the rows above it, up to the group's root. `placed`: it is put below
+     * its parent now.
      */
-    const checkRetained = (table: string, id: string | undefined, fields: Record<string, unknown>): void => {
+    const checkRetained = (table: string, id: string | undefined, fields: Record<string, unknown>, placed = false): void => {
       const rule = this.retain.get(table);
       const w = this.manifest.tables[table]!.within;
-      if (!rule || (tx.writesRetained && (id !== undefined || !w))) return;
+      if (!rule || (tx.writesRetained && !placed)) return;
       let root: Record<string, unknown> | undefined = w ? undefined : fields;
       let above: unknown;
       if (w) groupRoot(this.manifest, table, fields, (_, parent) => ((above = parent), (root = read(parent)?.doc)));
@@ -1945,7 +1946,7 @@ class EngineImpl implements Engine {
       if (t.manifest.within) {
         checkParent(t.name, t.manifest.within, fields, before);
         // (A row whose parent was gone may take another.)
-        if (!before || before[t.manifest.within.field] !== fields[t.manifest.within.field]) checkRetained(t.name, before?._id, fields);
+        if (!before || before[t.manifest.within.field] !== fields[t.manifest.within.field]) checkRetained(t.name, before?._id, fields, true);
       }
       const size = valueSize(fields);
       if (size > tx.limits.documentSize) {

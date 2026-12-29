@@ -63,7 +63,7 @@ const call = async (kind: "query" | "mutation", shard: string, fn: string, args:
 
 const seed = (shard: string, o: { days: number[]; lines: number }) => call("mutation", shard, "seed", { org: shard.slice(4), ...o });
 
-type Inst = Pick<Shard, "inspect" | "status" | "importBegin" | "importBatch" | "importFinish"> & { env: Record<string, unknown>; cold: { running: boolean; retry: { until: number }; wait: { until: number }; lastError: string | null; changed(): void; nextAt(now: number): number[] }; commitCold(fn: () => unknown[]): void; armAlarm(): void };
+type Inst = Pick<Shard, "inspect" | "status" | "importBegin" | "importBatch" | "importLoad" | "importFinish"> & { env: Record<string, unknown>; cold: { running: boolean; retry: { until: number }; wait: { until: number }; lastError: string | null; changed(): void; nextAt(now: number): number[] }; commitCold(fn: () => unknown[]): void; armAlarm(): void };
 const inside = <T>(shard: string, f: (i: Inst, s: DurableObjectState) => T | Promise<T>): Promise<T> => runInDurableObject(shardStub(shard), (i, s) => f(i as unknown as Inst, s));
 const real = env.EMBER_FILES as unknown as ColdBucket & R2Bucket;
 const bucket = (shard: string, b: Partial<ColdBucket>) =>
@@ -282,6 +282,29 @@ describe("they wait", () => {
     expect(await waitsFor(shard)).toBeUndefined();
     await moved(shard);
     expect(await filesOf(shard)).toMatchObject([{ state: "done", upto: 2 }]);
+  });
+
+  it("only for an import that wrote something, and also when a refused request came before", async () => {
+    const shard = fresh();
+    await seed(shard, { days: [31], lines: 0 });
+    const at = Date.now() - 31 * DAY;
+    const good = { _id: makeIdMicros("orders", at * 1000, Math.random), _creationTime: at, org: shard.slice(4), status: "closed", closedAt: at };
+    const load = (number: number, doc: object) => inside(shard, (i) => i.importLoad(shard, { plan: "p", number, strict: true, tables: [{ table: "orders", docs: [doc] }] } as never));
+    expect(await inside(shard, (i) => i.importBatch(shard, { table: "orders", docs: [{ ...good, status: 5 }], strict: true }))).toMatchObject({ ok: false });
+    expect(await load(1, { ...good, status: 5 })).toMatchObject({ ok: false });
+    expect(await starts(shard)).toEqual([2]);
+    expect(await load(1, good)).toMatchObject({ ok: true, value: { state: "applied" } });
+    await kill(shard);
+    expect(await starts(shard)).toEqual([7]);
+  });
+
+  it("which its status says only while there is a row to leave", async () => {
+    const shard = fresh();
+    await seed(shard, { days: [1], lines: 0 });
+    await inside(shard, (i) => Object.assign(i.cold, { waitsFor: "the shard's registration in the catalog" }));
+    expect(await waitsFor(shard)).toBeUndefined();
+    later(40);
+    expect(await waitsFor(shard)).toBe("the shard's registration in the catalog");
   });
 
   it("but not for ever for an import that nobody ends", async () => {

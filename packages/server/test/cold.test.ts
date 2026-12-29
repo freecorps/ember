@@ -135,6 +135,13 @@ test("a row whose parent left before the tables were a group stays, as frozen as
   // Nor is anything put below the row that stayed.
   const under = (db: any) => db.insert("notes", { org: "a", line });
   expect([write(under), write((db) => writeRetained({ db }, () => under(db)))]).toEqual([1, 2].map(() => ({ code: "RetainedRowImmutable", data: { table: "notes", id: null, root: id } })));
+  const alone = before.tx((db: any) => {
+    const gone = db.insert("lines", { org: "a", order: id, qty: 0 });
+    const n = db.insert("notes", { org: "a", line: gone });
+    db.delete(gone);
+    return n;
+  }).value;
+  expect(write((db) => writeRetained({ db }, () => db.patch(alone, { line })))).toEqual(frozen("notes", alone));
   expect(write((db) => writeRetained({ db }, () => (db.patch(line, { qty: 5 }), db.delete(note), db.delete(line))))).toBe("written");
   // One whose parent is simply gone is as free as before.
   const open = order(t, 0, 1);
@@ -298,7 +305,8 @@ describe.each(FORMATS)("large documents, %s", (_, opts) => {
 
   test("are read a few at a time, and a page ends with them", () => {
     const t = at(shop, opts);
-    const text = "x".repeat(400_000);
+    // (SQLite counts the characters of a text up to its first NUL.)
+    const text = `\0${"x".repeat(400_000)}`;
     const ids = Array.from({ length: 12 }, (_, i) => order(t, (60 - i) * DAY, 1, { text }));
     const seen = watched(t);
     expect(t.cold.next(t.rule, NOW)!.id).toBe(ids[0]);

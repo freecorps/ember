@@ -2127,7 +2127,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /** What a transaction that rolls back takes from the memory of those who wrote in it. */
   private hookRollback(due: DueIndexes, gidx: IndexSender, proj: ProjectionSender | undefined): void {
-    this.driver.onRollback = !due.active && !gidx.active && !proj?.active ? null : () => {
+    const retains = Object.values(this.cfg.schema.manifest.tables).some((t) => t.retain);
+    this.driver.onRollback = !due.active && !gidx.active && !proj?.active && !retains ? null : () => {
+      // (Made after this is first called.)
+      if (retains) this.cold?.rolledBack();
       if (due.active) due.rolledBack();
       if (gidx.active) gidx.rolledBack();
       if (proj?.active) proj.rolledBack();
@@ -10643,7 +10646,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (staged) this.setMeta("backfill", "1");
       return { converted };
     }, () => this.getMeta(UPGRADE) !== null || this.getMeta("backfill") !== null);
-    if (r.ok) this.holdForImport();
+    if (r.ok) {
+      this.holdForImport();
+      if (!this.refused) this.cold.holdForImport();
+    }
     if (r.ok && !this.refused) this.gidx.rewritten();
     // The tables are stored in another way from here on.
     this.due.resetStore();
@@ -10654,13 +10660,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /**
    * An import's call (due-indexes.md §6.4): the due bindings wait for its end, or 15 minutes after its last call. Their
    * handlers read tables a later batch may bring: a missing reference must not look like a deleted one. The projections
-   * wait too (`ProjectionSender.holdForImport`), and so do old rows (`ColdMover.holdForImport`).
+   * wait too (`ProjectionSender.holdForImport`). So do old rows, for longer, and only once a call has written something: in its transaction
+   * (`ColdMover.holdForImport`).
    */
   private holdForImport(): void {
     if (this.refused) return;
     this.due.holdForImport(Date.now());
     this.proj.holdForImport();
-    this.cold.holdForImport();
   }
 
   async importBatch(shard: string, o: { table: string; docs?: unknown[]; deletes?: string[]; strict?: boolean }): Promise<FileResult<ImportBatchResult & { deleted: number }>> {
@@ -10675,6 +10681,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       const d = o.deletes?.length ? this.engine.importer.delete(o.table, o.deletes, onChanges ? { onChanges } : {}) : { deleted: 0 };
       if (step.touched) this.setMeta("version", String(this.version + 1));
       this.due.dropCaches(o.table);
+      if (r.written || d.deleted) this.cold.holdForImport();
       return { ...r, deleted: d.deleted };
     }, () => this.importArms(step));
     if (out.ok && step.touched) this.version++;
@@ -10728,7 +10735,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const step: ImportStep = { logged: false, touched: false, projected: false, settled: this.engine.importer.settles };
     const out = this.importOp(shard, true, () => {
       const answer = importer.load(o, {
-        begins: () => this.holdForImport(),
+        begins: () => (this.holdForImport(), this.cold.holdForImport()),
         prepared: ({ converted, staged }) => {
           this.upgradeLeft();
           if (staged) this.setMeta("backfill", "1");
@@ -10764,7 +10771,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (gated) return gated;
     this.holdForImport();
     const was = this.engine.importer.settles;
-    const r = this.importOp(shard, true, () => this.engine.importer.files(rows, deleted), () => this.importOpens(was));
+    const r = this.importOp(shard, true, () => {
+      const out = this.engine.importer.files(rows, deleted);
+      this.cold.holdForImport();
+      return out;
+    }, () => this.importOpens(was));
     if (this.due.needsArm) this.armAlarm();
     return r;
   }
@@ -10778,6 +10789,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const r = this.importOp(shard, true, () => {
       const out = this.engine.importer.bodies(rows, { objects, maxAgeMs: IMPORT_OBJECT_MS, ...(lost ? { lost } : {}) });
       this.blobs.imported();
+      this.cold.holdForImport();
       return out;
     }, () => (this.importOpens(was), true));
     if (!r.ok) {

@@ -167,7 +167,7 @@ A query stays synchronous (D6). It reads files from memory. When a file it needs
 
 One file at a time for each shard. Every step is safe to be cut, and to be done twice.
 
-1. **Read** the groups in the order of `by`, 250 rows or 500,000 characters at a time, with other work between. A row of more than 20,000 characters is read by itself, and a group that is too large is given up before it is all read, so a shard of large documents does not run out of memory here. Groups in `_ember_cold_held` are passed over.
+1. **Read** the groups in the order of `by`, 250 rows or 500,000 characters at a time, with other work between. A row of more than 20,000 bytes is read by itself, and a group that is too large is given up before it is all read, so a shard of large documents does not run out of memory here. Groups in `_ember_cold_held` are passed over.
 2. **Claim:** a row of `_ember_cold`, `writing`, with the file's name. The name is random, so no two attempts share a file.
 3. **Write** the file, and read it back. It must have the same bytes.
 4. **Delete** 250 rows or 500,000 characters at a time, whole groups. The transaction reads each group again and compares it with its lines. In the same transaction: their ids come, `upto` moves, the rows go, and subscribers and indexes hear of it as of any commit. Triggers do not run, and references to files stay. The writes come in that order, after a note of which rows are leaving: when an operator accepts what a transaction left that was saved halfway ([partial-writes.md](partial-writes.md) §5), the rows go if `upto` says that they have left, and otherwise their ids and references do. So no document is lost, or there twice (`finishMove`).

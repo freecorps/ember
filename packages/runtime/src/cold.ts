@@ -131,8 +131,13 @@ export class ColdMover {
     this.files = this.importUntil = undefined;
   }
 
+  /** A transaction, or a part of one, rolled back: what it wrote is not there. */
+  rolledBack(): void {
+    this.files = this.importUntil = undefined;
+  }
+
   /**
-   * A call of an import: a group whose children are still to come would leave without them, and they could not follow. It is written again
+   * A call of an import, in the transaction of what it wrote: a group whose children are still to come would leave without them, and they could not follow. It is written again
    * once an hour, not at each call.
    */
   holdForImport(): void {
@@ -148,8 +153,10 @@ export class ColdMover {
 
   /** What keeps old rows in the shard, for its status. */
   trouble(): { oldRows?: { waitsFor: string | null; lastError: string | null } } {
-    if (this.idle) return {};
-    const waitsFor = this.importHold() > Date.now() ? "an import" : this.waitsFor;
+    const now = Date.now();
+    if (this.idle || !this.nextAt(now).length) return {};
+    const move = this.moveAt(now);
+    const waitsFor = move === null || move > now ? null : this.importHold() > now ? "an import" : this.waitsFor;
     return waitsFor === null && this.lastError === null ? {} : { oldRows: { waitsFor, lastError: this.lastError } };
   }
 

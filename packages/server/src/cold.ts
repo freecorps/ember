@@ -17,6 +17,7 @@ import { sqlScan, type TableRuntime } from "./query.ts";
 import type { RetainRule } from "./retain.ts";
 import type { SchemaManifest } from "./schema.ts";
 import type { Doc, RowChange } from "./types.ts";
+import { sum } from "./upgrade.ts";
 
 export const COLD_FILES = "_ember_cold";
 export const COLD_IDS = "_ember_cold_ids";
@@ -58,8 +59,8 @@ export const COLD_LIMITS = {
   /** Of one group, which leaves in one transaction: its rows are in memory, their lines, and what subscribers and the change log hear. */
   group: 4_000_000,
 };
-/** Rows read at a time, and characters of one above which it is read by itself: how much one statement gives is then known. */
-const SCAN = { rows: 50, chars: 20_000 };
+/** Rows read at a time, and bytes of one above which it is read by itself: how much one statement gives is then known. */
+const SCAN = { rows: 50, bytes: 20_000 };
 
 /**
  * - `writing`: its name is taken. R2 may have it or not, and no row has left.
@@ -244,7 +245,7 @@ export class ColdStore {
   private *scan(table: string, index: string, lo: Uint8Array, hi: Uint8Array, limit = SCAN.rows): Generator<{ id: string; key: Uint8Array; load: () => GroupRow }> {
     const t = this.d.table(table);
     const large = t.layout.dataColumns.filter((c) => c === "_json" || ["text", "bytes", "json"].includes(t.layout.column(c)?.spec.cls ?? ""));
-    const filter: PushedFilter | undefined = large.length ? { sql: `(${large.map((c) => `coalesce(length(${q(c)}), 0)`).join(" + ")}) <= ?`, params: [SCAN.chars], hide: true } : undefined;
+    const filter: PushedFilter | undefined = large.length ? { sql: `${sum(large.map((c) => `coalesce(octet_length(${q(c)}), 0)`))} <= ?`, params: [SCAN.bytes], hide: true } : undefined;
     for (let from = lo; ; ) {
       const page = sqlScan(this.rows, t, index, from, hi, true, limit, "row", { filter });
       for (const r of page) {
@@ -338,7 +339,7 @@ export class ColdStore {
     const rule = this.d.rules.get(file.table);
     const held = this.held(now);
     const out: GroupRow[] = [];
-    const sum = new DocSetHash();
+    const hash = new DocSetHash();
     let hi: number | null = null;
     let ended = false;
     for (const g of groups) {
@@ -348,7 +349,7 @@ export class ColdStore {
         ended = true;
         break;
       }
-      for (const x of all.rows) sum.addDigest(digests[out.push(x) - 1]!);
+      for (const x of all.rows) hash.addDigest(digests[out.push(x) - 1]!);
       hi = g.by;
     }
     if (!out.length) return { changes: [], moved: 0, ended };
@@ -361,13 +362,13 @@ export class ColdStore {
     this.rows(`UPDATE ${COLD_FILES} SET taking = ? WHERE id = ?`, JSON.stringify(taking), file.id);
     this.rows(`INSERT OR IGNORE INTO ${COLD_IDS} (h, file) SELECT value, ? FROM json_each(?)`, file.id, JSON.stringify(out.map((x) => idHash(x.doc._id))));
     for (const [id, n] of refs) this.rows(`INSERT INTO ${COLD_REFS} (id, file, at, n) VALUES (?, ?, ?, ?)`, id, file.id, file.upto, n);
-    sum.merge({ count: 0, sum: file.sum });
-    this.rows(`UPDATE ${COLD_FILES} SET upto = upto + ?, hi = ?, sum = ? WHERE id = ? AND upto = ?`, out.length, hi, sum.sum, file.id, file.upto);
+    hash.merge({ count: 0, sum: file.sum });
+    this.rows(`UPDATE ${COLD_FILES} SET upto = upto + ?, hi = ?, sum = ? WHERE id = ? AND upto = ?`, out.length, hi, hash.sum, file.id, file.upto);
     const changes = this.d.takeOut(out, now);
     this.rows(`UPDATE ${COLD_FILES} SET taking = NULL WHERE id = ?`, file.id);
     file.upto += out.length;
     file.hi = hi;
-    file.sum = sum.sum;
+    file.sum = hash.sum;
     return { changes, moved: out.length, ended };
   }
 
