@@ -4,10 +4,10 @@
 //   ROWS=1000000 node --conditions=@freecorps/ember-source --experimental-transform-types --no-warnings cold-run.ts   (under the heavy lock)
 //
 // ROWS is a multiple of 5: orders with four lines each, closed evenly over two years, of which 30 days stay. The rows are written while the Worker
-// has no bucket, so none leaves before all of them are there and were counted; then it starts again with one. How long a turn takes is seen from
-// outside, as an app sees it: a query of one row is asked every few ms, at rest and then while rows leave, and the slowest answer is no
-// faster than the longest turn it waited for. It also waits for the disk, which confirms each turn's rows before an answer leaves: STATE is a new
-// directory for SQLite and R2, and one in memory (/dev/shm) leaves that out. Writes evidence/cold.{json,md}.
+// has no bucket, so none leaves before all of them are there and were counted; then it starts again with one. How long a turn of the mover is comes
+// from V8's profiler inside workerd, whose clocks stand still in a turn. What an app sees is asked from outside: a query of one row every few ms,
+// at rest and then while rows leave, which waits for the turns before it and for the disk, since each turn's rows are confirmed before an answer
+// leaves. STATE is a new directory for SQLite and R2; one in memory (/dev/shm) leaves the disk out. Writes evidence/cold.{json,md}.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -17,9 +17,10 @@ import { buildWorker } from "../../packages/cli/src/build.ts";
 import { codegen } from "../../packages/cli/src/codegen/index.ts";
 import { loadProject, type Project } from "../../packages/cli/src/config.ts";
 import { AdminClient, hashTables } from "../../packages/cli/src/import-convex.ts";
-import { startLocal } from "../../packages/cli/src/local.ts";
+import { miniflareOptions, startLocal } from "../../packages/cli/src/local.ts";
 import { cpuMeter, workerdPids } from "./cpu.ts";
 import { requireHeavyLock } from "./lock.ts";
+import { longestTurns, profiler } from "./turns.ts";
 
 const ROWS = Number(process.env.ROWS || 1_000_000);
 if (!Number.isSafeInteger(ROWS) || ROWS < 5 || ROWS % 5) throw new Error("ROWS must be a multiple of 5");
@@ -75,12 +76,17 @@ await codegen(project);
 const build = await buildWorker(project);
 let base = "";
 let stop = async () => {};
-const start = async (files: boolean) => {
+/** Of the Worker that runs: where its debugger is. */
+let inspector = async (): Promise<URL> => Promise.reject(new Error("not started"));
+const start = async (files: boolean, debug = false) => {
   await stop();
   const { resources: _r, ...config } = project.config;
   const p: Project = files ? project : { ...project, config };
-  const { mf, url } = await startLocal(p, build, { vars: { EMBER_ADMIN_TOKEN: "bench" } });
-  base = url.href;
+  const opts = { vars: { EMBER_ADMIN_TOKEN: "bench" } };
+  const { mf, url } = await startLocal(p, build, opts);
+  if (debug) await mf.setOptions({ ...miniflareOptions(p, build, opts), inspectorPort: 0 } as Parameters<typeof mf.setOptions>[0]);
+  base = (debug ? await mf.ready : url).href;
+  inspector = () => mf.getInspectorURL();
   stop = () => mf.dispose();
 };
 const call = async (kind: "query" | "mutation", fn: string, args: object): Promise<any> => {
@@ -156,7 +162,8 @@ try {
   const rest = await probe(async () => performance.now() > until);
   console.log(JSON.stringify({ size: before.size, rest, page: before.history }));
 
-  await start(true);
+  await start(true, true);
+  const profile = await profiler(await inspector());
   const meter = cpuMeter(workerdPids(process.pid));
   from = performance.now();
   // A start alone sets no alarm: each commit does, and no commit has seen the bucket.
@@ -166,12 +173,13 @@ try {
   const moving = await probe(async () => {
     status = await admin("cold?");
     if (status.lastError) throw new Error(status.lastError);
-    const now = `${status.tables[0]?.documents ?? 0} rows in R2${status.waitsFor === null ? "" : `, waits for ${status.waitsFor}`}`;
+    const now = `${Math.floor((10 * (status.tables[0]?.documents ?? 0)) / ROWS) * 10}% of the rows in R2${status.waitsFor === null ? "" : `, waits for ${status.waitsFor}`}`;
     if (now !== said) console.log(`${round((performance.now() - from) / 1000)} s: ${(said = now)}`);
     return status.next !== null && status.next > Date.now() && status.waitsFor === null && status.tables.length > 0;
   });
   const cpu = meter();
   const moveS = (performance.now() - from) / 1000;
+  const turns = longestTurns(await profile());
   const { files, documents, bytes } = status.tables[0];
   const after = { size: await size(), hashes: await hashes(true), history: await history() };
   if (JSON.stringify(after.hashes) !== JSON.stringify(before.hashes)) throw new Error(`the documents are not those of before: ${JSON.stringify([before.hashes, after.hashes])}`);
@@ -204,7 +212,7 @@ try {
   if (gets[1] === gets[0]) throw new Error("the first page did not read R2, so the next ones say nothing");
   Object.assign(out, {
     before: { size: before.size, page: before.history }, after: { size: after.size, page: after.history }, hashes: after.hashes,
-    archived: { files, documents, bytes, share: round(documents / ROWS, 4) }, move: { seconds: round(moveS), cpuUsPerRow: cpu.cpu === null ? null : round((cpu.cpu * 1e6) / documents), rest, moving },
+    archived: { files, documents, bytes, share: round(documents / ROWS, 4) }, move: { seconds: round(moveS), cpuUsPerRow: cpu.cpu === null ? null : round((cpu.cpu * 1e6) / documents), turns, rest, moving },
     page: { getsFirst: gets[1]! - gets[0]!, getsAgain: gets[2]! - gets[1]!, getsLines: gets[3]! - gets[2]!, getsCached, cachedMs: round(cachedMs), firstMs: round(first[0]!), againMs: at(again.sort((a, b) => a - b), 0.5), linesMs: round(linesMs) },
   });
 } finally {
@@ -229,6 +237,7 @@ Commit \`${git("rev-parse", "HEAD").slice(0, 10)}\`${dirty ? " (uncommitted chan
 | The shard before / after | ${mb(before.size)} / ${mb(after.size)} (${n(Math.abs(100 * (1 - after.size / before.size)), 1)}% ${after.size > before.size ? "more" : "less"}) |
 | In R2 | ${mb(archived.bytes)}, ${n(archived.bytes / archived.documents)} bytes a row |
 | The move | ${n(move.seconds)} s, ${move.cpuUsPerRow} µs of workerd's CPU a row |
+${Object.entries(move.turns as ReturnType<typeof longestTurns>).map(([what, t]) => `| Turns that ${what}, p50 / p99 / longest of ${n(t.turns)} | ${t.p50} / ${t.p99} / ${t.max} ms |`).join("\n")}
 | A query of one row meanwhile, p50 / p99 / p99.9 / slowest of ${n(move.moving.asked)} | ${move.moving.p50} / ${move.moving.p99} / ${move.moving.p999} / ${move.moving.max} ms |
 | The same at rest, of ${n(move.rest.asked)} | ${move.rest.p50} / ${move.rest.p99} / ${move.rest.p999} / ${move.rest.max} ms |
 | \`DocSetHash\` of shard and archive together | as before the move, in both tables |
