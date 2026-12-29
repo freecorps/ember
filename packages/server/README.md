@@ -56,7 +56,7 @@ export const send = mutation({
 ## Main entry points
 
 - **Schema**: `defineSchema`, `defineTable` (`.index`, `.searchIndex`, `.vectorIndex`, `.aiSearchIndex`,
-  `.aggregate`, `.shard(kind, field)`, `.replicated({ to? })`), `defineShard({ key, locationHint? })`, `v` (from
+  `.aggregate`, `.shard(kind, field)`, `.within(parent, field, { onDelete? })`, `.replicated({ to? })`), `defineShard({ key, locationHint? })`, `v` (from
   `@freecorps/ember-values`).
 - **Functions**: `query`, `mutation`, `action`, their `internal*` variants and `httpAction` / `httpRouter` (typed
   routes with `params`, `query`, `body`, `returns`). Options include `args`, `returns`, `errors` and `shard`

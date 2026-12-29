@@ -994,12 +994,14 @@ export function composeApp(input: { schema: SchemaDefinition<any, any>; function
         prefixes.set(idPrefix, true);
         const indexes = omit.size ? tm.indexes.filter((i) => !omit.has(`${t}.${i.name}`)) : tm.indexes;
         const where = `Component ${key}: table ${t}`;
+        if (tm.within && omit.has(`${t}.${tm.within.index}`)) throw new Error(`Component ${key}: omitIndexes names ${t}.${tm.within.index}, which .within() needs`);
         tables[physical] = {
           ...tm,
           idPrefix,
           indexes,
           document: rewriteIds(tm.document, own, where) as ObjectShape,
           ...(tm.variants ? { variants: tm.variants.map((x) => rewriteIds(x, own, where) as ObjectShape) } : {}),
+          ...(tm.within ? { within: { ...tm.within, table: own[tm.within.table]! } } : {}),
           ...(tm.global ? { global: rewriteComponentGlobal(tm.global, key, t, indexes, where) } : {}),
         };
       }

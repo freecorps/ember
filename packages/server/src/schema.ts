@@ -46,6 +46,7 @@ import type { IndexSpec } from "./types.ts";
 import type { ComponentManifest } from "./components.ts";
 import { resolveDue, type CheckDueHandlers, type DueFieldOf, type DueHandlerCheck, type DueOptionsArg, type DuePrefixOf, type DueSpec, type PendingDue } from "./due.ts";
 import { checkGlobalIndexes, resolveGlobal, type GlobalIndexSpec, type WithGlobal } from "./global-index.ts";
+import { resolveWithin, type OnParentDelete, type WithinManifest, type WithinRef } from "./groups.ts";
 import { canonicalJson } from "./canonical-json.ts";
 
 export type GenericIndexes = Record<string, string[]>;
@@ -81,6 +82,7 @@ export class TableDefinition<
   /** @internal */ readonly dbIndexes: IndexSpec[] = [];
   /** @internal */ readonly pending: PendingIndex[] = [];
   /** @internal */ shardRef: { name: string; field: string } | undefined;
+  /** @internal */ withinRef: WithinRef | undefined;
   /** @internal */ replicatedRef: { to?: string[] } | undefined;
   /** @internal */ e2eeConfig: unknown;
   /** @internal */ readonly pendingDue: PendingDue[] = [];
@@ -174,6 +176,20 @@ export class TableDefinition<
    */
   shard(shard: string, field: FieldPathsOf<V> & string): TableDefinition<V, Indexes, Ext> {
     this.shardRef = { name: shard, field };
+    return this;
+  }
+
+  /**
+   * Keeps every row with the row of `parent` that its `field` (a required `v.id(parent)`) names: an order's lines with
+   * their order (docs/design/within.md). An insert whose parent is not in the shard is `ParentNotFound`, and the field
+   * does not change afterwards. `onDelete`: what deleting the parent does. `"none"` (the default) leaves the children, as
+   * Convex does; `"restrict"` refuses while there is one; `"cascade"` deletes them in the same transaction.
+   */
+  within(parent: string, field: TopFieldsOf<V>, options: { onDelete?: OnParentDelete } = {}): TableDefinition<V, Indexes, Ext> {
+    if (this.withinRef) throw new Error(".within() is set twice on one table: a row has one parent");
+    const onDelete = options.onDelete;
+    if (onDelete !== undefined && onDelete !== "none" && onDelete !== "restrict" && onDelete !== "cascade") throw new Error('.within(): onDelete is "none", "restrict" or "cascade"');
+    this.withinRef = { table: parent, field, ...(onDelete ? { onDelete } : {}) };
     return this;
   }
 
@@ -449,6 +465,8 @@ export type TableManifest = {
    */
   variants?: ObjectShape[];
   shard?: { name: string; field: string };
+  /** `.within()` (groups.ts, docs/design/within.md). Absent without it (so those schemas hash as before). */
+  within?: WithinManifest;
   indexes: IndexSpec[];
   /** A replica table (replica.ts): written only by its source's deliveries, read-only for app code. */
   replica?: { source: string };
@@ -615,6 +633,7 @@ export class SchemaDefinition<Tables extends GenericTables = GenericTables, Shar
       const global = resolveGlobal(name, def.globalIndexes, indexes, e2ee, !!def.replicatedRef);
       if (global.length) tableManifests[name]!.global = global;
     }
+    resolveWithin(tableManifests, new Map(Object.entries(tables).flatMap(([name, def]) => (def.withinRef ? [[name, def.withinRef]] : []))));
     checkGlobalIndexes(tableManifests);
 
     if (options.privateSql) {

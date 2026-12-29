@@ -1,0 +1,65 @@
+# Rows that stay with their parent: `.within(parent, field)` (#224)
+
+> **Status:** the declaration, the engine's rules and the planner of cuts are implemented. Still to come in #224: `ember import convex` taking its `via` from the schema, and the codemod's suggestions.
+
+```ts
+orders: defineTable({ orgId: v.string(), total: v.number() }).shard("org", "orgId"),
+orderLines: defineTable({ orgId: v.string(), orderId: v.id("orders"), qty: v.number() })
+  .shard("org", "orgId")
+  .within("orders", "orderId", { onDelete: "cascade" }),
+```
+
+An order and its lines are a **group**. When a tenant is split over several objects (#225), a group is never cut, so a mutation of one order and its lines stays in one object. Rows are archived by whole groups too (#222). Without `.within`, nothing changes for a table.
+
+## 1. The declaration
+
+`defineSchema` refuses, each with its own message: a parent that is no table; a field that is not a required, top-level `v.id(parent)` (in every variant of a union table); an encrypted field; two parents; a cycle; more than 4 parents above a row; a `.replicated()` table on either side; a parent in another kind of shard, or with `.shard()` on one side only.
+
+It needs a db index led by the field that is not sparse. It uses the one the table has, or adds `by_<field>`. An added index is not in the table's types: declare it to query by it. The manifest has `within: { table, field, index, onDelete? }`, and a schema without `.within` keeps its hash. Changing `onDelete` changes no table and no index.
+
+## 2. The rules
+
+| | |
+|---|---|
+| Insert | The parent must be in this shard, or it is `ParentNotFound`. It may have been inserted earlier in the same mutation. |
+| `patch`, `replace` | The field keeps its value (`ValidationError`). |
+| Delete of the parent, `onDelete: "none"` (default) | The children stay, with an id of nothing. This is what Convex does. |
+| `"restrict"` | `ChildrenExist` while there is a child. |
+| `"cascade"` | Every child is deleted first, level by level, in the same transaction. A refusal anywhere, the transaction's limits included, leaves every row, even when the handler catches it. |
+
+- **Children go before their parent**, so a trigger on a line can still read or change its order. If the triggers delete the parent themselves, the delete is done.
+- **A row whose parent is gone** (`"none"`, or from before `.within`) can be read, changed and deleted, and given a parent that is there. It cannot be given another that is not.
+- **While the index is being filled** after a schema change, a delete that needs it is `IndexNotReady`. It could miss children otherwise.
+- **Not checked:** a client's optimistic write, as with every check of the server; and the shard's import, because an export may rightly hold rows whose parent was deleted, and a restore must not lose them.
+- The check is in the same place as [the shard key's](shard-key.md) (`checkDoc` in `engine.ts`), after the schema's validation.
+
+## 3. What splits, archives and imports may rely on
+
+`packages/server/src/groups.ts`, pure functions:
+
+- `groupRoot(manifest, table, doc, get)`: the id of the top row of the group. A row whose parent is gone has the missing id as its root, so siblings stay together.
+- `groupToken(root)`: 16 bits from a hash of the root. Every row of a group has the same one.
+- `planCuts(weights, parts)`: where to cut a shard into ranges of about the same weight. A cut falls between two tokens, so it cannot separate a group. A group heavier than a range is a range of its own.
+- `rangeOf(cuts, root)`: the range of a group.
+
+**A row's group can change in one case:** a parent that was missing is replaced by one that is there, or a missing parent comes back in an import. Whoever moves rows has to work out the root when it moves them, not keep an earlier answer.
+
+## 4. Alternatives
+
+- **Checking the parent when the schema is migrated.** It reads every row at the first boot after a deploy. Rows without a parent are allowed anyway.
+- **A parent that can change.** The group would move between objects inside a patch. Deleting and inserting says what happens.
+- **Storing the root in every child.** It saves the walk up (at most 4 reads by id) and costs a field in every row. #225 can put it in the id instead.
+
+## 5. Evidence
+
+- `packages/server/test/within.test.ts`, with 13 faults planted, each one seen. The planner's test builds 60 random forests, with large groups and missing parents.
+- Runtime `test/admin-data.test.ts` ("away from its parent"): the rules and a cascade in workerd, through the dashboard's data API. That API also answered 500 to the `WrongShard` of #214, and says 400 now.
+- `bench/megatenant` declares its order lines `.within` their orders: created in workerd by its smoke test.
+- **Cost**, engine on `node:sqlite`, 13 runs of each in turns, medians, 3 indexes per line:
+
+| | Without | With | |
+|---|---:|---:|---:|
+| A mutation that writes an order and 5 lines | 51.1 µs | 51.5 µs | +1.0% |
+| A mutation that adds one line to an older order | 15.0 µs | 16.8 µs | +12.7% |
+
+The parent just written is known without a read. An older one costs one read by id (1.8 µs, one billed row). That is over the 5% aim of #224 for a mutation that does nothing else, measured without the Worker, the commit and the network around it.

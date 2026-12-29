@@ -57,6 +57,7 @@ export default defineSchema({
       amount: v.number(),
     })
       .shard("org", "orgId")
+      .within("orders", "orderId")
       .index("by_order", ["orderId"]),
 
     invoices: defineTable({

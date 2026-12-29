@@ -3,8 +3,12 @@
 // callable by clients.
 import { SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import { defineSchema, defineShard, defineTable, v } from "@freecorps/ember-server";
+import { ADMIN_MODULE, adminDataFunctions } from "../src/admin-data.ts";
+import { setEmberConfig } from "../src/config.ts";
 import type { ServerMessage } from "../src/protocol.ts";
 import { api, connect, hello, is } from "./helpers.ts";
+import { config } from "./worker.ts";
 
 type Patch = Extract<ServerMessage, { t: "patch" }>;
 
@@ -69,6 +73,38 @@ describe("dashboard data endpoints", () => {
     expect(del.body.value).toEqual({ deleted: 1 });
     expect((await admin(`data/list?shard=${shard}&table=messages`)).body.value.page).toEqual([]);
     sub.close();
+  });
+
+  it("a row in another shard than its key's, or away from its parent, is the caller's mistake; a parent with children is a conflict", async () => {
+    const { crons: _c, triggers: _t, ...base } = config;
+    const org = { org: v.string() };
+    const tables = {
+      orders: defineTable(org).shard("org", "org"),
+      lines: defineTable({ ...org, order: v.id("orders") }).shard("org", "org").within("orders", "order", { onDelete: "restrict" }),
+      parts: defineTable({ ...org, line: v.id("lines") }).shard("org", "org").within("lines", "line", { onDelete: "cascade" }),
+    };
+    const schema = defineSchema({ shards: { org: defineShard({ key: v.string() }) }, tables });
+    // (`createEmberWorker` adds these to an app's own.)
+    setEmberConfig({ ...base, schema, functions: { [ADMIN_MODULE]: adminDataFunctions(() => schema.manifest) } } as never);
+    try {
+      const shard = "org:dash";
+      const insert = (table: string, doc: object) => admin("data/insert", { shard, table, doc: { org: "dash", ...doc } });
+      const remove = async (table: string, id: string) => ((r) => [r.status, r.body.error?.code])(await admin("data/delete", { shard, table, ids: [id] }));
+      const [order, gone] = [(await insert("orders", {})).body.value, (await insert("orders", {})).body.value];
+      expect(await remove("orders", gone)).toEqual([200, undefined]);
+      const wrong = await insert("orders", { org: "other" });
+      expect([wrong.status, wrong.body.error.code]).toEqual([400, "WrongShard"]);
+      const orphan = await insert("lines", { order: gone });
+      expect([orphan.status, orphan.body.error.code]).toEqual([400, "ParentNotFound"]);
+      const line = (await insert("lines", { order })).body.value;
+      for (let i = 0; i < 3; i++) await insert("parts", { line });
+      expect(await remove("orders", order)).toEqual([409, "ChildrenExist"]);
+      const parts = async () => (await admin(`data/list?shard=${shard}&table=parts`)).body.value.page.length;
+      expect(await parts()).toBe(3);
+      expect([await remove("lines", line), await parts(), await remove("orders", order)]).toEqual([[200, undefined], 0, [200, undefined]]);
+    } finally {
+      setEmberConfig(config);
+    }
   });
 
   it("internal tables, unknown tables and non-db indexes are refused; the functions are not callable by clients", async () => {
