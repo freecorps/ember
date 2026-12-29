@@ -68,6 +68,10 @@ const md = [
   "",
   "Imported tables are loaded through the importer, which reads each id first, and the others through mutations: compare inserts only between the compact formats. A page of 4 KiB holds whole rows only, so the table's bytes move in steps (rows of 1.4 to 2 KB all cost 2 KB); the line without the empty space does not.",
   "",
+  ...summary.flatMap((s) => {
+    const u = s.upgrade;
+    return u ? [`**The upgrade: ${FORMATS[s.format]}.** ${u.us} µs per document over ${u.steps} steps, the longest ${u.stepMs} ms; ${u.writes} rows written per document; the database took ${u.peak}× its bytes at the most. What \`--dry-run\` said of the bytes: ${u.estimate.before}× the real ones before, ${u.estimate.after}× after.`, ""] : [];
+  }),
   "Bytes per document of each index, as B-tree + column in the row:",
   "",
   `| index | ${summary.map((s) => s.format).join(" | ")} |`,

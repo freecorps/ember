@@ -52,6 +52,16 @@ describe("storage benchmark", () => {
     for (const [name, bytes] of four) expect(tied.get(name)! - bytes, name).toBeCloseTo(name.startsWith("by_org_") ? ORG.length + 2 : 0, 1);
   });
 
+  it("an upgraded table is, byte for byte, as large as a new one, and the dry run said so", () => {
+    for (const [upgraded, made] of [["upgraded", "compact4"], ["upgradedtied", "compact4tied"]] as const) {
+      expect(runs[upgraded].hash).toBe(runs[made].hash);
+      expect(columns(upgraded)).toEqual(columns(made));
+      const u = runs[upgraded].upgrade!;
+      for (const x of [runs[upgraded].size.usedPerDoc / runs[made].size.usedPerDoc, u.estimate.before, u.estimate.after]) expect(Math.abs(x - 1), upgraded).toBeLessThan(0.1);
+      expect(u.peak).toBeLessThan(1.7);
+    }
+  });
+
   it("only classic storage has an index of ids and one of creation times", () => {
     const names = (f: Format) => runs[f].size.indexes.filter((i) => i.tree > 0).map((i) => i.name);
     expect(names("compact3")).toHaveLength(14);

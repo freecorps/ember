@@ -5,7 +5,7 @@
 //
 //   (cd bench/megatenant && bun run bench:storage)      writes evidence/storage.{json,md} (storage-run.ts)
 //
-// Environment: ROWS=50000 RUNS=5 SEED=251 FORMATS=compact4,compact4tied,compact3,compact2,classic. Run it alone, under the heavy lock (AGENTS.md).
+// Environment: ROWS=50000 RUNS=5 SEED=251 FORMATS=compact4,compact4tied,upgraded,upgradedtied,compact3,compact2,classic. Run it alone, under the heavy lock (AGENTS.md).
 // The bytes are deterministic: two runs that differ in them are an error. The times are a median over RUNS, each with
 // a database of its own, the formats taking turns.
 
@@ -22,6 +22,9 @@ export const FORMATS = {
   compact4: "compact format 4 (new tables)",
   /** The same for a table without `.shard()`: only the first two are left out (`_t_*`). Here, a shard that does not know its name. */
   compact4tied: "compact format 4, without `.shard()`",
+  /** A table of format 3 that `ember shards upgrade` took to each of those two: its rows were copied in the order of their creation. */
+  upgraded: "format 3 upgraded to 4",
+  upgradedtied: "format 3 upgraded to 4, without `.shard()`",
   /** Tables made before format 4, and with `compactFormat: 3`. */
   compact3: "compact format 3 (older tables)",
   /** Tables made before format 3: the `_k_by_creation_time` column is kept. */
@@ -75,6 +78,21 @@ export interface StorageRun {
   insertUs: number;
   /** µs per call. */
   times: Record<Op, Timing>;
+  upgrade?: Upgrade;
+}
+/** An upgrade of a table that exists (docs/design/key-format-4.md §6). */
+export interface Upgrade {
+  /** Per document, µs: the copy, what verifies it and the deletion of the old table. */
+  us: number;
+  /** The longest step, in ms. */
+  stepMs: number;
+  steps: number;
+  /** What the dry run said over what `dbstat` says, before and after. */
+  estimate: { before: number; after: number };
+  /** The most that the database took, over what it took before. */
+  peak: number;
+  /** Rows written that it said, per document. */
+  writes: number;
 }
 
 const BATCH = 100;
@@ -101,10 +119,12 @@ export function sizeOf(driver: NodeSqliteDriver, table: string): StorageSize {
   const row = per(objects.find((o) => o.type === "table")?.payload);
   const unused = objects.reduce((n, o) => n + per(o.unused), 0);
   const trees = objects.filter((o) => o.type === "index");
-  const names = new Set([...trees.map((o) => String(o.name).replace(`${table}__`, "")), ...columns.map((c) => indexOfKeyColumn(c)!)]);
+  // (An upgraded table's indexes end in `__b`: storage.ts of the server.)
+  const nameOf = (o: Record<string, unknown>) => String(o.name).replace(`${table}__`, "").replace(/__b$/, "");
+  const names = new Set([...trees.map(nameOf), ...columns.map((c) => indexOfKeyColumn(c)!)]);
   const indexes = [...names].map((name) => ({
     name,
-    tree: round(per(trees.find((o) => String(o.name).replace(`${table}__`, "") === name)?.bytes)),
+    tree: round(per(trees.find((o) => nameOf(o) === name)?.bytes)),
     column: round(columns.reduce((n, c) => n + (indexOfKeyColumn(c) === name ? per(lengths[c]) : 0), 0)),
   }));
   const indexesPerDoc = trees.reduce((n, o) => n + per(o.bytes), 0);
@@ -126,11 +146,28 @@ export function sizeOf(driver: NodeSqliteDriver, table: string): StorageSize {
   };
 }
 
-function open(format: Format, now: number): { engine: Engine; driver: NodeSqliteDriver } {
-  const driver = createNodeSqliteDriver();
-  const engine = createEngine({ schema: storageSchema, driver, now: () => now, random: seededRandom(1), compactFormat: format === "compact2" ? 2 : format === "compact3" ? 3 : 4, shardName: () => (format === "compact4tied" ? null : `org:${ORG}`) });
+function open(format: Format, now: number, driver = createNodeSqliteDriver()): { engine: Engine; driver: NodeSqliteDriver } {
+  const engine = createEngine({ schema: storageSchema, driver, now: () => now, random: seededRandom(1), compactFormat: format === "compact2" ? 2 : format === "compact3" ? 3 : 4, shardName: () => (format === "compact4tied" || format === "upgradedtied" ? null : `org:${ORG}`) });
   engine.migrate();
   return { engine, driver };
+}
+
+/** The whole upgrade of `TABLE`, step by step as a shard's alarm does it. */
+function upgrade(engine: Engine, driver: NodeSqliteDriver): Upgrade {
+  const pages = () => Number((driver.db.prepare("SELECT page_count - freelist_count AS n FROM pragma_page_count(), pragma_freelist_count()").get() as { n: number }).n);
+  const [before, was] = [sizeOf(driver, TABLE), pages()];
+  const [plan] = engine.upgrade.queue([TABLE]);
+  let [ms, stepMs, steps, peak] = [0, 0, 0, was];
+  for (let done = false; !done; steps++) {
+    const t = performance.now();
+    done = engine.upgrade.step().done;
+    const took = performance.now() - t;
+    ms += took;
+    stepMs = Math.max(stepMs, took);
+    peak = Math.max(peak, pages());
+  }
+  const after = sizeOf(driver, TABLE);
+  return { us: round((ms * 1000) / before.rows), stepMs: round(stepMs), steps, estimate: { before: round(plan!.bytes! / before.bytes, 2), after: round(plan!.after! / after.bytes, 2) }, peak: round(peak / was, 2), writes: plan!.writes! / before.rows };
 }
 
 /** One format, from an empty database: load, size, then the timed reads and writes. */
@@ -140,7 +177,9 @@ export function runStorage(format: Format, o: { rows: number; seed: number; samp
   for (const r of data.rows({ tables: ["entries"], check: true })) docs.push(r.doc as Row);
   // The engine's clock is just after the newest document: ids are taken as they are, and no run depends on today.
   const now = docs.reduce((t, d) => Math.max(t, d._creationTime), 0) + 1000;
-  const { engine, driver } = open(format, now);
+  const upgrades = format === "upgraded" || format === "upgradedtied";
+  const { engine: first, driver } = open(upgrades ? "compact3" : format, now);
+  let engine = first;
   try {
     const mutate = (fn: (ctx: Ctx) => unknown) => engine.runMutation(mutationGeneric({ handler: fn as never }) as never, {}).value;
     const query = (fn: (ctx: Ctx) => unknown) => engine.runQuery(queryGeneric({ handler: fn as never }) as never, {}).value;
@@ -160,6 +199,8 @@ export function runStorage(format: Format, o: { rows: number; seed: number; samp
         });
     }
     const insertUs = round(((performance.now() - t0) * 1000) / docs.length);
+    if (upgrades) ({ engine } = open(format, now, driver));
+    const upgraded = upgrades ? upgrade(engine, driver) : undefined;
     const size = sizeOf(driver, TABLE);
 
     // Read back through the engine: a format that lost or changed a document is not a cheaper one.
@@ -213,7 +254,7 @@ export function runStorage(format: Format, o: { rows: number; seed: number; samp
     });
     // Moves the row in the four indexes on `status` and `issuedAt`. Last: it changes the data.
     const patch = time(samples, () => { const d = any(); return mutate((ctx) => ctx.db.patch(d._id, { status: pick() < 0.5 ? "open" : "paid", issuedAt: d.issuedAt as number + 1 })); });
-    return { format, hash: hash.sum, size, insertUs, times: { get, unique, take, page, live, patch } };
+    return { format, hash: hash.sum, size, insertUs, times: { get, unique, take, page, live, patch }, ...(upgraded ? { upgrade: upgraded } : {}) };
   } finally {
     driver.close();
   }
@@ -226,6 +267,8 @@ export interface StorageSummary {
   insertUs: ReturnType<typeof spread>;
   /** Medians, in µs. */
   p50: Record<Op, ReturnType<typeof spread>>;
+  /** The times are medians too. */
+  upgrade?: Upgrade;
 }
 
 /** Folds the runs of each format: the bytes have to agree, the times are medians. */
@@ -236,7 +279,8 @@ export function summarizeStorage(runs: readonly StorageRun[]): StorageSummary[] 
     const first = of[0]!;
     for (const r of of) if (r.hash !== first.hash || JSON.stringify(r.size) !== JSON.stringify(first.size)) throw new Error(`${format}: two runs differ in their documents or bytes`);
     const p50 = Object.fromEntries(OP_NAMES.map((op) => [op, spread(of.map((r) => r.times[op].p50))])) as StorageSummary["p50"];
-    out.push({ format, hash: first.hash, size: first.size, insertUs: spread(of.map((r) => r.insertUs)), p50 });
+    const median = (k: "us" | "stepMs") => spread(of.map((r) => r.upgrade![k]))!.median;
+    out.push({ format, hash: first.hash, size: first.size, insertUs: spread(of.map((r) => r.insertUs)), p50, ...(first.upgrade ? { upgrade: { ...first.upgrade, us: median("us"), stepMs: median("stepMs") } } : {}) });
   }
   return out;
 }

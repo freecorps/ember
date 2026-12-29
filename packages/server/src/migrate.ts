@@ -919,7 +919,8 @@ function planTable(
   // To drop a key's column rewrites the table, once for each index. Too much for the start of a large one, which stays as it is: what it
   // stores is right for the rows it has, and it takes no row with another key (`misplaced`) until the operator's upgrade.
   // (Only for the indexes that stay: the column of another is dropped in any case, and the one that says what is left out takes no bytes.)
-  if (own && !stays && dbIndexesOf(t).some((i) => leftOut(i, have.storage) && have.columns.has(keyColumn(i, have.storage) ?? "")) && rowsUpTo(driver, table, COMPACT_MAX_ROWS + 1) > COMPACT_MAX_ROWS) {
+  const kept = (i: IndexSpec) => have.columns.has(keyColumn(i, have.storage) ?? "") && (!prev || same(prev.indexes.find((p) => p.name === i.name)?.fields, i.fields));
+  if (own && !stays && dbIndexesOf(t).some((i) => leftOut(i, have.storage) && kept(i)) && rowsUpTo(driver, table, COMPACT_MAX_ROWS + 1) > COMPACT_MAX_ROWS) {
     if (!fits(table, t, own)) return [{ op: "refuse", table, reason: `the table would have more than ${MAX_COLUMNS} columns, SQLite's limit in a Durable Object, and it has more than ${COMPACT_MAX_ROWS} documents, too many to make its index keys again while deploying (remove an index or a field)` }];
     stays = true;
     notes.push({ op: "noop", table, field: own.field, reason: `its index keys leave out ${own.field}, and it has more than ${COMPACT_MAX_ROWS} documents, too many to put it back while deploying: a row with another value than this shard's key is still refused` });

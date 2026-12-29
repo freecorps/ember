@@ -428,7 +428,7 @@ describe("which tables are of format 4", () => {
       const report = e.migrate();
       const staged = report.staged.map((x) => x.index);
       while (!e.backfillStep(1).done);
-      return { staged, steps: report.steps.map((x) => x.op), tx: (fn: (db: any) => unknown) => e.runMutation(mutationGeneric({ handler: (ctx) => fn(ctx.db) }) as any).value as any, all: (index: string, org: unknown = "a") => (e.runQuery(queryGeneric({ handler: (ctx) => (ctx.db as any).query("t").withIndex(index, (q: any) => q.eq("org", org)).collect() }) as any).value as Row[]).map((x) => [x.org, x.s]) };
+      return { engine: e, staged, steps: report.steps.map((x) => x.op), tx: (fn: (db: any) => unknown) => e.runMutation(mutationGeneric({ handler: (ctx) => fn(ctx.db) }) as any).value as any, all: (index: string, org: unknown = "a") => (e.runQuery(queryGeneric({ handler: (ctx) => (ctx.db as any).query("t").withIndex(index, (q: any) => q.eq("org", org)).collect() }) as any).value as Row[]).map((x) => [x.org, x.s]) };
     };
     let clock = 0;
     const forms = (d: ReturnType<typeof createNodeSqliteDriver>) => [
@@ -555,6 +555,25 @@ describe("which tables are of format 4", () => {
       const none = open(d, notes(v.optional(v.string())).index("by_s", ["s"]));
       expect([none.steps.includes("keepShardKey"), forms(d)]).toEqual([true, ["_t_by_s", "t__by_s"]]);
       expect(none.tx((db) => db.insert("t", { s: "z" }))).toMatch(/^t_/);
+    }, 60_000);
+
+    test("a table of many rows whose only index with it changes its fields takes another key, and so does one that is upgraded", () => {
+      const d = createNodeSqliteDriver();
+      open(d, both(notes().shard("org", "org"))).tx((db) => db.insert("t", { org: "a", s: "x" }));
+      d.exec(MANY);
+      const copy = createNodeSqliteDriver();
+      open(copy, both(notes().shard("org", "org"))).tx((db) => db.insert("t", { org: "a", s: "x" }));
+      copy.exec(MANY);
+      // (An index of the same name: what it stored goes, whatever it is.)
+      const changed = open(d, defineTable({ org: v.string(), s: v.string(), n: v.optional(v.number()) }).index("by_s", ["s"]).index("by_org_s", ["org", "n"]));
+      expect([changed.steps.includes("keepShardKey"), changed.staged]).toEqual([true, ["by_org_s"]]);
+      expect(changed.tx((db) => db.insert("t", { org: "b", s: "z" }))).toMatch(/^t_/);
+      const kept = open(copy, both(notes()));
+      expect(kept.steps).toEqual(["noop"]);
+      kept.engine.upgrade.queue();
+      while (!kept.engine.upgrade.step({ limit: 20_000 }).done);
+      expect(kept.tx((db) => db.insert("t", { org: "b", s: "z" }))).toMatch(/^t_/);
+      expect([kept.all("by_org_s", "b"), forms(copy).includes("_own_org")]).toEqual([[["b", "z"]], false]);
     }, 60_000);
 
     test("a table that had many rows, and has few, has it put back", () => {
