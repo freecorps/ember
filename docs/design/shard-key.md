@@ -1,6 +1,6 @@
 # The shard key of a table (#214)
 
-> **Status:** enforcement is implemented. So is leaving the field out of the index keys of new tables (elision, [key-format-4.md §2](key-format-4.md)); §4 says what it relies on. Existing tables wait for the upgrade command.
+> **Status:** enforcement is implemented. So is leaving the field out of the index keys of new tables (elision, [key-format-4.md §2](key-format-4.md)); §4 says what it relies on. Existing tables get it from `ember shards upgrade`.
 
 `defineTable({ orgId: v.string(), ... }).shard("org", "orgId")` says that a row is in the shard `org:<its orgId>`. Until now nothing checked it: a write could store organization B's row in A's shard, where B never sees it and A may.
 

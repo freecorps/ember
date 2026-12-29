@@ -157,7 +157,7 @@ could. The next commit of an instance arms from every table, and on a shard with
 | `enqueueJob`: the alarm, then the job | Safe by order: an alarm with nothing to do arms again |
 | Import: the hold, then the documents | Safe by order: the hold expires after 15 min |
 | Restore: `restore_pending`, then the platform's bookmark; publisher: the ledger row and `pub_intent`, then the R2 PUT | Safe by order: the intent is durable first |
-| Commits of an alarm turn (jobs, due batches, inbox, Auth commands, GC, maintenance, backfill), then the next alarm | Repaired by the platform's retry of the alarm, which arms from every table |
+| Commits of an alarm turn (jobs, due batches, inbox, Auth commands, GC, maintenance, backfill, storage upgrade), then the next alarm | Repaired by the platform's retry of the alarm, which arms from every table |
 | A due batch and its marker | Repaired by the marker, read at boot |
 | Action jobs: claim or dispatch row, then the Queue; settle | Repaired by the lease: the job runs again when it ends |
 | File GC: claim, R2 delete, finish | Repaired by the GC: `deleting` rows are taken again |
@@ -188,7 +188,7 @@ could. The next commit of an instance arms from every table, and on a shard with
 
 | Turn | Guarded by |
 |---|---|
-| Mutations (group commit), admin edits, scheduled mutations, due batches, Auth inbox and commands, file GC, maintenance, index outbox, action dispatch, replica appliers, replicated log and publisher, imports, migrations, backfill | the driver, `DoSqlDriver.transaction` (slice 1) |
+| Mutations (group commit), admin edits, scheduled mutations, due batches, Auth inbox and commands, file GC, maintenance, index outbox, action dispatch, replica appliers, replicated log and publisher, imports, migrations, backfill, storage upgrades | the driver, `DoSqlDriver.transaction` (slice 1) |
 | The runtime-table upgrade | the same helper, called directly (slice 1) |
 | Shard catalog (`directory.ts`), Auth outbox, `replication.ts`, System, Auth DO, KT witness: their own `storage.transactionSync` | `guarded(storage)` of `@freecorps/ember-server/turn-guard` (slice 5) |
 | Better Auth's adapter: `storage.transaction(async)` | not needed: it left nothing in 90 of 90 (R23) |
