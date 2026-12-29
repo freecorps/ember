@@ -6,9 +6,10 @@
 // ROWS is a multiple of 5: orders with four lines each, closed evenly over two years, of which 30 days stay. The rows are written while the Worker
 // has no bucket, so none leaves before all of them are there and were counted; then it starts again with one.
 //
-// No clock of workerd moves inside a turn, so how long one is cannot be read there. But the mover gives the shard back by a timer after each piece of
-// work, and a timer starts a turn: the time from one timer to the next holds every turn of the mover between them whole, and whatever else ran or was
-// waited for. So the longest such time is an upper bound for the longest turn (but for what the mover does before its first timer and after its last).
+// The mover gives the shard back by a timer after each piece of work, and a timer starts a turn: the time from one timer to the next holds every turn
+// of the mover between them whole, and whatever else ran or was waited for. So the longest such time is an upper bound for the longest turn. From the
+// commit that wakes the mover to its first timer is told apart. What it does after its last timer is not covered: it notes that the last file has no
+// more to give, and finds no other row. (The clock of Miniflare goes on inside a turn, and that of Cloudflare does not.)
 //
 // What an app sees is asked from outside: a query of one row every few ms, at rest and then while rows leave, which waits for the turns before it and
 // for the disk, since each turn's rows are confirmed before an answer leaves. No client is subscribed. STATE is a new directory for SQLite and R2;
@@ -61,16 +62,20 @@ const history = (ctx, o) => ctx.db.query("orders").withIndex("by_status_closed",
 export const page = queryGeneric({ args: { cursor: v.union(v.string(), v.null()), size: v.number() }, handler: (ctx, { cursor, size }) => history(ctx, { cursor, numItems: size }) });
 export const list = queryGeneric({ args: { paginationOpts: v.any() }, handler: (ctx, { paginationOpts }) => history(ctx, paginationOpts) });
 export const lines = queryGeneric({ args: { order: v.id("orders") }, handler: (ctx, { order }) => ctx.db.query("lines").withIndex("by_order", (q) => q.eq("order", order)).collect() });
-export const wake = mutationGeneric({ args: {}, handler: (ctx) => void ctx.db.insert("pings", { org: "acme" }) });
+export const wake = mutationGeneric({ args: {}, handler: (ctx) => {
+  began = [[Date.now(), "wake", 0, 0]];
+  ctx.db.insert("pings", { org: "acme" });
+} });
 export const ping = queryGeneric({ args: {}, handler: (ctx) => ctx.db.query("pings").first() });
 
-/** When each timer of 0 ms began its turn, and the method and line that waited for it. */
+/** When each timer of 0 ms began its turn, the method and line that waited for it, and since when. */
 let began = [];
 const timer = globalThis.setTimeout;
 globalThis.setTimeout = (f, ms, ...a) => {
   if (ms !== 0) return timer(f, ms, ...a);
   const [, method = "", line = "0"] = /\\.(\\w+) \\(.*:(\\d+):\\d+\\)$/m.exec(new Error().stack.split("\\n").filter((l) => /\\.(collect|pull|move) /.test(l))[0] ?? "") ?? [];
-  return timer(() => (began.push([Date.now(), method, Number(line)]), f(...a)), ms, ...a);
+  const asked = Date.now();
+  return timer(() => (began.push([Date.now(), method, Number(line), asked]), f(...a)), ms, ...a);
 };
 export const timers = queryGeneric({ args: {}, handler: () => began });
 /** A turn as long as that, between two timers. */
@@ -185,24 +190,31 @@ async function listed() {
     client.close();
   }
 }
-type Began = [at: number, method: string, line: number];
-/** What the mover did before it waited there (`collect`, `zipped` and `move` of packages/runtime/src/cold.ts). */
-function workOf([, method, line]: Began, moves: readonly number[]): string {
-  if (method === "collect") return "read rows";
-  if (method === "pull") return "read the last ones of a file, or pack them";
-  if (method === "move") return line === moves[0] ? "write a file to R2 and compare it, or hash rows" : "take rows out";
-  return "something else";
-}
-/** From each timer to the next, by the work between them. */
-function byWork(began: readonly Began[]) {
+type Began = [at: number, method: string, line: number, asked: number];
+const [FILE, SLICE] = [2000, 250];
+/** What the mover did from one timer to the next (`collect`, `zipped` and `move` of packages/runtime/src/cold.ts). */
+function byWork(began: readonly Began[], rows: number) {
+  const [read, last, write, hash, take] = ["read rows", "read the last ones of a file, or pack them", "pack the last ones, write the file to R2, read it back and hash its first rows", "hash the next rows", "take rows out"] as const;
   const moves = [...new Set(began.filter(([, m]) => m === "move").map(([, , line]) => line))].sort((a, b) => a - b);
-  if (moves.length !== 2) throw new Error(`move() waits at ${moves.length} places, and not before and after its commit`);
-  const took: Record<string, number[]> = {};
-  for (const [i, to] of began.slice(1).entries()) (took[workOf(to, moves)] ??= []).push(to[0] - began[i]![0]);
-  return Object.fromEntries(Object.entries(took).map(([work, t]) => {
-    t.sort((a, b) => a - b);
-    return [work, { n: t.length, p50: at(t, 0.5), p99: at(t, 0.99), max: at(t, 1), over50: t.filter((x) => x > 50) }];
+  const took: Record<string, Array<[ms: number, own: number]>> = {};
+  for (const [i, [at, method, line, asked]] of began.slice(1).entries()) {
+    const from = began[i]!;
+    const work = from[1] === "wake" ? "wake" : method === "collect" ? read : method === "pull" ? last : method !== "move" ? "something else" : line !== moves[0] ? take : from[1] === "pull" ? write : hash;
+    (took[work] ??= []).push([at - from[0], asked - from[0]]);
+  }
+  const { wake, ...works } = took;
+  // Each piece of work must be there, or a long one may be missing.
+  const [files, rest] = [Math.floor(rows / FILE), rows % FILE];
+  const slices = files * (FILE / SLICE) + Math.ceil(rest / SLICE);
+  const all = files + (rest ? 1 : 0);
+  const due = { [read]: slices - (rest ? 1 : 0) - (wake ? 1 : 0), [last]: all, [write]: all, [hash]: slices - all, [take]: slices };
+  const seen = Object.fromEntries(Object.entries(works).map(([w, t]) => [w, t.length]));
+  if (Object.entries(due).some(([w, n]) => seen[w] !== n) || Object.keys(seen).length !== 5) throw new Error(`the mover must have done ${JSON.stringify(due)}, and its timers saw ${JSON.stringify(seen)}`);
+  const work = Object.fromEntries(Object.entries(works).map(([w, t]) => {
+    const ms = t.map(([x]) => x).sort((a, b) => a - b);
+    return [w, { n: t.length, p50: at(ms, 0.5), p99: at(ms, 0.99), max: at(ms, 1), over50: t.filter(([x]) => x > 50) }];
   }));
+  return { wakeMs: wake![0]![0], work };
 }
 /** That a long turn is seen between two timers: one that keeps a query waiting for over 100 ms. */
 async function checkTimers() {
@@ -210,7 +222,7 @@ async function checkTimers() {
     const [, ms] = await timed(async () => (await call("mutation", "burn", { times }), await call("query", "ping", {})));
     if (ms < 100) continue;
     const [[from], [to]] = (await call("query", "timers", {})) as [Began, Began];
-    if (to - from < ms / 2) throw new Error(`a turn that kept a query waiting for ${round(ms)} ms is one of ${to - from} by the timers`);
+    if (to - from < ms - 30) throw new Error(`a turn that kept a query waiting for ${round(ms)} ms is one of ${to - from} by the timers`);
     return { outsideMs: round(ms), timersMs: to - from };
   }
 }
@@ -247,18 +259,16 @@ try {
   const before = { size: await size(), hashes: await hashes(false), history: await history() };
   const until = performance.now() + 5000;
   const rest = await probe(async () => performance.now() > until);
-  console.log(JSON.stringify({ size: before.size, rest, page: before.history }));
+  const check = await checkTimers();
+  console.log(JSON.stringify({ check, size: before.size, rest, page: before.history }));
 
   await start(true);
-  const check = await checkTimers();
-  console.log(JSON.stringify(check));
   /** At least so many rows are old enough by now. */
   const due = 5 * Array.from({ length: orders }, (_, i) => end - Math.floor(((orders - i) / orders) * DAYS * DAY)).filter((at) => at < Date.now() - HOT * DAY).length;
   const meter = cpuMeter(workerdPids(process.pid));
   from = performance.now();
-  // A start alone sets no alarm: each commit does, and no commit has seen the bucket.
+  // The first commit after a start wakes the mover.
   await call("mutation", "wake", {});
-  const woken = Date.now();
   let status: any;
   let said = "";
   const moving = await probe(async () => {
@@ -270,8 +280,9 @@ try {
   });
   const cpu = meter();
   const moveS = (performance.now() - from) / 1000;
-  const turns = { check, work: byWork(((await call("query", "timers", {})) as Began[]).filter(([t]) => t >= woken)) };
+  const began: Began[] = await call("query", "timers", {});
   const { files, documents, bytes } = status.tables[0];
+  const turns = { check, ...byWork(began, documents) };
   const after = { size: await size(), hashes: await hashes(true), history: await history(), listed: await listed() };
   if (JSON.stringify(after.hashes) !== JSON.stringify(before.hashes)) throw new Error(`the documents are not those of before: ${JSON.stringify([before.hashes, after.hashes])}`);
   if (after.history.hash !== before.history.hash || after.history.orders !== orders) throw new Error(`the history is not that of before: ${JSON.stringify([before.history, after.history])}`);
@@ -332,8 +343,9 @@ Commit \`${git("rev-parse", "HEAD").slice(0, 10)}\`${dirty ? " (uncommitted chan
 | Of it, by table with its indexes | ${Object.entries(after.tables as Record<string, number>).map(([t, b]) => `\`${t}\` ${mb(b)}`).join(", ")} |
 | In R2 | ${mb(archived.bytes)}, ${n(archived.bytes / archived.documents)} bytes a row |
 | The move | ${n(move.seconds)} s, ${move.cpuUsPerRow} µs of workerd's CPU a row, with that of the queries below |
-| The mover's work from one timer to the next, and no turn is longer: | |
-${Object.entries(move.turns.work as ReturnType<typeof byWork>).map(([work, t]) => `| … to ${work}, p50 / p99 / longest of ${n(t.n)} | ${t.p50} / ${t.p99} / ${t.max} ms${t.over50.length ? `; over 50: ${t.over50.join(", ")}` : ""} |`).join("\n")}
+| From the commit that wakes the mover to its first timer, with the first read | ${move.turns.wakeMs} ms |
+| The mover's work from one timer to the next, and no turn before the last timer is longer: | |
+${Object.entries(move.turns.work as ReturnType<typeof byWork>["work"]).map(([work, t]) => `| … to ${work}, p50 / p99 / longest of ${n(t.n)} | ${t.p50} / ${t.p99} / ${t.max} ms${t.over50.length ? `; over 50: ${t.over50.map(([ms, own]) => `${ms} (${own} until it waited for the next timer)`).join(", ")}` : ""} |`).join("\n")}
 | (A turn made to keep a query waiting for ${move.turns.check.outsideMs} ms, by the same timers) | ${move.turns.check.timersMs} ms |
 | A query of one row meanwhile, p50 / p99 / p99.9 / slowest of ${n(move.moving.asked)} | ${move.moving.p50} / ${move.moving.p99} / ${move.moving.p999} / ${move.moving.max} ms |
 | The same at rest, of ${n(move.rest.asked)} | ${move.rest.p50} / ${move.rest.p99} / ${move.rest.p999} / ${move.rest.max} ms |
