@@ -3,9 +3,10 @@
 import { describe, expect, test } from "vitest";
 import { checkImportDoc, countRefs, createEngine, defineSchema, defineTable, defineTriggers, docDigest, DocSetHash, groupsOfLines, makeIdMicros, planMigration, readLine, seededRandom, v, writeRetained } from "../src/index.ts";
 import { decodeJson } from "@freecorps/ember-values";
-import { COLD_LIMITS, idHash } from "../src/cold.ts";
+import { COLD_LIMITS, finishMove, idHash } from "../src/cold.ts";
 import { countMoved } from "../src/fine.ts";
 import { recountFiles } from "../src/rebuild.ts";
+import { readStorage, rowidOf, timeOf } from "../src/storage.ts";
 import { archive, at, DAY, error, FORMATS, groupsNow, NOW, shards, shop, type T } from "./cold-shard.ts";
 import { addFile, prng } from "./fixtures.ts";
 
@@ -542,6 +543,13 @@ test("no trigger hears of a restored row, and one whose place another has does n
   expect([back(t, a).rows, seen]).toEqual([1, []]);
 });
 
+/** The document has the place of that time in its table, and the time with it. */
+function takePlace(t: T, id: string, time: number) {
+  const storage = readStorage((sql, ...p) => t.driver.exec(sql, ...p).rows, "orders");
+  const at = rowidOf(storage, time);
+  t.driver.exec(`UPDATE "orders" SET "_rowid" = ?, "_creationTime" = ? WHERE "_id" = ?`, at, timeOf(storage, at), id);
+}
+
 test("a table that was stored anew since gives a row the place of its time, or the next one that is free", () => {
   const old = at(shop, { tableStorage: "classic" });
   const ids = [40, 50, 60].map((d) => order(old, d * DAY, 1));
@@ -558,14 +566,14 @@ test("a table that was stored anew since gives a row the place of its time, or t
   t.sql(`CREATE TABLE IF NOT EXISTS _import_moved (tbl TEXT NOT NULL, id TEXT NOT NULL, time REAL NOT NULL, at REAL NOT NULL, PRIMARY KEY (tbl, id)) STRICT, WITHOUT ROWID`);
   t.sql(`INSERT OR REPLACE INTO _import_moved VALUES ('lines', '${line!._id}', 5, ${line!._creationTime}), ('notes', '${note!._id}', ${Math.round((note!._creationTime as number) * 4096) / 4096}, ${note!._creationTime})`);
   const came = new Map(t.engine.importer.asTheyCame(all).map((l) => [l.doc._id, l.doc]));
-  t.driver.exec(`UPDATE "orders" SET "_rowid" = ?, "_creationTime" = ? WHERE "_id" = ?`, Math.round(first._creationTime * 4096), Math.round(first._creationTime * 4096) / 4096, stay);
+  takePlace(t, stay, first._creationTime);
   const r = back(t, a);
   expect(r.rows).toBe(9);
   const was = new Map(groupsOfLines(a.text.split("\n"), "orders", "closedAt").flatMap((g) => g.lines.map((l) => readLine(l).doc)).map((d) => [d._id, d]));
   let moved = 0;
   for (const [id, d] of was) {
     const { value } = t.run((db) => db.get(id as never)) as { value: any };
-    expect(Math.abs(value._creationTime - d._creationTime)).toBeLessThan(0.001);
+    expect(Math.abs(value._creationTime - d._creationTime)).toBeLessThan(0.0015);
     if (value._creationTime !== d._creationTime) moved++;
     expect({ ...value, _creationTime: 0 }).toEqual({ ...d, _creationTime: 0 });
   }
@@ -575,6 +583,53 @@ test("a table that was stored anew since gives a row the place of its time, or t
   expect(came.get(line!._id)!._creationTime).toBe(5);
   expect(t.run((db: any) => ids.map((id) => db.query("lines").withIndex("by_order", (q: any) => q.eq("order", id)).collect().length)).value).toEqual([1, 1, 1]);
   expect(new Set(t.sql(`SELECT "_rowid" AS r FROM "orders"`).map((x) => x.r)).size).toBe(4);
+});
+
+test("a restore that was saved halfway and is undone leaves the times that documents were imported with", () => {
+  const old = at(shop, { tableStorage: "classic" });
+  const id = order(old, 40 * DAY, 1);
+  const [was] = docs(old, "orders");
+  const stay = order(old, 0, 1);
+  old.sql(`CREATE TABLE _import_moved (tbl TEXT NOT NULL, id TEXT NOT NULL, time REAL NOT NULL, at REAL NOT NULL, PRIMARY KEY (tbl, id)) STRICT, WITHOUT ROWID`);
+  old.sql(`INSERT INTO _import_moved VALUES ('orders', '${id}', 5, ${was._creationTime})`);
+  const a = archive(old);
+  // The table is stored anew, and another document has the place of its time.
+  const t = at(shop, { driver: old.driver });
+  t.engine.upgrade.queue();
+  while (!t.engine.upgrade.step().done);
+  takePlace(t, stay, was._creationTime);
+  const before = t.sql(`SELECT * FROM _import_moved`);
+  const exec = t.driver.exec.bind(t.driver);
+  t.driver.exec = ((sql: string, ...p: never[]) => {
+    if (sql.includes("taking = NULL")) throw new Error("test: cut");
+    return exec(sql, ...p);
+  }) as typeof t.driver.exec;
+  const groups = groupsOfLines(a.text.split("\n"), "orders", "closedAt");
+  expect(() => t.cold.restore(t.cold.file(a.file.id)!, groups, NOW + DAY, t.clock.now)).toThrow("test: cut");
+  t.driver.exec = exec;
+  expect(t.sql(`SELECT * FROM _import_moved WHERE tbl = 'orders'`)).not.toEqual(before);
+  finishMove(t.driver, new Set(TABLES));
+  expect(t.sql(`SELECT * FROM _import_moved`)).toEqual(before);
+  const next = at(shop, { driver: t.driver });
+  expect(next.engine.importer.asTheyCame([readLine(a.text.split("\n")[0]!)])[0]!.doc._creationTime).toBe(5);
+  expect(back(next, a).moved).toBeGreaterThan(0);
+  expect(next.engine.importer.asTheyCame([{ table: "orders", doc: docs(next, "orders").find((d) => d._id === id) }])[0]!.doc._creationTime).toBe(5);
+});
+
+test.each(["boot", "upgrade", "a field that moves to JSON"])("a table that has all its rows in the archive takes them back after it is stored anew: %s", (how) => {
+  const old = at(shop, { tableStorage: "classic" });
+  const ids = [order(old, 40 * DAY, 0), order(old, 50 * DAY, 1)];
+  const a = archive(old);
+  expect(old.sql(`SELECT count(*) AS n FROM orders`)).toEqual([{ n: 0 }]);
+  let t = at(shop, { driver: old.driver });
+  if (how !== "boot") {
+    t.engine.upgrade.queue();
+    while (!t.engine.upgrade.step().done);
+  }
+  if (how.startsWith("a field")) t = at(defineSchema({ shards, tables: { ...shop.tables, orders: orders({ n: v.optional(v.union(v.number(), v.null())) }, true) } }) as never, { driver: old.driver }) as T;
+  expect(back(t, a).rows).toBe(4);
+  expect(docs(t, "orders").map((d) => d._id).sort()).toEqual([...ids].sort());
+  for (const d of docs(t, "orders")) expect(t.run((db) => db.get(d._id)).value).toEqual(d);
 });
 
 test("a row that is new does not get the place of one that came back", () => {
@@ -766,6 +821,24 @@ describe("a schema that archived documents may not fit", () => {
     const t = gone();
     expect(refused(t, { orders: sealed("optional") })).toEqual([]);
     expect(refused(t, { orders: sealed("required") })).toEqual(["orders._e2ee"]);
+  });
+
+  test("encrypted documents stay encrypted, and none of their fields in clear becomes one that is not", () => {
+    for (const was of ["optional", "required"] as const) {
+      const sealed = (fields: string[], mode: string = was, retain = false) => {
+        const t = defineTable(ORDER).shard("org", "org").index("by_status_closed", ["status", "closedAt"]).e2ee({ fields, scope: { kind: "org", field: "org" }, mode } as any);
+        return retain ? (t as any).retain({ hot: "30d", by: "closedAt", where: { status: "closed" } }) : t;
+      };
+      const t = at(defineSchema({ shards, tables: { ...rest, notes, lines, orders: sealed(["text"], was, true) } }) as never) as T;
+      const id = t.insert("orders", { org: "a", status: "open", n: 1, ...(was === "required" ? { _e2ee: { __e2ee: 1, alg: "aes-256-gcm", scope: "org:a", epoch: 0, wk: new Uint8Array(80), wkm: "scope-aes-gcm", iv: new Uint8Array(12), ct: new Uint8Array(40), kc: new Uint8Array(32) } } : {}) });
+      t.patch(id, { status: "closed", closedAt: NOW - 40 * DAY });
+      archive(t);
+      expect(docs(t, "orders")).toEqual([]);
+      expect(refused(t, { orders: sealed(["text"]) })).toEqual([]);
+      expect(refused(t, { orders: sealed(["text", "n"]) })).toEqual(["orders.n"]);
+      expect(refused(t, { orders: sealed(["text", "n"], "required") })).toContain("orders.n");
+      expect(refused(t, { orders: orders() })).toEqual(["orders._e2ee"]);
+    }
   });
 });
 

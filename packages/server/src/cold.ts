@@ -17,6 +17,7 @@ import type { PushedFilter } from "./pushdown.ts";
 import { sqlScan, type TableRuntime } from "./query.ts";
 import type { RetainRule } from "./retain.ts";
 import { storedDocument } from "./e2ee.ts";
+import { movedOf, putMoved } from "./fine.ts";
 import { shapeAccepts } from "./migrate.ts";
 import type { SchemaManifest, TableManifest } from "./schema.ts";
 import type { Doc, RowChange } from "./types.ts";
@@ -157,7 +158,7 @@ export function finishMove(driver: SqlDriver, tables: ReadonlySet<string>): void
       continue;
     }
     if ("back" in note) {
-      undoReturn(rows, tables, Number(f.id), note);
+      undoReturn(driver, tables, Number(f.id), note);
       continue;
     }
     const { from, out } = note;
@@ -176,9 +177,10 @@ export function finishMove(driver: SqlDriver, tables: ReadonlySet<string>): void
 type Taking = { from: number; out: Record<string, number[]> };
 /**
  * While rows come back (`ColdStore.restore`), or are erased (`ColdStore.rewritten`): `ColdFile.back` before, the ids of the documents by
- * table, and where in `_ember_cold_refs` is what the file has less of now: below zero, which no move is.
+ * table, and where in `_ember_cold_refs` is what the file has less of now: below zero, which no move is. `came`: by table, what was remembered of
+ * the times that they were imported with.
  */
-type Returning = { back: number; at: number; in: Record<string, string[]> };
+type Returning = { back: number; at: number; in: Record<string, string[]>; came?: Record<string, ReturnType<typeof movedOf>> };
 
 /** While a file goes that nobody can read (`ColdStore.drop`): since when. Saved halfway, it goes all the same: nothing is known of its rows but what goes. */
 type Dropping = { drop: number };
@@ -188,8 +190,10 @@ const dropFile = (rows: (sql: string, ...p: SqlValue[]) => SqlRow[], file: numbe
 };
 
 /** One that was saved halfway did not happen: its rows go, and their lines count as before. The operator asks for it again. */
-function undoReturn(rows: (sql: string, ...p: SqlValue[]) => SqlRow[], tables: ReadonlySet<string>, file: number, note: Returning): void {
+function undoReturn(driver: SqlDriver, tables: ReadonlySet<string>, file: number, note: Returning): void {
+  const rows = (sql: string, ...p: SqlValue[]) => driver.exec(sql, ...p).rows;
   for (const [table, ids] of Object.entries(note.in)) {
+    putMoved(driver, table, ids, note.came?.[table] ?? []);
     if (tables.has(table)) rows(`DELETE FROM ${q(table)} WHERE "_id" IN (SELECT value FROM json_each(?))`, JSON.stringify(ids));
     rows(`DELETE FROM ${COLD_HELD} WHERE id IN (SELECT value FROM json_each(?))`, JSON.stringify(ids));
     rows(`INSERT OR IGNORE INTO ${COLD_IDS} (h, file) SELECT value, ? FROM json_each(?)`, file, JSON.stringify(ids.map(idHash)));
@@ -224,10 +228,16 @@ export type ColdMark = { mark: string; files: number; documents: number };
 export type ColdLine = { table: string; doc: Doc };
 export type GroupRow = { table: string; row: SqlRow; doc: Doc };
 
-/** What a table's documents are as they leave: as they are stored, and where they are found by their parent. */
-type ArchivedShape = { document: Shape; within?: [table: string, field: string] };
-const archivedShape = (t: TableManifest): ArchivedShape => ({ document: storedShape(t), ...(t.within ? { within: [t.within.table, t.within.field] } : {}) });
+/** What a table's documents are as they leave: as they are stored, where they are found by their parent, and which fields an encrypted one has sealed. */
+type ArchivedShape = { document: Shape; within?: [table: string, field: string]; sealed?: readonly string[] };
+const archivedShape = (t: TableManifest): ArchivedShape => ({ document: storedShape(t), ...(t.within ? { within: [t.within.table, t.within.field] } : {}), ...(t.e2ee ? { sealed: t.e2ee.fields } : {}) });
 const storedShape = (t: TableManifest): Shape => (t.e2ee ? storedDocument(t.document, t.e2ee) : writeShapeOf(t));
+
+/** Whether rows may come back to this shard's tables. (The last of the tables to be made: a shard that was stopped among them has nothing in the archive.) */
+export function mayComeBack(driver: SqlDriver): boolean {
+  const has = (sql: string) => driver.exec(sql).rows.length > 0;
+  return has(`SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = '${COLD_FILES}'`) && has(`SELECT 1 AS x FROM ${COLD_FILES} WHERE state != 'gone' LIMIT 1`);
+}
 
 /**
  * Why `next` cannot be the schema of a shard with an archive, whose documents are given as they were when they left: what they may be has to be
@@ -235,8 +245,7 @@ const storedShape = (t: TableManifest): Shape => (t.e2ee ? storedDocument(t.docu
  * come back as something else. A field that `next` does not have is no reason: a document may still have it, as a query's answer may.
  */
 export function archiveRefusals(driver: SqlDriver, next: SchemaManifest): Array<{ table: string; field?: string; reason: string }> {
-  // (The last of the tables to be made: a shard that was stopped among them has nothing in the archive.)
-  if (!driver.exec(`SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = '${COLD_FILES}'`).rows.length) return [];
+  if (!mayComeBack(driver)) return [];
   const out = new Map<string, { table: string; field?: string; reason: string }>();
   const refuse = (table: string, field: string | undefined, reason: string) => out.set(`${table}.${field ?? ""}`, { table, ...(field === undefined ? {} : { field }), reason });
   const until = "as long as the archive of .retain() has documents of this table";
@@ -251,6 +260,10 @@ export function archiveRefusals(driver: SqlDriver, next: SchemaManifest): Array<
         if (!shapeAccepts(from, to)) refuse(table, undefined, `archived documents may match none of its variants: each that they had has to stay ${until}`);
         continue;
       }
+      // As of rows in the shard (migrate.ts): what is in clear beside `_e2ee` cannot be a field that is encrypted now.
+      if (was.sealed && !t.e2ee) refuse(table, "_e2ee", `archived documents may be encrypted: .e2ee() has to stay ${until}`);
+      for (const field of (was.sealed && t.e2ee?.fields) || [])
+        if (!was.sealed!.includes(field) && Object.hasOwn(from.fields, field)) refuse(table, field, `encrypted documents of the archive may have ${field} in clear beside _e2ee: it cannot become encrypted ${until}`);
       for (const [field, f] of Object.entries(to.fields)) {
         const had = Object.hasOwn(from.fields, field) ? from.fields[field]! : undefined;
         if (!had ? !f.optional : had.optional && !f.optional) refuse(table, field, `archived documents may not have ${field}: it has to be v.optional(...) ${until}`);
@@ -603,6 +616,10 @@ export class ColdStore {
     const at = Math.min(0, Number(this.rows(`SELECT min(at) AS at FROM ${COLD_REFS} WHERE file = ?`, file.id)[0]?.at ?? 0)) - 1;
     const note: Returning = { back: file.back, at, in: {} };
     for (const { table, doc } of rows) (note.in[table] ??= []).push(doc._id);
+    for (const [table, ids] of Object.entries(note.in)) {
+      const came = movedOf(this.d.driver, table, ids);
+      if (came.length) (note.came ??= {})[table] = came;
+    }
     // (By the shape they left with: the schema may not have their table any more.)
     const shapes = JSON.parse(String(this.rows(`SELECT s.shape AS shape FROM ${COLD_FILES} AS f JOIN ${COLD_SHAPES} AS s ON s.id = f.shape WHERE f.id = ?`, file.id)[0]!.shape)) as Record<string, ArchivedShape>;
     const named = new Map(Object.keys(note.in).map((table) => [table, refsOf(shapes[table]!.document as ObjectShape)]));

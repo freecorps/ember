@@ -44,7 +44,7 @@ import { hasUpgrades, stopUpgrade } from "./upgrade-state.ts";
 import { CLASSIC_STORAGE, indexOfKeyColumn, keyColumn, leftOut, markerOfSql, ownColumn, ownKey, ownKeySql, readStorage, rowidSql, storageConverted, type OwnKey } from "./storage.ts";
 import { blindIndexField, bodyFields, isEncryptedDoc, readsEncrypted, storedDocument } from "./e2ee.ts";
 import { blobsMayDiffer } from "./blobs.ts";
-import { archiveRefusals } from "./cold.ts";
+import { archiveRefusals, mayComeBack } from "./cold.ts";
 import { collectFiles, fileRefsMayDiffer, shapeHasFiles } from "./files.ts";
 import { AGGREGATE_KIND, aggregateBuildWeight, AggregateMaintainer, type AggregateSpec } from "./aggregate.ts";
 import { EmberError } from "./errors.ts";
@@ -918,8 +918,10 @@ function planTable(
     const resync = projection ? forgetTargetSql(driver, table) : replica && have.hasData ? [REPLICA_STATE_DDL, `DELETE FROM "${REPLICA_STATE_TABLE}" WHERE ${t.replica ? sourceFamilySql(t.replica.source) : `"source" = ${lit(source)}`}`] : [];
     // (One for imported documents stays so: an import may be under way.)
     const fine = have.storage.perMs !== undefined && !t.replicated;
-    const own = ownOf(table, t, shard, fine);
-    const ddl = fine ? tableDdl(table, t, kinds, fineStorage(own)) : createTableDdl(table, t, kinds, compact && format, own);
+    // (So does one with ids that are not their row's place: such a row may come back from the archive.)
+    const legacy = compact && (have.storage.legacy || !have.storage.compact) && mayComeBack(driver);
+    const own = ownOf(table, t, shard, fine || legacy);
+    const ddl = fine ? tableDdl(table, t, kinds, fineStorage(own)) : legacy ? tableDdl(table, t, kinds, { ...newStorage(format, own), legacy }) : createTableDdl(table, t, kinds, compact && format, own);
     return [{ op: "rebuildTable", table, reason: rebuild, sql: [...dropTableSql(table, have), ...ddl, ...resync], ...(fine || compact ? { compact: fine ? 4 : format } : {}) }];
   }
 
@@ -1359,7 +1361,9 @@ function convertTable(driver: SqlDriver, table: string, t: TableManifest, have: 
   const [tmp] = conversionTables(table);
   driver.exec(`DROP TABLE IF EXISTS ${q(tmp)}`);
   // Converted tables are compact format 2: the conversion is the format-2 path as it was (the key column is copied).
-  driver.exec(createTableSql(tmp, layout, t, { ...newStorage(2), legacy: hasData }));
+  // (All its rows may be in the archive, and come back with the ids that they had in classic storage.)
+  const legacy = hasData || mayComeBack(driver);
+  driver.exec(createTableSql(tmp, layout, t, { ...newStorage(2), legacy }));
   const cols = (rows(driver, `SELECT name FROM pragma_table_xinfo(?)`, tmp) as Array<{ name: string }>).map((c) => c.name).filter((c) => c !== "_rowid" && c !== "_legacy");
   const extra = [...have.columns.keys()].filter((c) => c !== "_rowid" && !cols.includes(c));
   if (cols.some((c) => !have.columns.has(c)) || extra.length) {
@@ -1381,14 +1385,14 @@ function convertTable(driver: SqlDriver, table: string, t: TableManifest, have: 
   }
   driver.exec(`DROP TABLE ${q(table)}`);
   driver.exec(`ALTER TABLE ${q(tmp)} RENAME TO ${q(table)}`);
-  for (const { index, objects } of ownedObjects(table, t, kinds, layout, { compact: true, legacy: hasData, v3: false, v4: false })) {
+  for (const { index, objects } of ownedObjects(table, t, kinds, layout, { compact: true, legacy, v3: false, v4: false })) {
     if (keep.has(index.name)) continue;
     for (const o of objects) driver.exec(o.sql);
     // Rowid-keyed objects (FTS5 external content) are refilled; kinds without local objects keep their state.
     const fill = index.kind === "db" || !objects.length ? undefined : kinds.get(index.kind)?.backfill?.(layout, index);
     if (fill && hasData) driver.exec(fill, -SAFE, SAFE);
   }
-  if (hasData) driver.exec(legacyIdIndexSql(table));
+  if (legacy) driver.exec(legacyIdIndexSql(table));
   return undefined;
 }
 
