@@ -44,6 +44,7 @@ import { hasUpgrades, stopUpgrade } from "./upgrade-state.ts";
 import { CLASSIC_STORAGE, indexOfKeyColumn, keyColumn, leftOut, markerOfSql, ownColumn, ownKey, ownKeySql, readStorage, rowidSql, storageConverted, type OwnKey } from "./storage.ts";
 import { blindIndexField, bodyFields, isEncryptedDoc, readsEncrypted, storedDocument } from "./e2ee.ts";
 import { blobsMayDiffer } from "./blobs.ts";
+import { archiveRefusals } from "./cold.ts";
 import { collectFiles, fileRefsMayDiffer, shapeHasFiles } from "./files.ts";
 import { AGGREGATE_KIND, aggregateBuildWeight, AggregateMaintainer, type AggregateSpec } from "./aggregate.ts";
 import { EmberError } from "./errors.ts";
@@ -458,6 +459,7 @@ export function planMigration(driver: SqlDriver, next: SchemaManifest, kinds: Re
     if (isProjectionTable(table)) steps.push({ op: "dropTable", table, reason: "the projection has no named target any more", sql: [...dropTableSql(table, have), ...forgetTargetSql(driver, table)] });
     else steps.push({ op: "keepTable", table, reason: "table removed from the schema; its data is kept" });
   }
+  steps.push(...archiveRefusals(driver, next).map((r) => ({ op: "refuse" as const, ...r })));
   const plan: MigrationPlan = { fromVersion: cur.stored?.version ?? null, toVersion: next.version, steps, ok: !steps.some((s) => s.op === "refuse") };
   plannedFrom.set(plan, { stored: cur.stored, dropped: cur.dropped, tables: cur.tables });
   return plan;

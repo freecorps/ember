@@ -195,10 +195,13 @@ export class TableDefinition<
   }
 
   /**
-   * Says which rows are finished and old: `hot` after the time in `by`, closed orders or paid invoices. They are to leave the
-   * shard for an archive in R2 (docs/design/cold-tier.md); **so far none leaves**, and they only stop changing. `where` says
-   * which rows are finished, and an index over its fields and then `by` finds them. A row goes with every row `.within()` it,
-   * so this goes on the top table of a group.
+   * Says which rows are finished and old: `hot` after the time in `by`, closed orders or paid invoices. They leave the
+   * shard for an archive in R2 (docs/design/cold-tier.md). `where` says which rows are finished, and an index over its fields
+   * and then `by` finds them. A row goes with every row `.within()` it, so this goes on the top table of a group.
+   *
+   * A query still reads them: `ctx.db.get(id)`, the rows within one, and `paginate` over an index that has `by` right after its
+   * `eq` fields. Everything else (`collect`, `first`, search, aggregates) sees the rows of the shard alone, and a mutation is
+   * told (`ArchivedDocument`).
    *
    * From the moment a row is old enough, a mutation cannot change it, delete it or put a row within it
    * (`RetainedRowImmutable`), whether it has left yet or not. A data migration may, and so may what `writeRetained` runs, as

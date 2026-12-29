@@ -113,6 +113,20 @@ export function projectionRuntimeProblem(projections: ReadonlyArray<{ name: stri
   return `ember.config.ts names projections (${projections.map((p) => p.name).join(", ")}), but the bundled @freecorps/ember-runtime does not keep them (its package.json has no "ember": { "projections" }): no row would ever be sent. Upgrade @freecorps/ember-runtime to a version with projections, or remove them from defineApp.`;
 }
 
+/** The same for `.retain()` (#222, docs/design/cold-tier.md): `"ember": { "coldRows": n }`, which the first runtime that moves old rows to R2 and reads them there sets. Null: none. */
+export function runtimeColdRows(projectDir: string, cliRoot: string = CLI_ROOT): number | null {
+  const p = packageJsonOf("@freecorps/ember-runtime", projectDir, cliRoot)?.ember?.coldRows;
+  return Number.isSafeInteger(p) && (p as number) > 0 ? (p as number) : null;
+}
+
+/** `dueRuntimeProblem`, for `.retain()`: a runtime without an archive would keep every row, and one whose archive has rows would not read them. */
+export function retainRuntimeProblem(schema: { tables?: Record<string, unknown> } | undefined, coldRows: number | null | undefined): string | null {
+  if ((coldRows ?? 0) >= 1) return null;
+  const names = Object.entries(schema?.tables ?? {}).flatMap(([t, m]) => ((m as { retain?: unknown }).retain ? [t] : []));
+  if (!names.length) return null;
+  return `schema.ts declares .retain() on ${names.join(", ")}, but the bundled @freecorps/ember-runtime has no archive for old rows (its package.json has no "ember": { "coldRows" }): none would leave its shard, and one that left could not be read. Upgrade @freecorps/ember-runtime to a version with .retain(), or remove the call.`;
+}
+
 /** The projections of the evaluated app. `composeApp` checked them. */
 export const projectionsOf = (loaded: Pick<LoadedProject, "app"> | undefined): ProjectionManifest[] => ((loaded?.app as AppDefinition | undefined)?.projections ?? []).map((p) => p.manifest);
 
@@ -125,7 +139,7 @@ export function runtimeSubscriptionReplica(projectDir: string, cliRoot: string =
   return packageJsonOf("@freecorps/ember-runtime", projectDir, cliRoot)?.ember?.subscriptionReplica === 1;
 }
 
-type PackageJson = { name?: string; version?: string; exports?: Record<string, unknown>; ember?: { directoryProtocol?: unknown; replicasLayout?: unknown; authShards?: unknown; dueIndexes?: unknown; sessionEvents?: unknown; subscriptionReplica?: unknown; globalIndexes?: unknown; projections?: unknown } };
+type PackageJson = { name?: string; version?: string; exports?: Record<string, unknown>; ember?: { directoryProtocol?: unknown; replicasLayout?: unknown; authShards?: unknown; dueIndexes?: unknown; sessionEvents?: unknown; subscriptionReplica?: unknown; globalIndexes?: unknown; projections?: unknown; coldRows?: unknown } };
 
 /** package.json of `name` as esbuild resolves it: the first `node_modules` copy from the project up, then from the CLI up. */
 function packageJsonOf(name: string, projectDir: string, cliRoot: string = CLI_ROOT): PackageJson | null {
@@ -811,6 +825,8 @@ export interface WorkerBuild {
   globalIndexes?: number | null;
   /** The bundled runtime's support for projections (`runtimeProjections`); null or absent: none (`projectionRuntimeProblem`). */
   projections?: number | null;
+  /** The bundled runtime's archive of old rows (`runtimeColdRows`); null or absent: none (`retainRuntimeProblem`). */
+  coldRows?: number | null;
   /** esbuild's metafile of the build (sizes per module and input; `ember deploy` prints the main module's). */
   metafile?: esbuild.Metafile;
   /** `ember.shards` > 1 (#217 c6d) as the Worker's static settings embed it; absent at N = 1. */
@@ -1005,6 +1021,7 @@ export async function buildWorker(project: Project, opts: { outDir?: string; min
     dueIndexes: runtimeDueIndexes(project.dir),
     globalIndexes: runtimeGlobalIndexes(project.dir),
     projections: runtimeProjections(project.dir),
+    coldRows: runtimeColdRows(project.dir),
     metafile: result.metafile,
     ...(local?.settings?.shards ? { authShards: { n: local.settings.shards, ...(local.settings.locationHint ? { locationHint: local.settings.locationHint } : {}) } } : {}),
   };

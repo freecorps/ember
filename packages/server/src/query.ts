@@ -21,6 +21,7 @@ import {
   type UpperBound,
 } from "@freecorps/ember-values";
 import { q, type SqlRow, type SqlValue } from "./driver.ts";
+import type { ColdRows, ColdScan } from "./cold-read.ts";
 import { dbIndex, indexFields } from "./ddl.ts";
 import { EmberError } from "./errors.ts";
 import { readBytes, type Usage } from "./limits.ts";
@@ -188,6 +189,11 @@ export interface QueryEnv {
   isStaged(table: string, index: string): boolean;
   kinds: ReadonlyMap<string, IndexKind>;
   getById(id: string): Doc | null;
+  /**
+   * How to read this range when the archive of old rows (`.retain()`) has a part in it, in place of `scan`. `start`: where the page
+   * starts, for `paginate`, which goes on into the archive; any other read does only within an archived row. Absent (offline): never.
+   */
+  archive?(t: TableRuntime, index: string, eqs: readonly unknown[], asc: boolean, start?: Uint8Array): ColdScan | undefined;
   /**
    * The transaction's usage: each row a scan keeps (it passed the `.filter()`, if any) adds its bytes
    * (`Limits.bytesRead`). The rows a `.filter()` drops do not, so the count is the same whether SQLite or JS decided
@@ -441,12 +447,12 @@ export class QueryImpl {
     // page) then returns a cursor that is not its end, and the client goes on from there (paginate.ts).
     const budget = pageBudget(this.env.usage, opts);
     if (opts.endCursor) {
-      const { docs, cut } = this.run(Infinity, after, end, budget);
+      const { docs, cut } = this.run(Infinity, after, end, budget, true);
       if (cut) return { page: docs, isDone: false, continueCursor: places.cursor(cut) };
       return { page: docs, isDone: opts.endCursor === END_CURSOR, continueCursor: opts.endCursor };
     }
     // Scan one past the page (peek) to know whether there is more.
-    const { docs, keyAt, cut } = this.run(opts.numItems + 1, after, undefined, budget);
+    const { docs, keyAt, cut } = this.run(opts.numItems + 1, after, undefined, budget, true);
     if (docs.length > opts.numItems) {
       // (An empty page has no last row to go on after: it starts over from its cursor.)
       if (!opts.numItems) return { page: [], isDone: false, continueCursor: opts.cursor ?? "" };
@@ -468,7 +474,10 @@ export class QueryImpl {
     // (An `eq` may be on one of `orderBy` too: that part of the order is one value.)
     const at = fields.length - orderBy.length;
     if (at < 0 || at > eqs.length || orderBy.some((f, i) => fields[at + i] !== f)) return { fields: fields.slice(eqs.length) };
-    return { env, t, index, prefix: rangeFor(eqs.slice(0, at)).lo, ...rangeFor(eqs, this.lower, this.upper), asc: this.direction === "asc", filter: andAll(this.filters) };
+    const asc = this.direction === "asc";
+    const archive = env.archive?.(t, index, eqs, asc);
+    const scan: QueryEnv["scan"] | undefined = archive && ((_t, _index, lo, hi, _asc, limit, filter) => archive(lo, hi, limit, filter).rows);
+    return { env: scan ? { ...env, scan } : env, t, index, prefix: rangeFor(eqs.slice(0, at)).lo, ...rangeFor(eqs, this.lower, this.upper), asc, filter: andAll(this.filters) };
   }
 
   private consume() {
@@ -479,9 +488,9 @@ export class QueryImpl {
   /**
    * Scans the range in order, applies filters, stops after `want` matches, and records the covered range: up to
    * the last row examined when it stopped early, the whole range otherwise. `after`/`until` are pagination
-   * cursors (exclusive / inclusive).
+   * cursors (exclusive / inclusive). `page`: it is one of `paginate`.
    */
-  private run(want: number, after?: Uint8Array, until?: Uint8Array, budget?: PageBudget): { docs: Doc[]; keyAt: (i: number) => Uint8Array | undefined; cut?: Uint8Array } {
+  private run(want: number, after?: Uint8Array, until?: Uint8Array, budget?: PageBudget, page = false): { docs: Doc[]; keyAt: (i: number) => Uint8Array | undefined; cut?: Uint8Array } {
     this.consume();
     const filter = andAll(this.filters);
     const { env, t } = this;
@@ -509,6 +518,7 @@ export class QueryImpl {
     if (after) asc ? (lo = maxBytes(lo, keySuccessor(after))) : (hi = minBytes(hi, after));
     if (until) asc ? (hi = minBytes(hi, keySuccessor(until))) : (lo = maxBytes(lo, until));
 
+    const archive = env.archive?.(t, this.index, this.eqs, asc, page ? (asc ? lo : hi) : undefined);
     const docs: Doc[] = [];
     // The matching rows: their keys (a cursor needs one) are read only where used (compact format 3 computes them).
     const matched: ScannedRow[] = [];
@@ -534,7 +544,7 @@ export class QueryImpl {
           break;
         }
       }
-      const rows = env.scan(t, this.index, curLo, curHi, asc, batch, filter);
+      const { rows, cut: ends }: ColdRows = archive ? archive(curLo, curHi, batch, filter) : { rows: env.scan(t, this.index, curLo, curHi, asc, batch, filter) };
       if (env.profile) env.profile.scanned += rows.length;
       let lastRow: ScannedRow | undefined;
       for (const row of rows) {
@@ -563,6 +573,9 @@ export class QueryImpl {
           break;
         }
       }
+      if (stoppedAt) break;
+      // The run may open no more files of old rows: the page ends before what the next one has.
+      if (ends) stoppedAt = cut = ends;
       if (stoppedAt || rows.length < batch || !lastRow) break;
       const last = lastRow.key;
       scanned += rows.length;

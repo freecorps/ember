@@ -18,8 +18,7 @@ const DAY_MS = 86_400_000;
 const IMPORT = "cold_import";
 
 export const COLD_MOVER = {
-  /** Off until queries read the archive (step 3 of the design): a row that leaves before that could not be read. */
-  on: false,
+  on: true,
   /** Rows of one read, and of one transaction, but for a group that has more. */
   slice: 250,
   /** Lines parsed, or characters encoded, without other work between. */
@@ -81,19 +80,29 @@ const messageOf = (e: unknown): string => (e instanceof Error ? e.message : Stri
 
 export const lingerOf = (hot: number): number => Math.min(hot * COLD_MOVER.lingerPart, COLD_MOVER.lingerMaxMs);
 
-function zipped(groups: readonly ColdGroup[]): Promise<Uint8Array> {
+/** The file's body, and the size of its text in memory: V8 has a character in one byte if all of a text is ASCII. */
+async function zipped(groups: readonly ColdGroup[]): Promise<{ body: Uint8Array; size: number }> {
   const encoder = new TextEncoder();
   let i = 0;
+  let chars = 0;
+  let bytes = 0;
   const text = new ReadableStream<Uint8Array>({
     async pull(out) {
       await breathe();
       const from = i;
       for (let n = 0; i < groups.length && n < COLD_MOVER.chars; i++) for (const l of groups[i]!.lines) n += l.length;
-      if (i > from) out.enqueue(encoder.encode(fileText(groups.slice(from, i))));
+      if (i > from) {
+        const part = fileText(groups.slice(from, i));
+        const encoded = encoder.encode(part);
+        chars += part.length;
+        bytes += encoded.length;
+        out.enqueue(encoded);
+      }
       if (i === groups.length) out.close();
     },
   });
-  return pipe(text, new CompressionStream("gzip"));
+  const body = await pipe(text, new CompressionStream("gzip"));
+  return { body, size: bytes === chars ? chars : 2 * chars };
 }
 
 export async function linesOfFile(body: ArrayBuffer): Promise<string[]> {
@@ -286,7 +295,7 @@ export class ColdMover {
   }
 
   private async write(rule: RetainRule, groups: ColdGroup[]): Promise<ColdFile> {
-    const body = await zipped(groups);
+    const { body, size } = await zipped(groups);
     const sha256 = await crypto.subtle.digest("SHA-256", body as Uint8Array<ArrayBuffer>);
     const bucket = this.check(rule.table);
     const store = this.host.store();
@@ -298,7 +307,7 @@ export class ColdMover {
     const back = await this.get(bucket, key);
     if (!back || !sameBytes(new Uint8Array(back), body)) throw new Error(`R2 ${back ? "has other bytes in" : "does not have"} ${key}, which was just written`);
     this.check(rule.table);
-    this.host.transaction(() => store.written(file, groups, body.length, Date.now()));
+    this.host.transaction(() => store.written(file, groups, { bytes: body.length, size }, Date.now()));
     this.host.stats.coldFiles++;
     return file;
   }

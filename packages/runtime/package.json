@@ -59,7 +59,8 @@
     "subscriptionReplica": 1,
     "dueIndexes": 1,
     "globalIndexes": 1,
-    "projections": 1
+    "projections": 1,
+    "coldRows":  1
   },
   "scripts": {
     "test": "vitest run --passWithNoTests",

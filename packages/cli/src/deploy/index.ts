@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { refuseAuthTodos } from "../auth-todo.ts";
 import { deployOrigins, originsOf } from "../origins.ts";
 import { embeddedJwks, embeddedJwksNote } from "../auth-jwks.ts";
-import { buildWorker, dueRuntimeProblem, globalRuntimeProblem, projectionRuntimeProblem, projectionsOf, runtimeVersion, type WorkerBuild, type WorkerModule } from "../build.ts";
+import { buildWorker, dueRuntimeProblem, globalRuntimeProblem, projectionRuntimeProblem, projectionsOf, retainRuntimeProblem, runtimeVersion, type WorkerBuild, type WorkerModule } from "../build.ts";
 import { codegen, storesBlobs } from "../codegen/index.ts";
 import { authSettings, queuePartitions, resolveDirectory, resolveEnv, SESSION_LOOKUP_SECRET_DEFAULT, workerName, workerSettings, type Project } from "../config.ts";
 import { CfClient, CloudflareApiError, listed, resolveToken, UnlistedError } from "./cf.ts";
@@ -412,9 +412,9 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
   const { build, hasCrons, schemaVersion } = prepared;
   // `todo()` left in ember/auth.config.ts (#238), one codegen did not reach too, before anything is written to the account.
   refuseAuthTodos(build.authTodos, build.authTodosLeft);
-  // `.due()` (#247), `{ global: true }` (#248) or projections (#249) on a runtime without support for it: refused before anything is uploaded.
+  // `.due()` (#247), `{ global: true }` (#248), projections (#249) or `.retain()` (#222) on a runtime without support for it: refused before anything is uploaded.
   const tables = prepared.schema as { tables?: Record<string, unknown> } | undefined;
-  const unsupported = dueRuntimeProblem(tables, build.dueIndexes) ?? globalRuntimeProblem(tables, build.globalIndexes) ?? projectionRuntimeProblem(prepared.projections ?? [], build.projections) ?? rebuildProblem((tables as SchemaManifest | undefined) ?? null, opts.rebuildIndexes ?? [], prepared.projections);
+  const unsupported = dueRuntimeProblem(tables, build.dueIndexes) ?? globalRuntimeProblem(tables, build.globalIndexes) ?? projectionRuntimeProblem(prepared.projections ?? [], build.projections) ?? retainRuntimeProblem(tables, build.coldRows) ?? rebuildProblem((tables as SchemaManifest | undefined) ?? null, opts.rebuildIndexes ?? [], prepared.projections);
   if (unsupported) throw new Error(unsupported);
   // A `--prebuilt` deploy runs no codegen: the build's own copy of its auth refresh warnings (#358).
   if (opts.prebuilt) for (const w of build.authRefreshNotes ?? []) log(`warning: ${w}`);
