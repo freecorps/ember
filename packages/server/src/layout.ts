@@ -30,7 +30,6 @@ import type { Column, Doc, TableLayout } from "./types.ts";
 export const MAX_USER_COLUMNS = 64;
 
 export const SYSTEM_COLUMNS = ["_rowid", "_id", "_creationTime", "_json"] as const;
-export const keyColumn = (index: string): string => `_k_${index}`;
 
 export interface Layout extends TableLayout {
   document: ObjectShape;

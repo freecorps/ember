@@ -8,7 +8,7 @@
 // The functions are internal (`internalQuery` / `internalMutation`): clients cannot call them; the Worker calls them
 // on the shard with `internal = true` after checking the admin token.
 
-import { internalMutation, internalQuery, tableLayout, v, EmberError, type SchemaManifest } from "@freecorps/ember-server";
+import { internalMutation, internalQuery, storedKeys, tableLayout, v, EmberError, type SchemaManifest } from "@freecorps/ember-server";
 import { encodeJsonStable, encodeKey } from "@freecorps/ember-values";
 
 /** Module name of the admin functions (`_ember:dataList`, ...). Reserved: an app module cannot be called `_ember`. */
@@ -250,8 +250,11 @@ export function schemaSummary(manifest: SchemaManifest) {
   return { version: manifest.version, tables, componentTables: components, internalTables: internal };
 }
 
-/** The table's SQLite columns (layout.ts): system columns, one per typed top-level field, `_json`, the index keys. */
+/**
+ * The table's SQLite columns (layout.ts): system columns, one per typed top-level field, `_json`, the index keys. From the
+ * schema alone: the `by_creation_time` key, which only older tables have, is not among them.
+ */
 function sqlColumns(name: string, t: SchemaManifest["tables"][string]): string[] {
   const layout = tableLayout(name, t);
-  return ["_rowid", "_id", "_creationTime", ...layout.columns.map((c) => c.field), "_json", ...t.indexes.filter((i) => i.kind === "db").map((i) => `_k_${i.name}`)];
+  return ["_rowid", "_id", "_creationTime", ...layout.columns.map((c) => c.field), "_json", ...storedKeys(t, { v3: true }).map((k) => k.column)];
 }

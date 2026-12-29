@@ -27,16 +27,17 @@ import {
   dbIndexesOf,
   docKey,
   indexFields,
-  indexKey,
   legacyIdIndex,
   legacyIdIndexSql,
   ownedObjects,
   storageOfSql,
+  storedKeyOf,
+  storedKeys,
   SYSTEM_DDL,
   type CompactFormat,
   type TableStorage,
 } from "./ddl.ts";
-import { isCompactV3Sql, STORAGE_FORMAT_V3, storageConverted } from "./storage.ts";
+import { CLASSIC_STORAGE, indexOfKeyColumn, isCompactV3Sql, keyColumn, readStorage, STORAGE_FORMAT_V3, storageConverted } from "./storage.ts";
 import { blindIndexField, bodyFields, isEncryptedDoc, readsEncrypted, storedDocument } from "./e2ee.ts";
 import { blobsMayDiffer } from "./blobs.ts";
 import { collectFiles, fileRefsMayDiffer, shapeHasFiles } from "./files.ts";
@@ -45,7 +46,7 @@ import { EmberError } from "./errors.ts";
 import { forgetTargetSql, isProjectionTable } from "./projection-target.ts";
 import { REPLICA_STATE_DDL, REPLICA_STATE_TABLE, REPLICATED_SOURCE, sourceFamilySql } from "./replica.ts";
 import type { IndexKind } from "./indexKinds.ts";
-import { decodeRow, keyColumn, tableLayout, type Layout, projectLayout } from "./layout.ts";
+import { decodeRow, tableLayout, type Layout, projectLayout } from "./layout.ts";
 import type { SchemaManifest, TableManifest } from "./schema.ts";
 import { isLiteralSet, writeShapeOf } from "./variants.ts";
 import { TABLE_SEP } from "./components.ts";
@@ -884,7 +885,7 @@ function planTable(
   // Indexes: compare each wanted index with what exists (objects by SQL text, key column, stored spec).
   const dropSteps: MigrationStep[] = [];
   const createSteps: MigrationStep[] = [];
-  const wanted = ownedObjects(table, t, kinds, layout, have.storage.compact);
+  const wanted = ownedObjects(table, t, kinds, layout, have.storage);
   const wantedNames = new Set(wanted.map((w) => w.index.name));
   const prevSpecs = new Map<string, IndexSpec>((prev ? [...dbIndexesOf(prev), ...prev.indexes.filter((i) => i.kind !== "db")] : []).map((i) => [i.name, i]));
   const existingByIndex = new Map<string, OwnedObject[]>();
@@ -892,13 +893,17 @@ function planTable(
     const idx = ownerIndex(table, o.name);
     existingByIndex.set(idx, [...(existingByIndex.get(idx) ?? []), o]);
   }
-  const keyColumns = new Set([...have.columns.keys()].filter((c) => c.startsWith("_k_")).map((c) => c.slice(3)));
+  const keyColumns = new Map([...have.columns.keys()].flatMap((column) => {
+    const index = indexOfKeyColumn(column);
+    return index === undefined ? [] : [[index, column] as const];
+  }));
 
   const dropIndexSql = (index: string): string[] => {
     const objs = existingByIndex.get(index) ?? [];
     const order = { trigger: 0, index: 1, table: 2 } as const;
     const sql = [...objs].sort((a, b) => order[a.type] - order[b.type]).map((o) => `DROP ${o.type.toUpperCase()} IF EXISTS ${q(o.name)}`);
-    if (keyColumns.has(index)) sql.push(`ALTER TABLE ${q(table)} DROP COLUMN ${q(keyColumn(index))}`);
+    const column = keyColumns.get(index);
+    if (column !== undefined) sql.push(`ALTER TABLE ${q(table)} DROP COLUMN ${q(column)}`);
     return sql;
   };
 
@@ -906,8 +911,9 @@ function planTable(
     const existing = existingByIndex.get(index.name) ?? [];
     const objectsSame =
       existing.length === objects.length && objects.every((o) => existing.some((e) => e.name === o.name && norm(e.sql) === norm(o.sql)));
-    // Compact format 3 has no `by_creation_time` key column: `_rowid` is its order (storage.ts).
-    const keyOk = index.kind !== "db" || keyColumns.has(index.name) || (index.name === "by_creation_time" && have.storage.v3);
+    // (An index whose key this storage keeps in no column has its order from `_rowid`: storage.ts.)
+    const column = index.kind === "db" ? keyColumn(index.name, have.storage) : undefined;
+    const keyOk = column === undefined || have.columns.has(column);
     const kindOf = index.kind === "db" ? undefined : kinds.get(index.kind);
     const ident = (x: IndexSpec | undefined) => (x && kindOf?.identity ? kindOf.identity(x) : x);
     const specSame = index.name === "by_creation_time" || (prev !== undefined && same(ident(prevSpecs.get(index.name)), ident(index)));
@@ -922,12 +928,12 @@ function planTable(
     const kind = index.kind === "db" ? undefined : kinds.get(index.kind);
     const staged = have.hasData && (index.kind === "db" || index.kind === AGGREGATE_KIND || kind?.backfill !== undefined);
     const sql = [
-      ...(index.kind === "db" ? [`ALTER TABLE ${q(table)} ADD COLUMN ${q(keyColumn(index.name))} BLOB`] : []),
+      ...(column === undefined ? [] : [`ALTER TABLE ${q(table)} ADD COLUMN ${q(column)} BLOB`]),
       ...objects.map((o) => o.sql),
     ];
     createSteps.push({ op: "createIndex", table, index: index.name, kind: index.kind, staged, sql });
   }
-  for (const idx of new Set([...existingByIndex.keys(), ...keyColumns])) {
+  for (const idx of new Set([...existingByIndex.keys(), ...keyColumns.keys()])) {
     if (!wantedNames.has(idx)) dropSteps.push({ op: "dropIndex", table, index: idx, sql: dropIndexSql(idx) });
   }
   // A table converted to compact storage has both (`convertTable`): without the index, ids from before the conversion are
@@ -1031,9 +1037,9 @@ export const BACKFILL_START = -1;
 /**
  * Backfills up to `limit` rows of the first staged index, in one transaction: the index's work for the batch and
  * the cursor move commit together, so a step that fails (or a crash) leaves the cursor where it was and the next
- * step redoes the whole batch.
+ * step redoes the whole batch. `storageOf`: the storage of a table, from a caller that knows it (else one read a step).
  */
-export function backfillStep(driver: SqlDriver, m: SchemaManifest, kinds: ReadonlyMap<string, IndexKind>, limit = 500): BackfillProgress {
+export function backfillStep(driver: SqlDriver, m: SchemaManifest, kinds: ReadonlyMap<string, IndexKind>, limit = 500, storageOf?: (table: string) => TableStorage): BackfillProgress {
   return driver.transaction(() => {
     const job = rows(driver, `SELECT "tbl", "name", "kind", "cursor", "until" FROM "_ember_indexes" ORDER BY "tbl", "name" LIMIT 1`)[0];
     if (!job) return { done: true, processed: 0 };
@@ -1049,7 +1055,7 @@ export function backfillStep(driver: SqlDriver, m: SchemaManifest, kinds: Readon
       if (index === CREATION_INDEX.name) driver.exec(`DROP INDEX IF EXISTS ${q(`${table}__${index}`)}`);
       return { done: !anyStaged(driver), table, index, processed: 0, indexReady: true };
     }
-    const r = fillIndex(driver, t, kinds, job, limit);
+    const r = fillIndex(driver, t, kinds, job, limit, storageOf);
     return { done: r.indexReady && !anyStaged(driver), ...r };
   });
 }
@@ -1057,7 +1063,7 @@ export function backfillStep(driver: SqlDriver, m: SchemaManifest, kinds: Readon
 const anyStaged = (driver: SqlDriver): boolean => rows(driver, `SELECT 1 AS x FROM "_ember_indexes" LIMIT 1`).length > 0;
 
 /** The index's work for the next `limit` rows of a staged index (`job`, its `_ember_indexes` row), and the cursor's move. In a transaction. */
-function fillIndex(driver: SqlDriver, t: TableManifest, kinds: ReadonlyMap<string, IndexKind>, job: SqlRow, limit: number) {
+function fillIndex(driver: SqlDriver, t: TableManifest, kinds: ReadonlyMap<string, IndexKind>, job: SqlRow, limit: number, storageOf = (name: string) => readStorage((sql, ...p) => rows(driver, sql, ...p), name)) {
   const table = String(job.tbl);
   const index = String(job.name);
   const cursor = Number(job.cursor);
@@ -1069,7 +1075,8 @@ function fillIndex(driver: SqlDriver, t: TableManifest, kinds: ReadonlyMap<strin
   if (isDb || spec?.kind === AGGREGATE_KIND) {
     // One read of the batch's rows (the index's own fields only, not whole documents): its size and last rowid are
     // the step's boundary.
-    const fields = isDb ? indexFields(t, index)! : aggregateFields(spec as AggregateSpec);
+    const key = isDb ? storedKeys(t, storageOf(table)).find((k) => k.name === index)! : undefined;
+    const fields = key ? key.fields : aggregateFields(spec as AggregateSpec);
     // An aggregate reading an encrypted field also reads `_e2ee` (to leave encrypted documents out, below).
     const clearOnly = !isDb && readsEncrypted(t.e2ee, spec!);
     const { layout, select } = projectLayout(tableLayout(table, t), clearOnly ? [...fields, "_e2ee"] : fields);
@@ -1082,13 +1089,12 @@ function fillIndex(driver: SqlDriver, t: TableManifest, kinds: ReadonlyMap<strin
     );
     processed = batch.length;
     end = processed ? Number(batch[processed - 1]!._rowid) : until;
-    if (isDb) {
+    if (key) {
       // One UPDATE per row: on DO SQLite an `UPDATE … FROM (VALUES …)` bills three rows read per row (one here). A
       // sparse index skips the rows missing a field: their key stays NULL (the column was added empty).
-      const sparse = spec?.kind === "db" && spec.sparse === true;
       for (const row of batch) {
-        const key = indexKey(decodeRow(layout, row), fields, sparse);
-        if (key) driver.exec(`UPDATE ${q(table)} SET ${q(keyColumn(index))} = ? WHERE "_rowid" = ?`, key, row._rowid as number);
+        const bytes = storedKeyOf(key, decodeRow(layout, row));
+        if (bytes) driver.exec(`UPDATE ${q(table)} SET ${q(key.column)} = ? WHERE "_rowid" = ?`, bytes, row._rowid as number);
       }
     } else if (processed > 0) {
       // Live writes skip rows in (cursor, until]; the batch's documents are added here once, one write per group.
@@ -1298,7 +1304,7 @@ function convertTable(driver: SqlDriver, table: string, t: TableManifest, have: 
   }
   driver.exec(`DROP TABLE ${q(table)}`);
   driver.exec(`ALTER TABLE ${q(tmp)} RENAME TO ${q(table)}`);
-  for (const { index, objects } of ownedObjects(table, t, kinds, layout, true)) {
+  for (const { index, objects } of ownedObjects(table, t, kinds, layout, { compact: true, legacy: hasData, v3: false })) {
     if (keep.has(index.name)) continue;
     for (const o of objects) driver.exec(o.sql);
     // Rowid-keyed objects (FTS5 external content) are refilled; kinds without local objects keep their state.
@@ -1336,7 +1342,7 @@ export function toClassic(driver: SqlDriver, table: string, t: TableManifest, ki
     driver.exec(`DROP INDEX IF EXISTS ${q(legacyIdIndex(table))}`);
     driver.exec(`DROP TABLE ${q(table)}`);
     driver.exec(`ALTER TABLE ${q(tmp)} RENAME TO ${q(table)}`);
-    for (const { index, objects } of ownedObjects(table, t, kinds, layout, false)) {
+    for (const { index, objects } of ownedObjects(table, t, kinds, layout, CLASSIC_STORAGE)) {
       if (keep.has(index.name)) continue;
       for (const o of objects) driver.exec(o.sql);
       const fill = index.kind === "db" || !objects.length ? undefined : kinds.get(index.kind)?.backfill?.(layout, index);
@@ -1361,7 +1367,7 @@ export const CREATION_KEY_CHUNK = 45;
 function copyComputingCreationKey(driver: SqlDriver, table: string, tmp: string, shared: readonly string[], fields: readonly string[]): void {
   const first = `SELECT "_rowid", "_id", "_creationTime" FROM ${q(table)} ORDER BY "_rowid" LIMIT ${CREATION_KEY_CHUNK}`;
   const next = `SELECT "_rowid", "_id", "_creationTime" FROM ${q(table)} WHERE "_rowid" > ? ORDER BY "_rowid" LIMIT ${CREATION_KEY_CHUNK}`;
-  const into = `INSERT INTO ${q(tmp)} (${[...shared, keyColumn("by_creation_time")].map(q).join(", ")}) SELECT ${shared.map((c) => `s.${q(c)}`).join(", ")}, v."column2"`;
+  const into = `INSERT INTO ${q(tmp)} (${[...shared, keyColumn("by_creation_time", CLASSIC_STORAGE)!].map(q).join(", ")}) SELECT ${shared.map((c) => `s.${q(c)}`).join(", ")}, v."column2"`;
   let last: number | undefined;
   for (;;) {
     const batch = last === undefined ? rows(driver, first) : rows(driver, next, last);
@@ -1377,10 +1383,10 @@ function copyComputingCreationKey(driver: SqlDriver, table: string, tmp: string,
 
 /** Makes `_creationTime` unique at µs resolution, in key order: a document sharing its µs moves to the next free one. */
 function spreadCreationTimes(driver: SqlDriver, table: string, t: TableManifest, layout: Layout): void {
-  const indexes = dbIndexesOf(t).map((i) => ({ column: keyColumn(i.name), fields: indexFields(t, i.name)!, sparse: i.sparse === true }));
+  const keys = storedKeys(t, CLASSIC_STORAGE);
   let prev = -SAFE;
   // Only the creation times in key order; a whole document is read only when it has to move.
-  for (const r of rows(driver, `SELECT "_rowid", "_creationTime" FROM ${q(table)} ORDER BY ${q(keyColumn("by_creation_time"))}`)) {
+  for (const r of rows(driver, `SELECT "_rowid", "_creationTime" FROM ${q(table)} ORDER BY ${q(keyColumn("by_creation_time", CLASSIC_STORAGE)!)}`)) {
     const ct = Number(r._creationTime);
     let us = Math.round(ct * 1000);
     if (us <= prev) us = prev + 1;
@@ -1388,7 +1394,7 @@ function spreadCreationTimes(driver: SqlDriver, table: string, t: TableManifest,
     if (us === Math.round(ct * 1000)) continue;
     const row = rows(driver, `SELECT * FROM ${q(table)} WHERE "_rowid" = ?`, Number(r._rowid))[0]!;
     const doc = { ...decodeRow(layout, row), _creationTime: us / 1000 };
-    const sets: Array<[string, SqlValue]> = [["_creationTime", us / 1000], ...indexes.map((i): [string, SqlValue] => [i.column, indexKey(doc, i.fields, i.sparse)])];
+    const sets: Array<[string, SqlValue]> = [["_creationTime", us / 1000], ...keys.map((k): [string, SqlValue] => [k.column, storedKeyOf(k, doc)])];
     for (let i = 0; i < sets.length; i += 90) {
       const part = sets.slice(i, i + 90);
       driver.exec(`UPDATE ${q(table)} SET ${part.map(([c]) => `${q(c)} = ?`).join(", ")} WHERE "_rowid" = ?`, ...part.map(([, x]) => x), Number(row._rowid));

@@ -8,9 +8,9 @@ import { compareBytes, decodeKey, fromJSONValue, rangeFor } from "@freecorps/emb
 import { indexFields } from "./ddl.ts";
 import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import type { DueSpec } from "./due.ts";
-import { fieldOf, keyColumn } from "./layout.ts";
+import { fieldOf } from "./layout.ts";
 import type { SchemaManifest } from "./schema.ts";
-import { readStorage, selectByIds, type TableStorage } from "./storage.ts";
+import { keyColumn, readStorage, selectByIds, type TableStorage } from "./storage.ts";
 import type { Doc, RowChange } from "./types.ts";
 
 /** The runtime table of retry, parked and leased rows (§5.1): `_` prefix, so not the planner's, not in the change log. */
@@ -56,8 +56,6 @@ export type DueBinding = {
   readonly where: readonly unknown[];
   /** The index fields up to and including the due field: a write that changes one of them ends an episode (§5.4). */
   readonly dueFields: readonly string[];
-  /** The quoted key column of the index (`"_k_<index>"`). */
-  readonly column: string;
   readonly after: number;
   readonly batch: number;
   /** Absent: the scheduler's. */
@@ -83,7 +81,6 @@ export function dueBindingsOf(manifest: SchemaManifest): DueBinding[] {
         field: spec.field,
         where: prefix.map((f) => fromJSONValue(spec.where?.[f] ?? null)),
         dueFields: declared.slice(0, at + 1),
-        column: q(keyColumn(spec.index)),
         after: spec.after ?? 0,
         batch: spec.batch,
         maxAttempts: spec.maxAttempts,
@@ -216,11 +213,16 @@ export class DueStore {
     return s;
   }
 
+  /** The quoted column of the binding's keys. */
+  private column(b: DueBinding): string {
+    return q(keyColumn(b.index, this.storage(b.table))!);
+  }
+
   /** The stored key of each row of `ids` (absent: no such row; null: not in the index, a sparse key). */
   keysOf(b: DueBinding, ids: readonly string[]): Map<string, Uint8Array | null> {
     const out = new Map<string, Uint8Array | null>();
     if (!ids.length) return out;
-    const rows = selectByIds(this.exec, b.table, this.storage(b.table), ids, `"_id", ${b.column} AS k`);
+    const rows = selectByIds(this.exec, b.table, this.storage(b.table), ids, `"_id", ${this.column(b)} AS k`);
     for (const [id, r] of rows) out.set(id, r.k instanceof Uint8Array ? r.k : null);
     return out;
   }
@@ -248,13 +250,14 @@ export class DueStore {
    * in the binding (the join, in JS: `_ember_due` has few rows, and a compact table finds a row by the rowid in its id).
    */
   next(b: DueBinding): DueNext {
+    const column = this.column(b);
     this.reads++;
     const { lo, hiAll } = dueKeys(b, 0);
     const table = this.hasTable();
     const first = this.exec(
       table
-        ? `SELECT "_id" AS id, ${b.column} AS k FROM ${q(b.table)} t WHERE ${b.column} >= ? AND ${b.column} < ? AND NOT EXISTS (SELECT 1 FROM ${DUE_TABLE} d WHERE d.binding = ? AND d.id = t."_id") ORDER BY ${b.column} LIMIT 1`
-        : `SELECT "_id" AS id, ${b.column} AS k FROM ${q(b.table)} WHERE ${b.column} >= ? AND ${b.column} < ? ORDER BY ${b.column} LIMIT 1`,
+        ? `SELECT "_id" AS id, ${column} AS k FROM ${q(b.table)} t WHERE ${column} >= ? AND ${column} < ? AND NOT EXISTS (SELECT 1 FROM ${DUE_TABLE} d WHERE d.binding = ? AND d.id = t."_id") ORDER BY ${column} LIMIT 1`
+        : `SELECT "_id" AS id, ${column} AS k FROM ${q(b.table)} WHERE ${column} >= ? AND ${column} < ? ORDER BY ${column} LIMIT 1`,
       lo, hiAll, ...(table ? [b.key] : []),
     )[0];
     let at: number | null = first && first.k instanceof Uint8Array ? dueTimeOfKey(b, first.k) : null;
@@ -279,15 +282,16 @@ export class DueStore {
    * bisection caps (a row joins while the batch stays within every member's cap, §5.3).
    */
   select(b: DueBinding, t: number, limit: number): string[] {
+    const column = this.column(b);
     this.reads++;
     const { lo, hiNow } = dueKeys(b, t);
     if (!this.hasTable()) {
-      return this.exec(`SELECT "_id" AS id FROM ${q(b.table)} WHERE ${b.column} >= ? AND ${b.column} < ? ORDER BY ${b.column} LIMIT ?`, lo, hiNow, limit).map((r) => r.id as string);
+      return this.exec(`SELECT "_id" AS id FROM ${q(b.table)} WHERE ${column} >= ? AND ${column} < ? ORDER BY ${column} LIMIT ?`, lo, hiNow, limit).map((r) => r.id as string);
     }
     const rows = this.exec(
       `SELECT t."_id" AS id, d.cap AS cap FROM ${q(b.table)} t LEFT JOIN ${DUE_TABLE} d ON d.binding = ? AND d.id = t."_id"
-        WHERE t.${b.column} >= ? AND t.${b.column} < ? AND (d.id IS NULL OR (d.state = 'retry' AND d.next_at <= ?))
-        ORDER BY t.${b.column} LIMIT ?`,
+        WHERE t.${column} >= ? AND t.${column} < ? AND (d.id IS NULL OR (d.state = 'retry' AND d.next_at <= ?))
+        ORDER BY t.${column} LIMIT ?`,
       b.key, lo, hiNow, t, limit,
     );
     const out: string[] = [];
@@ -505,10 +509,11 @@ export class DueStore {
 
   /** Rows a turn at `t` could deliver (due, not parked, leased nor backed off), counted up to `max`. */
   countDue(b: DueBinding, t: number, max = DUE_COUNT_MAX): number {
+    const column = this.column(b);
     const { lo, hiNow } = dueKeys(b, t);
     const held = this.hasTable();
     const [r] = this.exec(
-      `SELECT COUNT(*) AS n FROM (SELECT 1 FROM ${q(b.table)} t WHERE t.${b.column} >= ? AND t.${b.column} < ?${held ? ` AND NOT EXISTS (SELECT 1 FROM ${DUE_TABLE} d WHERE d.binding = ? AND d.id = t."_id" AND (d.state != 'retry' OR d.next_at > ?))` : ""} LIMIT ?)`,
+      `SELECT COUNT(*) AS n FROM (SELECT 1 FROM ${q(b.table)} t WHERE t.${column} >= ? AND t.${column} < ?${held ? ` AND NOT EXISTS (SELECT 1 FROM ${DUE_TABLE} d WHERE d.binding = ? AND d.id = t."_id" AND (d.state != 'retry' OR d.next_at > ?))` : ""} LIMIT ?)`,
       lo, hiNow, ...(held ? [b.key, t] : []), max,
     );
     return Number(r?.n ?? 0);

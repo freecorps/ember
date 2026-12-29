@@ -6,7 +6,7 @@
 #              releases (`workflow_call`), and global/root changes fail open and run everything;
 #              Then it leaves out what an earlier run passed with the very same files (scripts/ci-passes.mjs): not in the
 #              nightly run, one started by hand, or a release;
-#   - types:   tsgo typecheck for packages/*, apps/dashboard, apps/example-expo, knip dead-code check, lint:any, lint:singletons, lint:turn-guard, lint:test-waits, test:scripts;
+#   - types:   tsgo typecheck for packages/*, apps/dashboard, apps/example-expo, knip dead-code check, lint:any, lint:singletons, lint:turn-guard, lint:test-waits, lint:stored-keys, test:scripts;
 #   - pack:    parallel DAG `bun run build` + `verify-pack` with cached npm store;
 #   - test_*:  parallel sharded suites tuned to finish in ~45-70s each on GitHub's 20-runner public quota.
 #              `test_rest` automatically discovers every other workspace with a `test` script;
@@ -122,11 +122,11 @@ jobs:
         with:
           save-bun-cache: "true"
       - run: node scripts/ci-passes.mjs lock types
-      - name: Typecheck (tsgo), knip, lint:any, lint:singletons, lint:turn-guard, lint:test-waits, and script tests
+      - name: Typecheck (tsgo), knip, lint:any, lint:singletons, lint:turn-guard, lint:test-waits, lint:stored-keys, and script tests
         run: |
           set -euo pipefail
           # tsgo runs cold in ~2-3s, so run all static checks in parallel without .tsbuild cache overhead.
-          (bun run lint:any && bun run lint:singletons && bun run lint:turn-guard && bun run lint:test-waits && bun run test:scripts) &
+          (bun run lint:any && bun run lint:singletons && bun run lint:turn-guard && bun run lint:test-waits && bun run lint:stored-keys && bun run test:scripts) &
           p_scripts=$!
           bun run knip &
           p_knip=$!

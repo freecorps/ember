@@ -18,7 +18,7 @@ import {
   validate,
   type Shape, withDefaults } from "@freecorps/ember-values";
 import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
-import { docKey, dbIndexesOf, indexFields, indexKey, readSetFields, readSetSparse } from "./ddl.ts";
+import { CLASSIC_STORAGE, docKey, indexFields, indexKey, readSetFields, readSetSparse, storedKeyOf, storedKeys, type StoredKey } from "./ddl.ts";
 import { passes } from "./filter.ts";
 import { EmberError } from "./errors.ts";
 import { answerOf, handOver } from "./hand-over.ts";
@@ -27,7 +27,7 @@ import { anyForeign, foreignTableOf, isForeignId, type ForeignIds } from "./fore
 import { idPrefix } from "./ids.ts";
 import { idOfTable, isTableFirst } from "./table-first.ts";
 import type { IndexKind } from "./indexKinds.ts";
-import { decodeRow, encodeFields, fieldOf, keyColumn, tableLayout } from "./layout.ts";
+import { decodeRow, encodeFields, fieldOf, tableLayout } from "./layout.ts";
 import { applyMigration, backfillStep, planMigration, storedVersion } from "./migrate.ts";
 import { QueryImpl, sqlPluginQuery, sqlScan, type QueryEnv, type ScannedRow, type TableRuntime } from "./query.ts";
 import type { SchemaManifest } from "./schema.ts";
@@ -431,14 +431,10 @@ export function sqlLocalReader(driver: SqlDriver, schema: LocalSchema): LocalRea
  */
 export function sqlReplicaWriter(driver: SqlDriver, schema: LocalSchema) {
   const { tables } = runtimesOf(schema.manifest);
-  const keyed = new Map<string, Array<{ name: string; fields: string[]; sparse: boolean }>>();
+  const keyed = new Map<string, StoredKey[]>();
   const keysOf = (name: string) => {
     let k = keyed.get(name);
-    if (!k) {
-      const tm = schema.manifest.tables[name]!;
-      k = dbIndexesOf(tm).map((i) => ({ name: i.name, fields: indexFields(tm, i.name)!, sparse: i.sparse === true }));
-      keyed.set(name, k);
-    }
+    if (!k) keyed.set(name, (k = storedKeys(schema.manifest.tables[name]!, CLASSIC_STORAGE)));
     return k;
   };
   const CHUNK = 90;
@@ -447,7 +443,7 @@ export function sqlReplicaWriter(driver: SqlDriver, schema: LocalSchema) {
       const t = tables.get(table);
       if (!t) throw new EmberError("ValidationError", `Unknown table ${JSON.stringify(table)}`);
       const values: Array<[string, SqlValue]> = [["_creationTime", doc._creationTime], ...Object.entries(encodeFields(t.layout, doc))];
-      for (const i of keysOf(table)) values.push([keyColumn(i.name), indexKey(doc, i.fields, i.sparse)]);
+      for (const k of keysOf(table)) values.push([k.column, storedKeyOf(k, doc)]);
       const cur = driver.exec(`SELECT "_rowid" FROM ${q(table)} WHERE "_id" = ?`, doc._id).rows[0];
       let rowid: number;
       let rest = values;

@@ -20,7 +20,8 @@ import { EmberError } from "./errors.ts";
 import { readBytes, type Usage } from "./limits.ts";
 import { andAll, filterBuilder, passes, toExpr } from "./filter.ts";
 import type { IndexKind } from "./indexKinds.ts";
-import { decodeValues, keyColumn, type Layout } from "./layout.ts";
+import { decodeValues, type Layout } from "./layout.ts";
+import { keyColumn } from "./storage.ts";
 import { checkPage, invalidCursor, pageBudget, Places, type PageBudget } from "./page.ts";
 import type { PushedFilter } from "./pushdown.ts";
 import type { TableInfo, TableManifest } from "./schema.ts";
@@ -628,7 +629,7 @@ export function sqlScan(
     }
     return out;
   }
-  const kc = keyColumn(index);
+  const kc = keyColumn(index, t)!;
   const rows = exec(sql, ...params);
   const out: ScannedRow[] = new Array(rows.length);
   for (let i = 0; i < rows.length; i++) {
@@ -741,7 +742,7 @@ function cached(cache: WeakMap<TableRuntime, Map<string, string>>, t: TableRunti
 function scanSql(t: TableRuntime, index: string, asc: boolean, dataOnly: boolean | "row", filter: PushedFilter | undefined): string {
   const k = `${index}\u0000${asc ? 1 : 0}${dataOnly === "row" ? 2 : dataOnly ? 1 : 0}${t.compact ? 1 : 0}${filter ? `\u0000${filter.sql}` : ""}`;
   return cached(scanSqlCache, t, k, () => {
-    const kc = keyColumn(index);
+    const kc = keyColumn(index, t)!;
     const col = q(kc);
     // `_rowid` is `_creationTime` in µs on compact storage: a primary-key range around the bounds, the key column the
     // exact filter.

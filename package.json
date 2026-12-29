@@ -24,7 +24,8 @@
     "lint:any": "bun scripts/check-any.ts",
     "lint:singletons": "bun scripts/check-singletons.ts",
     "lint:turn-guard": "bun scripts/check-turn-guard.ts",
-    "lint:test-waits": "bun scripts/check-test-waits.ts"
+    "lint:test-waits": "bun scripts/check-test-waits.ts",
+    "lint:stored-keys": "bun scripts/check-stored-keys.ts"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
