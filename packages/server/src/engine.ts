@@ -6,8 +6,10 @@ import { ESCAPE, inKeyRange, pointRange, rangeFor, stringifyValue, toJSONValue, 
 import { AggregateMaintainer, aggregateDoc, aggregateReader, aggregatesOf, aggregateTable, type AggregateSpec } from "./aggregate.ts";
 import { lit, q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import { writeShapeOf } from "./variants.ts";
-import { CLASSIC_STORAGE, docKey, indexFields, indexKey, legacyIdIndex, readSetFields, readSetSparse, selectById, storageOfSql, storedKeyOf, storedKeys, type CompactFormat, type StoredKey, type TableStorage } from "./ddl.ts";
-import { STORAGE_FORMAT_CONVERTED, storageConverted, storageAhead, storageTooNew } from "./storage.ts";
+import { CLASSIC_STORAGE, dbIndexesOf, docKey, indexFields, indexKey, readSetFields, readSetSparse, selectById, storedKeyOf, storedKeys, type CompactFormat, type StoredKey, type TableStorage } from "./ddl.ts";
+import { failUpgrade, planUpgrade, queueUpgrade, upgradeStates, upgradeStep, type UpgradeEstimate, type UpgradeOptions, type UpgradeProgress, type UpgradeState } from "./upgrade.ts";
+import { stopUpgrade, upgradeTables } from "./upgrade-state.ts";
+import { storageWith, STORAGE_FORMAT_CONVERTED, storageConverted, storageAhead, storageTooNew } from "./storage.ts";
 import { AppError, EmberError, errorInfo, type WireError } from "./errors.ts";
 import { BlobBodies, type BlobReader, type MutationBlobs } from "./blob-bodies.ts";
 import { blobPlan, BLOBS_KEPT, BlobStore, newBlobTx, noteBodies, shapeHasRefs, type BlobBacklog, type BlobPlan, type BlobTx } from "./blobs.ts";
@@ -516,6 +518,19 @@ export interface Engine {
   ensureTables(): boolean;
   /** Fills up to `limit` rows of a staged index (call until `done`). */
   backfillStep(limit?: number): BackfillProgress;
+  /**
+   * The upgrade of tables to key format 4 (docs/design/key-format-4.md §6). `queue`: these tables, or all that would change; what it
+   * takes. `step`: a piece of it (call until `done`). `fail`: a step threw this, and its table is given up. `stop`: of these tables, or all; one that has switched stays as it is.
+   */
+  readonly upgrade: {
+    /** Of these tables, or all. */
+    plan(tables?: readonly string[]): UpgradeEstimate[];
+    queue(tables?: readonly string[]): UpgradeEstimate[];
+    step(o?: Pick<UpgradeOptions, "limit" | "room">): UpgradeProgress;
+    fail(note: string): void;
+    stop(tables?: readonly string[]): string[];
+    states(): UpgradeState[];
+  };
   /** Whether a db index of `table` is ready: not staged (being backfilled after a schema change, `IndexNotReady`). */
   indexReady(table: string, index: string): boolean;
   /** Whether the shard holds anything of the app's: without it, `fromAuth` lets no operator in. */
@@ -678,7 +693,7 @@ const LACKS_OWN_SQL = `SELECT 1 AS x WHERE ${OWN_DDL.flatMap((sql) => {
 function storageFromSnapshot(snap: BootSnapshot, table: string): TableStorage {
   const t = snap.objects.get(table);
   if (!t || t.type !== "table") return CLASSIC_STORAGE;
-  return storageOfSql(t.sql, snap.objects.get(legacyIdIndex(table))?.type === "index");
+  return storageWith(t.sql, table, (name) => snap.objects.get(name)?.type === "index");
 }
 
 /** An item of a group-committed batch failed: its first pass is rolled back (runMutationBatch, commitMutationBatch). */
@@ -1041,9 +1056,7 @@ class EngineImpl implements Engine {
       const staged = snap.objects.has("_ember_indexes") ? this.driver.exec(`SELECT "tbl", "name", "kind", "cursor", "until" FROM "_ember_indexes" ORDER BY "tbl", "name"`).rows : [];
       this.nowMigrated();
       this.staged = new Map(staged.map((r) => [`${r.tbl}\u0000${r.name}`, { cursor: Number(r.cursor), until: Number(r.until) }] as const));
-      for (const t of this.tables.values()) {
-        this.setStorage(t, storageFromSnapshot(snap, t.name));
-      }
+      this.storageOf(snap);
       this.foreign = parseForeignIds(snap.meta?.get(FOREIGN_IDS_META));
       return { changed: false, fromVersion: from, toVersion: this.manifest.version, steps: [], staged: staged.map((r) => ({ table: String(r.tbl), index: String(r.name), kind: String(r.kind) })) };
     }
@@ -1108,9 +1121,27 @@ class EngineImpl implements Engine {
     for (const r of this.driver.exec(`SELECT type, name, sql FROM sqlite_master WHERE type IN ('table', 'index')`).rows) {
       snap.objects.set(String(r.name), { type: String(r.type), sql: typeof r.sql === "string" ? r.sql : "" });
     }
+    this.storageOf(snap);
+  }
+
+  private storageOf(snap: BootSnapshot): void {
+    this.mirrored = undefined;
     for (const t of this.tables.values()) {
       this.setStorage(t, storageFromSnapshot(snap, t.name));
+      if (snap.objects.has(upgradeTables(t.name)[0])) this.mirrored = Math.max(this.mirrored ?? 0, dbIndexesOf(t.manifest).filter((i) => i.sparse).length);
     }
+  }
+
+  /** Set while a table has the copy of an upgrade, whose triggers write each of its rows again: the most sparse indexes that such a table has. */
+  private mirrored: number | undefined;
+  /**
+   * What an app may write does not shrink while a table is upgraded: Durable Objects count the rows of the triggers too. A write of the row and
+   * k keys is 1 + k rows, and the copy adds at most 1 + 2k (a trigger for each key), each found by a read. A key that a patch takes out of a sparse
+   * index is no row for the table, and one for the copy.
+   */
+  private withMirror(l: Limits): Limits {
+    const sparse = this.mirrored;
+    return sparse === undefined ? l : { ...l, rowsWritten: l.rowsWritten * (3 + sparse), rowsRead: l.rowsRead + l.rowsWritten * (2 + sparse) };
   }
 
   /** What a table's storage decides: how it is read, and the keys its rows hold. */
@@ -1120,6 +1151,7 @@ class EngineImpl implements Engine {
     t.v3 = storage.v3;
     t.v4 = storage.v4;
     t.own = storage.own;
+    t.alt = storage.alt;
     t.keyIndexes = storedKeys(t.manifest, storage);
     t.keyIndexesOf = keyIndexesByField(t.keyIndexes);
   }
@@ -1142,6 +1174,33 @@ class EngineImpl implements Engine {
     }
     return progress;
   }
+
+  readonly upgrade: Engine["upgrade"] = {
+    plan: (tables) => {
+      this.ensureMigrated();
+      for (const x of tables ?? []) if (!Object.hasOwn(this.manifest.tables, x)) throw new EmberError("BadRequest", `The shard has no table ${JSON.stringify(x)}`);
+      return planUpgrade(this.driver, this.manifest, { shard: this.shardName() }, tables);
+    },
+    queue: (tables) => {
+      if (this.compactFormat !== undefined && this.compactFormat !== 4) throw new EmberError("BadRequest", `The app asks for tables of format ${this.compactFormat} (compactFormat), so that an older Ember can still open its shards: take it off to upgrade them`);
+      const some = this.upgrade.plan(tables).filter((p) => (tables || p.state === "ready" || p.state === "failed") && p.state !== "current" && p.state !== "skipped");
+      if (some.length) this.driver.transaction(() => queueUpgrade(this.driver, some.map((p) => p.table)));
+      return some;
+    },
+    step: (o) => {
+      this.ensureMigrated();
+      const p = upgradeStep(this.driver, this.manifest, { ...o, shard: this.shardName() });
+      // A copy that is made, or has the table's name, or is gone: `mirrored` and how the table is stored.
+      if (p.switched || p.phase === "queued" || p.done) {
+        this.refreshStorage();
+        this.driver.ifRolledBack?.(() => this.refreshStorage());
+      }
+      return p;
+    },
+    fail: (note) => failUpgrade(this.driver, note),
+    stop: (tables) => this.driver.transaction(() => upgradeStates(this.driver).flatMap((s) => ((s.phase !== "clean" || s.again) && (!tables || tables.includes(s.table)) && stopUpgrade(this.driver, s.table, false) ? [s.table] : []))),
+    states: () => upgradeStates(this.driver),
+  };
 
   private refreshStaged() {
     this.staged = new Map(
@@ -2698,11 +2757,11 @@ class EngineImpl implements Engine {
 
   /** What a mutation starts with. */
   private mutationState(fn: AnyRegisteredFunction, ctx: AuthCtx | undefined): MutationState {
-    const tx = this.tx(null, this.limitsOf(fn));
+    const tx = this.tx(null, this.withMirror(this.limitsOf(fn)));
     return {
       tx,
       // The applier's own writes have no counters; the app's code they run (triggers) has the app's, per write.
-      appTx: isGroupApplier(fn) && this.triggers.size ? this.tx(null, this.limits, tx) : undefined,
+      appTx: isGroupApplier(fn) && this.triggers.size ? this.tx(null, this.withMirror(this.limits), tx) : undefined,
       now: this.now(),
       random: seededRandom((Math.floor(this.random() * 2 ** 32) ^ (++this.mutationSeq * 2654435761)) >>> 0),
       changes: new ChangeMap(),

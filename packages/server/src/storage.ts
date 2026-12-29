@@ -25,8 +25,11 @@ import { idMicros } from "./ids.ts";
  * `own` (only with `v4`): every row holds the shard's own key in that field, and an index led by the field leaves it out
  * (`_s_<index>`). The table says so itself, with a virtual column `_own_<field>` whose expression is the encoded key: it takes no bytes
  * in a row, and a reader needs nothing but the table to give each row its whole key.
+ *
+ * `alt`: the SQLite indexes of its keys, and `<table>__by_id`, have `__b` at the end of their names. An upgrade (upgrade.ts) fills a copy
+ * beside the table it is to replace, whose names are taken, and SQLite does not rename an index. A comment in the CREATE TABLE text says so.
  */
-export type TableStorage = { compact: boolean; legacy: boolean; v3: boolean; v4: boolean; own?: OwnKey };
+export type TableStorage = { compact: boolean; legacy: boolean; v3: boolean; v4: boolean; own?: OwnKey; alt?: boolean };
 /** The shard key that the keys of a table leave out: the field, its value in every row, and `encodeKey([value])`. */
 export type OwnKey = { readonly field: string; readonly value: string; readonly key: Uint8Array };
 export const CLASSIC_STORAGE: TableStorage = { compact: false, legacy: false, v3: false, v4: false };
@@ -68,7 +71,12 @@ export function storageTooNew(stored: string): EmberError {
 export const storageConverted = (stored: string | undefined): boolean => stored === STORAGE_FORMAT_CONVERTED || stored === STORAGE_FORMAT_V3 || stored === STORAGE_FORMAT_V4;
 
 /** The partial `_id` index of a table converted to compact storage (rows written before the conversion). */
-export const legacyIdIndex = (table: string): string => `${table}__by_id`;
+export const legacyIdIndex = (table: string, alt?: boolean): string => indexObject(table, "by_id", alt);
+/** The name of the SQLite index behind an index of a table (`TableStorage.alt`). */
+export const indexObject = (table: string, index: string, alt: boolean | undefined): string => `${table}__${index}${alt ? "__b" : ""}`;
+/** In the CREATE TABLE text of a table whose storage is `alt`, after the type of `_id`, a column that is never dropped. */
+export const ALT_MARK = "/*b*/";
+const ALT_SQL = /"_id" TEXT NOT NULL \/\*b\*\//;
 const CLASSIC_ID = /"_id"\s+TEXT\s+NOT\s+NULL\s+UNIQUE/i;
 /** Whether a user table's CREATE TABLE text is compact storage. */
 export const isCompactSql = (sql: string): boolean => !CLASSIC_ID.test(sql);
@@ -137,22 +145,27 @@ const TIED_KEY = new RegExp(`"(?:${TIED_PREFIX}|${SHORT_PREFIX}|${OWN_PREFIX})[^
 export function storageOfSql(sql: string, legacy: boolean): TableStorage {
   if (!isCompactSql(sql)) return CLASSIC_STORAGE;
   const own = ownOfSql(sql);
-  return { compact: true, legacy, v3: isCompactV3Sql(sql), v4: !WHOLE_KEY.test(sql), ...(own ? { own } : {}) };
+  return { compact: true, legacy, v3: isCompactV3Sql(sql), v4: !WHOLE_KEY.test(sql), ...(own ? { own } : {}), ...(ALT_SQL.test(sql) ? { alt: true } : {}) };
+}
+/** `storageOfSql`, with whether an index of a name exists for `legacy`. */
+export function storageWith(sql: string, table: string, hasIndex: (name: string) => boolean): TableStorage {
+  const s = storageOfSql(sql, false);
+  return s.compact && hasIndex(legacyIdIndex(table, s.alt)) ? { ...s, legacy: true } : s;
 }
 
 /** The storage marker that a table with this CREATE TABLE text needs; undefined: every runtime that knows compact tables reads it. */
 export const markerOfSql = (sql: string): string | undefined => (!isCompactSql(sql) ? undefined : TIED_KEY.test(sql) ? STORAGE_FORMAT_V4 : isCompactV3Sql(sql) ? STORAGE_FORMAT_V3 : undefined);
 
 /** The SQL of the legacy-id index (compact tables converted from classic ones). */
-export const legacyIdIndexSql = (table: string): string =>
-  `CREATE UNIQUE INDEX ${q(legacyIdIndex(table))} ON ${q(table)} ("_id") WHERE "_legacy" IS NOT NULL`;
+export const legacyIdIndexSql = (table: string, alt?: boolean, on: string = table): string =>
+  `CREATE UNIQUE INDEX ${q(legacyIdIndex(table, alt))} ON ${q(on)} ("_id") WHERE "_legacy" IS NOT NULL`;
 
 /** Storage of an existing user table (one sqlite_master read). */
 export function readStorage(exec: (sql: string, ...params: SqlValue[]) => SqlRow[], table: string): TableStorage {
-  const rows = exec(`SELECT name, sql FROM sqlite_master WHERE (type = 'table' AND name = ?) OR (type = 'index' AND name = ?)`, table, legacyIdIndex(table));
+  const rows = exec(`SELECT name, sql FROM sqlite_master WHERE (type = 'table' AND name = ?) OR (type = 'index' AND name IN (?, ?))`, table, legacyIdIndex(table), legacyIdIndex(table, true));
   const sql = rows.find((r) => r.name === table)?.sql;
   if (typeof sql !== "string") return CLASSIC_STORAGE;
-  return storageOfSql(sql, rows.some((r) => r.name === legacyIdIndex(table)));
+  return storageWith(sql, table, (name) => rows.some((r) => r.name === name));
 }
 
 /**
@@ -168,7 +181,7 @@ export function selectById<R = SqlRow>(exec: (sql: string, ...params: SqlValue[]
     if (row) return row;
   }
   if (!storage.legacy) return undefined;
-  return exec(`SELECT ${columns} FROM ${q(table)} INDEXED BY ${q(legacyIdIndex(table))} WHERE "_id" = ? AND "_legacy" IS NOT NULL`, id)[0];
+  return exec(`SELECT ${columns} FROM ${q(table)} INDEXED BY ${q(legacyIdIndex(table, storage.alt))} WHERE "_id" = ? AND "_legacy" IS NOT NULL`, id)[0];
 }
 
 /**
@@ -203,7 +216,7 @@ export function selectByIds(
   read((m) => `SELECT ${columns} FROM ${q(table)} WHERE "_rowid" IN (${m})`, micros);
   if (storage.legacy) {
     const left = [...want].filter((id) => !out.has(id));
-    read((m) => `SELECT ${columns} FROM ${q(table)} INDEXED BY ${q(legacyIdIndex(table))} WHERE "_id" IN (${m}) AND "_legacy" IS NOT NULL`, left);
+    read((m) => `SELECT ${columns} FROM ${q(table)} INDEXED BY ${q(legacyIdIndex(table, storage.alt))} WHERE "_id" IN (${m}) AND "_legacy" IS NOT NULL`, left);
   }
   return out;
 }

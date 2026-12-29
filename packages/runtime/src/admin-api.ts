@@ -5,7 +5,7 @@
 // front of an older runtime shows "update the runtime" instead of failing on a 404. A runtime without this endpoint
 // is level 1 (the endpoints listed in `LEGACY_ADMIN_FEATURES` of the dashboard).
 
-import { compareCodePoints, DIR_PROTOCOL, EmberError, sha256Hex, E2EE_PLANNER_VERSION, isE2eeArmToken, checkReadOnlySql, errorCodesOf, BLOB_MAX_BYTES, fileKey, newImportKey, parseBlobKey, STUCK_PAGE_MAX, type StuckPage, SQL_PARAMS_MAX, SQL_ROWS_MAX, SQL_TEXT_MAX, type DashboardManifest, flattenFunctions, manifestProblem, type PreflightResult, replicatedTablesOf, REPLICATED_SOURCE, sourceMatches, type ActionStorage, type ForeignIds, type Identity, type ImportBatchResult, type ImportBodiesResult, type ImportBodiesTurn, type ImportBody, type ImportFileRow, type ImportFilesResult, type ImportFinishResult, type ImportHashPage, type ImportExportPage, type ImportMeta, blobHeaders, type BlobUsageDates } from "@freecorps/ember-server";
+import { compareCodePoints, DIR_PROTOCOL, EmberError, sha256Hex, E2EE_PLANNER_VERSION, isE2eeArmToken, checkReadOnlySql, errorCodesOf, BLOB_MAX_BYTES, fileKey, newImportKey, parseBlobKey, STUCK_PAGE_MAX, type StuckPage, SQL_PARAMS_MAX, SQL_ROWS_MAX, SQL_TEXT_MAX, type DashboardManifest, flattenFunctions, manifestProblem, type PreflightResult, replicatedTablesOf, REPLICATED_SOURCE, sourceMatches, type ActionStorage, type ForeignIds, type Identity, type ImportBatchResult, type ImportBodiesResult, type ImportBodiesTurn, type ImportBody, type ImportFileRow, type ImportFilesResult, type ImportFinishResult, type ImportHashPage, type ImportExportPage, type ImportMeta, blobHeaders, type BlobUsageDates, type UpgradeEstimate } from "@freecorps/ember-server";
 import { resolvedCrons, type EmberConfig, type EmberEnv } from "./config.ts";
 import { type FileRpc, readBody, ORPHAN_DELETE_MAX, ORPHAN_GRACE_MS, ORPHAN_PAGE_MAX, type OrphanDeleteResult, type OrphanSweepOptions, type OrphanSweepPage, type FileResult, type StuckCollectResult, putContent } from "./files.ts";
 import { ADMIN_MODULE, schemaSummary } from "./admin-data.ts";
@@ -30,7 +30,7 @@ import { parse } from "./wire.ts";
 import { validate, withDefaults } from "@freecorps/ember-values";
 
 /** Bumped whenever an admin endpoint is added or changes shape. */
-export const ADMIN_API_LEVEL = 48;
+export const ADMIN_API_LEVEL = 49;
 
 /** Issuer of the identities the dashboard runs functions as ("act as user"): functions can tell them apart. */
 export const DASHBOARD_ISSUER = "ember-dashboard";
@@ -252,7 +252,13 @@ export const ADMIN_FEATURES = [
   // level 48 (#812): in the pull layout, `global:main`'s source in `GET replicas` has `failing`: the shards that cannot apply what it publishes,
   // from the objects they write to the replicas bucket (`pull-failures.ts`)
   "replicas/failing",
+  // level 49 (#214): `POST storage/upgrade { shard, action: "plan" | "start" | "stop", tables? }`, the tables of a shard and the format of their index
+  // keys, and their upgrade to that of new tables (docs/design/key-format-4.md §6)
+  "storage/upgrade",
 ] as const;
+
+/** `POST storage/upgrade`. `working`: an upgrade, or the deletion of what one left, goes on. */
+export type StorageUpgradeAnswer = { databaseSize: number; working: boolean; tables: UpgradeEstimate[] };
 
 /** Id of the running Worker version (`version_metadata` binding EMBER_VERSION, set by `ember deploy`), or null. */
 function workerVersion(env: object): string | null {
@@ -371,6 +377,7 @@ export interface AdminShardRpc {
   dueList(shard: string): Promise<FileResult<DueListed[]>>;
   dueParked(shard: string, o: { table: string; index: string; cursor: string | null; limit: number }): Promise<FileResult<DueParkedPage>>;
   dueRetry(shard: string, o: { table: string; index: string; ids: string[] | null }): Promise<FileResult<{ retried: number }>>;
+  storageUpgrade(shard: string, o: { action: "plan" | "start" | "stop"; tables: string[] | null }): Promise<FileResult<StorageUpgradeAnswer>>;
   fileStuckCollect(shard: string, ids: string[], o: { graceMs: number }): Promise<FileResult<StuckCollectResult>>;
 }
 
@@ -1552,6 +1559,18 @@ async function handleOps(request: Request, url: URL, deps: AdminDeps, reply: (r:
     const shard = typeof b.shard === "string" ? b.shard : "";
     if (!deps.validShard(shard)) return deps.error(400, "bad_shard", `invalid shard ${JSON.stringify(b.shard)}`);
     return Response.json({ ok: true, shard, ...(await deps.stub(shard).dueArm(shard)) });
+  }
+  if (p === "/api/_ember/storage/upgrade") {
+    if (request.method !== "POST") return deps.error(405, "method_not_allowed", "use POST");
+    const b = await jsonBody(request);
+    const { action, tables } = b ?? {};
+    if (action !== "plan" && action !== "start" && action !== "stop") return deps.error(400, "bad_request", 'body must be a JSON object { shard, action: "plan" | "start" | "stop", tables? }');
+    const shard = typeof b?.shard === "string" ? b.shard : "";
+    if (!deps.validShard(shard)) return deps.error(400, "bad_shard", `invalid shard ${JSON.stringify(b?.shard)}`);
+    // Left out it means every table, so a malformed one is refused, never read as absent.
+    if (tables !== undefined && !(Array.isArray(tables) && tables.length > 0 && tables.every((t) => typeof t === "string"))) return deps.error(400, "bad_request", "tables: names of tables (leave it out for every table)");
+    const r = await deps.stub(shard).storageUpgrade(shard, { action, tables: (tables as string[] | undefined) ?? null });
+    return r.ok ? deps.json({ ok: true, value: r.value }) : deps.json({ ok: false, error: { code: r.code, message: r.message } }, statusOf(r.code));
   }
   if (p === "/api/_ember/due" || p === "/api/_ember/due/parked" || p === "/api/_ember/due/retry") return dueEndpoint(request, url, deps);
   if (p === "/api/_ember/crons/run") {

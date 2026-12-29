@@ -271,6 +271,13 @@ export const inBuckets = (i: Inst, api: Record<string, () => Promise<unknown>>):
   i.env = { ...i.env, SHARD: { idFromName: (name: string) => env.SHARD.idFromName(name), get: () => stub } };
 };
 
+/** Asks for the upgrade of the shard's tables (docs/design/key-format-4.md §6). */
+const upgradeOf = async (i: Inst, shard: string, tables: string[] | null = null) => {
+  // As under a version that no longer asks for an older format.
+  (i as unknown as { engine: { compactFormat: unknown } }).engine.compactFormat = undefined;
+  expect(await (i as unknown as Shard).storageUpgrade(shard, { action: "start", tables })).toMatchObject({ ok: true, value: { working: true } });
+};
+
 /** A turn, and what is there before it. */
 export interface Turn {
   setup?: (i: Inst, s: DurableObjectState, shard: string) => unknown;
@@ -717,6 +724,32 @@ export const turns: Record<string, Turn> = {
     },
     run: (i) => i.alarm(),
   },
+  "a storage upgrade that is asked for": {
+    from: { ...v1, compactFormat: 3 },
+    setup: (i, _s, shard) => mutate(i, shard, "t:add", { room: "a", n: 1 }),
+    run: (i, _s, shard) => upgradeOf(i, shard),
+    keeps: true,
+  },
+  ...Object.fromEntries(
+    // The first copy and its triggers, a batch, a comparison with the change of names, and the end, once what is left was deleted (an index or a table at a time: one write each).
+    // (Two rows: a batch is of two, `backfillChunk`.)
+    ([["the start", "queued"], ["a copied batch", "copy"], ["a compared batch and the switch", "verify"], ["the end", "clean"]] as const).map(([what, phase]): [string, Turn] => [
+      `a step of a storage upgrade: ${what}`,
+      {
+        from: { ...v1, compactFormat: 3 },
+        setup: async (i, s, shard) => {
+          for (const n of [1, 2]) await mutate(i, shard, "t:add", { room: "a", n });
+          await bootAs(v1)(i, s, shard);
+          await upgradeOf(i, shard, ["docs"]);
+          const at = () => s.storage.sql.exec("SELECT phase FROM _ember_upgrade").one().phase;
+          const left = () => s.storage.sql.exec("SELECT 1 AS x FROM sqlite_master WHERE name = '_ember_old_docs'").toArray().length;
+          while (at() !== phase || (phase === "clean" && left())) await i.alarm();
+        },
+        run: (i) => i.alarm(),
+        keeps: true,
+      },
+    ]),
+  ),
   "the first delivery of copies": {
     from: copies1,
     run: (i, _s, shard) => fillCopies(i, shard, ...copied()),

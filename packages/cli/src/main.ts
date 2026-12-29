@@ -10,7 +10,7 @@ import { codegen } from "./codegen/index.ts";
 import { envConfig, findProjectRoot, loadProject, previewEnvName, resolveDirectory, resolveEnv, workerName, type Project } from "./config.ts";
 import { migrateCommand, readMigrateRecord } from "./directory-migrate.ts";
 import { replicasMigrateCommand } from "./replicas-migrate.ts";
-import { dueArmCommand, dueArmOne, dueLs, dueLsLines, dueParked, dueParkedLines, dueRetry, dueTime, type DueOne } from "./due.ts";
+import { dueArmCommand, dueArmOne, dueLs, dueLsLines, dueParked, dueParkedLines, dueRetry, dueTime, type DueOne, environmentShards } from "./due.ts";
 import { servedVersions } from "./global-indexes.ts";
 import { indexForget, indexLookup, indexReady, indexStatus, keyOf, lookupLines, statusLines } from "./index-commands.ts";
 import { versionDirectoryReader } from "./deploy/directory.ts";
@@ -51,6 +51,7 @@ import { destroy } from "./destroy.ts";
 import { catalogShards, formatShardReport, inspectShard } from "./shards.ts";
 import { readDirectoryEnv } from "./directory-registry.ts";
 import { acceptCommand } from "./shards-accept.ts";
+import { upgradeCommand } from "./shards-upgrade.ts";
 import { formatShardListing, LOSSY_NOTE, shardListing, snapshotLabel, type ShardListing } from "./shards-ls.ts";
 import { directoryStatus, formatDirectoryStatus } from "./directory.ts";
 import { checkEnvArgs, DEV_VARS_FILE, envGet, envList, envRm, envSet, loadDevVars, readSecretValue, type EnvTarget } from "./env.ts";
@@ -193,6 +194,11 @@ Commands:
   shards accept <kind:key> --by <name> [--env name | --url URL] [--yes] [--json] [--admin-token T]
                                           Bring back a shard stopped by PartialWrite with its data as it is (the
                                           other way out is \`restore\`); the shard records who accepted
+  shards upgrade <kind:key> | --kind k | --all [--tables a,b] [--dry-run | --stop] [--rate N] [--yes] [--json]
+         [--env name | --url URL] [--admin-token T] [--force]
+                                          Store the tables of shards that exist in key format 4 (about a third to
+                                          two thirds of the bytes), while they serve. --dry-run: what it would save
+                                          and write; --stop: end the upgrades that have not switched yet
   shards directory status [--env name | --url URL] [--json] [--quarantine]
                                           The bucketed shard catalog's layout (the directory root's record, the
                                           legacy catalog's extent; read-only); --quarantine: the names the migration
@@ -1042,6 +1048,31 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       const shardsOptions = { ...sharedOptions, kind: { type: "string" }, by: { type: "string" }, yes: { type: "boolean" } } as const;
       const flag = { type: "boolean" } as const;
       const directoryOptions = { ...sharedOptions, yes: flag, "dry-run": flag, abort: flag, unlock: flag, "accept-quarantined": flag, "keep-legacy": flag, "drop-legacy": flag, quarantine: flag, "previous-instance": flag, "secrets-only": flag, bucket: { type: "string", multiple: true }, force: flag } as const;
+      const upgradeOptions = { ...sharedOptions, kind: { type: "string" }, yes: flag, all: flag, tables: { type: "string" }, "dry-run": flag, stop: flag, rate: { type: "string" }, force: flag } as const;
+      if (parseArgs({ args: rest, allowPositionals: true, strict: false, options: upgradeOptions }).positionals[0] === "upgrade") {
+        const { values: v, positionals: at } = parseArgs({ args: rest, allowPositionals: true, options: upgradeOptions });
+        const usage = "usage: ember shards upgrade <kind:key> | --kind k | --all [--tables a,b] [--dry-run | --stop] [--rate N] [--yes] [--json] [--env name | --url URL] [--force]";
+        if (at.length > 2 || [at[1] !== undefined, v.kind !== undefined, !!v.all].filter(Boolean).length !== 1 || (v["dry-run"] && v.stop) || (v.force && !at[1]) || v.kind === "") throw new Error(usage);
+        const tables = v.tables?.split(",").map((t) => t.trim()).filter(Boolean);
+        if (tables && !tables.length) throw new Error(usage);
+        const rate = shardsPerSecond(v.rate, "--rate");
+        const adminToken = v["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
+        if (!adminToken) throw new Error("shards upgrade uses the admin endpoints: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
+        const project = loadProject();
+        const env = v.env ? resolveEnv(project, v.env).name : undefined;
+        const target = { url: resolveBaseUrl(project, { ...(v.url ? { url: v.url } : {}), ...(env !== undefined ? { env } : {}) }), adminToken, ...(env !== undefined ? { headers: { "x-ember-env": env } } : {}) };
+        // Without --env there is no registry to ask what the catalog may miss: `ember dev`, or a URL.
+        const reg = env !== undefined && !at[1] ? await D1Registry.open(accountClient(project, undefined, env), registryName(v.registry), { create: false }) : undefined;
+        const ok = await upgradeCommand({
+          target,
+          ...(at[1] ? { shard: at[1] } : { kind: v.kind ?? null }),
+          ...(reg ? environmentShards({ exec: (sql: string, ...p: unknown[]) => reg.exec(sql, ...p), project: project.config.project, env: env!, target }) : { catalog: () => runtimeCatalog(target) }),
+          ...(tables ? { tables } : {}),
+          ...(rate !== undefined ? { rate } : {}),
+          ...(v["dry-run"] ? { dryRun: true } : {}), ...(v.stop ? { stop: true } : {}), ...(v.force ? { force: true } : {}), ...(v.yes ? { yes: true } : {}), ...(v.json ? { json: true } : {}),
+        });
+        return ok ? 0 : 1;
+      }
       const isDirectory = parseArgs({ args: rest, allowPositionals: true, strict: false, options: shardsOptions }).positionals[0] === "directory";
       const { values, positionals } = isDirectory
         ? parseArgs({ args: rest, allowPositionals: true, options: directoryOptions })
@@ -1087,7 +1118,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         } else console.log(formatShardListing(listing));
         return 0;
       }
-      if ((sub !== "inspect" && sub !== "accept") || !shard || positionals.length > 2) throw new Error("usage: ember shards ls [--env name] [--kind k] [--json] [--admin-token T] | ember shards inspect <kind:key> [--env name | --url URL] [--json] | ember shards accept <kind:key> --by <name> [--env name | --url URL] [--yes] [--json]");
+      if ((sub !== "inspect" && sub !== "accept") || !shard || positionals.length > 2) throw new Error("usage: ember shards ls [--env name] [--kind k] [--json] [--admin-token T] | ember shards inspect <kind:key> [--env name | --url URL] [--json] | ember shards accept <kind:key> --by <name> [--env name | --url URL] [--yes] [--json] | ember shards upgrade <kind:key> | --kind k | --all [--dry-run]");
       const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
       if (!adminToken) throw new Error(`shards ${sub} reads the shard through the admin endpoints: set EMBER_ADMIN_TOKEN (or pass --admin-token)`);
       // Without --env and --url: the local `ember dev`.

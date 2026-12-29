@@ -12,7 +12,7 @@ import { OUTBOX_DDL } from "./external.ts";
 import type { IndexKind } from "./indexKinds.ts";
 import { fieldOf, layoutOf, tableLayout, type Layout } from "./layout.ts";
 import type { SchemaManifest, TableManifest } from "./schema.ts";
-import { CLASSIC_STORAGE, keyColumn, leftOut, ownColumnSql, type KeyForm, type OwnKey, type TableStorage } from "./storage.ts";
+import { ALT_MARK, CLASSIC_STORAGE, indexObject, keyColumn, leftOut, ownColumnSql, type KeyForm, type OwnKey, type TableStorage } from "./storage.ts";
 import type { Doc, IndexSpec, OwnedObject } from "./types.ts";
 
 export { CLASSIC_STORAGE, isCompactSql, isCompactV3Sql, legacyIdIndex, legacyIdIndexSql, readStorage, selectById, storageOfSql, type TableStorage } from "./storage.ts";
@@ -118,13 +118,13 @@ const storageOf = (compact: CompactFormat | false, own?: OwnKey): TableStorage =
 /**
  * CREATE TABLE of a user table. `compact`: the compact format (storage.ts), or false for classic storage. No default
  * format: a table of format 3 or 4 needs the shard's storage marker set with it (migrate.ts `applyMigration`), so callers
- * say which one they create. `legacy`: the `_legacy` column of a table converted from classic storage.
+ * say which one they create. `legacy`: the `_legacy` column of a table converted from classic storage. `alt`: storage.ts `TableStorage.alt`.
  */
-export function createTableSql(table: string, layout: Layout, t: TableManifest, compact: CompactFormat | false = false, legacy = false, own?: OwnKey): string {
+export function createTableSql(table: string, layout: Layout, t: TableManifest, compact: CompactFormat | false = false, legacy = false, own?: OwnKey, alt = false): string {
   const storage = storageOf(compact, own);
   const cols = [
     `"_rowid" INTEGER PRIMARY KEY`,
-    compact ? `"_id" TEXT NOT NULL` : `"_id" TEXT NOT NULL UNIQUE`,
+    compact ? `"_id" TEXT NOT NULL${alt ? ` ${ALT_MARK}` : ""}` : `"_id" TEXT NOT NULL UNIQUE`,
     `"_creationTime" REAL NOT NULL`,
     ...layout.columns.map((c) => `${q(c.field)} ${c.spec.sqlType}`),
     `"_json" TEXT NOT NULL DEFAULT '{}'`,
@@ -137,19 +137,23 @@ export function createTableSql(table: string, layout: Layout, t: TableManifest, 
 
 export type OwnedByIndex = { index: IndexSpec; objects: OwnedObject[] };
 
+/** The SQLite index of a `db` index in this storage. `on`: the table that has it, if not yet by its name (upgrade.ts). Undefined: it needs none. */
+export function dbIndexObject(table: string, spec: IndexSpec, storage: TableStorage, on = table): OwnedObject | undefined {
+  const column = spec === CREATION_INDEX && storage.compact ? undefined : keyColumn(spec, storage);
+  if (column === undefined) return undefined;
+  const name = indexObject(table, spec.name, storage.alt);
+  // Sparse: a partial index over the documents that have every field (the others keep a NULL key).
+  return { type: "index", name, sql: `CREATE INDEX ${q(name)} ON ${q(on)} (${q(column)})${spec.sparse ? ` WHERE ${q(column)} IS NOT NULL` : ""}` };
+}
+
 /** Every object backing the table's indexes in this storage, grouped by index. */
 export function ownedObjects(table: string, t: TableManifest, kinds: ReadonlyMap<string, IndexKind>, layout: Layout, storage: TableStorage): OwnedByIndex[] {
   const out: OwnedByIndex[] = [];
   for (const spec of [CREATION_INDEX, ...t.indexes]) {
-    if ((spec === CREATION_INDEX && storage.compact) || (spec.kind === "db" && keyColumn(spec, storage) === undefined)) {
-      // The primary key is the order: no SQLite object (format 2 keeps an unindexed key column).
-      out.push({ index: spec, objects: [] });
-    } else if (spec.kind === "db") {
-      const name = `${table}__${spec.name}`;
-      // Sparse: a partial index over the documents that have every field (the others keep a NULL key).
-      const col = q(keyColumn(spec, storage)!);
-      const where = spec.sparse ? ` WHERE ${col} IS NOT NULL` : "";
-      out.push({ index: spec, objects: [{ type: "index", name, sql: `CREATE INDEX ${q(name)} ON ${q(table)} (${col})${where}` }] });
+    if (spec.kind === "db") {
+      // None: the primary key is the order (format 2 keeps an unindexed key column).
+      const o = dbIndexObject(table, spec, storage);
+      out.push({ index: spec, objects: o ? [o] : [] });
     } else {
       const kind = kinds.get(spec.kind);
       if (!kind) throw new Error(`Unknown index kind ${spec.kind} (table ${table}, index ${spec.name})`);

@@ -1,6 +1,7 @@
 // What a shard computes from its documents, rebuilt from them: the end of an import (importer.ts) and an operator who
 // accepts the data a half-saved transaction left (docs/design/partial-writes.md §5, #493).
 
+import { hasUpgrades, stopUpgrade, UPGRADE_TABLE, upgradeTables } from "./upgrade-state.ts";
 import { AGGREGATE_KIND } from "./aggregate.ts";
 import { CREATION_INDEX, ownedObjects, SYSTEM_DDL } from "./ddl.ts";
 import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
@@ -133,6 +134,15 @@ function finishConversions(driver: SqlDriver, m: SchemaManifest, cur: Introspect
       driver.exec(cur.tables.has(table) ? `DROP TABLE ${q(copy)}` : `ALTER TABLE ${q(copy)} RENAME TO ${q(table)}`);
       changed = true;
     }
+  }
+  // An upgrade cut while the copy took the table's name: it was full, and compared. Any other is started again (upgrade.ts).
+  if (!hasUpgrades(driver)) return changed;
+  for (const { tbl } of driver.exec(`SELECT "tbl" FROM "${UPGRADE_TABLE}"`).rows) {
+    const table = String(tbl);
+    const [copy] = upgradeTables(table);
+    if (!cur.tables.has(table) && driver.exec(`SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = ?`, copy).rows.length) driver.exec(`ALTER TABLE ${q(copy)} RENAME TO ${q(table)}`);
+    stopUpgrade(driver, table, true, true);
+    changed = true;
   }
   return changed;
 }

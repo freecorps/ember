@@ -67,12 +67,12 @@ const write = mutationGeneric({
   },
 });
 
-function shard(compactFormat: 3 | 4, seed: number, now = 1_700_000_000_000, own = false) {
+function shard(compactFormat: 2 | 3 | 4, seed: number, now = 1_700_000_000_000, own = false, name: () => string | null = () => `org:${ORG}`) {
   const driver = createNodeSqliteDriver();
   const clock = { now };
-  const engine = createEngine({ schema: own ? ownSchema : schema, functions: { t: { read, write } }, driver, compactFormat, ...(own ? { shardName: () => `org:${ORG}` } : {}), now: () => clock.now, random: seededRandom(seed) });
+  const engine = createEngine({ schema: own ? ownSchema : schema, functions: { t: { read, write } }, driver, compactFormat, ...(own ? { shardName: name } : {}), now: () => clock.now, random: seededRandom(seed) });
   engine.migrate();
-  return { driver, engine, clock };
+  return { driver, engine, clock, step: undefined as (() => void) | undefined };
 }
 type Shard = ReturnType<typeof shard>;
 const outcome = (fn: () => unknown): unknown => {
@@ -93,13 +93,34 @@ const ORGS: unknown[] = [ORG, ORG, ORG, ORG, ORG, ORG, ORG, ORG, "", "a\0", "a\0
 
 /** What each read of a walk gave, so that a model whose reads all fail alike is no proof. */
 const seen: string[] = [];
+/** Upgrades that ended while a walk was reading. */
+let switches = 0;
 
-function walk(seed: number, own: boolean) {
+/** `upgraded`: the second shard is of an older format, or keeps the shard key, and is upgraded while the walk writes and reads. */
+function walk(seed: number, own: boolean, upgraded = false) {
   const INDEXES = own ? OWN : PLAIN;
   const r = seededRandom(seed);
   const pick = <T,>(xs: readonly T[]): T => xs[Math.floor(r() * xs.length)]!;
-  const [a, b] = [shard(3, seed, undefined, own), shard(4, seed, undefined, own)];
+  let name: string | null = `org:${ORG}`;
+  const born = upgraded ? (own ? pick([2, 3, 4] as const) : pick([2, 3] as const)) : 4;
+  // (Of format 4 without knowing its name: a table that keeps the shard key.)
+  if (upgraded && born === 4) name = null;
+  const [a, b] = [shard(3, seed, undefined, own), shard(born, seed, undefined, own, () => name)];
+  name = `org:${ORG}`;
+  if (upgraded) {
+    // As a deploy that no longer asks for an old format.
+    (b.engine as any).compactFormat = 4;
+    const [mode, start] = [r(), Math.floor(r() * 80)];
+    let calls = 0;
+    const done = () => !b.engine.upgrade.states().length;
+    b.step = () => {
+      if (++calls === start || (calls > start && r() < 0.01)) b.engine.upgrade.queue();
+      if (calls >= start && r() < 0.6) for (let k = mode < 0.3 ? 1 : 1 + Math.floor(r() * 6); k > 0 && !done(); k--) if (b.engine.upgrade.step({ limit: pick([1, 2, 7, 50]) }).switched) switches++;
+      if (r() < 0.01) b.engine.upgrade.stop();
+    };
+  }
   const both = <T,>(what: (s: Shard) => T): T => {
+    b.step?.();
     const [x, y] = [outcome(() => what(a)), outcome(() => what(b))];
     expect(y, `SEED=${seed}`).toEqual(x);
     return y as T;
@@ -177,6 +198,13 @@ function walk(seed: number, own: boolean) {
       }
     }
   }
+  if (upgraded) {
+    b.engine.upgrade.queue();
+    for (let k = 0; !b.engine.upgrade.step({ limit: 20 }).done; k++) expect(k, `SEED=${seed}`).toBeLessThan(500);
+    const left = b.driver.exec("SELECT name FROM sqlite_master WHERE name LIKE '\\_ember\\_up\\_%' ESCAPE '\\' OR name LIKE '\\_ember\\_old\\_%' ESCAPE '\\'").rows;
+    const plan = b.engine.upgrade.plan().map((p) => [p.state, p.format, p.without]);
+    expect([left, b.engine.upgrade.states(), plan, b.driver.exec("PRAGMA integrity_check").rows], `SEED=${seed}`).toEqual([[], [], [["current", 4, own ? "org" : undefined]], [{ integrity_check: "ok" }]]);
+  }
   // Below the cursors, whose digest refuses most bytes that nobody made: any bounds, and every key as it is.
   const t3 = (a.engine as any).table("t");
   const t4 = (b.engine as any).table("t");
@@ -210,6 +238,14 @@ describe("format 4 against format 3", () => {
   test("the same without the shard key, asked for with it and with others", () => {
     seen.length = 0;
     for (let i = 0; i < WALKS; i++) walk(SEED + i, true);
+    expect(seen.filter((x) => x === "rows").length / seen.length).toBeGreaterThan(0.4);
+  }, 600_000);
+
+  test.each([["", false], [", and leaves the shard key out", true]] as const)("the same of a table that is upgraded meanwhile%s", (_, own) => {
+    seen.length = 0;
+    switches = 0;
+    for (let i = 0; i < WALKS; i++) walk(SEED + i, own, true);
+    expect(switches).toBeGreaterThan(WALKS / 3);
     expect(seen.filter((x) => x === "rows").length / seen.length).toBeGreaterThan(0.4);
   }, 600_000);
 
@@ -392,7 +428,7 @@ describe("which tables are of format 4", () => {
       const report = e.migrate();
       const staged = report.staged.map((x) => x.index);
       while (!e.backfillStep(1).done);
-      return { staged, steps: report.steps.map((x) => x.op), tx: (fn: (db: any) => unknown) => e.runMutation(mutationGeneric({ handler: (ctx) => fn(ctx.db) }) as any).value as any, all: (index: string, org: unknown = "a") => (e.runQuery(queryGeneric({ handler: (ctx) => (ctx.db as any).query("t").withIndex(index, (q: any) => q.eq("org", org)).collect() }) as any).value as Row[]).map((x) => [x.org, x.s]) };
+      return { engine: e, staged, steps: report.steps.map((x) => x.op), tx: (fn: (db: any) => unknown) => e.runMutation(mutationGeneric({ handler: (ctx) => fn(ctx.db) }) as any).value as any, all: (index: string, org: unknown = "a") => (e.runQuery(queryGeneric({ handler: (ctx) => (ctx.db as any).query("t").withIndex(index, (q: any) => q.eq("org", org)).collect() }) as any).value as Row[]).map((x) => [x.org, x.s]) };
     };
     let clock = 0;
     const forms = (d: ReturnType<typeof createNodeSqliteDriver>) => [
@@ -519,6 +555,25 @@ describe("which tables are of format 4", () => {
       const none = open(d, notes(v.optional(v.string())).index("by_s", ["s"]));
       expect([none.steps.includes("keepShardKey"), forms(d)]).toEqual([true, ["_t_by_s", "t__by_s"]]);
       expect(none.tx((db) => db.insert("t", { s: "z" }))).toMatch(/^t_/);
+    }, 60_000);
+
+    test("a table of many rows whose only index with it changes its fields takes another key, and so does one that is upgraded", () => {
+      const d = createNodeSqliteDriver();
+      open(d, both(notes().shard("org", "org"))).tx((db) => db.insert("t", { org: "a", s: "x" }));
+      d.exec(MANY);
+      const copy = createNodeSqliteDriver();
+      open(copy, both(notes().shard("org", "org"))).tx((db) => db.insert("t", { org: "a", s: "x" }));
+      copy.exec(MANY);
+      // (An index of the same name: what it stored goes, whatever it is.)
+      const changed = open(d, defineTable({ org: v.string(), s: v.string(), n: v.optional(v.number()) }).index("by_s", ["s"]).index("by_org_s", ["org", "n"]));
+      expect([changed.steps.includes("keepShardKey"), changed.staged]).toEqual([true, ["by_org_s"]]);
+      expect(changed.tx((db) => db.insert("t", { org: "b", s: "z" }))).toMatch(/^t_/);
+      const kept = open(copy, both(notes()));
+      expect(kept.steps).toEqual(["noop"]);
+      kept.engine.upgrade.queue();
+      while (!kept.engine.upgrade.step({ limit: 20_000 }).done);
+      expect(kept.tx((db) => db.insert("t", { org: "b", s: "z" }))).toMatch(/^t_/);
+      expect([kept.all("by_org_s", "b"), forms(copy).includes("_own_org")]).toEqual([[["b", "z"]], false]);
     }, 60_000);
 
     test("a table that had many rows, and has few, has it put back", () => {
