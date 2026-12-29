@@ -49,7 +49,7 @@ function withinSection(within: WithinCandidate[]): string[] {
     "",
     "Suggestions: nothing here was applied. A mutation inserts the parent and the child together, so the child may belong within it: " +
       "`.within(parent, field)` on its table refuses a child whose parent is not there, can delete the children with their parent (`{ onDelete: \"cascade\" }`), and keeps them in one object if a tenant is ever split over several. " +
-      "The field cannot change afterwards, and a table has one parent. Leave it out where the parent is the tenant itself (an organization and its members): all of the tenant's rows would be one group, which cannot be split.",
+      "Ask of each whether the rows would go when the parent is deleted: an id may also just point at something made beside it. The field cannot change afterwards, and a table has one parent. Leave it out where the parent is the tenant itself (an organization and its members): all of the tenant's rows would be one group, which cannot be split.",
     "",
     "| Table | Add | Written together at |",
     "|---|---|---|",
