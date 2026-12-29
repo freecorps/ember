@@ -191,8 +191,14 @@ describe("--partition", () => {
     const of = (i: number) => ({ partition: { i, n: 2 } });
     const [mine, others] = [1, 2].map((i) => Array.from({ length: ORGS }, (_, k) => `org:o${k}`).filter((s) => isMine({ i, n: 2 })(s))) as [string[], string[]];
     const digest = async (o: Partial<ConvexImportOptions> = {}) => (await t.run({ plan: true, ...of(1), ...o })).digest!;
+    // What one run sends by the last `route` below.
+    const last = (table: string, d: Record<string, unknown>) => (byOrg(table, d) === mine[0] ? others[1]! : byOrg(table, d));
+    const one = target();
+    route = last;
+    await one.run();
+    rmSync(files, { recursive: true });
+    route = byOrg;
     await t.run({ ...of(1), digest: await digest() });
-    const there = t.all();
     const refused = async (why: RegExp) => {
       const calls = t.calls();
       await expect(digest()).rejects.toThrow(why);
@@ -210,14 +216,16 @@ describe("--partition", () => {
     // Files alone.
     route = (table, d) => (table === "_storage" ? others[0]! : byOrg(table, d));
     await refused(/documents of _storage another/);
-    route = (table, d) => (byOrg(table, d) === mine[0] ? others[1]! : byOrg(table, d));
+    route = last;
     await refused(/another shard now \(notes/);
     // (The plan of --fresh is what the next run sends, without --fresh.)
     const fresh = await digest({ fresh: true });
     await t.run({ ...of(1), digest: fresh });
     await t.run({ ...of(1), digest: fresh });
     await t.run({ ...of(2), digest: fresh });
-    expect(there.filter((x) => !t.all().some((y) => y.slice(2) === x.slice(2)) && !x.startsWith("org:"))).toEqual([]);
+    // (Without how often: --fresh sends again what was there.)
+    const sent = new Set(t.all().map((x) => x.replace(/^\d+ /, "")));
+    expect(one.all().map((x) => x.replace(/^\d+ /, "")).filter((x) => !sent.has(x))).toEqual([]);
     route = byOrg;
     await refused(/another shard now/);
   });
