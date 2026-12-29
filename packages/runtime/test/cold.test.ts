@@ -63,7 +63,7 @@ const call = async (kind: "query" | "mutation", shard: string, fn: string, args:
 
 const seed = (shard: string, o: { days: number[]; lines: number }) => call("mutation", shard, "seed", { org: shard.slice(4), ...o });
 
-type Inst = Pick<Shard, "inspect" | "status" | "importBegin" | "importBatch" | "importLoad" | "importFinish"> & { env: Record<string, unknown>; cold: { running: boolean; commands: number; retry: { until: number }; wait: { until: number }; lastError: string | null; changed(): void; nextAt(now: number): number[] }; commitCold(fn: () => unknown[]): void; armAlarm(): void };
+type Inst = Pick<Shard, "inspect" | "status" | "importBegin" | "importBatch" | "importLoad" | "importFinish"> & { env: Record<string, unknown>; cold: { running: boolean; commands: number; retry: { until: number }; wait: { until: number }; lastError: string | null; changed(): void; nextAt(now: number): number[]; holdForImport(): void }; restoring: number | null; refused: { code: string; message: string } | null; commitCold(fn: () => unknown[]): void; armAlarm(): void };
 const inside = <T>(shard: string, f: (i: Inst, s: DurableObjectState) => T | Promise<T>): Promise<T> => runInDurableObject(shardStub(shard), (i, s) => f(i as unknown as Inst, s));
 const real = env.EMBER_FILES as unknown as ColdBucket & R2Bucket;
 const bucket = (shard: string, b: Partial<ColdBucket>) =>
@@ -444,8 +444,10 @@ describe("operators", () => {
     COLD_MOVER.verifyFiles = 1;
     try {
       expect([await verify(), await verify(1)]).toEqual([{ ...all, files: 1, documents: 10, next: 1 }, { ...all, files: 1, documents: 10 }]);
+      Object.assign(COLD_MOVER, { verifyFiles: was.verifyFiles, verifyBytes: 1 });
+      expect(await verify()).toMatchObject({ files: 1, next: 1 });
     } finally {
-      COLD_MOVER.verifyFiles = was.verifyFiles;
+      Object.assign(COLD_MOVER, { verifyFiles: was.verifyFiles, verifyBytes: was.verifyBytes });
     }
     const [a, b] = await filesOf(shard);
     const bytes = await (await real.get(a!.key))!.arrayBuffer();
@@ -461,6 +463,39 @@ describe("operators", () => {
     expect(await problem()).toMatchObject([{ file: 1, problem: "9 of its documents count, not 10" }, { file: 2 }]);
   });
 
+  it("have a file that still moves compared as far as its rows have left", async () => {
+    const shard = fresh();
+    await seed(shard, { days: [40, 41], lines: 9 });
+    await oneTurn(shard, { n: 0 });
+    COLD_MOVER.on = false;
+    try {
+      expect(await filesOf(shard)).toMatchObject([{ state: "moving", rows: 20, upto: 10 }]);
+      expect((await admin("GET", `cold/verify?shard=${shard}`)).value).toMatchObject({ files: 1, documents: 10, wrong: [] });
+    } finally {
+      COLD_MOVER.on = true;
+    }
+  });
+
+  it("see what old rows wait for, and until when", async () => {
+    const shard = fresh();
+    await seed(shard, { days: [40], lines: 1 });
+    await inside(shard, (i) => i.cold.holdForImport());
+    const { value } = await admin("GET", `cold?shard=${shard}`);
+    expect([value.tables, value.waitsFor, Math.round((value.next - Date.now()) / DAY)]).toEqual([[], "an import", 7]);
+  });
+
+  it("are refused by a shard that is stopped, or in a restore", async () => {
+    const { shard, orders } = await archived();
+    const restore = () => admin("POST", "cold/restore", { shard, id: orders[0], holdMs: 1 });
+    await inside(shard, (i) => void (i.restoring = 1));
+    expect(await restore()).toMatchObject({ status: 503, error: { code: "Unavailable", message: expect.stringContaining("a restore goes first") } });
+    await inside(shard, (i) => void (i.restoring = null));
+    await inside(shard, (i) => void (i.refused = { code: "MigrationRefused", message: "no" }));
+    expect([await restore(), await admin("GET", `cold/verify?shard=${shard}`)]).toMatchObject([1, 2].map(() => ({ status: 409, error: { code: "MigrationRefused" } })));
+    await inside(shard, (i) => void (i.refused = null));
+    expect((await filesOf(shard)).map((f) => f.back)).toEqual([0, 0]);
+  });
+
   it("get the group of a document back, which leaves again when its time is over", async () => {
     const { shard, orders, before } = await archived();
     const [file] = await filesOf(shard);
@@ -470,6 +505,8 @@ describe("operators", () => {
     expect(await everything(shard)).toEqual({ ...before, hot: before.hot + 5, cold: before.cold - 5 });
     expect((await filesOf(shard)).map((f) => [f.state, f.back])).toEqual([["done", 5], ["done", 0]]);
     expect((await admin("GET", `cold?shard=${shard}`)).value).toMatchObject({ tables: [{ documents: 15 }], held: { restored: 1 } });
+    // (It is the next one to leave. The one of 20 days does in 13.)
+    expect(Math.round(((await admin("GET", `cold?shard=${shard}`)).value.next - Date.now()) / DAY)).toBe(10);
     expect((await admin("GET", `cold/verify?shard=${shard}`)).value).toMatchObject({ documents: 15, wrong: [] });
     // Again: there is nothing of it left there.
     expect((await admin("POST", "cold/restore", { shard, id: line._id, holdMs: 0 })).value).toMatchObject({ documents: 0 });
@@ -483,7 +520,9 @@ describe("operators", () => {
 
   it("get a time back, one file for a request", async () => {
     const { shard, before } = await archived();
-    const range = { shard, table: "orders", from: ago(46), to: ago(36), holdMs: 7 * DAY };
+    // (Until the one of 35 days: the end is not in it.)
+    const { to } = (await admin("GET", `cold?shard=${shard}`)).value.tables[0];
+    const range = { shard, table: "orders", from: ago(46), to, holdMs: 7 * DAY };
     const first = (await admin("POST", "cold/restore", range)).value;
     expect(first).toEqual({ groups: 1, documents: 5, moved: 0, next: 1 });
     expect((await admin("POST", "cold/restore", { ...range, after: first.next })).value).toEqual({ groups: 1, documents: 5, moved: 0, next: null });

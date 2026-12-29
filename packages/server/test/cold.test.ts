@@ -355,6 +355,12 @@ describe.each(FORMATS)("restored rows, %s", (name, opts) => {
     expect([t.cold.files("done").length, docs(t, "orders").map((d) => d._id).sort()]).toEqual([1, [ids[1], ids[2]].sort()]);
     expect(back(t, a).rows).toBe(5);
     expect(t.cold.files("gone").length).toBe(1);
+    // One whose rows are all back when it ends holds nothing either.
+    t.clock.now += 8 * DAY;
+    const b = archive(t, { turn: 1, stop: 1 });
+    expect(back(t, b).rows).toBe(5);
+    t.driver.transaction(() => t.cold.end(t.cold.files("moving")[0]!, t.clock.now));
+    expect([t.cold.files("done"), t.cold.files("gone").length]).toEqual([[], 2]);
   });
 });
 
@@ -398,6 +404,32 @@ test("a table that was stored anew since gives a row the place of its time, or t
   expect([r.moved, moved > 0]).toEqual([moved, true]);
   expect(t.run((db: any) => ids.map((id) => db.query("lines").withIndex("by_order", (q: any) => q.eq("order", id)).collect().length)).value).toEqual([1, 1, 1]);
   expect(new Set(t.sql(`SELECT "_rowid" AS r FROM "orders"`).map((x) => x.r)).size).toBe(4);
+});
+
+test("a row that is new does not get the place of one that came back", () => {
+  const old = at();
+  order(old, 40 * DAY, 0);
+  const a = archive(old);
+  const t = at(shop, { driver: old.driver });
+  t.clock.now = NOW - 1000;
+  order(t, 0, 0);
+  back(t, a);
+  t.clock.now = NOW;
+  for (let i = 0; i < 3; i++) order(t, 0, 0);
+  expect(docs(t, "orders").length).toBe(5);
+});
+
+test("the status counts what counts, and the holds that hold", () => {
+  const t = at();
+  const ids = [40, 50, 60].map((d) => order(t, d * DAY));
+  const a = archive(t);
+  back(t, a, (id) => id === ids[1], NOW + DAY);
+  t.driver.transaction(() => t.cold.hold(ids[2]!, NOW + 2 * DAY, "size"));
+  const table = { table: "orders", by: "closedAt", files: 1, documents: 10, bytes: expect.any(Number), from: NOW - 60 * DAY, to: NOW - 40 * DAY };
+  expect(t.cold.status(NOW)).toEqual({ tables: [table], held: { restored: 1, tooLarge: 1 }, deleting: { files: 0, bytes: 0 } });
+  expect(t.cold.status(NOW + DAY)).toMatchObject({ held: { restored: 0, tooLarge: 1 } });
+  back(t, a);
+  expect(t.cold.status(NOW)).toMatchObject({ tables: [], deleting: { files: 1, bytes: t.cold.files("gone")[0]!.bytes } });
 });
 
 test("a file whose documents do not count as the shard says is found out", () => {

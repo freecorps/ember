@@ -218,9 +218,10 @@ const comesBack = (i: Inst) => {
 export const oldRowsWhole = (d: string): boolean => {
   const count = (table: string) => rowsOf(d, table).length;
   const [file] = rowsOf(d, "_ember_cold");
-  const upto = Number(file?.[11] ?? 0) - Number(file?.[15] ?? 0);
+  const back = Number(file?.[15] ?? 0);
+  const upto = Number(file?.[11] ?? 0) - back;
   const refs = rowsOf(d, "_ember_cold_refs").reduce((n, r) => n + Number(r[3]), 0);
-  return count("old") + count("oldParts") + upto === 6 && count("_ember_cold_ids") === upto && refs === upto / 2 && (file?.[14] ?? null) === null;
+  return count("old") + count("oldParts") + upto === 6 && count("_ember_cold_ids") === upto && refs === upto / 2 && count("_ember_cold_held") === back / 2 && (file?.[14] ?? null) === null;
 };
 /** Fills this shard's copies, as their sources do. */
 export const fillCopies = async (i: Inst, shard: string, role: unknown, value: unknown): Promise<void> => {
