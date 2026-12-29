@@ -31,7 +31,7 @@ export function misplaced(
     if (x === own.value) return undefined;
     // (The rule below says it better, unless it has nothing against the value.)
     if (!s || !shard || `${s.name}:${keyOf(x)}` === shard) {
-      return { message: `${table}.${own.field} must be the string ${JSON.stringify(own.value)} in every row of this shard, whose index keys leave it out`, data: { table, field: own.field, expected: own.value, shard: shard ?? "" } };
+      return { message: `${table}.${own.field} must be the string ${JSON.stringify(own.value)} in every row of this shard, whose index keys leave it out (docs/design/key-format-4.md §6)`, data: { table, field: own.field, expected: own.value, shard: shard ?? "" } };
     }
   }
   if (!s || !shard) return undefined;

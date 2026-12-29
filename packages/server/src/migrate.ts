@@ -393,12 +393,18 @@ const stringsAlone = (s: Shape): boolean =>
  * The shard key that the index keys of a table leave out in `shard` when its rows all hold it (docs/design/key-format-4.md §2): one of a
  * `.shard(kind, field)` table, in a shard of that kind, of a type with one encoding per shard: a number or a union has more (`0` and `-0`, `5` and `"5"`).
  */
-function ownOf(t: TableManifest, shard: string | null | undefined): OwnKey | undefined {
+function ownOf(table: string, t: TableManifest, shard: string | null | undefined): OwnKey | undefined {
   const s = t.shard;
   if (!s || !shard?.startsWith(`${s.name}:`)) return undefined;
   const f = shapeAtPath(t.document, s.field);
-  return f && !f.optional && stringsAlone(f.shape) ? ownKey(s.field, shard.slice(s.name.length + 1)) : undefined;
+  const own = f && !f.optional && stringsAlone(f.shape) ? ownKey(s.field, shard.slice(s.name.length + 1)) : undefined;
+  return own && fits(table, t, own) ? own : undefined;
 }
+
+/** DO SQLite's limit of columns in a table (node:sqlite has 2,000). */
+const MAX_COLUMNS = 100;
+/** Whether the column that says what the keys leave out has a place beside the others: `_rowid`, `_id`, `_creationTime`, `_json`, the fields' and the keys'. */
+const fits = (table: string, t: TableManifest, own: OwnKey): boolean => 4 + tableLayout(table, t).columns.length + storedKeys(t, { v3: true, v4: true, own }).length + 1 <= MAX_COLUMNS;
 
 /** The compact format of the tables a migration creates (`PlanOptions.compactFormat`). */
 export function newTableFormat(cur: Introspection, opts: PlanOptions): CompactFormat {
@@ -420,7 +426,7 @@ export function planMigration(driver: SqlDriver, next: SchemaManifest, kinds: Re
     // Imported tables (foreign ids) and `.replicated()` tables (the source's ids in every shard) stay classic.
     const compact = (opts.compact ?? false) && !opts.classic?.has(table) && !t.replicated;
     if (!have) {
-      const sql = createTableDdl(table, t, kinds, compact && format, ownOf(t, opts.shard));
+      const sql = createTableDdl(table, t, kinds, compact && format, ownOf(table, t, opts.shard));
       steps.push({ op: "createTable", table, sql: t.projection ? [...sql, ...forgetTargetSql(driver, table)] : sql, ...(compact ? { compact: format } : {}) });
       continue;
     }
@@ -896,7 +902,7 @@ function planTable(
     // An emptied replica forgets how far its source got: the next delivery finds the gap and asks for a resync.
     const resync = projection ? forgetTargetSql(driver, table) : replica && have.hasData ? [REPLICA_STATE_DDL, `DELETE FROM "${REPLICA_STATE_TABLE}" WHERE ${t.replica ? sourceFamilySql(t.replica.source) : `"source" = ${lit(source)}`}`] : [];
     return [
-      { op: "rebuildTable", table, reason: rebuild, sql: [...dropTableSql(table, have), ...createTableDdl(table, t, kinds, compact && format, ownOf(t, shard)), ...resync], ...(compact ? { compact: format } : {}) },
+      { op: "rebuildTable", table, reason: rebuild, sql: [...dropTableSql(table, have), ...createTableDdl(table, t, kinds, compact && format, ownOf(table, t, shard)), ...resync], ...(compact ? { compact: format } : {}) },
     ];
   }
 
@@ -906,8 +912,15 @@ function planTable(
   // An index takes the form of the table's others. The first one of a table without any is of the format of new tables (storage.ts `v4`).
   const { own, ...full } = have.storage;
   // (A shard that does not know its name yet keeps what the table says.)
-  const now = own && ownOf(t, shard ?? `${t.shard?.name}:${own.value}`);
-  const stays = now !== undefined && now.field === own!.field && now.value === own!.value;
+  const now = own && ownOf(table, t, shard ?? `${t.shard?.name}:${own.value}`);
+  let stays = now !== undefined && now.field === own!.field && now.value === own!.value;
+  // To drop a key's column rewrites the table, once for each index. Too much for the start of a large one, which stays as it is: what it
+  // stores is right for the rows it has, and it takes no row with another key (`misplaced`) until the operator's upgrade.
+  if (own && !stays && rowsUpTo(driver, table, COMPACT_MAX_ROWS + 1) > COMPACT_MAX_ROWS) {
+    if (!fits(table, t, own)) return [{ op: "refuse", table, reason: `the table would have more than ${MAX_COLUMNS} columns, SQLite's limit in a Durable Object, and it has more than ${COMPACT_MAX_ROWS} documents, too many to make its index keys again while deploying (remove an index or a field)` }];
+    stays = true;
+    notes.push({ op: "noop", table, field: own.field, reason: `its index keys leave out ${own.field}, and it has more than ${COMPACT_MAX_ROWS} documents, too many to put it back while deploying: a row with another value than this shard's key is still refused` });
+  }
   const storage = own && stays ? have.storage : { ...full, v4: full.v4 && (format === 4 || own !== undefined || [...have.columns.keys()].some((c) => indexOfKeyColumn(c) !== undefined)) };
   if (own && !stays) notes.push({ op: "keepShardKey", table, field: own.field, reason: "its rows may hold another shard key from now on, so every index led by it stores it again", sql: [`ALTER TABLE ${q(table)} DROP COLUMN ${q(ownColumn(own))}`] });
   const wanted = ownedObjects(table, t, kinds, layout, storage);
@@ -988,17 +1001,23 @@ export function applyMigration(driver: SqlDriver, plan: MigrationPlan, next: Sch
         if (step.op === "rebuildTable" || step.op === "dropTable") driver.exec(`DELETE FROM "_ember_indexes" WHERE "tbl" = ?`, step.table);
         else driver.exec(`DELETE FROM "_ember_indexes" WHERE "tbl" = ? AND "name" = ?`, step.table, step.index);
       }
-      if ("sql" in step) for (const s of step.sql) driver.exec(s);
-      if (step.op === "createIndex" && step.staged) {
-        const until = Number(rows(driver, `SELECT coalesce(max("_rowid"), 0) AS m FROM ${q(step.table)}`)[0]!.m);
-        driver.exec(
-          `INSERT INTO "_ember_indexes" ("tbl", "name", "kind", "cursor", "until") VALUES (?, ?, ?, ?, ?)`,
-          step.table,
-          step.index,
-          step.kind,
-          BACKFILL_START,
-          until,
-        );
+      const sql = "sql" in step ? step.sql : [];
+      // A `db` index is staged once its column is there and before its SQLite index is: were the transaction saved halfway (#493), one that
+      // is there and not filled says so, and one that is not there has left a column, by which the next migration drops both.
+      const stagedAt = step.op !== "createIndex" || !step.staged ? -1 : step.kind === "db" ? sql.length - 1 : sql.length;
+      for (let i = 0; i <= sql.length; i++) {
+        if (i === stagedAt && step.op === "createIndex") {
+          const until = Number(rows(driver, `SELECT coalesce(max("_rowid"), 0) AS m FROM ${q(step.table)}`)[0]!.m);
+          driver.exec(
+            `INSERT INTO "_ember_indexes" ("tbl", "name", "kind", "cursor", "until") VALUES (?, ?, ?, ?, ?)`,
+            step.table,
+            step.index,
+            step.kind,
+            BACKFILL_START,
+            until,
+          );
+        }
+        if (i < sql.length) driver.exec(sql[i]!);
       }
     }
     // Before the new manifest is written: were only a part of this transaction ever saved (#493), the next boot would still

@@ -1,9 +1,10 @@
-// The rows that DO SQLite bills for reads of a storage format 4 index (docs/design/key-format-4.md §4), next to format 3's: node:sqlite
+// Format 4 in DO SQLite itself. First, the rows that it bills for reads of a storage format 4 index (docs/design/key-format-4.md §4), next to format 3's: node:sqlite
 // does not count a row that a statement reads and does not give. The scan leans on SQLite seeking the pair of key and `_rowid`; an engine
 // that stopped doing so would give the same rows, and bill whole groups of equal keys.
 import { runInDurableObject } from "cloudflare:test";
 import { createEngine, defineSchema, defineShard, defineTable, mutationGeneric, queryGeneric, v } from "@freecorps/ember-server";
 import { expect, it } from "vitest";
+import { INDEX_BUILD_BUDGET } from "../src/index-budget.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
 import { shardStub } from "./helpers.ts";
 
@@ -61,4 +62,27 @@ it.each([["", false], [", also of keys that leave the shard key out", true]] as 
   const [three, four] = [await billed(3), await billed(4)];
   expect(Object.keys(three)).toHaveLength(sharded ? 48 : 46);
   for (const [name, n] of Object.entries(four)) expect(n - three[name]!, `${name}: ${n}, format 3: ${three[name]}`).toBeLessThanOrEqual(/first|one/.test(name) ? 0 : 1);
+});
+
+// DO SQLite refuses a table of more than 100 columns, which node:sqlite takes (key-format-4.md §2).
+it("a table whose fields and indexes take all of the 100 columns has none for what its keys leave out, new or grown", async () => {
+  const wide = (indexes: number) => {
+    let t: any = defineTable({ org: v.string(), ...Object.fromEntries(Array.from({ length: 63 }, (_, i) => [`f${i}`, v.number()])) }).shard("org", "org" as never);
+    for (let i = 0; i < indexes; i++) t = t.index(`i${i}`, ["org", `f${i}`]);
+    return t;
+  };
+  const doc = (i: number) => ({ org: "a", ...Object.fromEntries(Array.from({ length: 63 }, (_, f) => [`f${f}`, i])) });
+  const open = (state: DurableObjectState, indexes: number) => {
+    const engine = createEngine({ schema: defineSchema({ shards: { org: defineShard({ key: v.string() }) }, tables: { t: wide(indexes) } }), driver: new DoSqlDriver(state.storage), functions: {}, shardName: () => "org:a", indexBuildBudget: INDEX_BUILD_BUDGET });
+    engine.migrate();
+    engine.runMutation(mutationGeneric({ handler: (ctx) => void (ctx.db as any).insert("t", doc(indexes)) }) as any, {});
+    const last = queryGeneric({ handler: (ctx) => (ctx.db as any).query("t").withIndex(`i${indexes - 1}`, (q: any) => q.eq("org", "a")).collect() });
+    const columns = state.storage.sql.exec("SELECT name FROM pragma_table_xinfo('t')").toArray().map((r) => String(r.name));
+    return [columns.length, columns.includes("_own_org"), (engine.runQuery(last as any).value as Array<{ f0: number }>).map((d) => d.f0)];
+  };
+  await runInDurableObject(shardStub(`f4-wide-${crypto.randomUUID()}`), (_i, state) => {
+    expect(open(state, 31)).toEqual([100, true, [31]]);
+    expect(open(state, 32)).toEqual([100, false, [31, 32]]);
+  });
+  await runInDurableObject(shardStub(`f4-wide-${crypto.randomUUID()}`), (_i, state) => expect(open(state, 32)).toEqual([100, false, [32]]));
 });

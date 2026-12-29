@@ -482,6 +482,71 @@ describe("which tables are of format 4", () => {
       expect(forms(d).toSorted()).toEqual(["_t_by_org", "_t_by_org_s", "t__by_org", "t__by_org_s"]);
     });
 
+    test("a table of many rows keeps it out, and refuses another key, instead of being rewritten when the shard starts", () => {
+      const d = createNodeSqliteDriver();
+      open(d, both(notes().shard("org", "org"))).tx((db) => ["y", "x"].forEach((s) => db.insert("t", { org: "a", s })));
+      d.exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000) INSERT INTO t (_rowid, _id, _creationTime, org, s, _s_by_org_s, _t_by_s) SELECT i, 'x' || i, i / 1000.0, 'a', '', x'0700', x'0700' FROM n`);
+      const now = open(d, both(notes()).index("by_n", ["org", "s"]));
+      expect([now.steps, forms(d)]).toEqual([["noop", "createIndex"], ["_s_by_org_s", "_t_by_s", "_own_org", "_s_by_n", "t__by_n", "t__by_org_s", "t__by_s"]]);
+      expect(outcome(() => now.tx((db) => db.insert("t", { org: "b", s: "z" })))).toEqual({ error: "WrongShard" });
+      expect(now.tx((db) => db.query("t").withIndex("by_org_s", (q: any) => q.eq("org", "a").eq("s", "x")).collect()).map((x: Row) => x.s)).toEqual(["x"]);
+      // A deploy that finds few rows puts it back.
+      d.exec("DELETE FROM t WHERE _rowid <= 100000");
+      const later = open(d, both(notes()));
+      expect(later.steps).toContain("keepShardKey");
+      expect(later.all("by_org_s")).toEqual([["a", "x"], ["a", "y"]]);
+    }, 60_000);
+
+    test("not in a table that has no column left for it, new or grown", () => {
+      const wide = (indexes: number) => {
+        let t = defineTable({ org: v.string(), ...Object.fromEntries(Array.from({ length: 63 }, (_, i) => [`f${i}`, v.optional(v.number())])) } as any).shard("org", "org" as never) as any;
+        for (let i = 0; i < indexes; i++) t = t.index(`i${i}`, ["org", `f${i}`]);
+        return t;
+      };
+      const count = (d: ReturnType<typeof createNodeSqliteDriver>) => Number(d.exec("SELECT count(*) AS n FROM pragma_table_xinfo('t')").rows[0]!.n);
+      const d = createNodeSqliteDriver();
+      const one = open(d, wide(3));
+      one.tx((db) => db.insert("t", { org: "a", f0: 1 }));
+      expect(forms(d)).toContain("_own_org");
+      const base = count(d) - 3;
+      const most = 100 - base;
+      expect(open(d, wide(most)).steps).not.toContain("keepShardKey");
+      expect([count(d), forms(d).includes("_own_org")]).toEqual([100, true]);
+      const full = open(d, wide(most + 1));
+      expect([full.steps.includes("keepShardKey"), count(d), forms(d).includes("_own_org")]).toEqual([true, 100, false]);
+      expect(full.tx((db) => db.query("t").withIndex(`i${most}`, (q: any) => q.eq("org", "a")).collect())).toHaveLength(1);
+      const fresh = createNodeSqliteDriver();
+      open(fresh, wide(most + 1));
+      expect([count(fresh), forms(fresh).includes("_own_org")]).toEqual([100, false]);
+    });
+
+    test("an empty table that is made again leaves it out as a new one does", () => {
+      const d = createNodeSqliteDriver();
+      open(d, both(notes().shard("org", "org")));
+      expect(open(d, both(defineTable({ org: v.string(), s: v.number() }).shard("org", "org"))).steps).toEqual(["rebuildTable"]);
+      expect(forms(d)).toEqual(SHORT);
+    });
+
+    test("of a migration that puts it back, what is saved halfway has no index that is ready and not filled", () => {
+      const from = both(notes().shard("org", "org"));
+      const to = defineSchema({ shards: { org: org(v.string()) }, tables: { t: both(notes()) } });
+      let cuts = 0;
+      for (let at = 1; ; at++) {
+        const d = createNodeSqliteDriver();
+        open(d, from).tx((db) => ["y", "x"].forEach((s) => db.insert("t", { org: "a", s })));
+        // The first `at` writes stay, as if the object had stopped there.
+        let [writes, cut] = [0, false];
+        const half = { ...d, exec: (q: string, ...p: any[]) => { if (!/^\s*(SELECT|PRAGMA)/i.test(q) && writes++ >= at) { cut = true; throw new Error("cut"); } return d.exec(q, ...p); }, transaction: (f: () => unknown) => f() } as typeof d;
+        const start = (driver: typeof d) => createEngine({ schema: to, driver, shardName: () => "org:a" }).migrate();
+        try { start(half); } catch (e) { if (!cut) throw e; }
+        if (!cut) break;
+        cuts++;
+        const e = open(d, both(notes()));
+        expect([e.all("by_org"), e.all("by_org_s")], `cut at ${at}`).toEqual([[["a", "y"], ["a", "x"]], [["a", "x"], ["a", "y"]]]);
+      }
+      expect(cuts).toBeGreaterThan(8);
+    });
+
     test("an import takes one back to classic storage with every key whole", () => {
       const keys = (format: 3 | 4) => {
         const s = shard(format, 5, undefined, true);

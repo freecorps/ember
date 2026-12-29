@@ -35,7 +35,7 @@ The column's name says what is in it, so the `CREATE TABLE` text is still the on
 - An index added to an existing table takes the form of the table's other indexes, so an ordinary schema change never moves a shard to a new format.
 - `_ember_meta.storage` becomes `"4"` in the transaction that creates the first such column, `_own_*` too. Older runtimes then refuse the shard with `StorageFormatTooNew`, as they do for format 3.
 
-**The shard key may be left out only when all of these hold.** The key's validator takes strings alone. The engine knows its shard's name. The key has no NUL and no half of a surrogate pair, which SQLite may give back as another text. A scan found that every row holds exactly that string (a new table has none to scan). From then on a write must hold it too, compared with `===`.
+**The shard key may be left out only when all of these hold.** The key's validator takes strings alone. The engine knows its shard's name. The key has no NUL and no half of a surrogate pair, which SQLite may give back as another text. A scan found that every row holds exactly that string (a new table has none to scan). The table has a column left for `_own_*` among the 100 that DO SQLite allows. From then on a write must hold it too, compared with `===`.
 
 A new shard makes its tables before its first request says its name. The migration takes it from the Durable Object's own (`ctx.id.name`, the engine's `bornAs`); without either, the table gets `_t_*`.
 
@@ -100,7 +100,11 @@ Before step 4, stopping drops the new columns and leaves the table as it was. Af
 
 Live subscriptions see nothing: read sets, versions and cursors are logical, and no document changes.
 
-**Taking `.shard()` off, or giving it another kind, field or a type that is not strings alone,** is a change of every index led by the shard key. The migration drops `_s_*` and `_own_*`, and makes those indexes again as `_t_*`, like any index whose fields change: over few rows in the same transaction, else staged, and a query on one waits until it is built. The table's other indexes stay. A table that is not `_s_*` changes nothing ([shard-key.md §2](shard-key.md)). Putting `.shard()` back does not leave the key out again, because a row may be of another shard by then: that is for the upgrade.
+**Taking `.shard()` off, or giving it another kind, field or a type that is not strings alone,** is a change of every index led by the shard key. The migration drops `_s_*` and `_own_*`, and makes those indexes again as `_t_*`, like any index whose fields change: over few rows in the same transaction, else staged, and a query on one waits until it is built. The table's other indexes stay. The same happens to a table that grows to where `_own_*` has no column left.
+
+Dropping a column rewrites the table, so over 100,000 rows the migration does not do this. The table keeps leaving the key out, which is right for every row that it has, and a write of another key stays refused (`WrongShard`) until the upgrade makes its keys whole. If the reason was the limit of columns, the deploy refuses the schema and says so.
+
+A table that is not `_s_*` changes nothing ([shard-key.md §2](shard-key.md)). Putting `.shard()` back does not leave the key out again, because a row may be of another shard by then: that is for the upgrade.
 
 ## 7. Compatibility
 
@@ -119,7 +123,7 @@ Live subscriptions see nothing: read sets, versions and cursors are logical, and
 - **Upgrade:** a model that writes, pages and stops at every transaction, with a live subscription whose result is compared with a fresh query after each step; and a kind of turn in `test/cut-turns.ts`.
 - **Old and new together:** cursors made by format 3 read on format 4 and back, and the published client of the last release against the new runtime.
 - **Reads:** `rowsRead` of a page must not exceed format 3's by more than 1 row (the cursor's own), as workerd bills it. (A page that is read in several batches has one for each, and a range on `_creationTime` with both ends has two.) `node:sqlite` counts only the rows that a statement gives.
-- **Bytes and time:** `bench:storage` before and after. It fails under 3× with `.shard()` or 1.6× without, or if an insert, patch or page is more than 5% slower. One is, and was accepted by the manager of #251 in #1027: the page that a list on screen reads again by `endCursor`, 7% (9 µs for 50 documents), for 1.71 times the capacity.
+- **Bytes and time:** `bench:storage` before and after. It fails under 3× with `.shard()` or 1.6× without, or if an insert, patch or page is more than 5% slower. One is, and was accepted by the manager of #251 in #1027: the page that a list on screen reads again by `endCursor`, 5 to 9% from run to run (7 to 12 µs for 50 documents), for 1.71 to 3.26 times the capacity. The review of #1028 also saw `.unique()` at 7% in a run (1.3 µs), where the committed one has 5%.
 - One independent review of each pull request. No other storage change merges while this one is open.
 
 Order of work: the helper with no change of format; `_t_*` for new tables; `_s_*`; the upgrade. They ship in one release, so there is one marker and one rollback line.

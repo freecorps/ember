@@ -23,7 +23,7 @@ One function decides: `misplaced` in `packages/server/src/shard-key.ts`.
 
 They stay where they are and stay readable. A write that **keeps** their value is allowed, so they can be changed, repaired (the shard's own key) and deleted. No write gives a row another wrong value. An import of an export that has such rows leaves them out: `ember import ember` names each one and exits 1 (`--allow-missing` accepts it). To bring them, repair them before the export, or import with `.shard()` off.
 
-An app that has `.shard()` on a table and writes it in another kind of shard (usually `global:main`, because the function declares no `shard`) gets `WrongShard` on every insert after the upgrade. The error names both ways out: declare `shard` on the function, or take `.shard()` off the table. Taking it off moves no data. It changes no index in that shard; in one of the right kind, whose keys leave the shard key out, the indexes led by it are built again ([key-format-4.md §6](key-format-4.md)).
+An app that has `.shard()` on a table and writes it in another kind of shard (usually `global:main`, because the function declares no `shard`) gets `WrongShard` on every insert after the upgrade. The error names both ways out: declare `shard` on the function, or take `.shard()` off the table. Taking it off moves no data. It changes no index in that shard; in one of the right kind, whose keys leave the shard key out, the indexes led by it are built again. There, a table of more than 100,000 rows keeps refusing another key until the operator's upgrade ([key-format-4.md §6](key-format-4.md)).
 
 ## 3. Tables without `.shard()`
 
