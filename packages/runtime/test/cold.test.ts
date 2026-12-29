@@ -84,6 +84,14 @@ const fresh = () => {
   return shard;
 };
 
+/** What another program may have left in place of a file, and can be unpacked. */
+const others = [
+  ["no old rows", "hello\n"],
+  ["one row, and no more", '["orders",{"_id":"x","closedAt":1}]\n'],
+  ["rows that belong to none", '["lines",{"_id":"x"}]\n'],
+  ["nothing", ""],
+] as const;
+const gzipped = (text: string) => new Response(new Response(text).body!.pipeThrough(new CompressionStream("gzip"))).arrayBuffer();
 type File = { id: number; key: string; state: string; rows: number; upto: number; back: number };
 const filesOf = (shard: string) =>
   inside(shard, (_i, s) => (s.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE name = '_ember_cold'").toArray().length ? (s.storage.sql.exec("SELECT id, key, state, rows, upto, back FROM _ember_cold ORDER BY id").toArray() as unknown as File[]) : []));
@@ -252,6 +260,18 @@ describe("the shard dies, or R2 fails", () => {
     await moved(shard);
     await expect.poll(() => inside(shard, (i) => i.cold.lastError), { timeout: 10_000 }).toBe(`${file!.key}, with 10 old documents: R2 does not have it (see ember cold verify)`);
     expect(log).toHaveBeenCalled();
+    expect(await filesOf(shard)).toMatchObject([{ ...file, state: "done" }, { state: "done", rows: 10, upto: 10 }]);
+    expect((await call("query", shard, "all", {})).length).toBe(0);
+  });
+
+  it.each(others)("the same when it has %s", async (_what, body) => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const shard = fresh();
+    await seed(shard, { days: [40, 41], lines: 9 });
+    await oneTurn(shard, { n: 0 });
+    const [file] = await filesOf(shard);
+    await real.put(file!.key, await gzipped(body));
+    await moved(shard);
     expect(await filesOf(shard)).toMatchObject([{ ...file, state: "done" }, { state: "done", rows: 10, upto: 10 }]);
     expect((await call("query", shard, "all", {})).length).toBe(0);
   });
@@ -463,6 +483,10 @@ describe("operators", () => {
     expect(await problem()).toEqual([{ file: 2, key: b!.key, table: "orders", problem: "its documents are not those that left the shard" }]);
     await real.put(b!.key, bytes.slice(0, 40));
     expect(await problem()).toMatchObject([{ file: 2, problem: "it cannot be unpacked" }]);
+    for (const [, body] of others) {
+      await real.put(b!.key, await gzipped(body));
+      expect(await problem()).toMatchObject([{ file: 2, problem: "its documents are not those that left the shard" }]);
+    }
     await real.delete(b!.key);
     expect(await problem()).toMatchObject([{ file: 2, problem: "R2 does not have it" }]);
     // What the shard says of its lines is looked at too.
@@ -658,6 +682,16 @@ describe("operators", () => {
     await expect.poll(there, { timeout: 10_000 }).toBe(false);
   });
 
+  it.each(others)("erase all there is, also when a file has %s", async (_what, body) => {
+    const { shard } = await archived();
+    const [bad] = await filesOf(shard);
+    await real.put(bad!.key, await gzipped(body));
+    const erase = async (after: number) => (await admin("POST", "cold/erase", { shard, all: true, after })).value;
+    expect(await erase(0)).toMatchObject({ next: 1, damaged: { file: 1, problem: "its documents are not those that left the shard", documents: 10 } });
+    expect(await erase(1)).toEqual({ groups: 2, documents: 10, next: null });
+    expect((await admin("GET", `cold?shard=${shard}`)).value).toMatchObject({ tables: [], lastError: null });
+  });
+
   it("do not have a file called wrong that is written again while it is read", async () => {
     const { shard, orders } = await archived();
     const [a] = await filesOf(shard);
@@ -713,6 +747,19 @@ describe("operators", () => {
       await moved(shard);
       await expect.poll(async () => (await rows(shard))[0], { timeout: 10_000 }).toEqual([1, 5, 0]);
       await expect.poll(() => inside(shard, (i) => i.cold.lastError), { timeout: 10_000 }).toBeNull();
+    });
+
+    it.each(others)("also when one has %s, which nothing speaks of once it is erased", async (_what, body) => {
+      const { shard } = await halves();
+      const [bad] = await filesOf(shard);
+      await real.put(bad!.key, await gzipped(body));
+      later(0.1);
+      await runAlarm(shardStub(shard));
+      await expect.poll(() => rows(shard), { timeout: 10_000 }).toEqual([[1, 10, 5], [2, 5, 0]]);
+      const lastError = async () => (await admin("GET", `cold?shard=${shard}`)).value.lastError;
+      await expect.poll(lastError, { timeout: 10_000 }).toContain("its documents are not those that left the shard");
+      await admin("POST", "cold/erase", { shard, all: true });
+      expect([await lastError(), await rows(shard)]).toEqual([null, [[2, 5, 0]]]);
     });
 
     it("not while an import runs", async () => {

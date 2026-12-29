@@ -184,14 +184,15 @@ export class ColdMover {
   /** As `retry`, of what is deleted in R2: no row waits for it. Why it failed. */
   private readonly deleting = new Backoff(() => COLD_MOVER.retryMs, () => COLD_MOVER.retryMaxMs);
   private notDeleted: string | null = null;
-  /** Files that could not be written again: until when each is left alone, and why. */
-  private readonly damaged = new Map<number, { until: number; why: string }>();
+  /** By name, files that could not be written again: until when each is left alone, and why. A start forgets it, and looks again. */
+  private readonly damaged = new Map<string, { until: number; why: string }>();
   /** By table, its first row to leave; undefined: read it again. */
   private readonly heads = new Map<string, { at: number; id: string } | null>();
   /** Whether a file is open; when the next object is to be deleted, a file written again, and what a restore left in R2 looked for. Undefined: read it again. */
   private files: { open: boolean; deleteAt: number | null; cleanAt: number | null; sweepAt: number | null } | undefined;
-  /** Why the last run failed, or what it waits for, until one goes well. For whoever inspects the shard. */
-  lastError: string | null = null;
+  /** Why the last run failed; null: it went. */
+  private failed: string | null = null;
+  /** What the last run waited for, until one goes well. */
   waitsFor: string | null = null;
 
   constructor(private readonly host: ColdHost) {}
@@ -249,7 +250,7 @@ export class ColdMover {
     if (this.files) return this.files;
     const store = this.host.store();
     const gone = store.files("gone").map((f) => f.at);
-    const dirty = store.dirty(Infinity).map((f) => Math.max(f.at, (this.damaged.get(f.id)?.until ?? 0) - COLD_MOVER.cleanMs));
+    const dirty = store.dirty(Infinity).map((f) => Math.max(f.at, (this.damaged.get(f.key)?.until ?? 0) - COLD_MOVER.cleanMs));
     const nameless = this.namelessSince();
     const first = (at: number[], ms: number) => (at.length ? Math.min(...at) + ms : null);
     return (this.files = {
@@ -259,6 +260,14 @@ export class ColdMover {
       sweepAt: nameless > Number(this.host.getMeta(SWEPT) ?? 0) ? nameless + COLD_MOVER.graceMs : null,
     });
   }
+  /** What is wrong, for whoever inspects the shard. */
+  get lastError(): string | null {
+    const why = this.failed ?? this.notDeleted;
+    if (why !== null || !this.damaged.size) return why;
+    // (An operator's command may have ended what was wrong with one.)
+    return this.host.store().readable().map((f) => this.damaged.get(f.key)?.why).find((x) => x !== undefined) ?? null;
+  }
+
   /** The last time after which R2 may have objects of this shard that nothing names. */
   private namelessSince(): number {
     return Math.max(this.host.restoredAt() ?? 0, Number(this.host.getMeta(COLD_ACCEPTED) ?? 0));
@@ -304,13 +313,13 @@ export class ColdMover {
           () => {
             this.retry.went();
             this.wait.went();
-            this.lastError = this.notDeleted ?? [...this.damaged.values()][0]?.why ?? null;
+            this.failed = null;
             this.waitsFor = null;
           },
           (e: unknown) => {
             if (e instanceof NotNow) return void (this.wait.failed(), (this.waitsFor = e.message));
             console.error(`ember: ${this.host.shard()}: old rows could not go to R2 (they stay in the shard, and it is tried again)`, e);
-            this.lastError = messageOf(e);
+            this.failed = messageOf(e);
             this.retry.failed();
           },
         )
@@ -370,19 +379,19 @@ export class ColdMover {
       if (!store.ready(rule.table)) continue;
       for (let groups; (groups = await this.collect(rule, until)).length; ) await this.move(await this.write(rule, groups), groups);
     }
-    for (const id of this.damaged.keys()) if (!store.dirty(Infinity).some((f) => f.id === id)) this.damaged.delete(id);
-    for (const f of store.dirty(until - COLD_MOVER.cleanMs)) if ((this.damaged.get(f.id)?.until ?? 0) <= Date.now()) await this.intact(f, () => this.rewrite(f, () => false, () => this.check()));
+    for (const key of this.damaged.keys()) if (!store.dirty(Infinity).some((f) => f.key === key)) this.damaged.delete(key);
+    for (const f of store.dirty(until - COLD_MOVER.cleanMs)) if ((this.damaged.get(f.key)?.until ?? 0) <= Date.now()) await this.intact(f, () => this.rewrite(f, () => false, () => this.check()));
   }
   /** Null when R2 does not have the file as it was written, which holds nothing else back. */
   private async intact<T>(file: ColdFile, f: () => Promise<T>): Promise<T | null> {
     try {
       const done = await f();
-      this.damaged.delete(file.id);
+      this.damaged.delete(file.key);
       return done;
     } catch (e) {
       if (!(e instanceof Damaged)) throw e;
       console.error(`ember: ${this.host.shard()}: ${e.message}`);
-      this.damaged.set(file.id, { until: Date.now() + COLD_MOVER.damagedMs, why: e.message });
+      this.damaged.set(file.key, { until: Date.now() + COLD_MOVER.damagedMs, why: e.message });
       return null;
     }
   }
@@ -452,14 +461,10 @@ export class ColdMover {
   private async rewrite(file: ColdFile, erase: (g: ColdGroup) => boolean, bucket: () => ColdBucket): Promise<{ groups: number; documents: number }> {
     const store = this.host.store();
     const all = await this.groupsOf(bucket(), file);
-    // One that R2 did not keep as it was is not made to look whole.
-    const hash = new DocSetHash();
+    bucket();
     const mine: ColdGroup[] = [];
     let n = 0;
     for (const g of all) if ((n += g.lines.length) <= file.upto) mine.push(g);
-    for (const s of slices(mine)) for (const d of await digestsOf(s.flatMap((g) => g.lines.map((l) => readLine(l).doc)))) hash.addDigest(d);
-    if (hash.sum !== file.sum) throw new Damaged(file, OTHERS!);
-    bucket();
     const there = store.counting(file, mine);
     const [kept, erased] = [there.filter((g) => !erase(g)), there.filter(erase)];
     if (kept.length === all.length) return { groups: 0, documents: 0 };
@@ -485,6 +490,7 @@ export class ColdMover {
   private fetch(file: ColdFile): Promise<ColdGroup[]> {
     return this.groupsOf(this.check(file.table), file);
   }
+  /** All of a file, also the lines that do not count. One that R2 did not keep as it was is not made to look whole. */
   private async groupsOf(bucket: ColdBucket, file: ColdFile): Promise<ColdGroup[]> {
     const body = await this.get(bucket, file.key);
     if (!body) throw new Damaged(file, LOST!);
@@ -492,8 +498,24 @@ export class ColdMover {
       throw new Damaged(file, UNREADABLE!);
     });
     const out: ColdGroup[] = [];
-    for (let i = 0; i < lines.length; i += COLD_MOVER.lines, await breathe()) groupsOfLines(lines.slice(i, i + COLD_MOVER.lines), file.table, file.by, out);
+    if (!(await this.whole(file, lines, (some) => groupsOfLines(some, file.table, file.by, out)))) throw new Damaged(file, OTHERS!);
     return out;
+  }
+  /** Gives `each` some of the lines at a time. Answers whether they are lines of old rows, and those that counted when the file was asked for the ones that left (more may since). */
+  private async whole(file: ColdFile, lines: readonly string[], each: (some: string[]) => unknown): Promise<boolean> {
+    const hash = new DocSetHash();
+    for (let i = 0; i < lines.length; i += COLD_MOVER.lines, await breathe()) {
+      const some = lines.slice(i, i + COLD_MOVER.lines);
+      let left: Array<Record<string, unknown>>;
+      try {
+        each(some);
+        left = some.slice(0, Math.max(0, file.upto - i)).map((l) => readLine(l).doc);
+      } catch {
+        return false;
+      }
+      for (const d of await digestsOf(left)) hash.addDigest(d);
+    }
+    return hash.sum === file.sum;
   }
 
   /** The file's groups leave the shard, from `upto` on. */
@@ -557,14 +579,7 @@ export class ColdMover {
     const lines = await linesOfFile(body).catch(() => null);
     if (!lines) return UNREADABLE;
     const ids: Array<{ table: string; id: string }> = [];
-    // (Of the lines that counted when it was asked for: more may since.)
-    const hash = new DocSetHash();
-    for (let i = 0; i < lines.length; i += COLD_MOVER.lines, await breathe()) {
-      const some = lines.slice(i, i + COLD_MOVER.lines).map(readLine);
-      ids.push(...some.map(({ table, doc }) => ({ table, id: doc._id })));
-      for (const d of await digestsOf(some.slice(0, Math.max(0, f.upto - i)).map((x) => x.doc))) hash.addDigest(d);
-    }
-    if (hash.sum !== f.sum) return OTHERS;
+    if (!(await this.whole(f, lines, (some) => ids.push(...some.map(readLine).map(({ table, doc }) => ({ table, id: doc._id })))))) return OTHERS;
     const now = this.host.store().file(f.id);
     return now && this.host.store().wrong(now, ids);
   }
