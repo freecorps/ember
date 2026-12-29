@@ -1,8 +1,8 @@
 # Key format 4: index keys without their tiebreakers and without the shard key (#212, #213, #214)
 
-> **Status:** proposed. Nothing here is implemented, and it needs Heitor's approval first (§9 lists the decisions). Numbers: [docs/spikes/index-storage](../spikes/index-storage/README.md).
+> **Status:** decided on 2026-12-28 (§9). Not implemented yet. Numbers: [docs/spikes/index-storage](../spikes/index-storage/README.md).
 
-## 1. The proposal
+## 1. The format
 
 Today every index entry is `[fields…, _creationTime, _id]`, encoded, in a `_k_<index>` column of the row and again in the SQLite index over it. In format 4:
 
@@ -42,13 +42,13 @@ Bytes come from the fixture above, with the shard key left out. Billed rows and 
 
 | | Bytes per document | Page of 50: rows read | Delete: rows written | Insert |
 |---|---:|---:|---:|---:|
-| **Column and index (proposed)** | 1,150 | 50 | 1 | 39.7 µs |
+| **Column and index (chosen)** | 1,150 | 50 | 1 | 39.7 µs |
 | A `WITHOUT ROWID` table per index | 862 | 100 | 11 | 55.9 µs |
 | One key table per table | 890 | 100 | 11 | 106.0 µs |
 | SQLite indexes on the typed columns | 862 | not measured | not measured | not measured |
 
 - **Key tables** would save another quarter of the bytes. They double the billed reads of every indexed page, and a delete writes a row per index instead of one. Storage is the limit this epic removes; this would move the cost to every read.
-- **Typed columns** take the same bytes as key tables and should be billed as today, since they are ordinary indexes. They do not hold our order, though: int64 is stored as text, NaN, -0 and the infinities are NULL in the column, and unions and nested paths are in `_json`. It could work for an index whose fields are all strings, ids or booleans. Because the logical key does not change, it can be added later as a fourth column form without touching a client. I do not propose it now: a second way to scan, for a quarter of what is left.
+- **Typed columns** take the same bytes as key tables and should be billed as today, since they are ordinary indexes. They do not hold our order, though: int64 is stored as text, NaN, -0 and the infinities are NULL in the column, and unions and nested paths are in `_json`. It could work for an index whose fields are all strings, ids or booleans. Because the logical key does not change, it can be added later as a fourth column form without touching a client. Not now: a second way to scan, for a quarter of what is left.
 - **Hashing or compressing keys** loses the order or needs a function that Durable Object SQLite cannot have.
 
 So #213 is answered rather than removed: the key is still stored twice, but the copy in the row falls from 1,665 to 288 bytes per document on this fixture.
@@ -116,8 +116,10 @@ Live subscriptions see nothing: read sets, versions and cursors are logical, and
 
 Order of work: the helper with no change of format; `_t_*` for new tables; `_s_*`; the upgrade. They ship in one release, so there is one marker and one rollback line.
 
-## 9. Decisions for Heitor
+## 9. Decisions
 
-1. **Keep the key in the row** (§3), rather than save a quarter more bytes for twice the rows read per page. I recommend it.
-2. **New tables get format 4 at once.** From the first one in a shard, that shard refuses older runtimes, so rolling a deploy back to an earlier Ember is refused there. Format 3 did the same. The alternative is one release that reads format 4 and writes it only when asked, which gives a safe rollback and delays the gain. I recommend doing as format 3 did.
-3. **Existing tables change only when an operator asks** (§6). I recommend it: the upgrade writes about 16 rows per document, which Cloudflare bills.
+Heitor left these to the manager of #251 on 2026-12-28. The recommendations stand.
+
+1. **The key stays in the row** (§3). A quarter more bytes saved is not worth twice the rows read per page.
+2. **New tables get format 4 at once**, as with format 3. From the first one in a shard, that shard refuses older runtimes, so rolling a deploy back to an earlier Ember is refused there. The release notes have to say so. The other way was one release that reads format 4 and writes it only when asked: a safe rollback, for a delayed gain.
+3. **Existing tables change only when an operator asks** (§6): the upgrade writes about 16 rows per document, which Cloudflare bills.
