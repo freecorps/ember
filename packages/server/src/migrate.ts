@@ -478,7 +478,7 @@ function archiveSteps(driver: SqlDriver, stored: SchemaManifest | undefined, nex
   const taken = refused.some(relaxable) && stored ? archiveRefusals(driver, stored).filter(relaxable) : [];
   return refused.flatMap((r): MigrationStep[] => {
     if (!relaxable(r)) return [{ op: "refuse", ...r }];
-    // (By what it says too: another mode dropped from `wkms` is another thing to allow.)
+    // (By what it says: each mode dropped from `wkms` is a thing to allow.)
     if (taken.some((x) => same(x, r))) return [];
     return [allow?.downgrade ? { op: "noop", ...r, reason: `allowed by --allow-e2ee-downgrade: ${r.reason}` } : { op: "refuse", ...r }];
   });
