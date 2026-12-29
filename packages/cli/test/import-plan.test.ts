@@ -8,7 +8,7 @@ import type { Project } from "../src/config.ts";
 import { AdminClient, hashTables, importConvex, type ConvexImportOptions } from "../src/import-convex.ts";
 import type { OutBody } from "../src/import-bodies.ts";
 import { Window } from "../src/import-load.ts";
-import { partsFor, PlanWriter, readRefs, sortPart, writeRefs, type PlannedDoc, type PlanPart, type SortedPart } from "../src/import-plan.ts";
+import { Buffers, partsFor, PlanWriter, readRefs, sortCost, sortPart, writeRefs, type PlannedDoc, type PlanPart, type SortedPart } from "../src/import-plan.ts";
 import { ZipWriter } from "../src/zip.ts";
 import { TMP } from "./helpers.ts";
 
@@ -120,6 +120,49 @@ describe("the files of a plan", () => {
     for (let x; !(x = await rb.next()).done; ) got.push(x.value);
     expect(got.map((x) => x.id)).toEqual(all[1]);
     expect([await ids(c), await ids(d)]).toEqual([all[2], all[3]]);
+    c.close();
+    const made = vi.spyOn(Buffer, "allocUnsafeSlow");
+    try {
+      // (Its bodies are not looked at: that takes buffers of its own.)
+      const again = await sortPart(dir, 2, { ...parts[2]!, bodies: 0 });
+      expect(made).not.toHaveBeenCalled();
+      expect(await ids(again)).toEqual(all[2]);
+      again.close();
+    } finally {
+      made.mockRestore();
+      d.close();
+    }
+  });
+
+  it("take no more memory than is said of them before they are open, whatever their sizes", async () => {
+    const MB = 1024 * 1024;
+    for (const size of [1, MB, MB + 1, 4 * MB + 1, 16 * MB, 16 * MB + 1, 63 * MB, 64 * MB]) {
+      const room = Buffers.room(size);
+      expect([size, room >= size, room <= Math.max(size + MB, 1.25 * size), Buffers.room(room)]).toEqual([size, true, true, room]);
+    }
+    const rnd = seededRandom(5);
+    const b = new Buffers(24 * MB);
+    const open: Buffer[] = [];
+    let [taken, most, made] = [0, 0, new Set<Buffer>()];
+    for (let i = 0; i < 3000; i++) {
+      const size = Math.ceil(rnd() ** 4 * 12 * MB);
+      if (rnd() < 0.5 && taken + Buffers.room(size) <= 24 * MB) {
+        const x = b.take(size);
+        expect(open.includes(x)).toBe(false);
+        expect(x.length).toBe(Buffers.room(size));
+        open.push(x), made.add(x), (taken += x.length);
+      } else if (open.length) {
+        const [x] = open.splice(Math.floor(rnd() * open.length), 1);
+        b.give(x!), (taken -= x!.length);
+      }
+      expect(b.bytes).toBeGreaterThanOrEqual(taken);
+      most = Math.max(most, b.bytes);
+    }
+    expect([most <= 24 * MB, made.size < 700]).toEqual([true, true]);
+    const [part] = write(1);
+    const s = await sortPart(dir, 0, part!);
+    expect(s.held).toBe(sortCost(part!));
+    s.close();
   });
 
   it("a piece that is gone when it is read is an error of the reader alone", async () => {

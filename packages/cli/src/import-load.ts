@@ -2,7 +2,7 @@
 // for each shard, and shards in parallel.
 
 import type { OutBody } from "./import-bodies.ts";
-import { dropSpare, sortCost, sortPart, type PlannedDoc, type PlanPart } from "./import-plan.ts";
+import { dropSpare, PART_MEMORY, sortCost, sortPart, type PlannedDoc, type PlanPart } from "./import-plan.ts";
 
 /** Documents of one shard. Of each table: the lines `from`..`to` that the two have in the plan's order. */
 export type LoadRequest = { shard: string; tables: Array<{ table: number; from: number; to: number; docs: string[] }>; docs: number; bytes: number; bodies: OutBody[]; bodyBytes: number };
@@ -11,8 +11,6 @@ const MB = 1024 * 1024;
 /** Of requests that wait, and of those under way. */
 const QUEUE_BYTES = 128 * MB;
 const ACTIVE_BYTES = 256 * MB;
-/** Of parts that are open. */
-const PART_MEMORY = 192 * MB;
 /** Of requests of one shard that wait: two at least, however large. A small shard's requests all fit, so that its part's reader goes on to the next shard. */
 const LANE_BYTES = 3 * MB;
 
@@ -33,8 +31,11 @@ export class Window<R extends { shard: string; bytes: number; bodyBytes: number 
   private readonly size: number;
   private readonly send: (r: R) => Promise<void>;
   private readonly stop: () => boolean;
+  private readonly most: number;
 
-  constructor(size: number, send: (r: R) => Promise<void>, stop: () => boolean = () => false) {
+  /** `most`: bytes of the requests under way. */
+  constructor(size: number, send: (r: R) => Promise<void>, stop: () => boolean = () => false, most = ACTIVE_BYTES) {
+    this.most = most;
     this.size = Math.max(1, size);
     this.limit = this.size;
     this.send = send;
@@ -93,7 +94,7 @@ export class Window<R extends { shard: string; bytes: number; bodyBytes: number 
       const lane = this.lanes.get(this.ready[0]!)!;
       const next = lane.list[0]!;
       const cost = next.bytes + next.bodyBytes;
-      if (this.active && this.activeBytes + cost > ACTIVE_BYTES) return;
+      if (this.active && this.activeBytes + cost > this.most) return;
       this.ready.shift();
       lane.list.shift();
       lane.bytes -= next.bytes;

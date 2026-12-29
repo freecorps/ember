@@ -55,6 +55,8 @@ export function unlistedText(of: ReadonlyMap<string, readonly string[]>, then: s
 /** Files go up in blocks: after each the state says how far they are, so a stop has at most one block sent again. */
 const BLOCK_FILES = 1000;
 const BLOCK_BYTES = 1e9;
+/** Of files under way at once. The Worker has each one whole in memory, and an isolate, which may serve the app too, has 128 MB. */
+const FILE_BYTES = 64 * 1024 * 1024;
 /** Rows of files in a request. */
 const ROWS = 200;
 
@@ -146,7 +148,7 @@ async function sendBlock({ admin, concurrency, begin, busy }: FileTarget, snap: 
   let bucket = true;
   const rows: ImportFileRow[] = [];
   const through = async <R extends { shard: string; bytes: number; bodyBytes: number }>(send: (r: R) => Promise<void>, all: Iterable<R>, stop: () => boolean) => {
-    const window = new Window<R>(concurrency, send, stop);
+    const window = new Window<R>(concurrency, send, stop, FILE_BYTES);
     const before = admin.onBusy;
     admin.onBusy = (why) => (window.busy(), busy(why));
     try {

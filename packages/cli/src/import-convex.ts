@@ -91,6 +91,8 @@ export interface ConvexImportOptions {
   /** Tests: how large a part of the plan is meant to be, and how much of one is sorted at once. */
   partBytes?: number;
   sortBytes?: number;
+  /** Tests: the bytes of a shard that get a warning. */
+  largeShard?: number;
 }
 
 export type TableReport = {
@@ -1147,7 +1149,7 @@ async function passOver(x: {
     }
     pipe.end();
     out.left = moves.end(pipe, places, next, log);
-    for (const [shard, n] of [...sizes].filter(([, n]) => n > LARGE_SHARD).sort((a, b) => b[1] - a[1]).slice(0, 10)) {
+    for (const [shard, n] of [...sizes].filter(([, n]) => n > (o.largeShard ?? LARGE_SHARD)).sort((a, b) => b[1] - a[1]).slice(0, 10)) {
       const w = `${shard} gets about ${gb(n)} of documents with their indexes, and a shard holds 10 GB in all: let \`route\` give its documents to more shards, or leave some out`;
       out.warnings.push(w);
       log(`warning: ${w}`);
@@ -1323,11 +1325,14 @@ export const addDoc = (h: DocSetHash, doc: Record<string, unknown>): void => h.a
 const FILES_AT_ONCE = 16;
 
 /** `f` of each item, up to `n` at once, in the order of the items. */
-async function* inOrder<T, R>(items: AsyncIterable<T>, n: number, f: (x: T) => Promise<R>): AsyncGenerator<R> {
+export async function* inOrder<T, R>(items: AsyncIterable<T>, n: number, f: (x: T) => Promise<R>): AsyncGenerator<R> {
   const under: Array<Promise<R>> = [];
   try {
     for await (const x of items) {
-      under.push(f(x));
+      const p = f(x);
+      // (One that fails before its turn is heard at its turn.)
+      p.catch(() => {});
+      under.push(p);
       if (under.length >= n) yield await under.shift()!;
     }
     while (under.length) yield await under.shift()!;

@@ -9,6 +9,7 @@
 //   CONCURRENCY=64          requests under way
 //   LARGE=4000000           documents of the case for the memory, a quarter of them parents of the others; 0: none
 //   LARGE_SHARDS=50000      its shards
+//   SKEWED_SHARDS=2000      the same number of documents again, in so many shards of very different sizes; 0: none
 //
 // Each case is a process of its own, for its memory.
 import { execFileSync } from "node:child_process";
@@ -86,18 +87,24 @@ if (process.env.CASE) {
 
 requireHeavyLock("import");
 const [rows, rtt, real, concurrency] = [int("ROWS", 100_000), int("RTT", 30), int("REAL", 100), int("CONCURRENCY", 64)];
-const [large, largeShards] = [int("LARGE", 4_000_000), int("LARGE_SHARDS", 50_000)];
+const [large, largeShards, skewedShards] = [int("LARGE", 4_000_000), int("LARGE_SHARDS", 50_000), int("SKEWED_SHARDS", 2_000)];
 const shards = (process.env.SHARDS || "1,100,5000").split(",").map(Number);
 const dir = mkdtempSync(join(tmpdir(), "ember-bench-import-"));
-const results: Array<Result & { shards: number; real: boolean; large: boolean; zipMB: number }> = [];
+const results: Array<Result & { shards: number; real: boolean; large: boolean; skewed: boolean; zipMB: number }> = [];
 try {
-  for (const [i, c] of [...shards.map((n) => ({ n, real: false, large: false })), ...(large ? [{ n: largeShards, real: false, large: true }] : []), ...(real ? [{ n: real, real: true, large: false }] : [])].entries()) {
+  const cases = [
+    ...shards.map((n) => ({ n, real: false, large: false, skewed: false })),
+    ...(large ? [{ n: largeShards, real: false, large: true, skewed: false }] : []),
+    ...(large && skewedShards ? [{ n: skewedShards, real: false, large: true, skewed: true }] : []),
+    ...(real ? [{ n: real, real: true, large: false, skewed: false }] : []),
+  ];
+  for (const [i, c] of cases.entries()) {
     const zip = join(dir, `${i}.zip`);
-    await (c.large ? largeSnapshot(zip, large, c.n) : snapshot(zip, rows, c.n));
+    await (c.large ? largeSnapshot(zip, large, c.n, c.skewed) : snapshot(zip, rows, c.n));
     const job: Case = { zip, state: join(dir, `state-${i}`), rtt, concurrency, real: c.real };
     const out = join(dir, "out.json");
     execFileSync(process.execPath, [...process.execArgv, import.meta.filename], { env: { ...process.env, CASE: JSON.stringify(job), OUT: out }, stdio: ["ignore", "ignore", "inherit"] });
-    const r = { shards: c.n, real: c.real, large: c.large, zipMB: Math.round(statSync(zip).size / 1e5) / 10, ...(JSON.parse(execFileSync("cat", [out], { encoding: "utf8" })) as Result) };
+    const r = { shards: c.n, real: c.real, large: c.large, skewed: c.skewed, zipMB: Math.round(statSync(zip).size / 1e5) / 10, ...(JSON.parse(execFileSync("cat", [out], { encoding: "utf8" })) as Result) };
     results.push(r);
     console.log(JSON.stringify(r));
     rmSync(job.state, { recursive: true, force: true });
@@ -123,7 +130,7 @@ const md = [
   "",
   "| Shards | Documents | Requests | Documents a request | Most at once | Plan, documents/s | Load, documents/s | Files and `finish` | Verify, documents/s | Largest RSS |",
   "|---|---|---|---|---|---|---|---|---|---|",
-  ...results.filter((r) => !r.real).map((r) => `| ${n(r.shards)} | ${n(r.documents)} | ${n(r.requests)} | ${n(r.documents / r.batches, 1)} | ${r.mostAtOnce} | ${n(r.documents / r.planS)} | ${n(r.documents / r.loadS)} | ${n(r.restS, 1)} s | ${n(r.documents / r.verifyS)} | ${n(r.rssMB)} MB |`),
+  ...results.filter((r) => !r.real).map((r) => `| ${n(r.shards)}${r.skewed ? ", skewed" : ""} | ${n(r.documents)} | ${n(r.requests)} | ${n(r.documents / r.batches, 1)} | ${r.mostAtOnce} | ${n(r.documents / r.planS)} | ${n(r.documents / r.loadS)} | ${n(r.restS, 1)} s | ${n(r.documents / r.verifyS)} | ${n(r.rssMB)} MB |`),
   "",
   ...results.filter((r) => r.real).flatMap((r) => [
     "## Into a real runtime",

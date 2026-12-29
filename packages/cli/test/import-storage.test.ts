@@ -3,10 +3,12 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { promisify } from "node:util";
+import { deflate } from "node:zlib";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { DocSetHash, defineImport, defineSchema, defineShard, defineTable, makeConvexId, seededRandom, storageDigestDoc, v } from "@freecorps/ember-server";
 import type { Project } from "../src/config.ts";
-import { importConvex, indexBytes, verifyConvex, type ConvexImportOptions, type ImportTarget } from "../src/import-convex.ts";
+import { importConvex, indexBytes, inOrder, verifyConvex, type ConvexImportOptions, type ImportTarget } from "../src/import-convex.ts";
 import { ZipWriter } from "../src/zip.ts";
 import { TMP } from "./helpers.ts";
 
@@ -57,7 +59,7 @@ function environment(o: { bucket?: boolean; layout?: string } = {}) {
   const rows = new Map<string, Map<string, Row>>();
   const at = { calls: [] as string[], now: 0, most: 0, puts: new Map<string, number>(), mostPuts: 0 };
   /** Before the answer to call `n`. */
-  const world = { on: (_path: string, _n: number): Response | void | Promise<void> => undefined, blobs, rows, at, /** This shard says that it lacks a file. */ lacks: null as string | null };
+  const world = { on: (_path: string, _n: number): Response | void | Promise<Response | void> => undefined, blobs, rows, at, /** This shard says that it lacks a file. */ lacks: null as string | null };
   const answer = (path: string, q: URLSearchParams, init?: RequestInit): object => {
     if (path === "blob") {
       const [shard, hash] = [q.get("shard")!, q.get("sha256")!];
@@ -169,6 +171,42 @@ describe("files", () => {
     e.whole(files);
   });
 
+  it("a stop while they go again to a shard is no reason to send one again to another, where the app deleted it", async () => {
+    const files = filesOf(2300, (i) => (i % 2 ? ["a"] : ["a", "b"]));
+    const zip = await snapshot("again-stopped.zip", files);
+    const e = environment();
+    e.world.lacks = "org:b";
+    await e.run(zip);
+    const gone = files.at(-1)!;
+    e.rows.get("org:a")!.delete(gone.id);
+    // (In the second block of two.)
+    let seen = 0;
+    e.world.on = (p) => (p === "blob" && ++seen === 1100 ? Response.json({ ok: false, error: { code: "Stop", message: "stopped" } }, { status: 400 }) : undefined);
+    await expect(e.run(zip)).rejects.toThrow("stopped");
+    e.world.on = () => undefined;
+    e.world.lacks = null;
+    await e.run(zip);
+    expect(e.rows.get("org:a")!.has(gone.id)).toBe(false);
+    expect([e.rows.get("org:a")!.size, e.rows.get("org:b")!.size]).toEqual([2299, 1150]);
+  });
+
+  it("never more than 64 MB of them at once: the Worker holds each one whole", async () => {
+    const files = filesOf(5, () => ["a"]).map((f, i) => ({ ...f, text: String(i).padEnd(20 * 1024 * 1024, "x") }));
+    const e = environment();
+    // The first three are answered after more work than it takes to read the other two, which would be here by then.
+    let [n, go] = [0, () => {}];
+    const three = new Promise<void>((f) => (go = f));
+    e.world.on = async (path) => {
+      if (path !== "blob" || ++n > 3) return;
+      if (n === 3) go();
+      await three;
+      await promisify(deflate)(files.map((f) => f.text).join(""));
+    };
+    await e.run(await snapshot("heavy.zip", files));
+    expect(e.at.mostPuts).toBe(3);
+    e.whole(files);
+  });
+
   it("without a bucket: said once, the documents stay, and a later run sends the files", async () => {
     const files = filesOf(30, () => ["a"]);
     const zip = await snapshot("bucket.zip", files);
@@ -230,7 +268,42 @@ describe("verify", () => {
   });
 });
 
+describe("what is read many at once", () => {
+  it("comes in its order, and one that fails before its turn is an error at its turn", async () => {
+    const later = (ms: number) => new Promise((f) => setTimeout(f, ms));
+    const items = async function* () { for (let i = 0; i < 20; i++) yield i; };
+    const got: number[] = [];
+    let ended = 0;
+    const all = async () => {
+      for await (const x of inOrder(items(), 8, async (i) => {
+        try {
+          if (i === 9) throw new Error("the tenth");
+          await later(i % 8 ? 0 : 20);
+          return i;
+        } finally {
+          ended++;
+        }
+      })) got.push(x);
+    };
+    // (A rejection that nobody hears would fail this run.)
+    await expect(all()).rejects.toThrow("the tenth");
+    expect([got, ended]).toEqual([[0, 1, 2, 3, 4, 5, 6, 7, 8], 17]);
+  });
+});
+
 describe("what the plan warns about", () => {
+  it("shards that get too much, with what the indexes add, the largest first", async () => {
+    const zip = await snapshot("large.zip", filesOf(60, (i) => [i < 30 ? "a" : i < 50 ? "b" : "c"]));
+    const said = async (largeShard: number) => {
+      rmSync(join(root, ".ember"), { recursive: true, force: true });
+      return (await environment().run(zip, { largeShard })).warnings.flatMap((w) => /^(\S+) gets about/.exec(w)?.[1] ?? []);
+    };
+    const each = 120 + JSON.stringify({ _id: makeConvexId(10001, rnd), _creationTime: 1, org: "a", file: makeConvexId(10003, rnd) }).length;
+    expect(await said(10 * each + 100)).toEqual(["org:a", "org:b"]);
+    expect(await said(20 * each + 100)).toEqual(["org:a"]);
+    expect(await said(30 * each + 100)).toEqual([]);
+  });
+
   it("more than 10,000 shards that the older shard catalog has to write one by one", async () => {
     const notes = async (name: string, n: number) => {
       const w = new ZipWriter(join(root, name));

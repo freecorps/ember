@@ -10,13 +10,15 @@ const FULL_ROWS = Object.values(FULL).reduce((a, b) => a + b, 0) + (FULL.orders 
  * `rows` documents written as they are made, for a snapshot that does not fit in memory: orders of `tenants` tenants, each with three lines,
  * which find their shard by their order.
  */
-export async function largeSnapshot(path: string, rows: number, tenants: number): Promise<number> {
+export async function largeSnapshot(path: string, rows: number, tenants: number, skewed = false): Promise<number> {
   const orders = Math.max(1, Math.round(rows / 4));
   const ids = (n: number, seed: number) => {
     const random = seededRandom(seed);
     return () => makeConvexId(n, random);
   };
-  const org = (i: number) => `org${String(i % tenants).padStart(9, "0")}`;
+  // (Skewed: the first of 2,000 tenants has 8% of the rows, and half of them have the last 21%.)
+  const tenant = (i: number) => (skewed ? Math.floor(tenants * ((i * 0.6180339887498949) % 1) ** 3) : i % tenants);
+  const org = (i: number) => `org${String(tenant(i)).padStart(9, "0")}`;
   const at = Date.UTC(2026, 0, 1);
   const status = ["open", "reserved", "invoiced", "shipped"] as const;
   const [customer, product] = [ids(10_001, 1)(), ids(10_002, 2)()];
