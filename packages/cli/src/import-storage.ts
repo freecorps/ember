@@ -22,12 +22,12 @@ export function storageTargets(config: ImportConfig, refs: FileRefs, doc: Import
 /** Whether this run sends files. */
 export const sendsFiles = (o: ConvexImportOptions): boolean => !o.only?.length || o.only.includes("_storage");
 
-/** Which file goes to which shard. */
-export async function filesDigest(snap: ConvexSnapshot, config: ImportConfig, refs: FileRefs): Promise<PlanDigest> {
-  const out = new PlanDigest();
+/** Which file goes to which shard. `routed`: those that no document names. (The others follow their documents, also to a shard that names them later.) */
+export async function filesDigest(snap: ConvexSnapshot, config: ImportConfig, refs: FileRefs): Promise<{ all: PlanDigest; routed: PlanDigest }> {
+  const out = { all: new PlanDigest(), routed: new PlanDigest() };
   for await (const text of snap.zip.lines(snap.storage!)) {
     const doc = JSON.parse(text) as ImportDoc;
-    for (const shard of storageTargets(config, refs, doc)) out.add("_storage", doc._id, shard);
+    for (const shard of storageTargets(config, refs, doc)) for (const d of refs.get(doc._id)?.size ? [out.all] : [out.all, out.routed]) d.add("_storage", doc._id, shard);
   }
   return out;
 }

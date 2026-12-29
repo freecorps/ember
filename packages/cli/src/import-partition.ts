@@ -55,7 +55,7 @@ export class PlanDigest {
   }
 }
 
-/** Whether a request was sent from the plan in `dir`: the first line of its log names the plan, and what comes after it is one. (A log may have some millions of them.) */
+/** Whether a request was sent from the plan in `dir`: the first line of its log names the plan, and what comes after it is one. (Cut short in that line, there was none: the log is on the disk before a request goes. A log may have some millions of them.) */
 function sentFrom(dir: string): boolean {
   const log = join(dir, "log.jsonl");
   if (!existsSync(log)) return false;
@@ -63,7 +63,7 @@ function sentFrom(dir: string): boolean {
   try {
     const start = Buffer.alloc(4096);
     const end = start.subarray(0, readSync(fd, start)).indexOf(10);
-    return fstatSync(fd).size > end + 1;
+    return end >= 0 && fstatSync(fd).size > end + 1;
   } finally {
     closeSync(fd);
   }
@@ -100,7 +100,7 @@ const MOVE_AWAY = (name: string) => `If nothing of this snapshot is in the envir
  * something was sent by it, or while it runs: this one knows nothing of what is there already. The caller holds the lock of its own files,
  * so of two that start at once one sees the other. `clear`, once this run has its plan: the files of one that sent nothing (`--plan`) go.
  */
-export function oneDivision(at: ImportPaths, whole: string, p: Partition | undefined, clear: boolean): void {
+export function oneDivision(at: ImportPaths, whole: string, p: Partition | undefined, clear: boolean, log: (l: string) => void): void {
   const others = new Map<string, string | undefined>();
   const list = () => (existsSync(at.dir) ? readdirSync(at.dir) : []);
   for (const f of list()) {
@@ -109,7 +109,7 @@ export function oneDivision(at: ImportPaths, whole: string, p: Partition | undef
   }
   for (const [name, n] of others) {
     const as = n ? `as one of ${n} machines` : "without --partition";
-    const release = onlyRun(join(at.dir, name), `this import (${as})`, true);
+    const release = onlyRun(join(at.dir, name), `this import (${as})`, { looks: true, log });
     try {
       // (Now that nobody else has them: another machine's run that starts beside this one may have cleared them.)
       const files = list().filter((f) => f.startsWith(`${name}.`) && !f.startsWith(`${name}.lock`));

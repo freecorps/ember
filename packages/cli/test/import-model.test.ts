@@ -236,12 +236,12 @@ type Table = (typeof TABLES)[number];
 type Doc = { _id: string; _creationTime: number; [k: string]: unknown };
 
 /** `import.config.ts`. `text`: a change that has no effect. `kept`: teams go where a `Map` says that `transform` fills from the projects. */
-type Config = { text: number; to: string; nowhere: boolean; kept: boolean };
+type Config = { text: number; to: string; nowhere: boolean; kept: boolean; /** One organization has another shard. */ one: boolean };
 /** Something that the config reads and its text does not tell. */
 let outside = "";
 let config: Config;
 const shardOf = (c: Config, t: Table, d: Doc, org: (id: string) => string | undefined): string | null => {
-  const at = (o: string | undefined, x = "") => (o === undefined || o === "none" ? null : `org:${c.to}${x}${o}`);
+  const at = (o: string | undefined, x = "") => (o === undefined || o === "none" ? null : `org:${c.to}${x}${c.one && o === "initech" ? "one-" : ""}${o}`);
   if (t === "plans") return "global:main";
   if (t === "tasks") return at(org(String(d.projectId)));
   if (t === "teams") return c.nowhere ? null : at(String(d.org), outside);
@@ -593,7 +593,7 @@ async function walk(seed: number, say: (l: string) => void): Promise<void> {
   disk.reset();
   disk.random = r;
   outside = "";
-  config = { text: 0, to: "", nowhere: chance(0.2), kept: chance(0.3) };
+  config = { text: 0, to: "", nowhere: chance(0.2), kept: chance(0.3), one: false };
   const w = new World(pick(r, snaps), r);
   /** The plans that the state file names: the one that is sent, and the one that the known set is of ("0": of the CLI before). */
   const plans = (): string[] => {
@@ -622,7 +622,7 @@ async function walk(seed: number, say: (l: string) => void): Promise<void> {
   for (let step = 1 + Math.floor(r() * 7); step > 0; step--) {
     if (w.machines) w.machine = pick(r, [1, 2]);
     if (chance(0.35)) {
-      const change = pick(r, ["text", "to", "nowhere", "kept", "outside"] as const);
+      const change = pick(r, ["text", "to", "nowhere", "kept", "outside", "one", "one"] as const);
       if (change === "text") config = { ...config, text: config.text + 1 };
       else if (change === "to") config = { ...config, to: pick(r, ["", "v2-", "v3-"]) };
       else if (change === "outside") [outside, moved] = [pick(r, ["", "x-"]), true];

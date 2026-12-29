@@ -15,12 +15,18 @@ import { TMP } from "./helpers.ts";
 let route: (table: string, doc: Record<string, unknown>) => string | null = () => null;
 let transform: ((table: string, doc: Record<string, unknown>) => Record<string, unknown>) | undefined;
 let code = "";
+/** The schema has the table `extras`. */
+let extras = false;
 vi.mock("../src/build.ts", async (original) => ({
   ...(await original<typeof import("../src/build.ts")>()),
   loadProjectCode: async () => ({
     schema: defineSchema({
       shards: { org: defineShard({ key: v.string() }) },
-      tables: { notes: defineTable({ org: v.string(), title: v.string(), file: v.optional(v.file()), body: v.optional(v.blob()) }), lines: defineTable({ note: v.id("notes") }) },
+      tables: {
+        notes: defineTable({ org: v.string(), title: v.string(), file: v.optional(v.file()), body: v.optional(v.blob()) }),
+        lines: defineTable({ note: v.id("notes") }),
+        ...((extras ? { extras: defineTable({ org: v.string(), file: v.file() }) } : {}) as object),
+      },
     }),
     codeHash: code,
     importConfig: defineImport({ route: (t: string, d: unknown) => route(t, d as Record<string, unknown>), via: { lines: "note" }, ...(transform ? { transform: (t: string, d: Record<string, unknown>) => transform!(t, d) } : {}) } as unknown as Parameters<typeof defineImport>[0]),
@@ -37,7 +43,7 @@ beforeAll(() => {
 });
 beforeEach(() => {
   rmSync(files, { recursive: true, force: true });
-  [route, transform, code] = [byOrg, undefined, "one"];
+  [route, transform, code, extras] = [byOrg, undefined, "one", false];
 });
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 
@@ -96,6 +102,7 @@ function target(layout?: string) {
 }
 
 describe("--partition", () => {
+  const half = { i: 1, n: 2 };
   it("is i/N, of two machines or more", () => {
     expect(parsePartition("2/16")).toEqual({ i: 2, n: 16 });
     for (const x of ["0/2", "3/2", "1/1", "1", "1/2/3", "a/b", "1.5/2", "-1/2", "01/2", ""]) expect(() => parsePartition(x), x).toThrow(/i\/N/);
@@ -208,7 +215,7 @@ describe("--partition", () => {
     // From one shard of the other machine to another of it, and to one of this machine.
     for (const to of [others[1]!, mine[1]!]) {
       route = (table, d) => (byOrg(table, d) === others[0] ? to : byOrg(table, d));
-      await refused(/documents of notes, lines, _storage another shard now/);
+      await refused(/documents of notes, lines another shard now/);
     }
     // One that had none: whose it was then, or whether it was sent, this machine cannot tell.
     route = (table, d) => (d.org === "nobody" ? others[0]! : byOrg(table, d));
@@ -247,6 +254,38 @@ describe("--partition", () => {
     route = byOrg;
     await run("lines");
     await expect(run("_storage")).rejects.toThrow(/documents of _storage another/);
+    // --fresh of one table keeps what it knows of the others.
+    const lines = { only: ["lines"], partition: half };
+    const { digest } = await t.run({ ...lines, plan: true, fresh: true });
+    await t.run({ ...lines, digest: digest! });
+    const [from, to] = Array.from({ length: ORGS }, (_, k) => `org:o${k}`).filter((s) => !isMine(half)(s));
+    route = (table, d) => (byOrg(table, d) === from ? to! : byOrg(table, d));
+    await expect(run("notes")).rejects.toThrow(/documents of notes/);
+  });
+
+  it("takes a table that is new in the schema, with the files that its documents name", async () => {
+    const [more, w] = [join(root, "extras.zip"), new ZipWriter(join(root, "extras.zip"))];
+    await w.add("_tables/documents.jsonl", ["notes", "extras"].map((name, i) => `${JSON.stringify({ name, id: 10001 + i })}\n`).join(""));
+    const ids = Array.from({ length: 6 }, () => makeConvexId(3, rnd));
+    await w.add("notes/documents.jsonl", ids.map((_, i) => `${JSON.stringify({ _id: makeConvexId(10001, rnd), _creationTime: 1e12 + i, org: `o${i}`, title: "x" })}\n`).join(""));
+    await w.add("extras/documents.jsonl", ids.map((file, i) => `${JSON.stringify({ _id: makeConvexId(10002, rnd), _creationTime: 1e12 + i, org: `o${i}`, file })}\n`).join(""));
+    await w.add("_storage/documents.jsonl", ids.map((_id) => `${JSON.stringify({ _id, _creationTime: 1e12 })}\n`).join(""));
+    for (const id of ids) await w.add(`_storage/${id}`, "x");
+    await w.close();
+    route = (table, d) => (table === "_storage" ? null : byOrg(table, d));
+    const t = target();
+    const both = async () => {
+      for (const i of [1, 2]) {
+        const o = { zip: more, partition: { i, n: 2 } };
+        await t.run({ ...o, digest: (await t.run({ ...o, plan: true })).digest! });
+      }
+    };
+    await both();
+    expect(t.all()).toHaveLength(6);
+    [extras, code] = [true, "two"];
+    await both();
+    expect(t.all().filter((x) => / extras /.test(x))).toHaveLength(6);
+    expect(t.all().every((x) => x.startsWith("1 ") || x.includes(" file "))).toBe(true);
   });
 
   it("says what is of other machines", async () => {
@@ -304,7 +343,6 @@ describe("--partition", () => {
   /** The files of the import as a whole, by what comes after its name. */
   const own = () => readdirSync(files).flatMap((f) => /^convex-[0-9a-f]{16}\.(.+)$/.exec(f)?.[1] ?? []);
   const path = (what: string) => join(files, `${readdirSync(files).map((f) => /^convex-[0-9a-f]{16}(?=\.)/.exec(f)?.[0]).find((x) => x)}.${what}`);
-  const half = { i: 1, n: 2 };
 
   it("nor is one that a stop cut in its files, with no document before them", async () => {
     const t = target();
@@ -335,10 +373,15 @@ describe("--partition", () => {
     rmSync(path("sent.jsonl.17.old"));
     writeFileSync(path("sent.jsonl"), "x\n");
     await refused(/\.sent\.jsonl\)/);
+    rmSync(path("sent.jsonl"));
+    const state = readFileSync(path("json"), "utf8");
     writeFileSync(path("json"), "{");
     await refused(/is damaged/);
     expect(t.calls()).toBe(calls);
-    expect(own().sort()).toEqual(expect.arrayContaining(["json", "sent.jsonl"]));
+    // A log cut short in its first line, before any request.
+    writeFileSync(path("json"), state);
+    writeFileSync(join(path(own().find((f) => f.startsWith("plan-"))!), "log.jsonl"), '{"pl');
+    await t.run({ partition: half, digest: digest! });
   });
 
   it.each([
@@ -409,9 +452,11 @@ describe("--partition", () => {
     await held("setTimeout(() => process.exit(), 300)", looks);
     await t.run({ plan: true });
     await held("setTimeout(() => process.exit(), 2500)", looks);
-    await t.run({ partition: half, digest: digest! });
+    const said: string[] = [];
+    await t.run({ partition: half, digest: digest!, log: (l) => void said.push(l) });
+    expect(said.filter((x) => x.startsWith("waiting for another run (process 1"))).toHaveLength(1);
     // And one that looks says so.
-    const release = onlyRun(path("other"), "this import", true);
+    const release = onlyRun(path("other"), "this import", { looks: true });
     expect(JSON.parse(readFileSync(path("other.lock.json"), "utf8"))).toMatchObject({ looks: true });
     release();
     expect(existsSync(path("other.lock.json"))).toBe(false);

@@ -755,9 +755,9 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
 
     // ---- what earlier runs left, and the plan
     mkdirSync(files.dir, { recursive: true });
-    release = onlyRun(files.lock, `this import (${resolve(o.zip)} into ${o.target!.url})`);
+    release = onlyRun(files.lock, `this import (${resolve(o.zip)} into ${o.target!.url})`, { log });
     warnOfOthers(files, o.target!.url, log);
-    oneDivision(files, files.whole, o.partition, false);
+    oneDivision(files, files.whole, o.partition, false, log);
     const was = (opened = await openImport(files, { look: false, fresh: !!o.fresh }, (sent) => refuseCopies(manifest, sent), log));
     rmSync(`${files.invalid}.tmp`, { force: true });
     if (was.gap) log(`warning: an earlier run of this import left no whole record of where it sent its documents (an older ember did it, or the file is gone). ${CANNOT_TELL}`);
@@ -807,7 +807,7 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
       if (other.length) {
         throw new Error(
           `\`route\` (or \`transform\`) in ember/import.config.ts has changed since this import began: it gives documents of ${other.join(", ")} another shard now, or one to some that had none, and those may be of other machines, which this one cannot tell apart. Nothing was sent. ` +
-            `Put the earlier one back to go on, or run it with --fresh on every machine: every document is then sent to the shard that it has now, over what the app changed there, and the copies in the old shards stay. For an environment that nobody uses yet, a new, empty one is the clean way`,
+            `Put the earlier one back to go on, or run it with --fresh on every machine: every document is then sent to the shard that it has now, over what the app changed there, and the copies in the old shards stay. Where no machine has sent anything yet, --fresh loses nothing. For an environment that nobody uses yet, a new, empty one is the clean way`,
         );
       }
       if (o.digest === undefined || o.digest === digest) return;
@@ -848,7 +848,7 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
       await startPlan(files, was, found, o.target!.url, !!o.fresh);
       invalidFile = files.invalid;
     }
-    oneDivision(files, files.whole, o.partition, true);
+    oneDivision(files, files.whole, o.partition, true, log);
     const state = was.state!;
     const save = () => saveState(files, state);
     report.stateFile = files.state;
@@ -1227,8 +1227,8 @@ async function passOver(x: {
     pipe.end();
     if (!dry && snap.storage && sendsFiles(o)) {
       const to = await filesDigest(snap, x.config, out.refs);
-      out.routes._storage = to.toString();
-      digest.merge(to);
+      out.routes._storage = to.routed.toString();
+      digest.merge(to.all);
     }
     out.digest = digest.toString();
     out.left = moves.end(pipe, places, next, log);

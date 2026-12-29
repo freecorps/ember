@@ -47,12 +47,14 @@ const LOOKED_MS = 600_000;
  * stays, empty: a run that deleted it could take away the one that the next run has just locked. `looks`: this one only looks at the files,
  * and so may others at that moment, for which every run waits (nothing else goes on in this process meanwhile).
  */
-export function onlyRun(path: string, what: string, looks = false): () => void {
+export function onlyRun(path: string, what: string, { looks = false, log }: { looks?: boolean; log?: (l: string) => void } = {}): () => void {
   const lock = `${path}.lock`;
   const by = `${lock}.json`;
   const db = new DatabaseSync(lock);
   const last = Date.now() + LOOKED_MS;
   let until = Date.now() + (looks ? LOOKS_MS : 0);
+  let said = false;
+  const began = Date.now();
   for (;;) {
     try {
       db.exec("PRAGMA busy_timeout = 50");
@@ -67,6 +69,10 @@ export function onlyRun(path: string, what: string, looks = false): () => void {
       const h = holder(by);
       // (And a moment for the next one, which may have the lock and not have said so yet.)
       if (h.looks) until = Math.max(until, now + LOOKS_MS);
+      if (h.looks && !said && now > began + LOOKS_MS) {
+        said = true;
+        log?.(`waiting for another run${h.text}, which looks at the files of an earlier one or deletes them`);
+      }
       if (now < Math.min(until, last)) continue;
       db.close();
       throw new Error(`another run of ${what} is going on${h.text}. Nothing was sent. Two at once would lose track of what each has sent: wait until it ends or stop it, then run this again.`);
