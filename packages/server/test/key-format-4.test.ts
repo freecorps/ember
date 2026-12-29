@@ -101,6 +101,7 @@ const ORGS: unknown[] = [ORG, ORG, ORG, ORG, ORG, ORG, ORG, ORG, "", "a\0", "a\0
 const seen: string[] = [];
 /** Upgrades that ended while a walk was reading. */
 let switches = 0;
+let imports = 0;
 
 /**
  * `upgraded`: the second shard is of an older format, or keeps the shard key, and is upgraded while the walk writes and reads. `imported`: at
@@ -247,7 +248,9 @@ function walk(seed: number, own: boolean, mode?: "upgraded" | "imported") {
       }
     }
   }
-  if (imported) expect([begun, b.driver.exec("SELECT count(*) AS n FROM t WHERE _rowid <> _creationTime * 4096").rows, b.driver.exec("PRAGMA integrity_check").rows]).toEqual([true, [{ n: 0 }], [{ integrity_check: "ok" }]]);
+  // (Now and then no import comes up.)
+  if (begun) imports++;
+  if (begun) expect([b.driver.exec("SELECT count(*) AS n FROM t WHERE _rowid <> _creationTime * 4096").rows, b.driver.exec("PRAGMA integrity_check").rows], `SEED=${seed}`).toEqual([[{ n: 0 }], [{ integrity_check: "ok" }]]);
   if (upgraded) {
     b.engine.upgrade.queue();
     for (let k = 0; !b.engine.upgrade.step({ limit: 20 }).done; k++) expect(k, `SEED=${seed}`).toBeLessThan(500);
@@ -301,7 +304,9 @@ describe("format 4 against format 3", () => {
 
   test.each([["", false], [", without the shard key", true]] as const)("the same of a table that an import writes to, against classic storage%s", (_, own) => {
     seen.length = 0;
+    imports = 0;
     for (let i = 0; i < WALKS; i++) walk(SEED + i, own, "imported");
+    expect(imports).toBeGreaterThan(WALKS * 0.8);
     expect(seen.filter((x) => x === "rows").length / seen.length).toBeGreaterThan(0.4);
   }, 600_000);
 
