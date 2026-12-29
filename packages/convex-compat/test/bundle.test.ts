@@ -60,8 +60,8 @@ test("/react-query, over the hooks and Ember's own React Query package", async (
   const names = "ConvexQueryClient, convexQuery, convexAction";
   const wrapped = { "./src/react.ts": whole, "@freecorps/ember-react-query": "EmberQueryClient, emberQuery, emberQueryOneShot" };
   expect(await over(app({ "./src/react.ts": whole, "./src/react-query.ts": names }), app({ ...wrapped, "./src/browser.ts": "ConvexHttpClient" }))).toBeLessThan(850);
-  // With the HTTP client that a server render goes through.
-  expect(await over(app({ "./src/react.ts": whole, "./src/react-query.ts": names }), app(wrapped))).toBeLessThan(2_000);
+  // With the HTTP client that a server render goes through. (Each error code of a refused write is some 15 bytes of its list.)
+  expect(await over(app({ "./src/react.ts": whole, "./src/react-query.ts": names }), app(wrapped))).toBeLessThan(2_050);
 });
 
 test("/values and /server", async () => {
