@@ -102,6 +102,18 @@ describe("a row that is there", () => {
   });
 });
 
+test("taking .shard() off is the way out for a table that is written elsewhere: no row and no index changes", () => {
+  const t = at("org:a");
+  t.insert("notes", note("a"));
+  const stored = () => t.sql(`SELECT * FROM "notes"`).concat(t.sql(`SELECT name, sql, rootpage FROM sqlite_master WHERE tbl_name = 'notes' ORDER BY name`));
+  const before = stored();
+  const without = defineSchema({ shards: { org: defineShard({ key: v.string() }) }, tables: { notes: defineTable({ org: v.string(), text: v.string(), n: v.number() }).index("by_org", ["org"]), free: defineTable({ org: v.string() }) } });
+  const engine = createEngine({ schema: without, driver: t.driver, now: () => 1_700_000_100_000, shardName: () => "org:a" });
+  expect(engine.migrate()).toMatchObject({ staged: [] });
+  expect(stored()).toEqual(before);
+  expect(refusal(() => engine.runMutation(mutationGeneric({ handler: (ctx: any) => ctx.db.insert("notes", note("b")) }) as never, {}))).toBe("written");
+});
+
 describe("the import", () => {
   const random = seededRandom(1);
   const doc = (org: string) => ({ _id: makeId("notes", 1_700_000_000_000, random), _creationTime: 1_700_000_000_000, ...note(org) });

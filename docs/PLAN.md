@@ -138,6 +138,8 @@ export default defineSchema({
   - 2 MB per document, an engine-enforced limit. In production SQLite accepts up to ~8 MiB per value (R5); the engine stays at 2 MB for safety and everything larger goes to R2.
 - Schema version and metadata live in `_ember_meta`, because `user_version` is blocked ✅.
 
+**Placement:** a row of a `.shard(kind, field)` table is only ever written in the shard its field names (#214, [design/shard-key.md](design/shard-key.md)).
+
 **Routing:** the client sends `{function, args, shardKey}`. Codegen knows each function's shard from `.shard()` or from `shard: "mailbox"` on the definition. The Worker resolves it via `idFromName(shardKey)` and the location hint.
 
 ---
