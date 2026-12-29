@@ -136,6 +136,28 @@ describe("ember cold erase", () => {
   });
 });
 
+describe("ember cold erase, when R2 does not have a file as it was written", () => {
+  const damaged = { file: 1, key: "c/a", table: "orders", problem: "R2 does not have it", documents: 7 };
+  const files = () => [{ groups: 0, documents: 0, next: 1, damaged }, { groups: 1, documents: 5, next: null }];
+  it("goes on with the others, and says that some of it may still be there", async () => {
+    const w = worker({ "cold/erase org:a": files() });
+    expect(await coldErase({ ...w.o, shard: "org:a", which: { table: "orders", from: 0, to: 1 }, yes: true })).toBe(false);
+    expect(w.sent).toEqual(["cold/erase org:a", "cold/erase org:a 1"]);
+    expect(w.out()).toBe("5 documents in 1 group erased from the archive of org:a\n1 file not in R2 as written, of which nothing was erased (--all lets go of them whole):\n  file 1 of orders (c/a): R2 does not have it");
+  });
+
+  it("has nothing left with --all, nor where there was nothing", async () => {
+    const w = worker({ "cold/erase org:a": files(), "cold/erase org:b": { groups: 0, documents: 0, next: null } });
+    const erase = (shard: string, o: object = {}) => coldErase({ ...w.o, shard, which: { all: true }, yes: true, ...o });
+    expect(await erase("org:a")).toBe(true);
+    expect(w.out()).toContain("1 file not in R2 as written, which the shard has let go of with the 7 documents that they had:\n  file 1 of orders");
+    expect([await erase("org:b"), await erase("org:b", { yes: false })]).toEqual([true, true]);
+    expect(w.out().split("\n").slice(-2)).toEqual(["org:b has no old rows in R2", "org:b has no old rows in R2"]);
+    expect([await erase("org:b", { json: true }), JSON.parse(w.out().slice(w.out().lastIndexOf("\n{")))]).toEqual([true, { shard: "org:b", groups: 0, documents: 0, damaged: [] }]);
+    expect(await erase("org:b", { which: { id: "x" } })).toBe(false);
+  });
+});
+
 describe("the command line", () => {
   it("takes one way to say which shards, and which rows", async () => {
     vi.stubEnv("EMBER_ADMIN_TOKEN", "");

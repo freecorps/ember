@@ -20,6 +20,8 @@ const IMPORT = "cold_import";
 const READER = "cold_reader";
 /** Meta: the last restore after which the objects that nothing names were deleted. */
 const SWEPT = "cold_swept";
+/** Meta: when an operator last accepted a half-saved transaction. The one of a file that was written again may have lost the new name. */
+export const COLD_ACCEPTED = "cold_accepted";
 
 export const COLD_MOVER = {
   on: true,
@@ -53,6 +55,8 @@ export const COLD_MOVER = {
   tooBigMs: 30 * DAY_MS,
   /** How long a file may have lines that count no more, before it is written again without them: one restore of many requests is one such write. */
   cleanMs: 3_600_000,
+  /** How long such a file is left alone when R2 does not have it as it was written. */
+  damagedMs: DAY_MS,
   /** From when nothing names a file until its object is deleted, and at least as long after a restore. */
   graceMs: 30 * DAY_MS,
 };
@@ -76,8 +80,10 @@ export interface ColdHost {
   /** Why no row may leave now; null: they may. */
   blocked(): string | null;
   transaction<T>(fn: () => T): T;
-  /** Commits what `fn` changes, as a mutation is. `files`: it may have let go of stored files. */
-  commit(fn: () => RowChange[], files?: boolean): void;
+  /** Commits what `fn` changes, as a mutation is. */
+  commit(fn: () => RowChange[]): void;
+  /** Commits a change of documents that nobody can name: every subscriber starts over. */
+  startOver(fn: () => void): void;
   /** When the shard was last restored to a point in time, as far as it knows; null: never. */
   restoredAt(): number | null;
   /** Until when no object may be deleted because of a restore, `graceMs` after it (`Infinity`: until the next start); 0: it may. */
@@ -106,8 +112,16 @@ export type ColdRestoreAnswer = { groups: number; documents: number; moved: numb
 
 /** As `ColdRestoreRequest`; `all`: every group of the archive. */
 export type ColdEraseRequest = { id?: string; table?: string; from?: number; to?: number; all?: true; after?: number };
-export type ColdEraseAnswer = { groups: number; documents: number; next: number | null };
+/** `damaged`: the file of this request is not in R2 as it was written. With `all`, the shard forgot the `documents` that counted in it; else nothing of it was erased. */
+export type ColdEraseAnswer = { groups: number; documents: number; next: number | null; damaged?: { file: number; key: string; table: string; problem: string; documents: number } };
 
+/** R2 does not have a file as it was written. Asked again, it says the same. */
+class Damaged extends EmberError {
+  constructor(file: ColdFile, readonly problem: string) {
+    super("StorageError", `${file.key}, with ${file.upto - file.back} old documents: ${problem} (see ember cold verify)`);
+  }
+}
+const [LOST, UNREADABLE, OTHERS] = ["R2 does not have it", "it cannot be unpacked", "its documents are not those that left the shard"];
 /** Rows may not leave now, and why. Not a failure: the mover looks again later. */
 class NotNow extends Error {}
 /** Lets the object do other work. */
@@ -196,6 +210,11 @@ export class ColdMover {
   private readerUntil: number | undefined;
   /** Until then no object may be deleted. */
   private notDeleting = 0;
+  /** As `retry`, of what is deleted in R2: no row waits for it. Why it failed. */
+  private readonly deleting = new Backoff(() => COLD_MOVER.retryMs, () => COLD_MOVER.retryMaxMs);
+  private notDeleted: string | null = null;
+  /** Files that could not be written again: until when each is left alone, and why. */
+  private readonly damaged = new Map<number, { until: number; why: string }>();
   /** By table, its first row to leave; undefined: read it again. */
   private readonly heads = new Map<string, { at: number; id: string } | null>();
   /** Whether a file is open; when the next object is to be deleted, a file written again, and what a restore left in R2 looked for. Undefined: read it again. */
@@ -304,15 +323,19 @@ export class ColdMover {
     if (this.files) return this.files;
     const store = this.host.store();
     const gone = store.files("gone").map((f) => f.at);
-    const dirty = store.dirty(Infinity).map((f) => f.at);
-    const restored = this.host.restoredAt();
+    const dirty = store.dirty(Infinity).map((f) => Math.max(f.at, (this.damaged.get(f.id)?.until ?? 0) - COLD_MOVER.cleanMs));
+    const nameless = this.namelessSince();
     const first = (at: number[], ms: number) => (at.length ? Math.min(...at) + ms : null);
     return (this.files = {
       open: store.files("writing", "moving").length > 0,
       deleteAt: first(gone, COLD_MOVER.graceMs),
       cleanAt: first(dirty, COLD_MOVER.cleanMs),
-      sweepAt: restored !== null && restored > Number(this.host.getMeta(SWEPT) ?? 0) ? restored + COLD_MOVER.graceMs : null,
+      sweepAt: nameless > Number(this.host.getMeta(SWEPT) ?? 0) ? nameless + COLD_MOVER.graceMs : null,
     });
+  }
+  /** The last time after which R2 may have objects of this shard that nothing names. */
+  private namelessSince(): number {
+    return Math.max(this.host.restoredAt() ?? 0, Number(this.host.getMeta(COLD_ACCEPTED) ?? 0));
   }
 
   /** When rows are to leave next; null: none, as things are. */
@@ -340,7 +363,7 @@ export class ColdMover {
     const move = this.moveAt(now);
     if (move !== null) at.push(Math.max(move, this.retry.until, this.wait.until, this.held()));
     const { deleteAt, cleanAt, sweepAt } = this.look();
-    for (const t of [deleteAt, sweepAt]) if (t !== null) at.push(Math.max(t, this.retry.until, this.notDeleting));
+    for (const t of [deleteAt, sweepAt]) if (t !== null) at.push(Math.max(t, this.deleting.until, this.retry.until, this.notDeleting));
     if (cleanAt !== null) at.push(Math.max(cleanAt, this.retry.until, this.wait.until, this.held()));
     return at;
   }
@@ -355,7 +378,8 @@ export class ColdMover {
           () => {
             this.retry.went();
             this.wait.went();
-            this.lastError = this.waitsFor = null;
+            this.lastError = this.notDeleted ?? [...this.damaged.values()][0]?.why ?? null;
+            this.waitsFor = null;
           },
           (e: unknown) => {
             if (e instanceof NotNow) return void (this.wait.failed(), (this.waitsFor = e.message));
@@ -406,21 +430,50 @@ export class ColdMover {
 
   /** `until`: rows that are old enough then go, so that a run ends. */
   private async run(until: number): Promise<void> {
-    await this.deleteGone();
-    await this.sweep();
+    await this.deletes();
     this.check();
     const store = this.host.store();
     // The object died before R2 was known to have them.
     for (const f of store.files("writing")) this.host.transaction(() => store.end(f, Date.now()));
     for (const f of store.files("moving")) {
-      const groups = await this.fetch(f);
-      await this.move(f, groups);
+      const groups = await this.intact(f, () => this.fetch(f));
+      if (groups) await this.move(f, groups);
+      // The rest of its rows leaves by another one.
+      else this.host.transaction(() => store.end(f, Date.now()));
     }
     for (const rule of new Set(this.host.rules().values())) {
       if (!store.ready(rule.table)) continue;
       for (let groups; (groups = await this.collect(rule, until)).length; ) await this.move(await this.write(rule, groups), groups);
     }
-    for (const f of store.dirty(until - COLD_MOVER.cleanMs)) await this.rewrite(f, () => false, () => this.check());
+    for (const id of this.damaged.keys()) if (!store.dirty(Infinity).some((f) => f.id === id)) this.damaged.delete(id);
+    for (const f of store.dirty(until - COLD_MOVER.cleanMs)) if ((this.damaged.get(f.id)?.until ?? 0) <= Date.now()) await this.intact(f, () => this.rewrite(f, () => false, () => this.check()));
+  }
+  /** Null when R2 does not have the file as it was written, which holds nothing else back. */
+  private async intact<T>(file: ColdFile, f: () => Promise<T>): Promise<T | null> {
+    try {
+      const done = await f();
+      this.damaged.delete(file.id);
+      return done;
+    } catch (e) {
+      if (!(e instanceof Damaged)) throw e;
+      console.error(`ember: ${this.host.shard()}: ${e.message}`);
+      this.damaged.set(file.id, { until: Date.now() + COLD_MOVER.damagedMs, why: e.message });
+      return null;
+    }
+  }
+  /** What nothing names any more goes from R2. */
+  private async deletes(): Promise<void> {
+    if (this.deleting.until > Date.now()) return;
+    try {
+      await this.deleteGone();
+      await this.sweep();
+      this.deleting.went();
+      this.notDeleted = null;
+    } catch (e) {
+      console.error(`ember: ${this.host.shard()}: files of old rows that nothing names could not be deleted (it is tried again)`, e);
+      this.notDeleted = messageOf(e);
+      this.deleting.failed();
+    }
   }
 
   /** The next groups, as many as a file takes. */
@@ -480,7 +533,7 @@ export class ColdMover {
     let n = 0;
     for (const g of all) if ((n += g.lines.length) <= file.upto) mine.push(g);
     for (const s of slices(mine)) for (const d of await digestsOf(s.flatMap((g) => g.lines.map((l) => readLine(l).doc)))) hash.addDigest(d);
-    if (hash.sum !== file.sum) throw new EmberError("StorageError", `the documents of ${file.key} are not those that left the shard, so it was not written again: see ember cold verify`);
+    if (hash.sum !== file.sum) throw new Damaged(file, OTHERS!);
     bucket();
     const there = store.counting(file, mine);
     const [kept, erased] = [there.filter((g) => !erase(g)), there.filter(erase)];
@@ -493,7 +546,7 @@ export class ColdMover {
       const r = store.rewritten(file, to && to.file, kept, erased, { bytes: to?.bytes ?? 0, size: to?.size ?? 0, sum: sum.sum }, Date.now());
       documents = r.rows;
       return r.changes;
-    }, true);
+    });
     this.files = undefined;
     await breathe();
     return { groups: erased.length, documents };
@@ -509,8 +562,10 @@ export class ColdMover {
   }
   private async groupsOf(bucket: ColdBucket, file: ColdFile): Promise<ColdGroup[]> {
     const body = await this.get(bucket, file.key);
-    if (!body) throw new EmberError("StorageError", `R2 does not have ${file.key}, whose first ${file.upto} rows have left the shard`);
-    const lines = await linesOfFile(body);
+    if (!body) throw new Damaged(file, LOST!);
+    const lines = await linesOfFile(body).catch(() => {
+      throw new Damaged(file, UNREADABLE!);
+    });
     const out: ColdGroup[] = [];
     for (let i = 0; i < lines.length; i += COLD_MOVER.lines, await breathe()) groupsOfLines(lines.slice(i, i + COLD_MOVER.lines), file.table, file.by, out);
     return out;
@@ -560,10 +615,13 @@ export class ColdMover {
       if (!f) continue;
       out.files++;
       out.bytes += f.size;
-      const problem = await this.problem(f);
+      let read = f;
+      let problem = await this.problem(f);
+      // It may have been written again meanwhile, under another name.
+      for (let now; (now = store.file(id)) && now.key !== read.key; ) problem = await this.problem((read = now));
       const now = store.file(id);
       if (now) out.documents += now.upto - now.back;
-      if (problem !== undefined && now) out.wrong.push({ file: id, key: f.key, table: f.table, problem });
+      if (problem !== undefined && now) out.wrong.push({ file: id, key: now.key, table: f.table, problem });
     }
     out.next = null;
     return out;
@@ -577,9 +635,9 @@ export class ColdMover {
   /** Each line of a file from R2, those that do not count too. Answers why it is not the one that was written; undefined: it is. */
   private async lines(f: ColdFile, each: (line: ColdLine) => unknown): Promise<string | undefined> {
     const body = await this.get(this.bucket(), f.key);
-    if (!body) return "R2 does not have it";
+    if (!body) return LOST;
     const lines = await linesOfFile(body).catch(() => null);
-    if (!lines) return "it cannot be unpacked";
+    if (!lines) return UNREADABLE;
     // (Of the lines that counted when it was asked for: more may since.)
     const hash = new DocSetHash();
     for (let i = 0; i < lines.length; i += COLD_MOVER.lines, await breathe()) {
@@ -587,7 +645,7 @@ export class ColdMover {
       some.forEach(each);
       for (const d of await digestsOf(some.slice(0, Math.max(0, f.upto - i)).map((x) => x.doc))) hash.addDigest(d);
     }
-    return hash.sum === f.sum ? undefined : "its documents are not those that left the shard";
+    return hash.sum === f.sum ? undefined : OTHERS;
   }
   private bucket(): ColdBucket {
     const bucket = this.host.bucket();
@@ -633,7 +691,7 @@ export class ColdMover {
     });
   }
 
-  /** Deletes groups of one file for good; `next`: there may be more in the files after it. */
+  /** Deletes groups of one file for good; `next`: there may be more in the files after it. One that is damaged holds back no other. */
   erase(o: ColdEraseRequest): Promise<ColdEraseAnswer> {
     return this.alone(async () => {
       const store = this.host.store();
@@ -644,24 +702,32 @@ export class ColdMover {
       this.command();
       // (Its other rows leave by another file.)
       if (file.state === "moving") this.host.transaction(() => store.end(file, Date.now()));
-      const done = await this.rewrite(file, (g) => {
+      const next = files.length > 1 ? file.id : null;
+      const erase = (g: ColdGroup) => {
         if (id === undefined) return o.all || (g.by >= from && g.by < to);
         if (g.id !== id && g.lines.some((l) => readLine(l).doc._id === id)) throw new EmberError("ValidationError", `${id} is in the group of ${g.id}, which is erased as a whole: name that one`);
         return g.id === id;
-      }, () => this.command());
-      return { ...done, next: files.length > 1 ? file.id : null };
+      };
+      try {
+        return { ...(await this.rewrite(file, erase, () => this.command())), next };
+      } catch (e) {
+        if (!(e instanceof Damaged)) throw e;
+        this.command();
+        if (o.all) this.host.startOver(() => store.drop(file, Date.now()));
+        return { groups: 0, documents: 0, next, damaged: { file: file.id, key: file.key, table: file.table, problem: e.problem, documents: file.upto - file.back } };
+      }
     });
   }
 
   /**
-   * After a restore to a point in time the shard knows nothing of the files that were made since. Nor does anything name them, but an undo of
-   * the restore, so they stay as long as others.
+   * After a restore to a point in time the shard knows nothing of the files that were made since, and what an operator accepted may lack the
+   * last one. Nor does anything name them, but an undo of that, so they stay as long as others.
    */
   private async sweep(): Promise<void> {
     const { sweepAt } = this.look();
     if (sweepAt === null || sweepAt > Date.now() || this.notDeleting > Date.now()) return;
     if (!(await this.mayDelete())) return;
-    const restored = this.host.restoredAt();
+    const since = this.namelessSince();
     const prefix = coldPrefix(this.host.shard());
     for (let cursor: string | undefined; ; ) {
       const bucket = this.host.bucket();
@@ -669,11 +735,11 @@ export class ColdMover {
       const page = await withTimeout(bucket.list({ prefix, ...(cursor === undefined ? {} : { cursor }) }), COLD_MOVER.timeoutMs, "R2 (list of this shard's old rows)");
       // (A file has its name here before it is in R2.)
       const nobodys = this.host.store().nameless(page.objects.map((x) => x.key));
-      if (nobodys.length) await withTimeout(bucket.delete(nobodys), COLD_MOVER.timeoutMs, `R2 (delete of ${nobodys.length} files that a restore left)`);
+      if (nobodys.length) await withTimeout(bucket.delete(nobodys), COLD_MOVER.timeoutMs, `R2 (delete of ${nobodys.length} files without a name)`);
       if (!page.truncated || page.cursor === undefined) break;
       cursor = page.cursor;
     }
-    this.host.transaction(() => this.host.setMeta(SWEPT, String(restored)));
+    this.host.transaction(() => this.host.setMeta(SWEPT, String(since)));
     this.files = undefined;
   }
   /** Whether no restore says that a file may still be named by what it brings back. */

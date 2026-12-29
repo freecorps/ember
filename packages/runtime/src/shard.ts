@@ -149,7 +149,7 @@ import {
 } from "./protocol.ts";
 import { tokenKeysOf } from "./tokens.ts";
 import { Backoff, BlobMover, type BlobBucket, type BlobRestores } from "./blobs.ts";
-import { ColdMover, hashOfLines, type ColdBucket, type ColdEraseAnswer, type ColdEraseRequest, type ColdRestoreAnswer, type ColdRestoreRequest, type ColdStatusAnswer, type ColdVerifyAnswer, type ImportColdAnswer } from "./cold.ts";
+import { COLD_ACCEPTED, ColdMover, hashOfLines, type ColdBucket, type ColdEraseAnswer, type ColdEraseRequest, type ColdRestoreAnswer, type ColdRestoreRequest, type ColdStatusAnswer, type ColdVerifyAnswer, type ImportColdAnswer } from "./cold.ts";
 import { COLD_FILES, ColdFiles } from "./cold-read.ts";
 import { blobUrlsFromEnv, fileSignerFromEnv, IMPORT_OBJECT_MS, r2BucketOf, ORPHAN_GRACE_MS, type FileResult, type FileRpc, type StuckCollectResult } from "./files.ts";
 import { DoSqlDriver, type SqlCounters } from "./sql-driver.ts";
@@ -1583,7 +1583,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       runs: () => !this.refused && !this.readOnlyStop,
       blocked: () => (this.restoring !== null ? "a restore" : !this.shardName || this.gatedOnCatalog() ? "the shard's registration in the catalog" : null),
       transaction: (fn) => this.driver.transaction(fn),
-      commit: (fn, files) => this.commitCold(fn, files),
+      commit: (fn) => this.commitCold(fn),
+      startOver: (fn) => {
+        const epoch = crypto.randomUUID();
+        this.driver.transaction(() => (fn(), this.replaced(epoch)));
+        this.resetSubscribers(epoch, "ember cold erase");
+      },
       restoredAt: () => this.blobRestores.lastAt(),
       restoreHold: (ms) => this.blobs.restoreHold(r2BucketOf(this.env) as unknown as BlobBucket, ms),
       arm: () => this.armAlarm(),
@@ -6008,9 +6013,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /** Rows leave for the archive: a commit like any other, but of no function. */
-  private commitCold(fn: () => RowChange[], files = false): void {
+  private commitCold(fn: () => RowChange[]): void {
     this.warmAll();
-    if (files) this.nextFilesAt = undefined;
     let committed: { v: number; changes: RowChange[] };
     try {
       committed = this.committing(() => this.driver.transaction(() => {
@@ -10505,6 +10509,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
               // So is what Better Auth's inboxes hold and applied (#235): every user is asked for, their sessions in full.
               if (this.driver.exec("SELECT 1 AS x FROM pragma_table_info('_ember_auth_sev') LIMIT 1").rows.length) sessionForget(this.driver);
               this.oweInboxAudit({ rows: [], bookmark: "" });
+              this.setMeta(COLD_ACCEPTED, String(accepted.at));
               this.writeAlarm(Date.now() + 1_000);
             },
           },

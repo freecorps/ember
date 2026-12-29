@@ -217,11 +217,12 @@ const comesBack = (i: Inst) => {
 /** Each old row is in the shard or in the lines that count, and in one of them only; and so is what it says of files. */
 export const oldRowsWhole = (d: string): boolean => {
   const count = (table: string) => rowsOf(d, table).length;
-  const [file] = rowsOf(d, "_ember_cold");
-  const back = Number(file?.[15] ?? 0);
-  const upto = Number(file?.[11] ?? 0) - back;
+  // (R2 does not have the first file, so once the mover runs again the others leave by the next one.)
+  const files = rowsOf(d, "_ember_cold");
+  const back = files.reduce((n, f) => n + Number(f[15]), 0);
+  const upto = files.reduce((n, f) => n + Number(f[11]), 0) - back;
   const refs = rowsOf(d, "_ember_cold_refs").reduce((n, r) => n + Number(r[3]), 0);
-  return count("old") + count("oldParts") + upto === 6 && count("_ember_cold_ids") === upto && refs === upto / 2 && count("_ember_cold_held") === back / 2 && (file?.[14] ?? null) === null;
+  return count("old") + count("oldParts") + upto === 6 && count("_ember_cold_ids") === upto && refs === upto / 2 && count("_ember_cold_held") === back / 2 && files.every((f) => f[14] === null);
 };
 /** The first group of a file that has ended is erased: the file is written again with the second one. */
 const erased = (i: Inst) => {
@@ -232,6 +233,8 @@ const erased = (i: Inst) => {
   for (const l of kept!.lines) hash.add(readLine(l).doc);
   host.commit(() => store.rewritten(file, to, [kept!], [gone!], { bytes: 1, size: 1, sum: hash.sum }, Date.now()).changes);
 };
+/** All of a file that has ended is erased, which R2 does not have any more. */
+const dropped = (i: Inst) => moverOf(i).host.startOver(() => moverOf(i).store.drop(moverOf(i).store.files("done")[0]!, Date.now()));
 /** The erased rows count, or they are gone from all there is; and what is read has a name that nothing deletes. */
 export const erasedWhole = (d: string): boolean => {
   const file = rowsOf(d, "_ember_cold")[0]!;
@@ -239,7 +242,7 @@ export const erasedWhole = (d: string): boolean => {
   const its = (table: string) => rowsOf(d, table).filter((r) => r[1] === file[0]);
   const upto = Number(file[11]) - Number(file[15]);
   const named = [upto, its("_ember_cold_refs").reduce((n, r) => n + Number(r[3]), 0)].join();
-  return (named === "4,2" || named === "2,1") && its("_ember_cold_ids").length === upto && file[4] === "done" && file[14] === null;
+  return (file[4] === "done" ? named === "4,2" || named === "2,1" : named === "0,0" && file[4] === "gone") && its("_ember_cold_ids").length === upto && file[14] === null;
 };
 /** Fills this shard's copies, as their sources do. */
 export const fillCopies = async (i: Inst, shard: string, role: unknown, value: unknown): Promise<void> => {
@@ -929,6 +932,16 @@ export const turns: Record<string, Turn> = {
       host.transaction(() => (store.end(store.files("moving")[0]!, Date.now()), store.claimAgain(store.files("done")[0]!, "c/y", Date.now())));
     },
     run: erased,
+    pair: erasedWhole,
+  },
+  "old rows that are erased with a file that R2 has lost": {
+    from: retained,
+    setup: async (i, s, shard) => {
+      await leaving.setup(i, s, shard);
+      moves(i, leaving.groups);
+      moverOf(i).host.transaction(() => moverOf(i).store.end(moverOf(i).store.files("moving")[0]!, Date.now()));
+    },
+    run: dropped,
     pair: erasedWhole,
   },
   "old rows that come back from their file": {
