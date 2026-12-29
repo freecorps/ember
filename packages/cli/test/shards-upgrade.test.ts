@@ -22,7 +22,7 @@ function worker(shards: Record<string, { tables?: UpgradeTable[]; turns?: number
     const value: UpgradeAnswer = { databaseSize: 8192 * 1024, working: s.left > 0, tables: s.tables };
     return json({ ok: true, value });
   }) as typeof fetch;
-  return { sent, target: { url: "https://w.example", adminToken: "adm", fetch: fetchImpl }, catalog: async () => Object.keys(shards) };
+  return { sent, target: { url: "https://w.example", adminToken: "adm", fetch: fetchImpl }, catalog: async () => Object.keys(shards).filter((s) => s !== "global:main") };
 }
 
 const run = async (w: ReturnType<typeof worker>, o: Partial<UpgradeOptions> = {}) => {
@@ -81,7 +81,7 @@ describe("ember shards upgrade", () => {
     await expect(run(w, { shard: "org:typo", yes: true })).rejects.toThrow("org:typo is not in the shard catalog");
     await expect(run(w, { shard: "org:a", json: true })).rejects.toThrow(/--json needs --yes or --dry-run/);
     expect(w.sent).toEqual([]);
-    await expect(run(worker({ "org:a": {} }, { status: 404 }), { kind: null, yes: true })).rejects.toThrow(/admin API level 49/);
+    await expect(run(worker({ "org:a": {} }, { status: 404 }), { kind: "org", yes: true })).rejects.toThrow(/admin API level 49/);
     await expect(run(worker({ "org:a": {} }, { status: 401 }), { kind: null, yes: true })).rejects.toThrow(/no/);
   });
 });

@@ -100,7 +100,8 @@ async function walk(o: UpgradeOptions, action: "plan" | "start" | "stop"): Promi
     const failed = action === "start" ? a.tables.filter((t) => t.state === "failed") : [];
     return failed.length ? { error: failed.map((t) => `${t.table}: ${t.note ?? "it was given up"}`).join("; "), refused: true } : null;
   };
-  const chosen = async () => (o.shard !== undefined ? [o.shard] : (await o.catalog()).filter((s) => !o.kind || s.startsWith(`${o.kind}:`)));
+  // (`global:main` is always there, and a runtime's own catalog does not name it.)
+  const chosen = async () => (o.shard !== undefined ? [o.shard] : [...new Set(["global:main", ...(await o.catalog())])].filter((s) => !o.kind || s.startsWith(`${o.kind}:`)));
   // It is asked before the walk, which leaves it out.
   const main = (await chosen()).includes("global:main") ? await ask("global:main") : null;
   const r = await walkShards({
