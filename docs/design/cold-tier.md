@@ -245,14 +245,14 @@ One file at a time for each shard. Every step is safe to be cut, and to be done 
 
 | What #222 asks for | Measured |
 |---|---|
-| The shard is smaller by the share that left | 95.8% of the rows left. Tables and their indexes went from 283 to 13 MB, and the file from 283.4 to 51.5 MB (81.8%) |
+| The shard is smaller by the share that left | 95.8% of the rows left, and the file went from 283.4 to 51.5 MB (81.8%). The two tables and their indexes were 12.8 MB of it, 4.5% of what the file was |
 | No turn of the mover over 50 ms | The longest of 10,057 was 28.3 ms. Those that take rows out: 9.3 ms at the median, 12.3 at p99 |
 | The same rows in the same order | 200,000 orders through `paginate`, the same hash before and after |
 | `DocSetHash` of shard and archive | As before the move, in both tables |
 | A page read again reads no R2 | 2 reads the first time, 0 after it, and 0 after a restart (the data center's cache) |
 
-- **What stays in the shard for the old rows:** 17 bytes each in `_ember_cold_ids`, and 2 for the times of the files. Beside them the file had 20 MB of the change log, which a move fills to its bound and which does not grow with the archive. A shard of a few thousand rows can therefore be larger after its first move.
-- **How long a turn is** comes from V8's profiler, as no clock moves inside one. A run with test suites beside it had one turn of 54 ms, in the comparison of a file with its hash, and none over 37 ms that takes rows out.
+- **What stays in the shard for the old rows:** 17 bytes each in `_ember_cold_ids`, and 2 for the times of the files. Beside them the file had 20 MB of the change log, which has the last 256 commits, of 128 KiB at most: a move fills it, and it does not grow with the archive. A shard of a few thousand rows can therefore be larger after its first move.
+- **How long a turn is** comes from V8's profiler, as no clock moves inside one. A run with test suites beside it had one of 54 ms, among those that hash, pack or compare, and none over 37 ms that takes rows out.
 - **What an app sees meanwhile** (61 s): a query of one row takes 19 ms at the median and 48 at p99.9, at most 62, instead of 1.6 and 4.5. It waits for the turns before it. With SQLite and R2 on this machine's disk, which confirms each turn before an answer leaves, a run took 92 s, and such a query 30 ms at the median, 73 at p99.9 and at most 105.
 - **The pages of an archive are slower:** 500 orders take 19 ms instead of 4 at the median.
 - It has not run on Cloudflare.
