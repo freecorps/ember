@@ -1,0 +1,51 @@
+native (374 B/doc)
+  insert: read 1.0, written 1.0, 3.3 µs
+  get: read 1.0, written 0.0, 3.8 µs
+  get, no such document: read 1.0, written 0.0, 2.7 µs
+  delete: read 1.0, written 1.0, 3.2 µs
+classic (515 B/doc)
+  insert: read 0.0, written 3.0, 5.7 µs
+  get: read 1.0, written 0.0, 3.7 µs
+  get, no such document: read 0.0, written 0.0, 2.5 µs
+  delete: read 2.0, written 1.0, 6.4 µs
+index (426 B/doc)
+  insert: read 1.0, written 2.0, 5.2 µs
+  get: read 1.0, written 0.0, 3.8 µs
+  get, no such document: read 0.0, written 0.0, 2.5 µs
+  delete: read 1.0, written 1.0, 4.2 µs
+hash (399 B/doc)
+  insert: read 1.0, written 2.0, 4.7 µs
+  get: read 2.0, written 0.0, 4.2 µs
+  get, no such document: read 0.0, written 0.0, 2.7 µs
+  delete: read 1.0, written 1.0, 2.9 µs
+map (426 B/doc)
+  insert: read 1.0, written 2.0, 6.5 µs
+  get: read 2.0, written 0.0, 3.9 µs
+  get, no such document: read 0.0, written 0.0, 2.5 µs
+  delete: read 2.0, written 2.0, 5.6 µs
+rowids above 2^53: written, found and read back exactly
+batches, classic, file by id
+  import: 514 B/doc, read 1.0, written 3.0, 7.4 µs
+  same again: 514 B/doc, read 2.0, written 2.0, 8.2 µs
+  import: 514 B/doc, read 1.0, written 3.0, 6.4 µs
+  same again: 514 B/doc, read 2.0, written 2.0, 7.9 µs
+batches, index, file by id
+  import: 467 B/doc, read 7.0, written 2.0, 21.7 µs
+  same again: 467 B/doc, read 8.0, written 1.0, 4.1 µs
+  import: 467 B/doc, read 7.0, written 2.0, 21.4 µs
+  same again: 467 B/doc, read 8.0, written 1.0, 4.3 µs
+batches, classic, file by time
+  import: 515 B/doc, read 1.0, written 3.0, 6.1 µs
+  same again: 515 B/doc, read 2.0, written 2.0, 3.1 µs
+  import: 515 B/doc, read 1.0, written 3.0, 6.0 µs
+  same again: 515 B/doc, read 2.0, written 2.0, 3.2 µs
+batches, index, file by time
+  import: 426 B/doc, read 7.0, written 2.0, 6.0 µs
+  same again: 426 B/doc, read 8.0, written 1.0, 3.0 µs
+  import: 426 B/doc, read 7.0, written 2.0, 6.0 µs
+  same again: 426 B/doc, read 8.0, written 1.0, 3.0 µs
+batches, index, file by time, check
+  import: 426 B/doc, read 7.0, written 2.0, 6.0 µs
+  same again: 426 B/doc, read 8.0, written 1.0, 3.1 µs
+  import: 426 B/doc, read 7.0, written 2.0, 6.0 µs
+  same again: 426 B/doc, read 8.0, written 1.0, 2.9 µs

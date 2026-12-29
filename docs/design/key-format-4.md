@@ -65,6 +65,8 @@ So #213 is answered rather than removed: the key is still stored twice, but the 
 
 Every element of a key says where it ends, so no key's fields are a prefix of another's, and steps 2 and 3 keep the exact order.
 
+**A time becomes a `_rowid` in one place.** Tables that hold imported documents count 1/4096 ms, not µs ([compact-import.md](compact-import.md) §2), so no scan multiplies by 1,000 itself.
+
 **A page that starts inside a group of equal keys needs its own statement.** SQLite does not seek an index by `(key, _rowid) > (?, ?)`: it reads the group from its start. In a group of 10,000 equal keys a page of 50 read 5,175 rows (289 µs). Split into `key = ? AND _rowid > ?` and then `key > ?`, it read 50 (30 µs). The second statement runs only when the first came short. A range over several keys can need a third, for the group it ends in.
 
 ## 5. Writing
