@@ -24,14 +24,15 @@ difference after any of them.
 | rows written a document | 3.58 | 3.35 | 3.55 | 15.26 |
 | `verify` | 0.4 s | 0.7 s | 0.7 s | 2.7 s |
 
-`import/finish` takes about 200 ms, once a shard. A request that ends in the Worker takes 26 ms (p50), so nearly all of the time is
-between the Worker and the shard, and in the shard.
+`import/finish` takes about 200 ms, once a shard. A request that ends in the Worker takes 26 ms (p50), but it has no body, so this
+does not say how much of a load's time is the upload and how much is the shard's.
 
-- **What it costs: about 3.15 rows a document and 390 a new shard.** Worked out from the second and the last load; it gives the other two
+- **What it costs, with these tables: about 3.15 rows a document and 390 a new shard.** Worked out from the second and the last load; it gives the other two
   within 10%. 100 million documents in 50,000 shards would be 335 million rows, $335 at $1 a million.
-- **What a rate needs: requests under way.** 200,000 documents/s are 400 full requests a second. At 0.36 to 0.43 s each, 145 to 170 of them
-  are under way at any time, and the default is 64. That is arithmetic, not a measured rate, and it is for a client this far away. The
-  loads here are too short to show a steady rate: they last a few times as long as one request.
+- **What 200,000 documents/s needs: more upload and more requests under way than here.** At 226 bytes a document it is 45 MB/s. The load
+  into 64 shards sent 6.4 MB/s, and the files below went at 5.7 MB/s, so that load may show the laptop's upload and not Cloudflare. It is
+  also 400 full requests a second. At the medians here, that is at least 145 to 170 under way at any time, where the default is 64. The
+  loads are too short to show a steady rate: they last a few times as long as one request.
 - **Small shards cost more.** With 32 documents a shard, nearly all of the time and most of the rows are the shard's own.
 
 **Files.** 8 of 15 MB and 30 of 1 MB with the same bytes, in 10 shards, up to 64 at once: 150 MB in 26 s, no error, the slowest 15.7 s. The
@@ -51,7 +52,9 @@ All three are Cloudflare being some seconds behind, and #1062 has the details.
 
 ## Rows, and what is left
 
-793,572 rows written by the shards' own count, of the million that a run may write. Twelve small runs, to find the cause of that error, wrote under
+793,572 rows written by the shards' own count (388 of them by the files), of the million that a run may write. Cloudflare's analytics
+had no figure for them 12 minutes later, so its own count is not compared. The live log had five entries `outcome unknown of the
+Worker`, and no request of the evidence failed. Twelve small runs, to find the cause of that error, wrote under
 20,000 each.
 
 Listed after the last run: no Worker, queue, bucket, database or namespace of this bench is left. The full run's own teardown left its

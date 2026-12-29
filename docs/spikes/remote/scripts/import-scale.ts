@@ -42,7 +42,8 @@ const LOADS: Load[] = [
   { name: "c64", documents: 64_000, shards: 64, concurrency: 64 },
   { name: "many", documents: 27_000, shards: 900, concurrency: 64 },
 ];
-if (LOADS.reduce((n, x) => n + x.shards, 0) > 1000) throw new Error("outside the envelope");
+const FILE_SHARDS = 10;
+if (LOADS.reduce((n, x) => n + x.shards, FILE_SHARDS) > 1000) throw new Error("outside the envelope");
 
 const phases = process.argv.slice(2);
 const local = phases[0] === "local";
@@ -203,7 +204,7 @@ async function loads(url: string, scale = 1) {
   }
 }
 
-/** Large files side by side, and files with the same bytes, which are one object in the bucket. */
+/** Large files side by side, and files with the same bytes (one object for each shard). */
 async function files(url: string, scale = 1) {
   const [large, same] = [8, 30];
   const zip = join(ROOT, "files.zip");
@@ -212,11 +213,11 @@ async function files(url: string, scale = 1) {
   const all = [...Array.from({ length: large }, () => ({ _id: id(3), bytes: randomBytes(Math.round(15e6 * scale)) })), ...Array.from({ length: same }, () => ({ _id: id(3), bytes: Buffer.alloc(Math.round(1e6 * scale), 7) }))];
   const w = new ZipWriter(zip);
   await w.add("_tables/documents.jsonl", `${JSON.stringify({ name: "attachments", id: 10_001 })}\n`);
-  await w.add("attachments/documents.jsonl", all.map((f, i) => `${JSON.stringify({ _id: id(10_001), _creationTime: 1.7e12 + i, orgId: `f${i % 10}`, name: `file ${i}`, file: f._id })}\n`).join(""));
+  await w.add("attachments/documents.jsonl", all.map((f, i) => `${JSON.stringify({ _id: id(10_001), _creationTime: 1.7e12 + i, orgId: `f${i % FILE_SHARDS}`, name: `file ${i}`, file: f._id })}\n`).join(""));
   await w.add("_storage/documents.jsonl", all.map((f) => `${JSON.stringify({ _id: f._id, _creationTime: 1.7e12, contentType: "application/octet-stream" })}\n`).join(""));
   for (const f of all) await w.add(`_storage/${f._id}`, f.bytes);
   await w.close();
-  ev.files = { large: `${large} of 15 MB`, same: `${same} of 1 MB with the same bytes`, ...(await load(url, { name: "files", concurrency: 64, shards: 10 }, zip, all.length)) };
+  ev.files = { large: `${large} of 15 MB`, same: `${same} of 1 MB with the same bytes`, ...(await load(url, { name: "files", concurrency: 64, shards: FILE_SHARDS }, zip, all.length)) };
   flush();
 }
 
@@ -244,11 +245,13 @@ const accounts = (await (await fetch("https://api.cloudflare.com/client/v4/accou
 const { id: account, name: accountName } = (accounts.result as Array<{ id: string; name: string }>).find((a) => /freecorps/i.test(a.name)) ?? (() => { throw new Error("no FreeCorps account"); })();
 let cf = new CfClient({ accountId: account, token });
 const subdomain = (await cf.request<{ subdomain?: string }>("GET", "/workers/subdomain")).result?.subdomain ?? "";
-hidden = [...hidden, [account, "<ACCOUNT_ID>"], [subdomain, "<subdomain>"]];
+hidden = [...hidden, [token, "<token>"], [account, "<ACCOUNT_ID>"], [subdomain, "<subdomain>"]];
 const url = `https://${WORKER}.${subdomain}.workers.dev`;
 const refresh = () => {
-  delete process.env.CLOUDFLARE_API_TOKEN;
-  cf = new CfClient({ accountId: account, token: (token = resolveToken()) });
+  // (A run may outlive the token of `wrangler login`. One from the environment stays.)
+  if (!process.env.CLOUDFLARE_API_TOKEN && !process.env.CF_API_TOKEN) token = resolveToken();
+  hidden.push([token, "<token>"]);
+  cf = new CfClient({ accountId: account, token });
 };
 
 async function inventory() {
@@ -292,7 +295,10 @@ async function teardown() {
   const log: string[] = [];
   // (`ember destroy` keeps a bucket that has something in it. This one has the bench's own files.)
   const of = `/r2/buckets/${WORKER}/objects`;
-  for (const o of (await cf.request<Array<{ key: string }>>("GET", `${of}?per_page=1000`)).result ?? []) await cf.request("DELETE", `${of}/${o.key.split("/").map(encodeURIComponent).join("/")}`);
+  const empty = async () => {
+    for (const o of (await cf.request<Array<{ key: string }>>("GET", `${of}?per_page=1000`)).result ?? []) await cf.request("DELETE", `${of}/${o.key.split("/").map(encodeURIComponent).join("/")}`);
+  };
+  await empty().catch((e: Error) => say(`the bucket was not emptied: ${e.message}`));
   await destroy(loadProject(ROOT), { env: ENV, yes: true, token, registryName: REGISTRY, log: (l) => (log.push(redact(l)), say(`  destroy ${l}`)) });
   const after = await inventory();
   const mine = Object.values(after).flatMap((x) => x.bench).filter((n) => n.startsWith("ember-bench-import"));
@@ -325,6 +331,9 @@ async function analytics() {
 say(`import scale: ${phases.join(" ")} on "${accountName}", Worker ${WORKER}`);
 let failure: unknown;
 const start = Date.now();
+let ending: Promise<void> | undefined;
+const end = () => (ending ??= teardown());
+for (const signal of ["SIGINT", "SIGTERM"] as const) process.on(signal, () => (say(`${signal}: tearing down`), void (phases.includes("deploy") ? end() : Promise.resolve()).then(() => process.exit(130), (e: Error) => (say(`TEARDOWN FAILED: ${e.stack}`), process.exit(1)))));
 try {
   if (phases.includes("deploy")) {
     writeProject(account);
@@ -332,13 +341,13 @@ try {
     ev.at = new Date().toISOString();
     await deploy(loadProject(ROOT), { env: ENV, adminToken, registry: false, token, wait: { timeoutMs: 180_000 }, message: "import at scale (#223)", log: (l) => say(`  deploy ${l}`) });
     await settled(url);
-    const end = await tail();
+    const quiet = await tail();
     try {
       if (phases.includes("probe")) LOADS.splice(1);
       if (phases.includes("load") || phases.includes("probe")) await loads(url);
       if (phases.includes("files")) await files(url);
     } finally {
-      await end();
+      await quiet();
     }
     ev.rowsWritten = total;
   } else if (phases.includes("analytics")) await analytics();
@@ -351,7 +360,7 @@ try {
     const ns = await cf.call<Array<{ id: string; name: string; script?: string; class?: string }>>("GET", "/workers/durable_objects/namespaces?per_page=1000").catch(() => []);
     writeFileSync(STATE, JSON.stringify({ start, end: Date.now(), namespaces: Object.fromEntries(ns.filter((n) => n.script === WORKER).map((n) => [n.class ?? n.name, n.id])) }));
     say(`for analytics: ${STATE.slice(TMP.length + 1)} in packages/cli/.tmp`);
-    await teardown().catch((e: Error) => ((failure ??= e), say(`TEARDOWN FAILED: ${e.stack}`)));
+    await end().catch((e: Error) => ((failure ??= e), say(`TEARDOWN FAILED: ${e.stack}`)));
   }
   flush();
 }
