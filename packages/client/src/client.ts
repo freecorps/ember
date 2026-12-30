@@ -1567,8 +1567,8 @@ export class EmberClient {
     return this.renewing ? this.tokenBefore! : this.token;
   }
 
-  /** Whether it is known who is signed in, or that nobody is. */
-  private whoKnown(): boolean {
+  /** @internal Whether it is known who is signed in, or that nobody is. For caches outside the client too. */
+  whoKnown(): boolean {
     return this.tokenKnown || this.renewing || !this.authFetcher;
   }
 

@@ -1285,6 +1285,41 @@ describe("identity change (CWE-524): observed queries keep nothing of the previo
     ember.close();
   });
 
+  it.each(["bob", "ana"])("a write before the new source has answered brings nothing of the previous identity back (it answers %s)", async (next) => {
+    let n = 1;
+    const server = new FakeEmberServer({
+      verify: (token) => ({ subject: (JSON.parse(Buffer.from(token.split(".")[1]!, "base64url").toString()) as { sub: string }).sub }),
+      queries: { "me:secret": (db, _args, ctx) => (db.where("bumps", "k", "k"), `${ctx.identity?.subject} #${n}`) },
+      mutations: { "me:bump": (db) => (n++, db.insert("bumps", { k: "k" })) },
+    });
+    const open = (auth: () => string) => new EmberClient({ url: "https://ember.test", WebSocket: server.WebSocket, fetch: server.fetch, connectivity: null, heartbeat: false, defaultShard: SHARD, auth });
+    const [ember, other] = [open(() => jwt("ana")), open(() => jwt("eva"))];
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    new EmberQueryClient(ember, { ssr: false }).connect(queryClient);
+    const seen: unknown[] = [];
+    new QueryObserver(queryClient, emberQuery(secret, {})).subscribe((r) => void (seen.at(-1) !== r.data && seen.push(r.data)));
+    await waitFor(() => expect(seen).toEqual(["ana #1"]));
+    let answer!: (t: string) => void;
+    const said = new Promise<string>((r) => (answer = r));
+    ember.setAuth(() => said);
+    const bump = unsafeRef<"mutation">("me:bump");
+    await other.mutation(bump, {});
+    // (The client has it: it keeps what it has up to date until then.)
+    await waitFor(() => expect(ember.localQueryResult(secret, {})).toMatchObject({ value: "ana #2" }));
+    // Nor does a read that the app starts: it waits for the source. (Cancelled first, or it would join the one on its way.)
+    await queryClient.cancelQueries();
+    void queryClient.refetchQueries({ queryKey: emberQuery(secret, {}).queryKey });
+    await new Promise((r) => setTimeout(r, 5));
+    expect(seen).toEqual(["ana #1", undefined]);
+    answer(jwt(next));
+    await waitFor(() => expect(seen).toEqual(["ana #1", undefined, `${next} #2`]));
+    // And it is live again.
+    await other.mutation(bump, {});
+    await waitFor(() => expect(seen.at(-1)).toBe(`${next} #3`));
+    ember.close();
+    other.close();
+  });
+
   it("a newer snapshot that arrives while the HTTP read after a switch is out wins over that (older) HTTP answer", async () => {
     let n = 1;
     const server = new FakeEmberServer({

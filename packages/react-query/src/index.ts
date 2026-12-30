@@ -884,7 +884,11 @@ export class EmberQueryClient {
     if (l.stale) {
       // The previous identity's snapshot is never written again; the first new one is the new identity's.
       if (s === l.stale) return;
-      if (s.status !== "loading") l.stale = undefined;
+      if (s.status !== "loading") {
+        // Until the new source answers, the socket still runs as the one before, and so does what a write brings.
+        if (!this.client.whoKnown()) return void (l.stale = s);
+        l.stale = undefined;
+      }
     }
     if (s.status === "success") this.regranted.delete(l.query);
     const waiting = l.fetching;
