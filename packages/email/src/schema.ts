@@ -72,6 +72,42 @@ export const emailSchema = defineSchema({
       .index("by_thread_status", ["threadId", "status", "sendAt"], { sparse: true })
       .aggregate("by_project_status", { by: ["project", "status"], count: true }),
 
+    /**
+     * One row per `sensitive` send, whose recipients, subject and body are here until it ends, and never in `emails` (`to`
+     * is empty there, and that row has no new field: a release before this one opens the shard). `.unlogged()` so that nothing of it stays in the shard's change log. `at` is the next
+     * time `lib:sweepSensitive` looks at it, and what is left says what for:
+     * - with `content`, the send has not ended: `at` is its deadline (or the end of the claim that is sending it);
+     * - with `emailId` alone, it ended: at `at` the email and its events are deleted;
+     * - with `messageId`, the email is gone: the provider's late events are recognized until `at`, and not stored.
+     */
+    sensitive: defineTable({
+      at: v.number(),
+      emailId: v.optional(v.id("emails")),
+      project: v.string(),
+      /** How long the email's row stays after its end. */
+      keepMs: v.number(),
+      content: v.optional(
+        v.object({
+          to: v.array(addressV),
+          cc: v.optional(v.array(addressV)),
+          bcc: v.optional(v.array(addressV)),
+          replyTo: v.optional(addressV),
+          subject: v.string(),
+          html: v.optional(v.string()),
+          text: v.optional(v.string()),
+          headers: v.optional(v.record(v.string())),
+          attachments: v.optional(v.array(attachmentV)),
+          template: v.optional(v.object({ name: v.string(), data: v.any() })),
+          deadline: v.number(),
+        }),
+      ),
+      messageId: v.optional(v.string()),
+    })
+      .index("by_at", ["at"])
+      .index("by_email", ["emailId"], { sparse: true })
+      .index("by_message", ["messageId"], { sparse: true })
+      .unlogged(),
+
     /** Delivery events from the Email Service queue (deduplicated by eventId). */
     events: defineTable({
       eventId: v.string(),
@@ -353,7 +389,7 @@ export const emailSchema = defineSchema({
 
     /**
      * Housekeeping of the component, one row per `key`: `sweep` (the job that fails a send claimed past its lease,
-     * armed while some email is `sending`; `job` + `at`) and `hasUnread` (`done`: the 0.7 backfill finished, so
+     * armed while some email is `sending`; `job` + `at`), `sensitive` (the job of `lib:sweepSensitive`) and `hasUnread` (`done`: the 0.7 backfill finished, so
      * `lib:maintain` no longer scans for it).
      */
     maintenance: defineTable({ key: v.string(), job: v.optional(v.string()), at: v.optional(v.number()), done: v.optional(v.boolean()) }).index("by_key", ["key"]),

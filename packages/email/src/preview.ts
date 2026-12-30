@@ -32,7 +32,7 @@ async function show(id) {
     $("subject").textContent = e.subject;
     $("meta").textContent = "From " + e.from + " to " + e.to + " · " + e.status;
     shadow.innerHTML = e.html || "";
-    $("text").textContent = e.html ? "" : (e.text || (e.template ? "Rendered from the template " + e.template + " when it is sent." : "(no body)"));
+    $("text").textContent = e.html ? "" : e.sensitive ? "This email was sent as sensitive: its content is not shown, and is deleted when the send ends." : (e.text || (e.template ? "Rendered from the template " + e.template + " when it is sent." : "(no body)"));
     view.hidden = false;
     say("");
   } catch (e) { if (mine === picked) failed(e); }
