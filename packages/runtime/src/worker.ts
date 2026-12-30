@@ -1443,7 +1443,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
   const { origins } = config.app ?? {};
   const unmountedPath = (url: URL) => (mounted(url.pathname) ? (basePath ? unmount(url, basePath) : url).pathname : "");
   const answer: EmberWorker["fetch"] = (request, env, ctx) => {
-    if (notForAdminHost(request, env, unmountedPath)) return Promise.resolve(error(404, "not_found", 'this address answers only the operators\' API ("workersDev": "admin" in ember.json)'));
+    if (notForAdminHost(request, env, unmountedPath, config.routes)) return Promise.resolve(error(404, "not_found", 'this address answers only the operators\' API ("workersDev": "admin" in ember.json)'));
     return origins ? withOrigins(origins, request, env, unmountedPath(new URL(request.url)), () => onFetch(request, env, ctx)) : onFetch(request, env, ctx);
   };
   worker.fetch = (request, env, ctx) => (metricsEnabled(env) ? scoped(() => answer(request, env, ctx)) : answer(request, env, ctx));

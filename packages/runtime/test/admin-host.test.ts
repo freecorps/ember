@@ -1,5 +1,6 @@
 // `"workersDev": "admin"` (#1044, admin-host.ts): on the address that `EMBER_ADMIN_HOST` names, only the operators' API answers.
 import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
+import { httpActionGeneric, httpRouter } from "@freecorps/ember-server";
 import { expect, it } from "vitest";
 import { createEmberWorker, type EmberWorker } from "../src/worker.ts";
 import plain, { input } from "./worker.ts";
@@ -68,4 +69,29 @@ it("under a mount point the operators' API is the one below it", async () => {
   expect((await call(`https://${HOST}/ember/api/_ember/capabilities`, admin, bindings, worker)).status).toBe(200);
   expect((await call(`https://${HOST}/ember/api/query`, LIST, nothing, worker)).status).toBe(404);
   expect((await call(`https://${HOST}/api/_ember/capabilities`, admin, nothing, worker)).status).toBe(404);
+});
+
+it("a route for operators answers there, with its own method and path alone; no other route does", async () => {
+  const says = (text: string) => httpActionGeneric(async (_ctx, request) => new Response(`${text}: ${request.headers.get("authorization")}`));
+  const http = httpRouter()
+    .route({ path: "/ops/maps", method: "POST", handler: says("maps"), adminHost: true })
+    .route({ pathPrefix: "/ops/blobs/", method: "PUT", handler: says("blob"), adminHost: true })
+    .route({ path: "/ops/blobs/private", method: "PUT", handler: says("private") })
+    .route({ path: "/ops/off", method: "POST", handler: says("off"), adminHost: false })
+    .route({ pathPrefix: "/", method: "PATCH", handler: says("any"), adminHost: true });
+  const worker = createEmberWorker({ ...input, http });
+  const bindings = { ...env, EMBER_ADMIN_HOST: HOST };
+  const to = (method: string, path: string) => call(`https://${HOST}${path}`, { method, headers: { authorization: "Bearer narrow" } }, bindings, worker);
+  // The runtime asks for no token: the handler gets the caller's.
+  expect(await to("POST", "/ops/maps")).toEqual({ status: 200, body: "maps: Bearer narrow" });
+  expect(await to("PUT", "/ops/blobs/abc")).toEqual({ status: 200, body: "blob: Bearer narrow" });
+  expect((await to("PATCH", "/anything")).status).toBe(200);
+  const refused = [["GET", "/ops/maps"], ["OPTIONS", "/ops/maps"], ["POST", "/ops/maps/"], ["PUT", "/ops/blobs/private"], ["POST", "/ops/off"], ["POST", "/hooks/stripe"]];
+  // The Worker's own paths, which it would serve before the route of every path.
+  for (const own of ["/api/query", "/api/query/batch", "/api/mutation", "/api/action", "/api/storage/confirm", "/api/auth/sign-in/email", "/api/_ember/rum", "/ws", "/health"]) refused.push(["PATCH", own]);
+  for (const [method, path] of refused) expect(await call(`https://${HOST}${path}`, { method: method! }, nothing, worker), `${method} ${path}`).toMatchObject({ status: 404, body: expect.stringContaining("workersDev") });
+  // Under a mount point, below it.
+  const mounted = createEmberWorker({ ...input, http, basePath: "/ember" });
+  expect((await call(`https://${HOST}/ember/ops/maps`, { method: "POST" }, bindings, mounted)).status).toBe(200);
+  expect((await call(`https://${HOST}/ops/maps`, { method: "POST" }, nothing, mounted)).status).toBe(404);
 });
