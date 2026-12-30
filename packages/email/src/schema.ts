@@ -82,7 +82,7 @@ export const emailSchema = defineSchema({
      * - with `messageId`, the email is gone: the provider's late events are recognized until `at`, and not stored. With
      *   none of these, it is gone too, and nobody knows whether it was sent;
      * - with `event`, a delivery event of no known email, which may be of a send like that last one: deleted at `at`,
-     *   unless its email was found. Kept only while there are other rows here.
+     *   unless its email was found. Written only while there are rows of the other kinds.
      */
     sensitive: defineTable({
       at: v.number(),

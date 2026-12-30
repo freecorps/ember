@@ -69,8 +69,7 @@ export const signup = mutation({
     again.
   - Bounces and complaints still suppress the address, also after that: the provider's message id is kept for 30 days
     for them. The events are stored without the recipient, the server's text and the payload. An address that is
-    suppressed is in the suppressions, as any. `hooks.onEvent` is called for as long as the email's row is there, so for
-    `keepMs`.
+    suppressed is in the suppressions, as any. `hooks.onEvent` is called for as long as the email's row is there.
   - An event may name an email that the shard does not know: the Worker stopped before it could write down that the send
     went out, or more than 30 days have passed. Such an event suppresses nobody, and is deleted after a day (only in a
     shard with a sensitive send of the last 30 days; without one it is kept, as ever).

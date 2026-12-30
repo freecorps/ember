@@ -451,9 +451,9 @@ function isSensitive(ctx: Pick<ReadCtx, "db">, e: { _id: GenericId<"emails">; to
 }
 const WAITING: ReadonlySet<string> = new Set(["scheduled", "queued", "sending"]);
 
-/** About how much of a transaction's reads a value is. */
+/** About how much of a transaction's reads a value is, as it is stored: in JSON. */
 function weight(x: unknown): number {
-  if (typeof x === "string") return x.length;
+  if (typeof x === "string") return JSON.stringify(x).length;
   if (x instanceof ArrayBuffer) return x.byteLength;
   if (!x || typeof x !== "object") return 8;
   return Object.entries(x).reduce((n, [k, y]) => n + k.length + weight(y), 0);
@@ -461,9 +461,10 @@ function weight(x: unknown): number {
 
 /**
  * An email that ended (for good: the caller wrote its status): what a sensitive one held goes, in the same transaction.
- * `unknown`: it was being sent, and nobody said how that went.
+ * `unknown`: it was being sent, and nobody said how that went. (While the index is filled in again nothing is found: the
+ * content goes at its deadline then, by `lib:sweepSensitive`.)
  */
-function forget(ctx: Ctx, e: EmailDoc, row: SensitiveDoc | null = sensitiveRow(ctx, e), unknown = false): void {
+function forget(ctx: Ctx, e: EmailDoc, row = ifReady(() => sensitiveRow(ctx, e)), unknown = false): void {
   if (!row?.content) return;
   const at = Math.max(ctx.now + row.keepMs, unknown ? (e.claimedAt ?? 0) + LATE_FINISH_MS : 0);
   ctx.db.patch(row._id, { content: undefined, at });
@@ -489,6 +490,19 @@ function applyEarlyEvents(ctx: Ctx, emailId: GenericId<"emails">, messageId: str
   }
 }
 
+/** The row that a sensitive email left for the late events of its provider id. */
+function goneEmail(ctx: Ctx, messageId: string): SensitiveDoc | null {
+  return (ifReady(() => ctx.db.query("sensitive").withIndex("by_message", (q) => q.eq("messageId", messageId)).first()) ?? null) as SensitiveDoc | null;
+}
+
+/**
+ * Whether there is a sensitive send, or was one in the last 30 days. The rows of unmatched events are none: with them the
+ * rule would keep itself alive. (Those are due within a day, so any other that stays longer is found before them.)
+ */
+function sensitiveUsed(ctx: Ctx): boolean {
+  return ifReady(() => ctx.db.query("sensitive").withIndex("by_at").order("desc").filter((q) => q.eq(q.field("event"), undefined)).first()) !== null;
+}
+
 /**
  * `lib:sweepSensitive`: what is due of the `sensitive` rows (see the table), one after another. Armed for the earliest one;
  * `lib:maintain` arms it too. Returns how many it looked at.
@@ -507,7 +521,13 @@ function sweepSensitive(ctx: Ctx): number {
     if (row.event) {
       // Of no email that came to be known since: it may be of a sensitive send whose `finish` never came.
       const ev = ctx.db.get(row.event);
-      if (ev && !ev.emailId) ctx.db.delete(ev._id);
+      chars -= weight(ev);
+      if (ev && !ev.emailId) {
+        // (One that came while `by_message` could not be read may be of an email that is gone.)
+        const gone = goneEmail(ctx, ev.messageId);
+        if (gone) suppressBy(ctx, gone.project, ev as unknown as LinkedEvent);
+        ctx.db.delete(ev._id);
+      }
       ctx.db.delete(row._id);
       continue;
     }
@@ -715,8 +735,8 @@ function suppressBy(ctx: Ctx, project: string, ev: LinkedEvent, source?: string)
   if (!prev) ctx.db.insert("suppressions", { project, email: recipient, reason: ev.type === "complained" ? "complaint" : "hard_bounce", ...(source !== undefined ? { source } : {}), at: ctx.now });
 }
 
-/** `sensitiveUsed`: whether the component has any row of a sensitive send. */
-function applyEvent(ctx: Ctx, ev: DeliveryEvent, sensitiveUsed: () => boolean) {
+/** `used`: `sensitiveUsed`, asked once for a batch. */
+function applyEvent(ctx: Ctx, ev: DeliveryEvent, used: () => boolean) {
   const seen = ctx.db.query("events").withIndex("by_event", (q) => q.eq("eventId", ev.eventId)).first();
   if (seen) return seenAgain(ctx, seen);
   // While the sparse `by_message_id` backfills (after the upgrade): the newest emails first (an event is about a
@@ -727,10 +747,10 @@ function applyEvent(ctx: Ctx, ev: DeliveryEvent, sensitiveUsed: () => boolean) {
   ) as EmailDoc | null;
   if (!e) {
     // A sensitive email whose row is gone: the event counts for the suppressions, and nothing of it is stored.
-    const gone = ctx.db.query("sensitive").withIndex("by_message", (q) => q.eq("messageId", ev.messageId)).first();
+    const gone = goneEmail(ctx, ev.messageId);
     if (gone) return suppressBy(ctx, gone.project, ev), { forgotten: true };
   }
-  const kept = e && sensitiveRow(ctx, e) ? { ...ev, ...bareEvent(ev) } : ev;
+  const kept = e && isSensitive(ctx, e as EmailDoc & { status: string }) ? { ...ev, ...bareEvent(ev) } : ev;
   if (kept.eventId !== ev.eventId) {
     const before = ctx.db.query("events").withIndex("by_event", (q) => q.eq("eventId", kept.eventId)).first();
     if (before) return seenAgain(ctx, before);
@@ -751,7 +771,7 @@ function applyEvent(ctx: Ctx, ev: DeliveryEvent, sensitiveUsed: () => boolean) {
   });
   if (!e) {
     // It may be of a sensitive send whose `finish` has not come: then that strips it, and if none comes it is deleted.
-    if (sensitiveUsed()) {
+    if (used()) {
       const at = ctx.now + UNMATCHED_EVENT_MS;
       ctx.db.insert("sensitive", { event: id, project: "", keepMs: 0, at });
       armJob(ctx, "sensitive", at);
@@ -1939,7 +1959,7 @@ export const emailFunctions = {
       handler: (ctx, a) => {
         const e = ctx.db.get(a.emailId);
         if (!e) return null;
-        const hidden = e.status === "sending" || a.outcome === "sent" ? sensitiveRow(ctx, e) : null;
+        const hidden = isSensitive(ctx, e);
         if (e.status !== "sending") {
           // Given up as unknown, and it was sent after all. A sensitive one is never sent again, so this is its provider id:
           // the events that come still count, and are stored as its events are.
@@ -1963,9 +1983,9 @@ export const emailFunctions = {
           if (out && mid && !out.messageIdHeader) ctx.db.patch(out._id, { messageIdHeader: mid, messageIdRaw: bareMessageId(a.messageId)! });
           // Events can arrive before `finish` commits (the provider is fast): apply the ones already stored, exactly
           // as `applyEvent` would have (status, suppression, onEvent hook).
-          applyEarlyEvents(ctx as unknown as Ctx, a.emailId, a.messageId!, !!hidden);
+          applyEarlyEvents(ctx as unknown as Ctx, a.emailId, a.messageId!, hidden);
           forget(ctx as unknown as Ctx, e as EmailDoc);
-        } else if (a.outcome === "failed" || (hidden?.content?.deadline ?? Infinity) <= ctx.now + (a.retryInMs ?? 30_000)) {
+        } else if (a.outcome === "failed" || ((hidden && ifReady(() => sensitiveRow(ctx, e))?.content?.deadline) || Infinity) <= ctx.now + (a.retryInMs ?? 30_000)) {
           // (Or a sensitive one whose next try would come after its deadline: it ends now, with this try's error.)
           ctx.db.patch(a.emailId, { status: "failed", ...(error ? { error } : {}), ...extra });
           forget(ctx as unknown as Ctx, e as EmailDoc);
@@ -2011,8 +2031,7 @@ export const emailFunctions = {
       args: { events: v.array(v.any()) },
       handler: (ctx, a) => {
         let used: boolean | undefined;
-        const sensitiveUsed = () => (used ??= !!ctx.db.query("sensitive").withIndex("by_at").first());
-        return a.events.map((ev) => applyEvent(ctx as unknown as Ctx, ev as DeliveryEvent, sensitiveUsed));
+        return a.events.map((ev) => applyEvent(ctx as unknown as Ctx, ev as DeliveryEvent, () => (used ??= sensitiveUsed(ctx as unknown as Ctx))));
       },
     }),
 

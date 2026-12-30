@@ -261,6 +261,22 @@ describe("what is left of a sensitive send", () => {
     expect(holding(h)).toEqual([]);
   });
 
+  test("what counts is their size as stored, and that of the events of no known email too", async () => {
+    const h = harness({ rateLimit: undefined });
+    fakeTransport();
+    // In JSON one of these characters is six.
+    const odd = { ...reset, html: "\u0001".repeat(30_000) };
+    const ids = Array.from({ length: 200 }, () => h.mutate("@email/lib:send", odd).id as string);
+    for (const emailId of ids.slice(100)) h.mutate("@email/lib:claim", { emailId });
+    for (let i = 0; i < 100; i++) h.mutate("@email/lib:applyEvents", { events: [event("bounced", `lost-${i}`, { raw: { said: "550 ana".repeat(30_000) } }, `l${i}`)] });
+    h.jobs().splice(0, h.jobs().length, ...h.jobs().filter((j) => j.fn !== "@email/lib:deliver"));
+    h.advance(DAY);
+    await h.tick();
+    expect(new Set(ids.map((id) => h.get(id).error?.code))).toEqual(new Set(["E_EXPIRED", "E_DELIVERY_UNKNOWN"]));
+    expect(rows(h, "events")).toBe(0);
+    expect(holding(h)).toEqual([]);
+  });
+
   test("so do the events, those of one email and those of many", async () => {
     const h = harness({ rateLimit: undefined });
     fakeTransport();
@@ -274,6 +290,13 @@ describe("what is left of a sensitive send", () => {
     expect(rows(h, "events")).toBe(0);
   });
 
+  /** While `on`, the table's indexes are being filled in again. */
+  const rebuild = (h: H, on: boolean) => {
+    for (const index of on ? ["by_at", "by_email", "by_message"] : []) h.driver.exec(`INSERT INTO "_ember_indexes" ("tbl", "name", "kind", "cursor", "until") VALUES ('email$sensitive', ?, 'db', 0, 0)`, index);
+    if (!on) h.driver.exec(`DELETE FROM "_ember_indexes"`);
+    h.engine.migrate();
+  };
+
   test("waits while the table's indexes are filled in again, and holds nothing else up", async () => {
     const h = harness();
     const sent = fakeTransport();
@@ -282,8 +305,7 @@ describe("what is left of a sensitive send", () => {
     const plain = h.mutate("app:signup", { email: "carl@user.test" }).id;
     for (const emailId of [late, plain]) h.mutate("@email/lib:claim", { emailId });
     h.jobs().splice(0, h.jobs().length, ...h.jobs().filter((j) => j.args && (j.args as { emailId?: string }).emailId !== late && (j.args as { emailId?: string }).emailId !== plain));
-    for (const index of ["by_at", "by_email", "by_message"]) h.driver.exec(`INSERT INTO "_ember_indexes" ("tbl", "name", "kind", "cursor", "until") VALUES ('email$sensitive', ?, 'db', 0, 0)`, index);
-    h.engine.migrate();
+    rebuild(h, true);
     await h.tick();
     expect(sent).toEqual([]);
     expect(h.get(id).status).toBe("queued");
@@ -296,13 +318,59 @@ describe("what is left of a sensitive send", () => {
     expect(h.mutate("@email/lib:claim", { emailId: id })).toBeNull();
     expect(h.mutate("@email/lib:sweepSensitive", {})).toBe(0);
     // Ready again: each goes on by the job that it left.
-    h.driver.exec(`DELETE FROM "_ember_indexes"`);
-    h.engine.migrate();
+    rebuild(h, false);
     h.advance(10 * 60_000);
     await h.tick();
     expect(sent).toHaveLength(1);
     expect([h.get(id).status, h.get(late).error?.code]).toEqual(["sent", "E_DELIVERY_UNKNOWN"]);
     expect(holding(h)).toEqual([]);
+  });
+
+  test("the sweeps' own jobs come back when the indexes are ready", async () => {
+    const h = harness();
+    fakeTransport();
+    const [waits, lost] = [send(h).id, send(h).id];
+    h.mutate("@email/lib:claim", { emailId: lost });
+    h.jobs().splice(0, h.jobs().length, ...h.jobs().filter((j) => j.fn !== "@email/lib:deliver"));
+    rebuild(h, true);
+    h.advance(HOUR);
+    await h.tick();
+    expect([h.get(waits).status, h.get(lost).status]).toEqual(["queued", "sending"]);
+    expect(h.jobs().map((j) => j.fn).sort()).toEqual(["@email/lib:sweep", "@email/lib:sweepSensitive"]);
+    rebuild(h, false);
+    h.advance(10 * 60_000);
+    await h.tick();
+    expect([h.get(waits).error?.code, h.get(lost).error?.code]).toEqual(["E_EXPIRED", "E_DELIVERY_UNKNOWN"]);
+    expect(holding(h)).toEqual([]);
+  });
+
+  test("one that ends in that time ends once, and its content goes at its deadline", async () => {
+    const h = harness({ rateLimit: undefined });
+    const sent = fakeTransport();
+    const gone = send(h, { sensitive: { keepMs: 0 } }).id;
+    await h.tick();
+    const [done, canceled] = [send(h).id, send(h, { sendAt: h.now() + HOUR }).id];
+    h.mutate("@email/lib:claim", { emailId: done });
+    rebuild(h, true);
+    h.mutate("@email/lib:finish", { emailId: done, outcome: "sent", messageId: "mid-d" });
+    h.mutate("@email/lib:cancel", { id: canceled });
+    // A late complaint of the one that is gone, beside an event of an ordinary send.
+    const plain = h.mutate("app:signup", { email: "carl@user.test" }).id;
+    h.mutate("@email/lib:claim", { emailId: plain });
+    h.mutate("@email/lib:finish", { emailId: plain, outcome: "sent", messageId: "mid-p" });
+    const events = [event("complained", "mid-1", {}, "late"), event("delivered", "mid-p"), event("delivered", "mid-d", { reason: "tok-123" })];
+    expect(h.mutate("@email/lib:applyEvents", { events })).toEqual([{ unknown: true }, { status: "delivered" }, { status: "delivered" }]);
+    expect(h.query("@email/lib:events", { id: done })).toMatchObject([{ type: "delivered", raw: {} }]);
+    expect(h.query("@email/lib:suppressions", {}).page).toEqual([]);
+    rebuild(h, false);
+    h.advance(DAY + 1);
+    await h.tick();
+    expect(sent).toHaveLength(1);
+    expect(h.get(gone)).toBeNull();
+    expect([h.get(done).status, h.get(canceled).status]).toEqual(["delivered", "canceled"]);
+    expect(h.query("@email/lib:suppressions", {}).page).toMatchObject([{ email: "ana@user.test", reason: "complaint" }]);
+    expect(holding(h).filter((t) => t !== "email$suppressions" && t !== "email$events")).toEqual([]);
+    expect(h.query("@email/lib:eventsByMessage", { messageId: "mid-1" })).toEqual([]);
   });
 
   test("one that ended under a release that does not know it keeps its end", async () => {
@@ -418,6 +486,20 @@ describe("the provider's events of a sensitive send", () => {
     h.advance(30 * DAY);
     await h.tick();
     expect(rows(h, "sensitive")).toBe(0);
+  });
+
+  test("such events are kept again once the last sensitive send is 30 days old, however many come", async () => {
+    const h = harness();
+    fakeTransport();
+    send(h);
+    for (let day = 0; day < 40; day++) {
+      await h.tick();
+      h.mutate("@email/lib:applyEvents", { events: [event("bounced", `other-${day}`)] });
+      h.advance(DAY - HOUR);
+    }
+    await h.tick();
+    expect(rows(h, "sensitive")).toBe(0);
+    expect(rows(h, "events")).toBeGreaterThan(5);
   });
 
   test("one that came before the send was recorded is stripped when it is", async () => {
