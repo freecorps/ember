@@ -12,6 +12,7 @@ import {
   defineTable,
   internalActionGeneric,
   internalMutationGeneric,
+  internalQueryGeneric,
   mutationGeneric,
   queryGeneric,
   resolveReference,
@@ -76,6 +77,14 @@ export const fns = {
       handler: async (_ctx: any, a: any) => {
         probe.screened.push(a.message);
         return probe.screen(a.message);
+      },
+    }),
+    // hooks.onRoute: what `probe.route` answers, and what it was given in `probe.routed`.
+    route: internalQueryGeneric({
+      args: { to: v.string(), mailbox: v.string() },
+      handler: (_ctx: any, a: any) => {
+        probe.routed.push(a);
+        return probe.route(a);
       },
     }),
     event: internalMutationGeneric({
@@ -184,7 +193,7 @@ export function fakeTransport(script: (m: OutboundMessage, n: number) => string 
   return sent;
 }
 afterEach(() => setEmailTransport(null));
-export const probe: { boom: number; screen: (m: any) => unknown; screened: any[]; zeroKey?: (mailbox: string) => unknown } = { boom: 0, screen: () => null, screened: [] };
+export const probe: { boom: number; screen: (m: any) => unknown; screened: any[]; route: (a: { to: string; mailbox: string }) => unknown; routed: any[]; zeroKey?: (mailbox: string) => unknown } = { boom: 0, screen: () => null, screened: [], route: () => null, routed: [] };
 
 export const event = (type: string, messageId: string, extra: Record<string, unknown> = {}, eventId = `${type}-${messageId}`) => ({
   eventId,

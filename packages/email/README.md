@@ -110,6 +110,8 @@ export const signup = mutation({
   - Replies and auto-replies cite the Message-ID and References exactly as the sender wrote them (Gmail only groups a
     reply in the conversation on an exact match); lookups ignore case.
   - It handles spam per sender per hour and auto-replies without loops.
+  - Your `onRoute` hook (optional, a query) may refuse a message by its recipient, before the body is read and before
+    the sender rules: see "Refusing by recipient" below.
   - It applies the sender rules (below) before it stores anything.
   - Your `onScreen` hook (optional, an action) judges what no sender rule decided, before anything is stored: see
     "Content filter" below.
@@ -262,6 +264,28 @@ defineApp().use(email, {
   config: { hooks: { onInbound: internal.support.onInbound, onScreen: internal.spam.screen } },
 });
 ```
+
+## Refusing by recipient: `hooks.onRoute`
+
+An app query, called by the `email()` handler right after routing with `{ to, mailbox }` (`InboundRouteInput`): the
+envelope recipient in lower case (a plus tag included) and the mailbox that takes it, which for an address of no mailbox is
+its domain's catch-all. `{ reject: true }` refuses the message at SMTP; `null`, nothing or `{ reject: false }` lets it go on.
+It is for what depends on the recipient alone: an address that has expired, a mailbox that is full.
+
+```ts
+export const route = internalQuery({
+  args: { to: v.string(), mailbox: v.string() },
+  handler: (ctx, { to }) => (ctx.db.query("expired").withIndex("by_address", (q) => q.eq("address", to)).first() ? { reject: true } : null),
+});
+// config: { hooks: { onRoute: internal.support.route } }
+```
+
+- It runs before the body is read, the sender rules and `onScreen`: an `allow` rule does not get a message past it, and a
+  refused one counts on no rule.
+- It is a query, so it reads the app's data and does no I/O. It runs on the component's shard.
+- A throw or an unknown answer is logged and refuses nothing.
+- The message is stored later, in a transaction of its own: messages that arrive together may take a mailbox a little over a
+  limit that is checked here.
 
 ## Domains: `@freecorps/ember-email/cloudflare`
 
