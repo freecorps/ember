@@ -309,6 +309,8 @@ interface Live {
   fetching?: Array<{ key: EmberQueryKey; resolve: (v: unknown) => void; reject: (e: unknown) => void }> | undefined;
   /** The last snapshot the subscription handed over. */
   last?: QuerySnapshot | undefined;
+  /** The one that answered the `queryFn`s that waited last: TanStack writes it a moment later. */
+  answer?: QuerySnapshot | undefined;
   /**
    * The snapshot it held when the identity changed (the previous identity's value or error): never written to the
    * cache nor answered to a `queryFn` again. Cleared by the next one the subscription hands over (a value read for the
@@ -583,13 +585,13 @@ export class EmberQueryClient {
   }
 
   /** What `read` answers, asked again when the token came to grant something else meanwhile: the answer may be of before. */
-  private asOfNow(read: (again: boolean) => Promise<unknown>, again = false): Promise<unknown> {
+  private asOfNow(read: () => Promise<unknown>): Promise<unknown> {
     const at = this.access;
-    return read(again).then(
-      (v) => (at === this.access ? v : this.asOfNow(read, true)),
+    return read().then(
+      (v) => (at === this.access ? v : this.asOfNow(read)),
       (e: unknown) => {
         if (at === this.access) throw e;
-        return this.asOfNow(read, true);
+        return this.asOfNow(read);
       },
     );
   }
@@ -602,10 +604,16 @@ export class EmberQueryClient {
     const qc = this.queryClient;
     if (!qc) return;
     const moved = new Set<Query>();
-    for (const l of this.live.values()) {
+    const movedLive: Live[] = [];
+    for (const l of [...this.live.values()]) {
       const now = l.route && placeOf(l.route);
-      if (now === undefined || now === l.at) continue;
-      if (l.at !== undefined) moved.add(l.query);
+      if (now === undefined) continue;
+      if (now === l.at) {
+        // Read again while the token was on its way, and the claim leads where it did: the subscription tells of nothing new.
+        if (l.fetching && l.last && l.last.status !== "loading") this.push(l.query.queryHash, l.last);
+        continue;
+      }
+      if (l.at !== undefined) moved.add(l.query), movedLive.push(l);
       l.at = now;
     }
     for (const q of qc.getQueryCache().getAll()) {
@@ -621,10 +629,20 @@ export class EmberQueryClient {
     this.moves = moved.size > 0;
     if (!this.moves) return;
     this.access++;
-    // (What is on its way is asked for again, by `asOfNow`: a loader's would be cancelled for good.)
-    for (const q of moved) if (q.state.fetchStatus !== "idle" && q.state.data === undefined) moved.delete(q);
+    // (A first page on its way is asked for again: `asOfNow`.)
+    for (const q of moved) if (isList(q) && q.state.fetchStatus !== "idle" && q.state.data === undefined) moved.delete(q);
+    // Nor is a live one's read, which the new shard answers (its subscription has moved by now): a reset would cancel it, for a
+    // loader for good. What the query had goes all the same.
+    for (const l of movedLive) {
+      const q = l.query;
+      if (l.stale || q.state.fetchStatus === "idle" || !(l.fetching || (l.answer && l.answer === l.last))) continue;
+      moved.delete(q);
+      if (q.state.data !== undefined) q.setState({ data: undefined, dataUpdatedAt: 0, error: null, status: "pending" });
+    }
     qc.removeQueries({ predicate: (q) => moved.has(q) && q.getObserversCount() === 0 && !this.live.has(q.queryHash) });
     qc.resetQueries({ predicate: (q) => moved.has(q) }).catch(() => {});
+    // The new shard's value may be here already (another subscriber's). Nobody reads it again for a query that nobody observes.
+    for (const l of movedLive) if (moved.has(l.query) && l.query.getObserversCount() === 0 && l.last) this.push(l.query.queryHash, l.last);
   }
 
   /** Number of live subscriptions held for the TanStack cache. */
@@ -639,11 +657,6 @@ export class EmberQueryClient {
 
   /** queryFn for ember keys: the live value if there is one, else the first snapshot (or HTTP in SSR). */
   fetch(queryKey: QueryKey): Promise<unknown> {
-    return this.asOfNow((again) => this.fetchNow(queryKey, again));
-  }
-
-  /** `again`: the token came to grant something else while this was read. */
-  private fetchNow(queryKey: QueryKey, again: boolean): Promise<unknown> {
     const key = this.keyOf(queryKey);
     if (!key || key[3] === "skip") return Promise.reject(new Error("Ember: not an ember query key"));
     const { args, opts: named } = this.target(key);
@@ -661,15 +674,10 @@ export class EmberQueryClient {
     const l = byKey && this.live.get(byKey.query.queryHash) === byKey ? byKey : this.live.get(hashOf());
     if (l) this.reroute(l, key);
     const opts = named ?? l?.shard;
-    let now = this.client.localQueryResult(ref, args, opts);
-    // The same person's next token is on its way, so there is no saying where the claim leads: the subscription stays where it
-    // is, and so does what it has. (Waited for, it would never come where the claim leads to the same shard: nothing changes.)
-    if (now.status === "loading" && l?.last && l.route?.current() === undefined) now = l.last;
+    const now = this.client.localQueryResult(ref, args, opts);
     // After an identity change, until the subscription hands over a new snapshot: what it holds (or is about to show
     // again, while the token is fetched) is the previous identity's. Read over HTTP, as whoever is signed in now.
-    // The same for a read that is made again: what the subscription has may be of the token before, and the shard sends nothing where
-    // the new one reads the same.
-    if (l && (l.stale ? now === l.stale || now.status === "loading" : again && now.status !== "loading")) {
+    if (l?.stale && (now === l.stale || now.status === "loading")) {
       // Whichever comes first: the HTTP answer, or a newer snapshot the subscription accepts meanwhile (then the HTTP
       // answer, older, is dropped: TanStack writes the fetch's result, so it must be the newer one). The entry joins
       // `live.fetching`, which `push` settles with the first non-loading snapshot it accepts; `settled` keeps the later
@@ -700,13 +708,12 @@ export class EmberQueryClient {
         );
       });
     }
-    if (again && !l) return this.fetchOnce(ref, args, opts);
     if (now.status === "success") return Promise.resolve(now.value);
     // An error already there is not sent again: waiting for the next snapshot would never settle.
     if (now.status === "error") return Promise.reject(now.error);
     // Observed: its live subscription (`watch`) brings the value.
     if (l) return new Promise((resolve, reject) => (l.fetching ??= []).push({ key, resolve, reject }));
-    return this.fetchOnce(ref, args, opts);
+    return this.asOfNow(() => this.fetchOnce(ref, args, opts));
   }
 
   /** The first snapshot of a query nobody observes (prefetch), over a subscription of its own. */
@@ -825,7 +832,11 @@ export class EmberQueryClient {
     const off = this.client.subscribe(ref ?? unsafeRef<"query">(fn), args, opts ?? live.shard, (s) => this.push(hash, s));
     before();
     // (After it: the subscription has moved by the time this one is told.)
-    if (live.route) this.stopClaims ??= live.route.onChange(() => this.claimsChanged());
+    if (live.route) {
+      // (And after those followed before it: of all of them, `last` is where the claim leads now.)
+      this.stopClaims?.();
+      this.stopClaims = live.route.onChange(() => this.claimsChanged());
+    }
     // That value may have made a cache listener remove the query (`unwatch` ran the placeholder): let go at once.
     if (this.live.get(hash) === live) live.off = off;
     else off();
@@ -884,6 +895,7 @@ export class EmberQueryClient {
     const waiting = l.fetching;
     if (waiting && s.status !== "loading") {
       l.fetching = undefined;
+      l.answer = s;
       for (const f of waiting) {
         if (s.status === "success") f.resolve(s.value);
         else f.reject(s.error);
