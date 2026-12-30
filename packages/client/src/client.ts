@@ -565,8 +565,8 @@ interface Conn {
    * `STEADY_MS` (`steadyTimer`), so consecutive 1013 closes back off instead of reconnecting every ≈ 250 ms.
    */
   slowed?: boolean;
-  /** The Worker refuses the holder of this token another socket for so long (`err` with `retryAfterMs`): the next retry waits it out, before its backoff. */
-  hold?: { ms: number; token: string | null } | undefined;
+  /** The Worker refuses another socket until then (`err` with `retryAfterMs`), and with which token it was asked: undefined when it was not told (no `tokenInUpgrade`), so that no other helps. */
+  hold?: { until: number; token: string | null | undefined } | undefined;
   steadyTimer?: ReturnType<typeof setTimeout> | null;
   epoch: string | null;
   /** Subscriptions registered on the current socket, by qid. */
@@ -2030,9 +2030,9 @@ export class EmberClient {
 
   /** Whether the token of now may reach a shard that refused the one before (or had it wait). */
   private reopens({ shut, hold }: Conn): boolean {
-    const no = shut ?? hold;
-    if (!no || (this.authFetcher && !this.tokenKnown)) return false;
-    return shut?.ended ? this.token !== shut.token : accessKey(this.token) !== accessKey(no.token);
+    const before = (shut ?? hold)?.token;
+    if (before === undefined || (this.authFetcher && !this.tokenKnown)) return false;
+    return shut?.ended ? this.token !== before : accessKey(this.token) !== accessKey(before);
   }
 
   /** The source was replaced, and the socket has not got the new one's token yet: what it gets and says is not theirs. */
@@ -4226,7 +4226,7 @@ export class EmberClient {
       conn.attempt++;
     }
     // (Before the backoff, whose jitter spreads those who were refused together.)
-    delay += conn.hold?.ms ?? 0;
+    delay += this.heldFor(conn);
     conn.state = "waiting";
     this.clearTimer(conn, "retryTimer");
     conn.retryTimer = setTimeout(() => {
@@ -4234,6 +4234,11 @@ export class EmberClient {
       void this.connect(conn);
     }, delay);
     this.emitState();
+  }
+
+  /** How long the Worker would still refuse a socket. */
+  private heldFor({ hold }: Conn): number {
+    return hold ? Math.min(Math.max(0, hold.until - Date.now()), MAX_HOLD_MS) : 0;
   }
 
   /**
@@ -4788,7 +4793,7 @@ export class EmberClient {
         conn.retryTimer = setTimeout(() => {
           conn.retryTimer = null;
           void this.connect(conn);
-        }, this.spreadDelay());
+        }, this.heldFor(conn) + this.spreadDelay());
       }
       this.emitState();
     }
@@ -5095,7 +5100,7 @@ export class EmberClient {
           // over: `giveToken` goes on once it has.)
           if (shut.gen === this.authGen) this.keptOut(conn, shut);
         }
-        if (typeof m.retryAfterMs === "number") conn.hold = { ms: Math.min(Math.max(0, m.retryAfterMs), MAX_HOLD_MS), token: (conn.offered === undefined ? conn.lastToken : conn.offered) ?? null };
+        if (typeof m.retryAfterMs === "number") conn.hold = { until: Date.now() + m.retryAfterMs, token: conn.offered };
         if (m.code === "bad_frame" && conn.ikRefusals) {
           conn.ikRefusals--; // a pipelined `resume.ik` refused by a server without "ident"; already resent
           return;

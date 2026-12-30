@@ -6,10 +6,10 @@
 //
 // Simulated time (test/sim-time.ts) with `random: () => 1`, so a reconnection delay is exactly its cap.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { unsafeRef, type EmberClient } from "../src/index.ts";
+import { unsafeRef, type ConnectivityEvent, type EmberClient } from "../src/index.ts";
 import type { FakeEmberServer, FakeSocket } from "../src/testing.ts";
 import { makeClient, messagesServer, SHARD } from "./helpers.ts";
-import { settled, until, useRealTime, useSimulatedTime } from "./sim-time.ts";
+import { elapse, settled, until, useRealTime, useSimulatedTime } from "./sim-time.ts";
 
 const list = unsafeRef<"query">("messages:list");
 const send = unsafeRef<"mutation">("messages:send");
@@ -86,6 +86,67 @@ describe("reconnection after a 1013 close (catalog slice 4c)", () => {
       return s.opens[n]! - at;
     };
     expect([await told({ retryAfterMs: 10_000 }), await told({}), await told({ retryAfterMs: 1e9 }), await told({ retryAfterMs: -5 })]).toEqual([10_100, 200, 60_400, 800]);
+  });
+
+  /** When each socket was opened, in simulated ms from the first, on a Worker that refuses every one for 10 s. */
+  function refusedFor10s(extra: Parameters<typeof makeClient>[1]) {
+    const at: number[] = [];
+    const Base = server.WebSocket;
+    const WebSocket = class {
+      constructor(url: string) {
+        at.push(Date.now());
+        const ws = new Base(url);
+        setTimeout(() => {
+          ws.deliver(JSON.stringify({ t: "err", code: "shard_rate_limited", message: "later", retryAfterMs: 10_000 }));
+          setTimeout(() => ws.drop(1013, "shard_rate_limited"));
+        });
+        return ws;
+      }
+    } as unknown as new (url: string) => FakeSocket;
+    client = makeClient(server, { WebSocket, random: () => 1, backoff: BACKOFF, ...extra });
+    client.subscribe(list, { channel: "c" }, undefined, () => {});
+    return async (ms: number) => {
+      await elapse(ms);
+      return at.map((t) => Math.round((t - at[0]!) / 1_000));
+    };
+  }
+  const jwt = (claims: object) => `x.${Buffer.from(JSON.stringify({ sub: "ana", ...claims })).toString("base64url")}.y`;
+
+  it("coming back to the tab, or online, does not end the wait that a Worker asked for", async () => {
+    let tell!: (e: ConnectivityEvent) => void;
+    const after = refusedFor10s({ connectivity: { subscribe: (emit) => ((tell = emit), () => {}) } });
+    await after(500);
+    for (let i = 0; i < 5; i++) {
+      tell(i % 2 ? "background" : "offline");
+      await after(500);
+      tell(i % 2 ? "foreground" : "online");
+      expect(await after(500)).toEqual([0]);
+    }
+    expect(await after(7_000)).toEqual([0, 10]);
+  });
+
+  it("the wait that a Worker asked for is one, however many tries fail before there is a socket", async () => {
+    let fails = false;
+    const after = refusedFor10s({
+      tokenInUpgrade: true,
+      auth: async () => {
+        if (fails) throw new Error("no network");
+        return jwt({ exp: Date.now() / 1_000 + 5 });
+      },
+      onError: () => {},
+    });
+    await after(500);
+    fails = true;
+    await after(19_500);
+    fails = false;
+    // (The backoff goes up to 1.6 s.)
+    const opened = await after(3_000);
+    expect([opened.length, opened[1]! <= 22]).toEqual([2, true]);
+  });
+
+  it("a client that does not give its token with the socket has one try each time, not another once it knows the token", async () => {
+    const after = refusedFor10s({ auth: () => new Promise((ok) => setTimeout(ok, 50, jwt({ exp: 9e9 }))) });
+    expect(await after(15_000)).toEqual([0, 10]);
   });
 
   it("a final `mres` of the shard ends the kept backoff", async () => {
