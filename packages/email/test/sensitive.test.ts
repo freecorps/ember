@@ -445,6 +445,17 @@ describe("the provider's events of a sensitive send", () => {
     expect(h.query("app:seen", { kind: "event" })).toMatchObject([{ recipient: "ana@user.test" }]);
   });
 
+  test("count once where the bounce's own event comes before the answer that says it too", async () => {
+    const h = harness();
+    setEmailTransport(() => ({ send: async () => (h.mutate("@email/lib:applyEvents", { events: [bounce()] }), { messageId: "mid-1", bounced: ["ana@user.test"] }) }));
+    const { id } = send(h);
+    await h.tick();
+    expect(h.get(id).status).toBe("bounced");
+    expect(h.query("@email/lib:events", { id })).toHaveLength(1);
+    expect(h.query("app:seen", { kind: "event" })).toMatchObject([{ recipient: "ana@user.test" }]);
+    expect(holding(h)).toEqual(["email$suppressions"]);
+  });
+
   test("an id that names the recipient is stored without it, and still told apart when it comes again", async () => {
     const h = harness();
     fakeTransport();

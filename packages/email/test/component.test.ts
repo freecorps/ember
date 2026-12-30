@@ -356,7 +356,7 @@ describe("delivery events", () => {
 
   test("a recipient that Cloudflare left out is in `suppressed`, and the email is sent", async () => {
     const h = harness();
-    answering({ suppressed_recipients: ["gone@user.test"], delivered: ["ana@user.test"] });
+    answering({ suppressed_recipients: ["Gone@User.test"], delivered: ["ana@user.test"] });
     const { id } = h.mutate("@email/lib:send", { from: "x@acme.test", to: ["ana@user.test", "gone@user.test"], subject: "s", text: "t" });
     await h.tick();
     expect(h.get(id)).toMatchObject({ status: "sent", suppressed: ["gone@user.test"] });

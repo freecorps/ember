@@ -493,7 +493,10 @@ function applyEarlyEvents(ctx: Ctx, emailId: GenericId<"emails">, messageId: str
 /** The event id of a bounce that the answer to the send said (it names no recipient: a sensitive email keeps it as it is). */
 const saidBounce = (messageId: string, recipient: string) => `${messageId}:bounced:${sha256Hex(recipient).slice(0, 16)}`;
 
-/** Bounces that the answer to the send said, as events `applyEarlyEvents` takes. Not one whose own event is here already. */
+/**
+ * Bounces that the answer to the send said, as events `applyEarlyEvents` takes. Not one whose own event is here already
+ * (with its recipient, of a sensitive email too: it is stripped only once `finish` has said whose event it is).
+ */
 function storeSaidBounces(ctx: Ctx, messageId: string, recipients: string[]): void {
   if (!recipients.length) return;
   const known = new Set(ctx.db.query("events").withIndex("by_message", (q) => q.eq("messageId", messageId)).collect().filter((ev) => ev.type === "bounced" && ev.bounceType !== "soft").map((ev) => ev.recipient));
@@ -1993,7 +1996,7 @@ export const emailFunctions = {
           ? {}
           : {
               ...(a.droppedHeaders?.length ? { droppedHeaders: a.droppedHeaders } : {}),
-              ...(a.suppressed?.length ? { suppressed: [...new Set([...(e.suppressed ?? []), ...a.suppressed])] } : {}),
+              ...(a.suppressed?.length ? { suppressed: [...new Set([...(e.suppressed ?? []), ...a.suppressed.map((r) => r.trim().toLowerCase())])] } : {}),
             };
         if (a.outcome === "sent") {
           ctx.db.patch(a.emailId, { status: "sent", messageId: a.messageId!, sentAt: ctx.now, error: undefined, ...extra });
