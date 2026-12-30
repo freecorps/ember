@@ -466,6 +466,31 @@ describe("EmberAuthProvider", () => {
     expect(client.setAuth).toHaveBeenCalledTimes(3);
   });
 
+  it("says that it is the same person when the session says something new, and only then (#1056)", () => {
+    const auth = fake();
+    const client = target();
+    const how = () => (client.setAuth.mock.calls as unknown[][]).map((c) => c[1]);
+    // (The page's token names the session, and is used until something of it changes.)
+    render(createElement(EmberAuthProvider, { client, authClient: auth.client, initialToken: jwt("s1") }));
+    auth.set(session("s1", { session: { activeOrganizationId: "a" } }));
+    auth.set(session("s1", { session: { activeOrganizationId: "b" } }));
+    auth.set(session("s1", { session: { activeOrganizationId: "b" }, user: { name: "B" } }));
+    expect(how()).toEqual([undefined, { samePerson: true }, { samePerson: true }]);
+    auth.set(session("s2", { session: { activeOrganizationId: "b" } }));
+    auth.set(NONE);
+    auth.set(session("s2", { session: { activeOrganizationId: "b" } }));
+    expect(how().slice(3)).toEqual([undefined, undefined]);
+    expect(client.clearAuth).toHaveBeenCalledTimes(1);
+  });
+
+  it("a session that does not say which it is gives another person's each time", () => {
+    const auth = fake({ data: { session: { userId: "u" }, user: { id: "u" } }, isPending: false });
+    const client = target();
+    render(createElement(EmberAuthProvider, { client, authClient: auth.client }));
+    auth.set({ data: { session: { userId: "u" }, user: { id: "u", name: "B" } }, isPending: false });
+    expect((client.setAuth.mock.calls as unknown[][]).map((c) => c[1])).toEqual([undefined, undefined]);
+  });
+
   it("a sign-out while the page's token is in use ends it at once, and what is called until the answer waits", async () => {
     const auth = fake();
     const client = target();
@@ -886,6 +911,8 @@ describe("EmberAuthProvider", () => {
       await act(() => authClient.signOut());
       await vi.waitFor(() => expect(client.setAuth).toHaveBeenCalledTimes(2));
       expect(await token()).toBeNull();
+      // Not said to be the same person: what was on the screen goes before `/token` has answered.
+      expect((client.setAuth.mock.calls as unknown[][])[1]![1]).toBeUndefined();
       // Better Auth keeps the session, and is believed.
       expect([last().isAuthenticated, client.clearAuth.mock.calls.length]).toEqual([true, 0]);
       expect(asked).toEqual(["/token", "/sign-out", "/get-session", "/token"]);

@@ -18,6 +18,7 @@ interface Host {
   readonly authFetcher: AuthTokenFetcher | undefined;
   readonly token: string | null;
   readonly tokenKnown: boolean;
+  tokenInUse(): string | null;
   readonly claimListeners: Set<() => void>;
   authWatchers: Set<() => void> | undefined;
   fetchToken(): Promise<unknown>;
@@ -25,8 +26,9 @@ interface Host {
 
 function claimOf(c: Host, name: string): ClaimState {
   if (!c.authFetcher || (c.tokenKnown && !c.token)) return { status: "signedOut", value: undefined };
-  if (!c.tokenKnown) return { status: "loading", value: undefined };
-  const payload = jwtPayload(c.token!);
+  const token = c.tokenInUse();
+  if (!token) return { status: "loading", value: undefined };
+  const payload = jwtPayload(token);
   if (!payload) return { status: "opaque", value: undefined };
   return { status: "known", value: Object.prototype.hasOwnProperty.call(payload, name) ? payload[name] : undefined };
 }
@@ -35,7 +37,7 @@ function claimOf(c: Host, name: string): ClaimState {
  * One claim of the token in use (`"activeOrganizationId"`), for `useSyncExternalStore`: its listeners hear of a change in the
  * same turn in which the subscriptions of `fromAuth` functions move to another shard. While a source renews its token the claim is the one of
  * the token before, as those subscriptions stay where they are; after `setAuth` it is `"loading"`, since the new source
- * may answer for someone else. A source that fails leaves it `"loading"`, and is asked again.
+ * may answer for someone else (with `samePerson`, the one of the token before). A source that fails leaves it `"loading"`, and is asked again.
  *
  * **It is for the screen, and gives no right.** The client reads the token without checking it: what somebody may do is decided by
  * `ctx.auth` in the function.
@@ -45,8 +47,9 @@ export function watchClaim(client: EmberClient, name: string): { subscribe(liste
   let last: ClaimState | undefined;
   let read: { token: string | null; known: boolean; source: unknown } | undefined;
   const getSnapshot = (): ClaimState => {
-    if (last && read?.token === c.token && read.known === c.tokenKnown && read.source === c.authFetcher) return last;
-    read = { token: c.token, known: c.tokenKnown, source: c.authFetcher };
+    const token = c.tokenInUse();
+    if (last && read?.token === token && read.known === c.tokenKnown && read.source === c.authFetcher) return last;
+    read = { token, known: c.tokenKnown, source: c.authFetcher };
     const next = claimOf(c, name);
     // A claim that is an object is a new one in each token, also when it says the same.
     if (last?.status === next.status && (last.value === next.value || JSON.stringify(last.value) === JSON.stringify(next.value))) return last;

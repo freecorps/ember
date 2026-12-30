@@ -32,6 +32,7 @@ interface Host {
   readonly authFetcher: AuthTokenFetcher | undefined;
   readonly token: string | null;
   readonly tokenKnown: boolean;
+  readonly renewing: boolean;
   readonly tokenInFlight: Promise<unknown> | null;
   readonly tokenInFlightFresh: boolean;
   readonly refused: string | null;
@@ -48,7 +49,7 @@ interface Host {
 
 function statusOf(c: Host): AuthState["status"] {
   if (!c.authFetcher) return "unauthenticated";
-  if (!c.tokenKnown) return "loading";
+  if (!c.tokenKnown) return c.renewing ? "authenticated" : "loading";
   if (!c.token) return "unauthenticated";
   if (c.token === c.refused) return "refused";
   // A socket that said `hello` with an earlier token runs as whoever that was, until it is sent this one.
@@ -67,7 +68,7 @@ export function watchAuth(client: EmberClient): { subscribe(listener: () => void
   let last: AuthState | undefined;
   const getSnapshot = (): AuthState => {
     const status = statusOf(c);
-    const refreshing = status === "authenticated" && ((c.expired() && (c.refreshTimer !== null || c.refreshOwed || c.tokenInFlight !== null)) || (c.tokenInFlight !== null && c.tokenInFlightFresh) || [...c.conns.values()].some((x) => x.reauth || x.freshNext));
+    const refreshing = status === "authenticated" && (c.renewing || (c.expired() && (c.refreshTimer !== null || c.refreshOwed || c.tokenInFlight !== null)) || (c.tokenInFlight !== null && c.tokenInFlightFresh) || [...c.conns.values()].some((x) => x.reauth || x.freshNext));
     return last?.status === status && last.refreshing === refreshing ? last : (last = Object.freeze({ status, refreshing }));
   };
   return {

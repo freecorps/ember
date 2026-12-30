@@ -798,6 +798,9 @@ function sameOwner(a: string, b: string): boolean {
 /** The same user for certain: what a write may go out again as. */
 const sameKnown = (a: string, b: string): boolean => a === b || (!opaque(a) && sameOwner(a, b));
 
+/** `answeredAs` of a token that does not say whose it is. */
+const UNSAID = "?";
+
 const opaque = (token: string | null | undefined): token is string => !!token && !jwtIdentity(token);
 
 /** sent: a fresh `auth` went out; failed: no token; gone: the socket was replaced (hello carries the token). */
@@ -1031,6 +1034,11 @@ export class EmberClient {
   private lastUser: LocalIdentity | null | undefined;
   /** The token of the source replaced last, until the new one answers. */
   private tokenBefore: string | null | undefined;
+  /** The source is another function of the same person's (`samePerson`), and has not answered: `tokenBefore` is in use. */
+  private renewing = false;
+  /** Ends the wait for each answer in flight, when its function is replaced by another of the same person's. */
+  private readonly overtaken = new Set<() => void>();
+  private readonly accessListeners = new Set<() => void>();
   /** Ends each `reauth` in flight: its source was replaced (it may never answer). */
   private readonly sourceReplaced = new Set<() => void>();
 
@@ -1443,8 +1451,15 @@ export class EmberClient {
    * user, the values of the one before leave the screen at once, and mutations wait until the shard has taken the new
    * token. One called before the new source has answered runs as whom it answers for. `undefined` is a sign-out, for offline
    * storage too: not for a session that is still loading.
+   *
+   * `samePerson`: the source is another one, and who is signed in is not (another active organization, a session that says
+   * something new). What is on the screen stays, and calls wait for the new source's token, as they always do. Only what the
+   * new claims change starts over. It is checked: when the source answers for somebody else, or for nobody, everything of
+   * the one before goes then. It counts for nothing where nothing can be checked (no token yet, one that does not say whose it is, a refused one).
    */
-  setAuth(fetcher: AuthTokenFetcher | undefined): void {
+  setAuth(fetcher: AuthTokenFetcher | undefined, options?: { samePerson?: boolean }): void {
+    if (fetcher && options?.samePerson && this.renewsWith(fetcher)) return;
+    this.renewing = false;
     // A source replacing one in use may answer for someone else: until its token says who, the stored identity is not
     // who local queries run as. (The first source of a client built without one keeps the last session's, as `auth`.)
     const inUse = this.authFetcher !== undefined || this.tokenSeen;
@@ -1522,6 +1537,37 @@ export class EmberClient {
     this.authMoved();
   }
 
+  /**
+   * The source is asked again in place, by another function: to all but the calls that wait for its token it is the same
+   * one (`authGen` stays), so an answer for somebody else is handled as any source's that changes its mind.
+   */
+  private renewsWith(fetcher: AuthTokenFetcher): boolean {
+    const now = this.tokenInUse();
+    if (!now || opaque(now) || now === this.refused) return false;
+    this.renewing = true;
+    this.authFetcher = fetcher;
+    this.tokenBefore = now;
+    this.token = null;
+    this.tokenKnown = false;
+    this.tokenInFlight = null;
+    // What the function before still says is not used: who waits for it is given this one's answer.
+    this.tokenApplied = this.tokenSeq;
+    for (const over of [...this.overtaken]) over();
+    void this.reauthAll();
+    this.authMoved();
+    return true;
+  }
+
+  /** The token in use: the one before, while the same person's next one is on its way (`samePerson`). */
+  private tokenInUse(): string | null {
+    return this.renewing ? this.tokenBefore! : this.token;
+  }
+
+  /** Whether it is known who is signed in, or that nobody is. */
+  private whoKnown(): boolean {
+    return this.tokenKnown || this.renewing || !this.authFetcher;
+  }
+
   private authMoved(): void {
     if (this.authWatchers) this.tell(this.authWatchers);
   }
@@ -1579,12 +1625,14 @@ export class EmberClient {
     p = (async () => {
       try {
         // Called with no argument unless fresh: a fetcher written before the option sees what it always saw.
-        const t = (await (fresh ? fetcher({ fresh: true }) : fetcher())) ?? null;
+        const said = fresh ? fetcher({ fresh: true }) : fetcher();
+        const t = (await (isThen(said) ? this.unlessOvertaken(said) : said)) ?? null;
         // A fetch started later answered first (a fresh one overtaking a plain one): its token stays.
         if (gen === this.authGen && seq > this.tokenApplied) {
           this.tokenApplied = seq;
           if (fresh) this.freshApplied = seq;
           const changed = !this.tokenKnown || this.token !== t;
+          const before = this.renewing ? this.tokenBefore! : null;
           // Such a user is gone, and to `rememberIdentity` nobody was there: what they stored goes, as with `setAuth(undefined)`.
           // (Also when another source says so: whom the one before it had named.)
           const out = !t && opaque((this.tokenKnown ? this.token : this.tokenBefore) ?? null);
@@ -1594,6 +1642,7 @@ export class EmberClient {
           // A refresh was due (or overdue) and the fetcher had nothing newer: back off before asking again.
           if (changed) this.refreshMisses = 0;
           else if (t && this.refreshDue(t)) this.refreshMisses++;
+          this.renewing = false;
           this.token = t;
           if (t) this.lasts = { token: t, end: tokenEnd(t, (this.options.refreshAuthBeforeExpiryMs ?? 30_000) || 0, this.lasts) };
           const emptied = changed ? this.chans.known() : undefined;
@@ -1616,10 +1665,11 @@ export class EmberClient {
           emptied?.();
           // `fromAuth` stores follow the token's claim (another active org moves them).
           if (changed) this.emitClaims();
+          if (before && t && sameKnown(before, t) && accessKey(before) !== accessKey(t)) this.tell(this.accessListeners);
         } else if (gen === this.authGen) {
           // Overtaken (a fresh fetch started later answered first): the newer token is the answer, so no caller sends
-          // this older one (possibly from before a revocation) after it.
-          return this.token;
+          // this older one (possibly from before a revocation) after it. (Or the source is another function by now.)
+          return this.tokenKnown ? this.token : this.fetchToken(fresh);
         }
         return t;
       } catch (e) {
@@ -1628,7 +1678,7 @@ export class EmberClient {
           queueMicrotask(() => this.emitClaims());
           // Mutations, subscriptions and channels wait to know who they run as: asked again (with the backoff). So does a
           // subscription that is live as the user before, and one that has no shard until the token names it.
-          if (this.claimListeners.size || this.pending.some((p) => p.held) || [...this.conns.values()].some((c) => c.authRefused?.size || (c.ready && c.qids.size) || this.chans.has(c.shard))) this.retrySource();
+          if (this.renewing || this.claimListeners.size || this.pending.some((p) => p.held) || [...this.conns.values()].some((c) => c.authRefused?.size || (c.ready && c.qids.size) || this.chans.has(c.shard))) this.retrySource();
         } else if (gen === this.authGen && this.token) {
           // A renewal that failed is asked for again (with the backoff), not only once a request is refused.
           this.refreshMisses++;
@@ -1649,8 +1699,27 @@ export class EmberClient {
     return p;
   }
 
+  /** What a source says, or nothing as soon as it is replaced for the same person: it may never answer. */
+  private unlessOvertaken(said: Promise<string | null | undefined>): Promise<string | null | undefined> {
+    return new Promise((resolve, reject) => {
+      const over = () => resolve(null);
+      this.overtaken.add(over);
+      const done = () => void this.overtaken.delete(over);
+      said.then((t) => (done(), resolve(t)), (e) => (done(), reject(e)));
+    });
+  }
+
   private emitClaims(): void {
     this.tell(this.claimListeners);
+  }
+
+  /**
+   * @internal `cb` runs when the source set with `samePerson` has answered, and its token grants something else than the one
+   * before (another organization, a role). For caches outside the client: what they hold was read with the other claims.
+   */
+  onAccessChange(cb: () => void): () => void {
+    this.accessListeners.add(cb);
+    return () => void this.accessListeners.delete(cb);
   }
 
   /** Calls every listener; one that throws is reported, and stops neither the others nor the client. */
@@ -1676,11 +1745,12 @@ export class EmberClient {
     if (!this.authFetcher || (this.tokenKnown && !this.token)) return new EmberError("Unauthenticated", `${where}: not signed in`, { ...data, reason: "signed_out" });
     if (!this.tokenKnown) {
       const failed = this.tokenError;
-      if (failed || settled) {
+      if (settled || (failed && !this.renewing)) {
         // Calls fetch again (`awaitsToken`); stores keep the error until a fetch succeeds (connect, refresh, setAuth).
         return new EmberError("auth_failed", `${where}, and the auth token could not be fetched${failed ? `: ${failed.message}` : ""}`, { ...data, reason: "no_token" });
       }
-      void this.fetchToken().catch(() => undefined);
+      // (One that failed is asked again by itself, `retrySource`.)
+      if (!failed) void this.fetchToken().catch(() => undefined);
       return undefined;
     }
     const payload = jwtPayload(this.token!);
@@ -1696,8 +1766,9 @@ export class EmberClient {
    */
   private currentClaimShard(ref: AnyFunctionReference, opts: ShardOptions | undefined): string | undefined {
     const spec = this.claimSpec(ref, opts);
-    if (!spec || !this.tokenKnown || !this.token) return undefined;
-    const key = claimKey(jwtPayload(this.token), spec.fromClaim);
+    const token = this.tokenInUse();
+    if (!spec || !token) return undefined;
+    const key = claimKey(jwtPayload(token), spec.fromClaim);
     return key === undefined ? undefined : `${spec.kind}:${key}`;
   }
 
@@ -1730,13 +1801,19 @@ export class EmberClient {
     return !!this.authFetcher && !this.tokenKnown && !!this.claimSpec(ref, opts);
   }
 
+  /**
+   * Waits for the token that names a call's shard (one that cannot be had: `shardOf` says so). With `samePerson` it is known
+   * who calls, and the claim of somebody else is not where their call goes.
+   */
+  private async tokenOfCaller(): Promise<void> {
+    const by = this.renewing ? this.tokenBefore! : null;
+    await this.fetchToken().catch(() => null);
+    if (by && this.token && !sameKnown(by, this.token)) throw new EmberError("identity_changed", "the signed-in identity changed before the call was sent", undefined, { outcome: "rejected" });
+  }
+
   /** `shardOf`, after the token when a `fromAuth` function needs its claim and it is not known yet (else right away). */
   private shardOrWait(opts: ShardOptions | undefined, ref: AnyFunctionReference, args: unknown): string | Promise<string> {
-    if (this.awaitsToken(ref, opts)) {
-      return this.fetchToken()
-        .catch(() => null)
-        .then(() => this.shardOf(opts, ref, args));
-    }
+    if (this.awaitsToken(ref, opts)) return this.tokenOfCaller().then(() => this.shardOf(opts, ref, args));
     return this.shardOf(opts, ref, args);
   }
 
@@ -1832,10 +1909,19 @@ export class EmberClient {
   /** The source answered with a token that does not say who it is: nothing runs as the user stored before any more. */
   private forgetStored(): void {
     this.identityTold = true;
-    if (!this.storedIdentity) return;
-    this.storedIdentity = null;
-    this.rereadLocal();
-    this.storeIdentity(null);
+    // It named somebody before: caches outside the client are not this one's, whoever that is.
+    const named = this.answeredAs !== undefined && this.answeredAs !== UNSAID && this.answeredAs !== "anon";
+    if (named) {
+      this.answeredAs = UNSAID;
+      this.identityChanged(true);
+    }
+    if (this.storedIdentity) {
+      this.storedIdentity = null;
+      this.rereadLocal();
+      this.storeIdentity(null);
+    }
+    // (Last: a mutation that a listener calls is not of the one before.)
+    if (named) this.emitIdentityChange("identityChanged");
   }
 
   private rememberIdentity(id: LocalIdentity | null): void {
@@ -2554,12 +2640,13 @@ export class EmberClient {
    */
   identityScope(ref: AnyFunctionReference, opts?: ShardOptions): string {
     let who: string;
+    const token = this.tokenInUse();
     if (!this.authFetcher) who = "anon";
-    else if (!this.tokenKnown) who = "?";
-    else if (!this.token) who = "anon";
+    else if (!this.tokenKnown && !token) who = "?";
+    else if (!token) who = "anon";
     else {
-      const id = jwtIdentity(this.token);
-      who = id ? identityCacheKey(id) : `opaque:${this.token}`;
+      const id = jwtIdentity(token);
+      who = id ? identityCacheKey(id) : `opaque:${token}`;
     }
     return `${this.authGen}\u0000${who}\u0000${this.currentClaimShard(ref, opts) ?? ""}`;
   }
@@ -3419,7 +3506,7 @@ export class EmberClient {
 
   /** Who a write is asked by. Taken before the call awaits anything. */
   private asker(): Asker {
-    return { gen: this.authGen, token: this.tokenKnown || !this.authFetcher ? this.token : undefined };
+    return { gen: this.authGen, token: this.whoKnown() ? this.tokenInUse() : undefined };
   }
 
   /**
@@ -3437,7 +3524,7 @@ export class EmberClient {
     if (!this.fetchImpl) throw new EmberError("no_fetch", "no fetch implementation available");
     const gen = this.authGen;
     // Who a query is asked as (null: nobody knows yet).
-    const asked = this.tokenKnown ? this.identityGen : null;
+    const asked = this.tokenKnown || this.renewing ? this.identityGen : null;
     let token = await this.httpToken(!!by);
     // Whoever the call runs as: a 401 is retried only for them (a renewed JWT), never as someone the fetcher now answers for.
     const idGen = this.identityGen;
@@ -3590,15 +3677,17 @@ export class EmberClient {
    * anyone may read does not depend on the source), and `onError` hears of it.
    */
   private async httpToken(write = false): Promise<string | null> {
-    const t = this.token;
-    if (t && !this.refreshDue(t) && !this.expired()) return t;
+    // (The same person's next one is on its way: a write waits for it, and a query only as long as it may come.)
+    const { renewing } = this;
+    const t = this.tokenInUse();
+    if (!renewing && t && !this.refreshDue(t) && !this.expired()) return t;
     const asked = this.fetchToken();
     const seq = this.tokenSeq;
     return await asked.catch((e: unknown) => {
-      if (t && !this.expired()) return t;
+      if (!renewing && t && !this.expired()) return t;
       const why = (e as Error)?.message ?? String(e);
       if (write) throw new EmberError("auth_failed", `the auth token could not be fetched, so the call was not sent: ${why}`, undefined, { outcome: "rejected" });
-      this.sourceFailed(seq, `the auth token could not be fetched, so a query was sent ${t ? "with the expired one" : "signed out"}: ${why}`);
+      this.sourceFailed(seq, `the auth token could not be fetched, so a query was sent ${renewing ? "with the one before" : t ? "with the expired one" : "signed out"}: ${why}`);
       return t;
     });
   }
@@ -3624,11 +3713,7 @@ export class EmberClient {
       return Promise.reject(e);
     }
     // `fromAuth` before the token is known: queued once it is, on the shard of its claim then (kept if it changes later).
-    if (this.awaitsToken(ref, opts)) {
-      return this.fetchToken()
-        .catch(() => null)
-        .then(() => this.enqueueMutation(ref, a, opts));
-    }
+    if (this.awaitsToken(ref, opts)) return this.tokenOfCaller().then(() => this.enqueueMutation(ref, a, opts));
     return this.enqueueMutation(ref, a, opts);
   }
 
@@ -4111,9 +4196,9 @@ export class EmberClient {
     try {
       conn.rumOpenAt = this.rumMark();
       const at = `${this.wsBase}/ws?shard=${encodeURIComponent(conn.shard)}`;
-      conn.offered = upgrade ? this.token : undefined;
+      conn.offered = upgrade ? this.tokenInUse() : undefined;
       conn.offerEnded = false;
-      ws = upgrade ? new this.WS(at, upgradeProtocols(this.token)) : new this.WS(at);
+      ws = upgrade ? new this.WS(at, upgradeProtocols(this.tokenInUse())) : new this.WS(at);
       conn.shut = undefined;
     } catch (e) {
       this.report(new EmberError("connect_failed", (e as Error).message), { shard: conn.shard });
@@ -4146,9 +4231,9 @@ export class EmberClient {
     const hello = () => {
       if (conn.ws !== ws || !opened || !settled || conn.helloSent) return;
       // The token of now, not the one this attempt was given: the source may have answered again, or been replaced,
-      // while the socket was opening (null while a new source has not answered).
-      const t = this.token;
-      conn.authGen = this.tokenKnown || !this.authFetcher ? this.authGen : -1;
+      // while the socket was opening (null while a new source has not answered, but for the same person's).
+      const t = this.tokenInUse();
+      conn.authGen = this.whoKnown() ? this.authGen : -1;
       const m: ClientMessage = { t: "hello", clientId: this.clientIdValue!, protocol: PROTOCOL_VERSION };
       if (t) m.token = t;
       conn.lastToken = t;
