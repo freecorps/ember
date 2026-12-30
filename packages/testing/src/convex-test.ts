@@ -466,13 +466,20 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
     sends.set(shard, { at, timer: later(at, send) });
   };
   /** `onShard` of `@freecorps/ember-auth`, in a callback of the app's Better Auth: as the runtime's outside.ts. */
-  const outcomes = new Map<string, unknown>();
+  const outcomes = new Map<string, Promise<unknown>>();
   const outsideCall = async (c: { shard: string; kind: "query" | "mutation"; ref: Ref<"query"> & Ref<"mutation">; args: unknown; key?: string }): Promise<unknown> => {
-    const of = c.key === undefined ? undefined : JSON.stringify([c.shard, getFunctionName(c.ref), c.key]);
-    if (of !== undefined && outcomes.has(of)) return outcomes.get(of);
-    const answer = await (base![c.kind] as (...a: unknown[]) => Promise<unknown>)(c.ref, c.args, { shard: c.shard });
-    if (of !== undefined) outcomes.set(of, answer);
-    return answer;
+    const { key } = c;
+    if (key !== undefined && (c.kind !== "mutation" || typeof key !== "string" || !key || key.length > 512)) throw new EmberError("ValidationError", "key: only a mutation takes one, a string of 1 to 512 characters");
+    const run = () => (base![c.kind] as (...a: unknown[]) => Promise<unknown>)(c.ref, c.args, { shard: c.shard });
+    if (key === undefined) return run();
+    const of = JSON.stringify([c.shard, getFunctionName(c.ref), key]);
+    let answer = outcomes.get(of);
+    if (!answer) {
+      outcomes.set(of, (answer = run()));
+      // One that threw did nothing, and runs again.
+      answer.catch(() => outcomes.delete(of));
+    }
+    return structuredClone(await answer);
   };
   /** The shards with a transaction, when no Auth is there to send their commands to. */
   const written = new Set<string>();

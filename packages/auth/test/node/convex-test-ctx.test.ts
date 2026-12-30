@@ -419,8 +419,10 @@ describe("ctx.authCommands", () => {
           create: {
             before: async (m: { organizationId: string; userId: string }) => {
               const n = note(m.organizationId, `joins: ${m.userId.length > 0}`);
-              await onShard(env, n.shard).runMutation(n.fn, n.args, { key: m.userId });
-              await onShard(env, n.shard).runMutation(n.fn, n.args, { key: m.userId });
+              const once = () => onShard(env, n.shard).runMutation(n.fn, n.args, { key: m.userId });
+              await Promise.all([once(), once()]);
+              await once();
+              await expect(onShard(env, n.shard).runMutation(n.fn, n.args, { key: "" })).rejects.toMatchObject({ code: "ValidationError" });
               await expect(onShard(env, n.shard).runMutation(unsafeRef<"mutation">("gym:nobody") as never, {} as never)).rejects.toMatchObject({ code: "FunctionNotFound" });
             },
           },
@@ -432,7 +434,7 @@ describe("ctx.authCommands", () => {
       const { id, bia } = await world(w);
       await w.send([["member", "create", member(id, bia)]], id);
       await w.finish();
-      expect((await w.log(id)).filter((l) => l.startsWith("joins"))).toEqual(["joins: true"]); // twice in the hook, with one key
+      expect((await w.log(id)).filter((l) => l.startsWith("joins"))).toEqual(["joins: true"]); // three calls in the hook, with one key
     }
   });
 
