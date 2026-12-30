@@ -87,12 +87,13 @@ function bucketed(n: number, born: boolean, created: boolean): DevDirectory {
 
 /**
  * After start: the layout the local runtime reports against the decided one. Null: they agree; else the refusal.
- * `status` is `GET /api/_ember/shards/migration`'s answer (null: the runtime could not be read, which refuses too).
+ * `status` is `GET /api/_ember/shards/migration`'s answer (null: the runtime could not be read, which refuses too, and says nothing of
+ * the state: `read` is where it was asked and what came instead).
  */
-export function devDirectoryMismatch(project: Project, decided: DevDirectory, status: { layout?: unknown; n?: unknown; incarnation?: unknown; mismatch?: unknown } | "absent" | null): string | null {
+export function devDirectoryMismatch(project: Project, decided: DevDirectory, status: { layout?: unknown; n?: unknown; incarnation?: unknown; mismatch?: unknown } | "absent" | null, read?: { url: URL; why: string }): string | null {
   // `absent`: the endpoint answered 404, a runtime older than it, which runs `global` only.
   if (status === "absent") return decided.layout === "global" ? null : `the local runtime has no bucket support (no /api/_ember/shards/migration), but the local state is bucketed: ${upgrade}.`;
-  if (!status) return `the local runtime's shard catalog layout could not be read. ${fixes(project)}`;
+  if (!status) return `the local runtime could not be read${read ? ` at ${read.url.origin} (${read.why})` : ""}. The local state was not changed, and nothing says that it is wrong. If another program answers on that port, stop it or pass another \`--port\`; else run \`ember dev\` again.`;
   if (typeof status.mismatch === "string" && status.mismatch) return `the local runtime's directory refuses every call (${status.mismatch}). ${fixes(project)}`;
   const layout = status.layout === "buckets" ? "buckets" : "global";
   if (layout !== decided.layout) return `the local state runs the ${layout} layout, but ${decided.layout === "buckets" ? "its state file" : "it has no state file and"} says ${decided.layout}. ${fixes(project)}`;

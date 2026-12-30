@@ -37,7 +37,7 @@ function setup(config: object, o: { auth?: boolean; runtime?: object; cf?: Retur
     if (/\/r2\/buckets\/[^/]+\/|\/event_notifications\//.test(url.pathname)) return Response.json({ success: true, errors: [], result: {} });
     if (url.hostname === "api.cloudflare.com") return cf.fetchImpl(input, init);
     asked.push(`${url.host}${url.pathname}`);
-    if (url.pathname === "/api/auth/jwks") return Response.json({ keys: [{ kid: "k1", kty: "OKP", crv: "Ed25519", x: "AAAA" }] });
+    if (url.pathname === "/api/auth/jwks" || url.pathname === "/api/_ember/keys/rotate-emergency") return Response.json({ keys: [{ kid: "k1", kty: "OKP", crv: "Ed25519", x: "AAAA" }] });
     return Response.json({ ok: true, features: [], value: {} });
   }) as typeof fetch;
   const lines: string[] = [];
@@ -75,14 +75,14 @@ describe('"workersDev"', () => {
     expect(open.vars()).not.toHaveProperty("EMBER_ADMIN_HOST");
   });
 
-  it("the deploy asks the Worker at that address, not at auth.url, whose server may pass on only what clients call; the public keys come from auth.url", async () => {
+  it("the deploy asks the Worker at that address, not at auth.url, whose server may pass on only what clients call; the keys that it embeds come from there too", async () => {
     const t = setup({ workersDev: "admin", auth: { url: "https://app.example.com" } }, { auth: true });
     await t.go();
     expect(t.vars()).toMatchObject({ EMBER_AUTH_URL: "https://app.example.com" });
     await t.go();
     const hosts = (admin: boolean) => [...new Set(t.asked.filter((x) => x.includes("/api/_ember/") === admin).map((x) => x.split("/")[0]))];
     expect(hosts(true)).toEqual([HOST]);
-    expect(hosts(false)).toEqual(["app.example.com"]);
+    expect(hosts(false)).toEqual([]);
     // Off until this deploy turns it on: only auth.url can answer before that.
     t.asked.length = 0;
     t.flags.off = true;

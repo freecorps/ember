@@ -18,6 +18,7 @@ For the files of the codemod and codegen Node loads the sources that a test impo
 - `todo()` in ember/auth.config.ts (#238) is recorded, warned about and refused by the deploy in `src/auth-todo.ts`; one that codegen does not reach, by its marker in the built Worker (`test/auth-todo.test.ts`, `test/auth-todo-worker.test.ts`).
 - The table of a projection with a named target is in the project's manifest (`withProjectionTables`) and typed in `dataModel.d.ts` (`test/codegen-projections.test.ts`).
 - What `ember dev` and `ember deploy` refuse of `defineApp({ origins })` is in `src/origins.ts`.
+- `src/dev.ts` is the session of `ember dev`: it says that it is ready only after the last restart that its own start needs (`DevIndexes.begin`, #1047, `test/dev-indexes.test.ts`), and holds the local state alone (`src/dev-lock.ts`, #1038, `test/dev-lock.test.ts`).
 
 ## Deploy
 

@@ -129,7 +129,10 @@ describe("the local state's layout (W16, Z2, AA4, D-86)", () => {
     expect(devDirectoryMismatch(p, born, { layout: "buckets", n: 32, incarnation: "dev" })).toBeNull();
     expect(devDirectoryMismatch(p, born, { layout: "buckets", n: 64 })).toMatch(/runs N = 64, but its state file says N = 32/);
     expect(devDirectoryMismatch(p, born, { layout: "buckets", n: 32, mismatch: "layout disagrees" })).toMatch(/refuses every call \(layout disagrees\)/);
-    expect(devDirectoryMismatch(p, born, null)).toMatch(/could not be read/);
+    // Nothing was read, so nothing is wrong with the state: no word of deleting it (#1038).
+    const unread = devDirectoryMismatch(p, born, null, { url: new URL("http://127.0.0.1:8787/"), why: "HTTP 401" })!;
+    expect(unread).toMatch(/could not be read at http:\/\/127\.0\.0\.1:8787 \(HTTP 401\)/);
+    expect(unread).not.toMatch(/delete|ember\.json/i);
     expect(devDirectoryMismatch(p, { layout: "global" }, { layout: "global", n: null })).toBeNull();
     expect(devDirectoryMismatch(p, { layout: "global" }, { layout: "buckets", n: 32 })).toMatch(/runs the buckets layout, but it has no state file and says global/);
   });

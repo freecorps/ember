@@ -10,6 +10,7 @@ import { authTodosLeftWarning } from "./auth-todo.ts";
 import { CONFIG_FILE, DirectoryLayoutError, loadProject, SESSION_LOOKUP_SECRET_DEFAULT, type Project } from "./config.ts";
 import { devDirectory, devDirectoryMismatch, type DevDirectory } from "./dev-directory.ts";
 import { DevIndexes } from "./dev-indexes.ts";
+import { lockDev, type DevLock } from "./dev-lock.ts";
 import { armLocal, dueBindingKeys } from "./due.ts";
 import type { AppOrigins, ProjectionManifest, SchemaManifest } from "@freecorps/ember-server";
 import { DEV_VARS_FILE, loadDevVars } from "./env.ts";
@@ -72,9 +73,12 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
       }
     },
   };
+  // Before anything is written: the state may be another session's (#1038). Without persistence there is none to share.
+  const lock = (opts.persist ?? true) ? await lockDev(project) : null;
   try {
-    return await devSession(project, opts, log, typeErrors);
+    return await devSession(project, opts, log, typeErrors, lock);
   } catch (e) {
+    lock?.release();
     typeErrors.tell();
     throw e;
   }
@@ -82,7 +86,7 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
 
 type TypeErrors = { of(gen: CodegenResult): void; tell(): void };
 
-async function devSession(project: Project, opts: DevOptions, log: (line: string) => void, typeErrors: TypeErrors): Promise<DevSession> {
+async function devSession(project: Project, opts: DevOptions, log: (line: string) => void, typeErrors: TypeErrors, lock: DevLock | null): Promise<DevSession> {
   // One TypeScript program for the whole session: each save re-checks incrementally.
   const oracle = new (await import("./codegen/returnTypes.ts")).TypeOracle();
   const outDir = join(project.stateDir, "build", "dev");
@@ -195,11 +199,18 @@ async function devSession(project: Project, opts: DevOptions, log: (line: string
   let local: Awaited<ReturnType<typeof startLocal>>;
   try {
     local = await startLocal(project, first, { ...(opts.port !== undefined ? { port: opts.port } : { port: 8787 }), persist: opts.persist ?? true, vars: sessionVars(dv.vars), ...(remote ? { remote: remote.bindings } : {}), ...(components ? { components } : {}), ...(dashToken ? { registry: true } : {}), ...directory });
+    let why = "no answer";
     const status = await local.mf
       .dispatchFetch(new URL("/api/_ember/shards/migration", local.url), { headers: { authorization: `Bearer ${sessionToken}` } })
-      .then(async (r) => (r.ok ? ((await r.json()) as Parameters<typeof devDirectoryMismatch>[2]) : r.status === 404 ? ("absent" as const) : null))
-      .catch(() => null);
-    const refused = devDirectoryMismatch(project, dirLayout, status);
+      .then(async (r) => {
+        why = `HTTP ${r.status}`;
+        return r.ok ? ((await r.json()) as Parameters<typeof devDirectoryMismatch>[2]) : r.status === 404 ? ("absent" as const) : null;
+      })
+      .catch((e: unknown) => {
+        why = (e as Error).message;
+        return null;
+      });
+    const refused = devDirectoryMismatch(project, dirLayout, status, { url: local.url, why });
     if (refused) {
       await local.mf.dispose();
       throw new DirectoryLayoutError(refused);
@@ -210,6 +221,22 @@ async function devSession(project: Project, opts: DevOptions, log: (line: string
     throw e;
   }
   const url = local.url;
+  let dashboard: DevDashboard | null = null;
+  // `current` is the running build and `project` the config it was built from: `.dev.vars` reloads apply both.
+  let current = first;
+  const apply = async (p: Project, build: WorkerBuild, vars: Record<string, string>, comps: LocalOptions["components"]) => {
+    await local.mf.setOptions(miniflareOptions(p, build, { port: Number(url.port), persist: opts.persist ?? true, vars: sessionVars(vars), ...(remote ? { remote: remote.bindings } : {}), ...(comps ? { components: comps } : {}), ...(dashToken ? { registry: true } : {}), ...directory }));
+    current = build;
+    // setOptions() invalidates what getD1Database() returned: the local dashboard gets the new handle.
+    if (dashboard) dashboard.setRegistry((await local.mf.getD1Database("EMBER_REGISTRY")) as unknown as DevRegistry);
+  };
+  // Global indexes and projections: the builds this version needs, as a deploy's last step. A new one restarts the runtime once more, so its
+  // build begins before the session says where it answers (#1047), and only the walk over the shards goes on after that.
+  const admin = { url: url.origin, adminToken: sessionToken };
+  const restart = () => apply(project, current, devVars().vars, components);
+  const settleIndexes = () => indexes.settle(admin, restart, log);
+  const begun = await indexes.begin(admin, restart, log);
+  lock?.at(url);
   mkdirSync(project.stateDir, { recursive: true });
   writeFileSync(devFile(project), JSON.stringify({ url: url.href, pid: process.pid }) + "\n");
   // Miniflare exits the process on SIGINT itself, so the marker is removed synchronously on exit.
@@ -218,7 +245,6 @@ async function devSession(project: Project, opts: DevOptions, log: (line: string
   log(`ember dev: ${url.href}  (state in ${join(project.stateDir, "state")})`);
   if (dirLayout.layout === "buckets") log(`shard catalog: buckets (N = ${dirLayout.n}${dirLayout.born ? ", born" : ""}${dirLayout.created ? ", a new state" : ""})`);
   else if (dirLayout.notice) log(dirLayout.notice);
-  let dashboard: DevDashboard | null = null;
   if (opts.dashboard && dashToken) {
     try {
       const registry = (await local.mf.getD1Database("EMBER_REGISTRY")) as unknown as DevRegistry;
@@ -232,14 +258,6 @@ async function devSession(project: Project, opts: DevOptions, log: (line: string
     }
   }
 
-  // `current` is the running build and `project` the config it was built from: `.dev.vars` reloads apply both.
-  let current = first;
-  const apply = async (p: Project, build: WorkerBuild, vars: Record<string, string>, comps: LocalOptions["components"]) => {
-    await local.mf.setOptions(miniflareOptions(p, build, { port: Number(url.port), persist: opts.persist ?? true, vars: sessionVars(vars), ...(remote ? { remote: remote.bindings } : {}), ...(comps ? { components: comps } : {}), ...(dashToken ? { registry: true } : {}), ...directory }));
-    current = build;
-    // setOptions() invalidates what getD1Database() returned: the local dashboard gets the new handle.
-    if (dashboard) dashboard.setRegistry((await local.mf.getD1Database("EMBER_REGISTRY")) as unknown as DevRegistry);
-  };
   /** An ember.json read but not built yet (its rebuild failed): code changes build it until one succeeds. */
   let pending: Project | null = null;
   /** The last build does not run: what `.dev.vars` had made its `defineApp({ origins })` wrong. A new `.dev.vars` tries again. */
@@ -256,8 +274,8 @@ async function devSession(project: Project, opts: DevOptions, log: (line: string
         const dv = devVars();
         refuseOrigins(origins, dv.vars, DEV_VARS_FILE);
         await apply(project, current, dv.vars, components);
-        log(`${DEV_VARS_FILE}: reloaded (${Object.keys(dv.vars).length} value(s))`);
         await settleIndexes();
+        log(`${DEV_VARS_FILE}: reloaded (${Object.keys(dv.vars).length} value(s))`);
         return;
       }
       if (kind === "config") {
@@ -299,9 +317,7 @@ async function devSession(project: Project, opts: DevOptions, log: (line: string
     dueArmed = keys;
     if (added) await armLocal({ url: url.origin, adminToken: sessionToken }, keys, log);
   };
-  // Global indexes and projections: the builds this version needs, as a deploy's last step. A new one restarts the runtime once more.
-  const settleIndexes = () => indexes.settle({ url: url.origin, adminToken: sessionToken }, () => apply(project, current, devVars().vars, components), log);
-  let running: Promise<void> = armDue().then(settleIndexes).finally(typeErrors.tell);
+  let running: Promise<void> = armDue().then(() => (begun ? indexes.finish(admin, log) : undefined)).finally(typeErrors.tell);
   const reload = (kind: "code" | "config" | "vars") => (running = running.then(() => reloadNow(kind)));
 
   // Debounced per kind (a save often fires several events); a code change wins over a vars one in the same burst.
@@ -369,6 +385,7 @@ async function devSession(project: Project, opts: DevOptions, log: (line: string
       await buildContext.dispose();
       process.off("exit", removeMarker);
       removeMarker();
+      lock?.release();
     },
   };
 }
