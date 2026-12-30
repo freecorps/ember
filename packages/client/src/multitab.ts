@@ -931,6 +931,8 @@ interface Group {
    * members whose own token was refused): a member that sends one is moved off, to a socket of its own.
    */
   refused: boolean;
+  /** The subprotocols it was opened with (`tokenInUpgrade`), its opener's: the token in them is the one an `offered` refusal means. */
+  protocols: string[] | undefined;
   closed: boolean;
   heardAt: number;
   pingAt: number | undefined;
@@ -1348,6 +1350,7 @@ class Leader {
       refs: new Map(),
       nextRef: 0,
       refused: false,
+      protocols,
       closed: false,
       heardAt: Date.now(),
       pingAt: undefined,
@@ -1912,12 +1915,16 @@ class Leader {
             continue;
           }
           if (msg.code === "unauthenticated" && !g.ready) {
-            // The shard refused the hello's token: this socket runs anonymous. Its members are told (each client
-            // treats its socket as signed out); nobody else joins it.
+            // The shard refused the hello's token: this socket runs anonymous. The members that have that token are told
+            // (each client treats its socket as signed out); nobody else joins it. (`offered`: the Worker did, of the upgrade's.)
             // The group stays (its members run anonymous on it) but is out of the map and never renewed.
+            // Nothing was said of another token of the same user: that tab leaves, and comes again on a socket with its own.
             g.refused = true;
             if (this.groups.get(g.key) === g) this.groups.delete(g.key);
-            for (const m of g.members) to(m, msg);
+            for (const m of [...g.members]) {
+              if (msg.offered === true ? String(m.protocols) === String(g.protocols) : m.token === g.token) to(m, msg);
+              else this.drop(m, { code: CLOSE_IDENTITY, reason: "another tab's token was refused" }, true);
+            }
             continue;
           }
           // (No `ready` comes from a shard that the app keeps them from: they all wait for it still.)

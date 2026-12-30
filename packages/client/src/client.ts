@@ -2009,6 +2009,18 @@ export class EmberClient {
       // The app keeps the one before from the shard, not this one maybe: no waiting for the retry. (One that is connecting
       // opens with it. And the tries still count: a source whose tokens all differ would else put an end to the backoff.)
       else if (conn.state !== "connecting" && this.reopens(conn)) this.restart(conn, conn.attempt);
+      // The refusal was said to the source before, and this one's token is of the same user: it is theirs too, until the next try.
+      else if (conn.state === "waiting" && conn.shut && conn.shut.gen !== this.authGen) this.keptOut(conn, conn.shut);
+    }
+  }
+
+  /** What the app keeps from the shard is said so, in place of a value: a cached one too. */
+  private keptOut(conn: Conn, shut: NonNullable<Conn["shut"]>): void {
+    shut.gen = this.authGen;
+    for (const sub of this.shardSubs(conn.shard)) {
+      if (!sub.confirmed && sub.local) this.forgetCached(sub);
+      sub.error = shut.error;
+      this.recompute([sub]);
     }
   }
 
@@ -5068,15 +5080,12 @@ export class EmberClient {
           for (const sub of this.shardSubs(conn.shard)) if (!sub.confirmed && sub.local?.source === "cache") this.forgetCached(sub);
         }
         if (m.code === "shard_refused") {
-          // The app does not let this caller reach the shard: said in place of a value, a cached one too. The socket ends, and is tried again later.
-          conn.shut = { token: (conn.offered === undefined ? conn.lastToken : conn.offered) ?? null, ended: conn.offerEnded === true || conn.tokenRefused === true, error: err, gen: this.authGen };
+          // The app does not let this caller reach the shard. The socket ends, and is tried again later.
+          const shut = (conn.shut = { token: (conn.offered === undefined ? conn.lastToken : conn.offered) ?? null, ended: conn.offerEnded === true || conn.tokenRefused === true, error: err, gen: conn.startGen ?? this.authGen });
           // (The source gave another while the socket was on its way.)
           if (this.reopens(conn)) return this.restart(conn, conn.attempt + 1);
-          for (const sub of this.shardSubs(conn.shard)) {
-            if (!sub.confirmed && sub.local) this.forgetCached(sub);
-            sub.error = err;
-            this.recompute([sub]);
-          }
+          // (Of the source before, and the one of now has not said who it is: `giveToken` goes on once it has.)
+          if (shut.gen === this.authGen || (this.tokenKnown || !this.authFetcher)) this.keptOut(conn, shut);
         }
         if (m.code === "bad_frame" && conn.ikRefusals) {
           conn.ikRefusals--; // a pipelined `resume.ik` refused by a server without "ident"; already resent

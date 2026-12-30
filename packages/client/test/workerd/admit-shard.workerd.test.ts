@@ -300,6 +300,85 @@ it("tabs that share a socket: the leader opens it with their token, and a refusa
   for (const t of [a, b, eve, too]) t.c.close();
 });
 
+/** Sockets whose frames wait for the test, from the first one of `held` until `go()`: in a browser they take a round trip. */
+function slow() {
+  const late: Array<() => void> = [];
+  let going = false;
+  class Slow extends SelfWebSocket {
+    constructor(url: string, protocols?: string[]) {
+      super(url, protocols);
+      for (const name of ["onmessage", "onclose"] as const) {
+        let told: ((e: unknown) => void) | null = null;
+        Object.defineProperty(this, name, { get: () => told && ((e: unknown) => void (going ? told?.(e) : late.push(() => told?.(e)))), set: (f) => void (told = f) });
+      }
+    }
+  }
+  return { Slow, late, go: () => ((going = true), late.splice(0).forEach((f) => f())) };
+}
+
+it("tabs that share a socket: one whose token is no longer good does not speak for another of the same user", async () => {
+  const user = crypto.randomUUID();
+  const browser = new FakeBrowser();
+  const { Slow, late, go } = slow();
+  const tab = (end: string) => client(`room:of-${user}`, jwt(user, end), { multiTab: { ...shares(browser), name: user }, WebSocket: Slow });
+  const bad = tab("bad");
+  await until(() => bad.c.tabRole).toBe("leader");
+  await until(() => late.length).toBeGreaterThan(0);
+  const good = tab("good");
+  const auth = watchAuth(good.c);
+  const states: string[] = [];
+  auth.subscribe(() => void states.push(auth.getSnapshot().status));
+  // It said hello on the leader's socket, whose refusal has not come yet. (This channel is told after the leader's.)
+  const said: string[] = [];
+  new (browser.tab().BroadcastChannel)(`ember-ws:${user}:leader`).addEventListener("message", (e) => void said.push(JSON.stringify(e.data)));
+  await until(() => said.some((x) => x.includes('\\"t\\":\\"hello\\"'))).toBe(true);
+  expect(SelfWebSocket.log.filter((s) => s.url.includes(user)).length).toBe(1);
+  go();
+  await until(() => good.now().value).toBe(`${user}'s page`);
+  expect([states.includes("refused"), good.errors]).toEqual([false, []]);
+  expect(bad.errors).toContain("unauthenticated");
+  for (const t of [bad, good]) t.c.close();
+});
+
+it("the source is replaced while a refusal is on its way: the next user is not told what was said to the one before", async () => {
+  const user = crypto.randomUUID();
+  const { Slow, late, go } = slow();
+  const x = client(`room:of-${user}`, jwt("eve"), { ...PATIENT, WebSocket: Slow });
+  await until(() => late.length).toBeGreaterThan(0);
+  let answer!: (t: string) => void;
+  x.c.setAuth(() => new Promise<string>((ok) => (answer = ok)));
+  const told: unknown[] = [];
+  const w = x.c.watchQuery(whose, { closed: ["next"] });
+  w.subscribe(() => void told.push(w.getSnapshot().error));
+  go();
+  await until(() => x.errors).toContain("shard_refused");
+  expect([x.now().status, w.getSnapshot().status]).toEqual(["loading", "loading"]);
+  await until(() => typeof answer).toBe("function");
+  answer(jwt(user));
+  await until(() => w.getSnapshot().value).toBe(`${user}'s page`);
+  expect(told.filter(Boolean)).toEqual([]);
+  x.c.close();
+});
+
+it("another source of the same user, who is kept out: every subscription says so, and none loads until the next try", async () => {
+  const x = client(`room:of-${crypto.randomUUID()}`, jwt("eve"), PATIENT);
+  await refused(x);
+  let answer!: (t: string) => void;
+  x.c.setAuth(() => new Promise<string>((ok) => (answer = ok)));
+  const w = x.c.watchQuery(whose, { closed: ["later"] });
+  w.subscribe(() => undefined);
+  expect(w.getSnapshot().status).toBe("loading");
+  await until(() => typeof answer).toBe("function");
+  answer(jwt("eve"));
+  await until(() => w.getSnapshot().error).toMatchObject({ code: "shard_refused" });
+  expect(x.now().error).toMatchObject({ code: "shard_refused" });
+  // And one that is made from then on.
+  const last = x.c.watchQuery(whose, { closed: ["last"] });
+  last.subscribe(() => undefined);
+  expect(last.getSnapshot().error).toMatchObject({ code: "shard_refused" });
+  x.c.close();
+});
+
 it("a tab that no leader takes opens its own socket, with its token", async () => {
   const user = crypto.randomUUID();
   const x = client(`room:of-${user}`, jwt(user), { multiTab: { ...shares(new FakeBrowser()), locks: { request: () => new Promise(() => undefined) } as never, clientIdTimeoutMs: 1, openTimeoutMs: 1 } });
