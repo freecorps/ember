@@ -787,6 +787,8 @@ type CronDef = { name: string; schedule: string; tz?: string; shard: string; fn:
 ```
 `cronList(x)` normalizes the export. The runtime resolves `fn` to its name and `kind` to the function's type (default `mutation`, `action` if the function is an action).
 
+**One name per cron** (#1106): codegen and `createEmberWorker` refuse two crons of one name, the components' (`@<install>/<name>`) included, because `System` and the shard keep a cron's state by its name.
+
 **One job per cron and minute** (#1096). `System` sends each due minute to the cron's shard (`enqueueJob` with `cron: { name, minute }`), and sends it again when the call fails, also when only the answer was lost. The shard keeps the last minute it scheduled of each cron (`_ember_rt_meta`, `cron:<name>`, saved in one transaction with the job), and a minute that is not after it is no second job, whether the first one waits, ran, was canceled, or left no row (`retainMs: 0`). The record is the shard's, by the cron's name: when the answer is lost and a deploy moves the cron to another shard, or renames it, before the minute is sent again, that minute may run twice. The job itself runs as any other: an action at least once, unless it is `atMostOnce`.
 - Staged indexes: the runtime calls `backfillStep(500)` one chunk per alarm turn (re-arming the alarm until `done`); the index becomes queryable once finished (before then → `IndexNotReady`).
 - **Small indexes** (#503). On a small shard a new index is ready for the first request after the deploy: the boot's migration fills it itself, in its own transaction (`buildIndex`, server `migrate.ts`).

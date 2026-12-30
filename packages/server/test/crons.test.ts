@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { appCrons, cronFunctionName, cronJobs, cronList, makeFunctionReference, type CronDef } from "../src/index.ts";
+import { appCrons, cronFunctionName, cronJobs, cronList, makeFunctionReference, uniqueCrons, type CronDef } from "../src/index.ts";
 
 describe("cronJobs()", () => {
   it("builds CronDefs with shard/tz defaults, per-cron overrides and schedule helpers", () => {
@@ -40,6 +40,14 @@ describe("cronJobs()", () => {
     expect(cronList({ jobs: arr })).toEqual(arr);
     expect(cronList(undefined)).toEqual([]);
     expect(() => cronList(42)).toThrow(/crons.ts/);
+  });
+
+  it("uniqueCrons refuses two crons of one name", () => {
+    const [a, b] = ["a", "b"].map((name): CronDef => ({ name, schedule: "@daily", shard: "global:main", fn: "x:y" })) as [CronDef, CronDef];
+    expect(uniqueCrons([a, b])).toEqual([a, b]);
+    expect(() => uniqueCrons([a, b, { ...a, shard: "org:acme" }])).toThrow('cron "a" is defined twice');
+    const odd = [a, null, null, {}, {}] as CronDef[];
+    expect(uniqueCrons(odd)).toEqual(odd);
   });
 
   it("appCrons refuses the runtime's own functions, and leaves an entry with no readable name to codegen", () => {

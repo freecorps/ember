@@ -1,6 +1,8 @@
 import { createExecutionContext, createScheduledController, env, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
-import { setEmberConfig, type CronDef, type EmberConfig } from "../src/config.ts";
+import { defineApp, defineComponent, defineSchema, internalMutationGeneric } from "@freecorps/ember-server";
+import { getEmberConfig, resolvedCrons, setEmberConfig, type CronDef, type EmberConfig } from "../src/config.ts";
+import { createEmberWorker } from "../src/worker.ts";
 import { runAlarm } from "./alarms.ts";
 import { api, shardStub, SOON } from "./helpers.ts";
 import worker, { config } from "./worker.ts";
@@ -8,6 +10,21 @@ import worker, { config } from "./worker.ts";
 const DAY = 86_400_000;
 
 describe("System crons", () => {
+  it("one name is one cron's: the Worker refuses two, a component's counted", () => {
+    const cron = (name: string): CronDef => ({ name, schedule: "* * * * *", shard: "org:x", fn: "jobs:record" });
+    const c = defineComponent({ name: "c", schema: defineSchema({}), functions: { lib: { tick: internalMutationGeneric({ args: {}, handler: () => null }) } }, crons: () => [{ ...cron("tick"), fn: "lib:tick" }] });
+    const make = (...crons: CronDef[]) => () => createEmberWorker({ schema: defineSchema({}), functions: { jobs: { record: internalMutationGeneric({ args: {}, handler: () => null }) } }, app: defineApp().use(c), crons });
+    const before = getEmberConfig();
+    try {
+      expect(make(cron("a"), cron("b"))).not.toThrow();
+      expect(resolvedCrons(getEmberConfig()).map((x) => x.name)).toEqual(["a", "b", "@c/tick"]);
+      expect(make(cron("a"), cron("b"), cron("a"))).toThrow('cron "a" is defined twice');
+      expect(make(cron("@c/tick"))).toThrow('cron "@c/tick" is defined twice');
+    } finally {
+      setEmberConfig(before);
+    }
+  });
+
   it("evaluates crons in America/Sao_Paulo, dispatches once per minute, and the shard runs them", async () => {
     const system = env.SYSTEM.get(env.SYSTEM.idFromName("system"));
     // A day in the past so dispatched jobs are due immediately.
