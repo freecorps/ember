@@ -1,6 +1,6 @@
 // Test-only functions (not part of the app).
-import { v } from "@freecorps/ember-server";
-import { action, fromAuth, mutation, query } from "../ember/_generated/server";
+import { EmberError, v } from "@freecorps/ember-server";
+import { action, fromAuth, internalMutation, internalQuery, mutation, query } from "../ember/_generated/server";
 
 /** Uploads as the app would have left them after losing their jobs: `processing`, and no job scheduled. In one transaction. */
 export const insertStuck = mutation({
@@ -68,4 +68,32 @@ export const sensitiveWho = mutation({
   shard: { org: fromAuth("org", { operator: { claim: "platformRole", in: ["support"] } }) },
   sensitive: true,
   handler: (ctx) => ({ operator: ctx.auth.operator?.value ?? null, org: ctx.auth.getUserIdentity()?.claims?.org ?? null }),
+});
+
+/** What a `sendResetPassword` calls (worker.ts, auth-callbacks.test.ts): in place of a table of mails, a row that has room for one. */
+export const queueReset = internalMutation({
+  shard: "org",
+  args: { org: v.string(), to: v.string(), token: v.string() },
+  handler: (ctx, { org, to, token }) => {
+    if (ctx.auth.getUserIdentity()) throw new Error("a callback of Better Auth has no identity");
+    ctx.db.insert("inviteLinks", { org, createdBy: to, tokenHash: token, expiresAt: null, usedBy: null, usedAt: null });
+    return { queued: ctx.db.query("inviteLinks").collect().length };
+  },
+});
+export const resets = internalQuery({
+  shard: "org",
+  args: { org: v.string() },
+  handler: (ctx) => ctx.db.query("inviteLinks").collect().map((r) => ({ to: r.createdBy, token: r.tokenHash })),
+});
+const refused = new Map<string, number>();
+/** Throws the first `times` it runs, then answers how many times it ran. */
+export const refuse = mutation({
+  shard: "org",
+  args: { org: v.string(), times: v.number() },
+  handler: (_ctx, { org, times }) => {
+    const n = (refused.get(org) ?? 0) + 1;
+    refused.set(org, n);
+    if (n <= times) throw new EmberError("Busy", "not now", { n });
+    return n;
+  },
 });

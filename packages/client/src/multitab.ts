@@ -1920,7 +1920,9 @@ class Leader {
             for (const m of g.members) to(m, msg);
             continue;
           }
-          all(msg);
+          // (No `ready` comes from a shard that the app keeps them from: they all wait for it still.)
+          if (msg.code === "shard_refused") for (const m of g.members) to(m, msg);
+          else all(msg);
           continue;
         }
         case "patch": {

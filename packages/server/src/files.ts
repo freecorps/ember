@@ -35,8 +35,10 @@ export const MIN_PART_SIZE = 5 * 1024 ** 2;
 export const DEFAULT_PART_SIZE = 10 * 1024 ** 2;
 export const MAX_PARTS = 10_000;
 export const DEFAULT_URL_TTL_S = 3600;
-/** `getUrl` signs with time rounded down to this window, so a query's value is stable while it re-runs. */
+/** `getUrl` signs with time rounded down to a window, so a query's value is stable while it re-runs. This is the shortest (`signedWindow`). */
 export const URL_TIME_WINDOW_MS = 5 * 60_000;
+/** The longest a presigned R2 URL may be good for. */
+const S3_MAX_TTL_S = 604_800;
 /** @internal The message of the refusal while the object of the same content is being deleted: over within moments, as a rule. */
 export const OBJECT_BUSY = "the object is being garbage collected; retry shortly";
 /** A GC turn whose object deletes failed is retried after this. */
@@ -190,7 +192,11 @@ export interface UploadTicket {
 }
 
 export interface GetUrlOptions {
-  /** Seconds (default 3600, max 7 days). */
+  /**
+   * Seconds (default 3600, max 7 days) that the URL is good for, at least. The same file has the same URL for a twelfth of it (5 minutes
+   * at least), so a browser that asks again finds it in its cache: ask for days for a page of photos. (With presigned R2 URLs, above 6 days
+   * and 11 hours it may end up to 14 hours sooner: they last 7 days at most.)
+   */
   expiresIn?: number;
   /** Served as an attachment with this file name. */
   download?: string;
@@ -304,15 +310,32 @@ export function proxySigner(o: { secret: string; baseUrl?: string; basePath?: st
 
 /**
  * When a URL asked for at `now` is signed from and for how long: from the start of the window, for `ttl` and the window, so it
- * is the same for the whole window (a query's value stays the same) and good for at least `ttl` seconds after `now`.
+ * is the same for the whole window (a query's value stays the same, and a browser finds the file in its cache) and good for at least
+ * `ttl` seconds after `now`. The window is a twelfth of `ttl`, and 5 minutes at least: those of an hour, 14 hours of 7 days.
+ * `s3`: R2 signs for 7 days at most, so a URL that is asked for more than 6 days and 11 hours may end up to a window sooner.
  */
-export function signedWindow(now: number, ttl: number = DEFAULT_URL_TTL_S): { from: number; seconds: number } {
-  const seconds = Math.max(1, Math.min(604_800, Math.floor(ttl)));
-  return { from: Math.floor(now / URL_TIME_WINDOW_MS) * URL_TIME_WINDOW_MS, seconds: Math.min(604_800, seconds + URL_TIME_WINDOW_MS / 1000) };
+export function signedWindow(now: number, ttl: number = DEFAULT_URL_TTL_S, s3 = false): { from: number; seconds: number } {
+  const seconds = Math.max(1, Math.min(S3_MAX_TTL_S, Math.floor(ttl)));
+  const window = Math.max(URL_TIME_WINDOW_MS / 1000, Math.floor(seconds / 12));
+  return { from: Math.floor(now / 1000 / window) * window * 1000, seconds: s3 ? Math.min(S3_MAX_TTL_S, seconds + window) : seconds + window };
 }
+
+/** `Cache-Control` of a file served by a signed URL that ends at `exp` (seconds): its bytes never change, so for the whole hours left, and one at least. */
+export const signedCacheControl = (exp: number, now: number): string => `private, max-age=${Math.max(1, Math.floor((exp - now / 1000) / 3600)) * 3600}, immutable`;
 
 export const proxyGetSignature = (secret: string, key: string, exp: number, ct: string, dl: string): string =>
   hex(hmacSha256(secret, `ember-get\n${key}\n${exp}\n${ct}\n${dl}`));
+
+/**
+ * The token of an upload's ticket says which shard gave it, to who has the secret: `<random>.<signature>`. The Worker knows from it that the
+ * shard is there and let the caller upload, before it reaches the shard (`defineApp({ admitShard })`, #1043).
+ */
+const signedToken = (secret: string, shard: string, id: string, random: string): string => `${random}.${hex(hmacSha256(secret, `ember-upload\n${shard}\n${id}\n${random}`))}`;
+/** Whether `token` is of a ticket that `shard` gave for the file `id`. `secrets`: this generation's and those before. */
+export function isUploadToken(secrets: readonly string[], shard: string, id: string, token: string): boolean {
+  const at = token.indexOf(".");
+  return at > 0 && secrets.some((s) => sameToken(signedToken(s, shard, id, token.slice(0, at)), token));
+}
 
 export function contentDisposition(name: string): string {
   const ascii = name.replace(/[^\x20-\x7e]|["\\]/g, "_");
@@ -654,6 +677,8 @@ export interface FileStoreOptions {
   blobGraceMs?: number;
   /** Signs the URLs of bodies; null: there is no bucket. */
   blobUrls?: BlobUrls | null;
+  /** Signs the tokens of uploads (`isUploadToken`). Without it they are random alone. */
+  ticketSecret?: string;
   /**
    * How often documents name the file `id`, read from the documents; null: there are too many to read for one file. Asked while an import
    * is open, when `refcount` does not say it (import-window.ts). Without it, no file goes for want of a reference until the import ends.
@@ -782,6 +807,12 @@ export class FileStore {
     return this.exec(`SELECT * FROM ${q(FILES_TABLE)} WHERE "key" = ? AND "state" = 'pending' ORDER BY "created_at"`, key).map(toRow);
   }
 
+  /** (A file's own token may be from before they were signed, or from an action's `store`.) */
+  private ticketToken(shard: string, id: string, token: string): string {
+    const { ticketSecret } = this.options;
+    return ticketSecret && !token.includes(".") ? signedToken(ticketSecret, shard, id, token) : token;
+  }
+
   generateUploadUrl(opts: UploadOptions = {}, now: number): UploadTicket {
     const o = checkUploadOptions(opts);
     const shard = this.shardName();
@@ -794,11 +825,11 @@ export class FileStore {
       if (same) {
         // (A new file without a type: as one that `store` gets, whose object has the type of another.)
         const r = this.again(same, o.contentType ?? UNTYPED, now, o.collect);
-        return { storageId: r.id, shard, token: r.token, exists: true, expiresAt: now + ttl * 1000 };
+        return { storageId: r.id, shard, token: this.ticketToken(shard, r.id, r.token), exists: true, expiresAt: now + ttl * 1000 };
       }
     }
     const id = newStorageId(now);
-    const token = randomToken();
+    const token = this.ticketToken(shard, id, randomToken());
     // Straight to the key of its content only where nothing else of this shard has that key or waits for it. Else through t/, where what lies
     // there is what this client sent: the confirmation hashes that, and keeps the one object. (Nor is an object overwritten that is being deleted.)
     const at = o.sha256 && !multipart ? fileKey(shard, o.sha256) : null;
@@ -833,8 +864,9 @@ export class FileStore {
   getUrl(id: string, opts: GetUrlOptions = {}, now: number): string | null {
     const r = this.live(id);
     if (!r || r.state !== "ready") return null;
-    const { from, seconds } = signedWindow(now, opts.expiresIn ?? this.options.urlTtlSeconds);
-    return this.signer().getUrl(r.key, { contentType: r.contentType, ...(opts.download ? { download: opts.download } : {}), now: from, expiresIn: seconds });
+    const signer = this.signer();
+    const { from, seconds } = signedWindow(now, opts.expiresIn ?? this.options.urlTtlSeconds, signer.mode === "s3");
+    return signer.getUrl(r.key, { contentType: r.contentType, ...(opts.download ? { download: opts.download } : {}), now: from, expiresIn: seconds });
   }
 
   getMetadata(id: string): FileMetadata | null {
@@ -942,7 +974,7 @@ export class FileStore {
   /** The pending upload behind (id, token); throws on a bad token. `token: null` = trusted caller. */
   uploadTarget(id: string, token: string | null): FileRow {
     const r = this.get(id);
-    if (!r || (token !== null && !sameToken(r.token, token))) throw err("FileNotFound", `Upload ${id} not found`);
+    if (!r || (token !== null && !sameToken(r.token, token) && !sameToken(r.token, token.split(".")[0]!))) throw err("FileNotFound", `Upload ${id} not found`);
     return r;
   }
 

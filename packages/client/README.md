@@ -90,7 +90,7 @@ The optimistic update itself (`store.getAllQueries` / `store.setQuery`) is in
   the platform can decode it (not React Native); a runtime without the feature keeps sending text.
 - **`tokenInUpgrade: true`**, for an app with `defineApp({ admitShard })`: the token also goes with the request that opens
   a socket (as a WebSocket subprotocol, never in the URL), so the Worker knows who asks before it reaches the shard. The
-  socket then waits for the token before it opens. Deploy a runtime of 0.13.1 or later first.
+  socket then waits for the token before it opens. Only a JWT goes, since the Worker's logs may keep that header. Deploy a runtime of 0.13.1 or later first.
 - **`@freecorps/ember-client/files`**: `files()` (option `files`), `ClientFiles`, `uploadFile`. Multipart parts that
   fail with 5xx, 429 or a network error are sent again (`partAttempts`, default 3, honouring `Retry-After`, else
   exponential backoff from `retryDelayMs`) before the upload is aborted; `signal` cancels the waits too.

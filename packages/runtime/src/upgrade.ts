@@ -9,13 +9,7 @@ const TOKEN = "ember.token.";
 export function upgradeOffer(headers: Headers): { token: string | null } | null {
   const offered = (headers.get(HEADER) ?? "").split(",").map((p) => p.trim());
   if (!offered.includes(PROTOCOL)) return null;
-  const token = offered.find((p) => p.startsWith(TOKEN))?.slice(TOKEN.length);
-  if (!token) return { token: null };
-  try {
-    return { token: atob(token.replaceAll("-", "+").replaceAll("_", "/")) };
-  } catch {
-    return { token: null };
-  }
+  return { token: offered.find((p) => p.startsWith(TOKEN))?.slice(TOKEN.length) || null };
 }
 
 /** The headers without the offer: its token is the Worker's to read. */
@@ -32,10 +26,10 @@ export function takeOffer(res: Response, offer: { token: string | null } | null)
 }
 
 /** A socket that says why it is refused, and ends: a browser tells a page nothing of an upgrade that failed. */
-export function refusedSocket(code: string, message: string): Response {
+export function refusedSocket(why: Array<{ code: string; message: string }>): Response {
   const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
   server.accept();
-  server.send(JSON.stringify({ t: "err", code, message }));
-  server.close(1008, code);
+  for (const e of why) server.send(JSON.stringify({ t: "err", ...e }));
+  server.close(1008, why.at(-1)!.code);
   return new Response(null, { status: 101, webSocket: client });
 }

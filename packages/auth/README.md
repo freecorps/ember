@@ -95,7 +95,7 @@ On the client, any Better Auth client works against `/api/auth/*`; `@freecorps/e
 
 | Import | What it is |
 |---|---|
-| `@freecorps/ember-auth` | `defineAuth` (value or `(env) => options` form) for `auth.config.ts`, plus the config and codegen helpers the CLI uses |
+| `@freecorps/ember-auth` | `defineAuth` (value or `(env) => options` form) for `auth.config.ts`, `onShard` (the app's functions from its callbacks, [below](#calling-the-app-from-a-callback-onshard)), plus the config and codegen helpers the CLI uses |
 | `@freecorps/ember-auth/worker` | `emberAuth` (the `Auth` Durable Object and the verify hook), `remoteAuth({ from })` (verify against another project's auth: SSO), `createVerifier`, `turnstileGate`, `doSqliteAdapter` |
 | `@freecorps/ember-auth/lazy` | `emberAuthLazy`: what the generated Worker uses, so Better Auth and `auth.config.ts` load only in the `Auth` object and on `/api/auth/*` |
 | `@freecorps/ember-auth/remote` | `remoteAuth` alone, with no Better Auth in its import graph: what the generated Worker uses for SSO (`auth.from`) |
@@ -300,6 +300,39 @@ export const userByEmail = internalAction({
 - It follows the same rule: the action's shard decides. **An action without a `shard`, and one an HTTP route calls, can
   run on `global:main`, which reads every row.** Make it internal, check the caller, or take the shard from their token.
 - Secret fields (session tokens, password hashes, provider tokens) never leave the `Auth` object.
+
+### Calling the app from a callback: `onShard`
+
+A callback or a hook of `auth.config.ts` runs in the `Auth` object, where there is no `ctx`. `onShard(env, shard)` calls
+the app's queries and mutations, internal ones too, on the shard you name:
+
+```ts
+// ember/auth.config.ts
+import { defineAuth, onShard } from "@freecorps/ember-auth";
+import { internal } from "./_generated/api";
+
+export default defineAuth((env) => ({
+  emailAndPassword: {
+    enabled: true,
+    sendResetPassword: async ({ user, url, token }) => {
+      await onShard(env, "global:main").runMutation(internal.mails.queueReset, { to: user.email, url }, { key: token });
+    },
+  },
+}));
+```
+
+- **Give a `key` to what must happen once.** Better Auth may run a callback again, and a call whose answer was lost may
+  have run. With the same key on the same shard the mutation runs once, and later calls get its first answer. The shard
+  remembers a key for at least 7 days. A call that threw changed nothing, and runs again.
+- Each call is a transaction of its own, not part of Better Auth's: a sign-up that fails later does not undo it.
+- The function has no identity (`ctx.auth.getUserIdentity()` is `null`). Pass what it needs as arguments, and make it
+  internal: nobody checked who asks.
+- The shard is a full name, `global:main` or `` `org:${id}` ``. There is no `runAction`: a mutation schedules one, with
+  `ctx.scheduler.runAfter(0, …)`.
+- **Better Auth may answer success when an email could not go out.** It only logs what `sendResetPassword`, and the
+  verification email of a sign-up or a sign-in, reject with. That is one more reason to queue the email in a mutation:
+  the job that sends it can try again, and the app can see that it failed.
+- In a `convexTest` it calls the test's own app, with the same rules.
 
 ### When an organization's rows change
 
@@ -777,8 +810,8 @@ export default defineConfig({ test: { server: { deps: { inline: [/better-auth/, 
 - `todo("emailAndPassword (auth.ts:12)")` stands for an option still to write (`ember migrate convex` leaves them).
   `ember codegen` warns about them and goes on, and `ember deploy` refuses while one is left, inside a callback too. In
   place of an option it throws as the file loads, so auth answers 500. Inside a callback it throws when Better Auth calls
-  it, which does not close what the callback guards: an `after` hook runs once the user is stored, and the error of a
-  `sendVerificationEmail` is only logged. A test goes on without them ([how](#before-every-option-is-ported)). `todo("…", "plugin")` takes the place of an element of `plugins`.
+  it, which does not close what the callback guards: an `after` hook runs once the user is stored, and the error of an
+  `async` `sendVerificationEmail` is only logged (the command leaves it without `async`, so Better Auth answers 500). A test goes on without them ([how](#before-every-option-is-ported)). `todo("…", "plugin")` takes the place of an element of `plugins`.
 - Turnstile on sign-up / sign-in: `ember.json` `auth.turnstile`. Rotating keys: `ember keys rotate`.
 
 Contracts: [`docs/design/contracts.md`](https://github.com/freecorps/ember/blob/main/docs/design/contracts.md):

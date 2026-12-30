@@ -16,10 +16,9 @@ export interface ShardAdmission<Env extends PropertyValidators = PropertyValidat
   key: string;
   /**
    * How it is reached. `"http"`: a query, mutation or action called over HTTP. `"socket"`: a WebSocket that opens; its identity is known only
-   * from a client with `tokenInUpgrade: true` (any other gives its token once it is connected, so the identity is null here). `"upload"`: the
-   * requests of an upload, which carry the ticket that a mutation gave and not who asks, so the identity is always null.
+   * from a client with `tokenInUpgrade: true` (any other gives its token once it is connected, so the identity is null here).
    */
-  via: "http" | "socket" | "upload";
+  via: "http" | "socket";
   /** The app's variables and bindings, as an action's `ctx.env`. */
   env: Readonly<Partial<ObjectType<Env>>>;
 }

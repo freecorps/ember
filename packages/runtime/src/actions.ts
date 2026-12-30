@@ -64,7 +64,7 @@ import { refusedCommit } from "./turn-guard.ts";
 /** What an action needs from a shard: the Shard DO's RPC surface (a stub, or the DO itself). */
 export interface ShardApi extends FileRpc, ExternalIndexRpc {
   query(shard: string, fn: string, args: unknown, identity: Identity | null, internal?: boolean, opts?: { caller?: boolean; system?: boolean }): Promise<MutationOutcome>;
-  mutation(shard: string, fn: string, args: unknown, identity: Identity | null, internal?: boolean, opts?: { caller?: boolean; system?: boolean }): Promise<MutationOutcome>;
+  mutation(shard: string, fn: string, args: unknown, identity: Identity | null, internal?: boolean, opts?: { caller?: boolean; system?: boolean; dedupKey?: string }): Promise<MutationOutcome>;
   /** Whether the shard holds anything of the app's (`Engine.occupied`): asked before an operator's action. */
   holdsRows(shard: string): Promise<boolean>;
   enqueueJob(shard: string, job: JobInput): Promise<{ id: string | null }>;
@@ -121,6 +121,9 @@ export class ActionCallError extends Error {
     this.kind = kind ?? "system";
   }
 }
+/** The longest `key` of `callFromOutside`. */
+const MAX_CALL_KEY = 512;
+
 /** Rethrows a callee's failure with its code, payload and kind. */
 const callError = (e: WireError) => new ActionCallError(e.code, e.message, e.data, e.kind, e.status);
 
@@ -585,7 +588,19 @@ export class ActionRunner {
     return { env: indexEnv(this.config, this.env), manifest: this.config.schema.manifest, rpc: (s) => this.shardApi(s) };
   }
 
-  private handle(shard: string, identity: Identity | null, scope: Scope, system = false): ShardHandle {
+  /**
+   * A function of the app, called from outside its functions: a callback of Better Auth (`onShard` of `@freecorps/ember-auth`). As a
+   * scheduled function calls it: with no identity, internal functions too. `key`: a mutation that succeeded under it before
+   * answers what it answered then, and does not run again.
+   */
+  async callFromOutside(shard: string, kind: "query" | "mutation", ref: unknown, args: unknown, key?: string): Promise<unknown> {
+    if (typeof shard !== "string" || !isValidShardName(shard)) throw new ActionCallError("bad_shard", `Invalid shard ${JSON.stringify(shard)} (expected <kind>:<key>)`);
+    if (key !== undefined && (kind !== "mutation" || typeof key !== "string" || !key || key.length > MAX_CALL_KEY)) throw new ActionCallError("ValidationError", `key: only a mutation takes one, a string of 1 to ${MAX_CALL_KEY} characters`);
+    const app = this.handle(shard, null, lookup(this.config).scopes.root, true, key);
+    return ((kind === "query" ? app.runQuery : app.runMutation) as (ref: unknown, args: unknown) => Promise<unknown>)(ref, args);
+  }
+
+  private handle(shard: string, identity: Identity | null, scope: Scope, system = false, key?: string): ShardHandle {
     const api = () => this.shardApi(shard);
     // An action job that its own shard runs calls it with no RPC: without copies it would have the shard's cached results.
     const own = <T>(x: T): T => (shard === this.o.local ? (handOver(x) as T) : x);
@@ -615,7 +630,7 @@ export class ActionRunner {
     const call = async (kind: "query" | "mutation", ref: unknown, args: unknown, asGiven = false) => {
       const { name: fn } = this.resolve(scope, ref, kind);
       const t0 = performance.now();
-      const out = await api()[kind](shard, fn, own(args ?? {}), identity, true, { caller: true, ...(system ? { system } : {}), ...(asGiven ? { asGiven } : {}) });
+      const out = await api()[kind](shard, fn, own(args ?? {}), identity, true, { caller: true, ...(system ? { system } : {}), ...(asGiven ? { asGiven } : {}), ...(key !== undefined ? { dedupKey: `outside:${fn}:${key}` } : {}) });
       recordCall(this.env, kind, fn, shard, out, performance.now() - t0);
       return unwrap(answered(out));
     };

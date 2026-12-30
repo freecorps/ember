@@ -9,6 +9,7 @@ import {
   emberObjectKey,
   fileKey,
   FileStore,
+  isUploadToken,
   mutationGeneric as mutation,
   parseFileKey,
   partPlan,
@@ -26,7 +27,7 @@ import {
   type UnreferencedFiles,
   type UploadTicket,
 } from "../src/index.ts";
-import { DEFAULT_URL_TTL_S, FILES_DDL, GC_RETRY_MS, ORPHAN_CLAIM_MS, URL_TIME_WINDOW_MS } from "../src/files.ts";
+import { DEFAULT_URL_TTL_S, FILES_DDL, GC_RETRY_MS, ORPHAN_CLAIM_MS, signedCacheControl, signedWindow, URL_TIME_WINDOW_MS } from "../src/files.ts";
 
 const SHA = "a".repeat(64);
 const SHA2 = "b".repeat(64);
@@ -646,6 +647,23 @@ describe("ctx.storage.generateUploadUrl", () => {
     expect(row).toMatchObject({ state: "pending", sha256: SHA, size: 3, refcount: 0, key: fileKey("org:acme", SHA) });
   });
 
+  test("with a secret the token says which shard gave the ticket, for which file, to who has it", () => {
+    const driver = createNodeSqliteDriver();
+    setup("proxy", undefined, undefined, driver);
+    const store = FileStore.ofDriver(driver, { shard: () => "org:acme", ticketSecret: "s1", signer: proxySigner({ secret: "s1" }) });
+    const t = store.generateUploadUrl({}, Date.now());
+    const [random] = t.token.split(".");
+    expect(t.token).toMatch(/^[0-9a-f]{48}\.[0-9a-f]{64}$/);
+    // (Also after a rotation of the secret.)
+    expect(isUploadToken(["s2", "s1"], t.shard, t.storageId, t.token)).toBe(true);
+    const other = store.generateUploadUrl({}, Date.now());
+    for (const [secret, shard, id, token] of [["s2", t.shard, t.storageId, t.token], ["s1", "org:other", t.storageId, t.token], ["s1", t.shard, other.storageId, t.token], ["s1", t.shard, t.storageId, random!], ["s1", t.shard, t.storageId, `${random}.`], ["s1", t.shard, t.storageId, `.${t.token.split(".")[1]}`]] as const) {
+      expect(isUploadToken([secret], shard, id, token)).toBe(false);
+    }
+    expect(store.uploadTarget(t.storageId, t.token).id).toBe(t.storageId);
+    expect(() => store.uploadTarget(t.storageId, other.token)).toThrow(/not found/);
+  });
+
   test("sha256 unknown or multipart: tmp key; multipart has no URL", () => {
     const { upload, store } = setup();
     const a = upload({ contentType: "text/plain" });
@@ -723,6 +741,36 @@ describe("getUrl / getMetadata", () => {
     expect(engine.runQuery("files:url", { id: t.storageId }).value).not.toBe(a);
     expect(engine.runQuery("files:meta", { id: t.storageId }).value).toMatchObject({ storageId: t.storageId, size: 1234, contentType: "image/png", state: "ready", sha256: SHA });
     expect(engine.runQuery("files:url", { id: "_storage_nope" }).value).toBeNull();
+  });
+});
+
+describe("signedWindow: how long one file has one URL (#1040)", () => {
+  const H = 3_600_000;
+  const at = 1_700_000_000_000;
+  /** For how long after the start of a window the answer stays, and the least and the most that a URL is still good for. */
+  const window = (ttl: number, s3: boolean) => {
+    const { from, seconds } = signedWindow(at, ttl, s3);
+    const next = [...Array(24 * 60).keys()].map((m) => from + (m + 1) * 60_000).find((t) => signedWindow(t, ttl, s3).from !== from)!;
+    return { same: (next - from) / H, least: seconds - (next - from) / 1000 };
+  };
+
+  test("5 minutes up to an hour, then a twelfth of `expiresIn`; good for `expiresIn` after it was asked for", () => {
+    for (const s3 of [false, true]) {
+      expect(window(60, s3)).toEqual({ same: 1 / 12, least: 60 });
+      expect(window(3600, s3)).toEqual({ same: 1 / 12, least: 3600 });
+      expect(window(24 * 3600, s3)).toEqual({ same: 2, least: 24 * 3600 });
+    }
+    expect(window(7 * 86_400, false)).toEqual({ same: 14, least: 7 * 86_400 });
+  });
+
+  test("a presigned R2 URL lasts 7 days at most, so one of 7 days is short by the window", () => {
+    expect(signedWindow(at, 7 * 86_400, true).seconds).toBe(7 * 86_400);
+    expect(window(7 * 86_400, true)).toEqual({ same: 14, least: 7 * 86_400 - 14 * 3600 });
+  });
+
+  test("the cache may keep the answer for the whole hours that the URL has left, and for one at least", () => {
+    const of = (left: number) => signedCacheControl(at / 1000 + left, at);
+    expect([60, 3900, 7199, 7200, 86_400].map(of)).toEqual([3600, 3600, 3600, 7200, 86_400].map((s) => `private, max-age=${s}, immutable`));
   });
 });
 

@@ -4,18 +4,22 @@
  */
 import { env, listDurableObjectIds } from "cloudflare:test";
 import { expect, it } from "vitest";
-import { EmberClient, unsafeRef, type EmberClientOptions } from "../../src/index.ts";
+import { EmberClient, memorySnapshotCache, unsafeRef, type EmberClientOptions } from "../../src/index.ts";
 import { FakeBrowser } from "../../src/testing.ts";
 import { upgradeProtocols } from "../../src/upgrade.ts";
 import { upgradeOffer } from "../../../runtime/src/upgrade.ts";
 import { SelfWebSocket } from "./socket.ts";
+import { shutRooms } from "./worker.ts";
 
 const ns = (env as unknown as { SHARD: DurableObjectNamespace }).SHARD;
 const exists = async (shard: string) => {
   const id = ns.idFromName(shard);
   return (await listDurableObjectIds(ns)).some((x) => x.equals(id));
 };
+const jwt = (sub: string, end = "good") => `x.${btoa(JSON.stringify({ sub })).replace(/=+$/, "")}.${end}`;
 const whose = unsafeRef<"query">("whose:page");
+/** A client whose refused socket would wait far longer than a test for its next try. */
+const PATIENT = { backoff: { initialMs: 60_000, maxMs: 60_000 } };
 const open: EmberClient[] = [];
 function client(shard: string, token: string | null, o: Partial<EmberClientOptions> = {}) {
   const errors: string[] = [];
@@ -27,66 +31,115 @@ function client(shard: string, token: string | null, o: Partial<EmberClientOptio
   });
   open.push(c);
   const w = c.watchQuery(whose, { closed: [] });
-  w.subscribe(() => undefined);
-  return { c, errors, now: () => w.getSnapshot() };
+  const seen: unknown[] = [];
+  w.subscribe(() => void seen.push(w.getSnapshot().value));
+  return { c, errors, seen, now: () => w.getSnapshot() };
 }
 const shares = (browser: FakeBrowser) => {
   const { locks, BroadcastChannel } = browser.tab();
   return { locks, BroadcastChannel, lifecycle: false, clientIdTimeoutMs: 60_000, openTimeoutMs: 60_000 };
 };
 const until = (f: () => unknown) => expect.poll(f, { timeout: 4_000, interval: 5 });
+const refused = async (x: ReturnType<typeof client>) => {
+  await until(() => x.now().status).toBe("error");
+  expect(x.now().error).toMatchObject({ code: "shard_refused" });
+  expect(x.errors).toContain("shard_refused");
+};
 
 it("the token goes with the upgrade: its user reaches the room, and nobody else makes it", async () => {
-  const shard = `room:of-${crypto.randomUUID()}`;
-  const user = shard.slice("room:of-".length);
-  const none = client(shard, null);
-  const other = client(shard, "good:eve");
-  // A client that gives its token once it is connected is anonymous when its socket opens.
-  const late = client(shard, `good:${user}`, { tokenInUpgrade: false });
-  for (const x of [none, other, late]) {
-    await until(() => x.now().status).toBe("error");
-    expect(x.now().error).toMatchObject({ code: "shard_refused" });
-    expect(x.errors).toContain("shard_refused");
-  }
-  expect(late.now().error?.message).toMatch(/tokenInUpgrade: true/);
+  const user = crypto.randomUUID();
+  const shard = `room:of-${user}`;
+  // A client that gives its token once it is connected is anonymous when its socket opens. So is one whose token is no JWT.
+  const [none, other, late, session] = [client(shard, null), client(shard, jwt("eve")), client(shard, jwt(user), { tokenInUpgrade: false }), client(shard, `good:${user}`)];
+  for (const x of [none, other, late, session]) await refused(x);
+  for (const x of [late, session]) expect(x.now().error?.message).toMatch(/tokenInUpgrade: true, and a JWT/);
   expect(await exists(shard)).toBe(false);
 
-  const own = client(shard, `good:${user}`);
+  const own = client(shard, jwt(user));
   await until(() => own.now().value).toBe(`${user}'s page`);
   expect(own.errors).toEqual([]);
   expect(await exists(shard)).toBe(true);
-  // The token is in no URL.
-  expect(SelfWebSocket.log.map((s) => s.url).filter((u) => u.includes(user) && !u.endsWith(encodeURIComponent(shard)))).toEqual([]);
+  expect(SelfWebSocket.log.filter((s) => s.url.includes("token") || s.url.includes(".good"))).toEqual([]);
   for (const c of open.splice(0)) c.close();
 });
 
-it("a refused client gets in once its user signs in", async () => {
+it("a refused client gets in at once when its user signs in, whatever its backoff", async () => {
   const user = crypto.randomUUID();
-  const x = client(`room:of-${user}`, null);
-  await until(() => x.now().status).toBe("error");
-  x.c.setAuth(async () => `good:${user}`);
+  const x = client(`room:of-${user}`, null, PATIENT);
+  await refused(x);
+  x.c.setAuth(async () => jwt(user));
   await until(() => x.now().value).toBe(`${user}'s page`);
   x.c.close();
 });
 
-it("tabs that share a socket: the leader opens it with their token", async () => {
+it("the source is replaced while its token is awaited: the socket opens with the new one's", async () => {
   const user = crypto.randomUUID();
-  const browser = new FakeBrowser();
-  const tab = () => client(`room:of-${user}`, `good:${user}`, { multiTab: shares(browser) });
-  const [a, b] = [tab(), tab()];
-  for (const t of [a, b]) await until(() => t.now().value).toBe(`${user}'s page`);
-  expect(SelfWebSocket.log.filter((s) => s.url.includes(user))).toHaveLength(1);
-  for (const t of [a, b]) t.c.close();
+  let answer!: (t: string) => void;
+  let asked = false;
+  const x = client(`room:of-${user}`, null, { ...PATIENT, auth: () => ((asked = true), new Promise<string>((ok) => (answer = ok))) });
+  await until(() => asked).toBe(true);
+  let later!: (t: string) => void;
+  x.c.setAuth(() => new Promise<string>((ok) => (later = ok)));
+  answer(jwt("eve"));
+  await until(() => typeof later).toBe("function");
+  later(jwt(user));
+  await until(() => x.now().value).toBe(`${user}'s page`);
+  expect(x.errors).toEqual([]);
+  x.c.close();
 });
 
-it("the offer that a client makes is the one that the Worker reads", () => {
+it("a token that is no longer good is said to be: the source is asked for a fresh one", async () => {
+  const user = crypto.randomUUID();
+  const x = client(`room:of-${user}`, null, { ...PATIENT, retryRefusedAuth: true, auth: async (o) => jwt(user, o?.fresh ? "good" : "bad") });
+  await until(() => x.now().value).toBe(`${user}'s page`);
+  x.c.close();
+  // Without that option the client is told so, and that nobody gets in there.
+  const y = client(`room:of-${crypto.randomUUID()}`, jwt(user, "bad"), PATIENT);
+  await refused(y);
+  expect(y.errors).toEqual(["unauthenticated", "shard_refused"]);
+  y.c.close();
+});
+
+it("a value kept from before is not shown beside the refusal", async () => {
+  const user = crypto.randomUUID();
+  const room = `of-${user}`;
+  const cache = memorySnapshotCache();
+  const before = client(`room:${room}`, jwt(user), { snapshotCache: cache });
+  await until(() => before.now().value).toBe(`${user}'s page`);
+  before.c.close();
+  shutRooms.add(room);
+  const x = client(`room:${room}`, jwt(user), { snapshotCache: cache, ...PATIENT });
+  await refused(x);
+  // It was there, and went.
+  expect([x.seen.includes(`${user}'s page`), x.now().value]).toEqual([true, undefined]);
+  x.c.close();
+  shutRooms.delete(room);
+});
+
+it("tabs that share a socket: the leader opens it with their token, and a refusal reaches each", async () => {
+  const user = crypto.randomUUID();
+  const browser = new FakeBrowser();
+  const tab = (token: string) => client(`room:of-${user}`, token, { multiTab: shares(browser) });
+  const [a, b] = [tab(jwt(user)), tab(jwt(user))];
+  for (const t of [a, b]) await until(() => t.now().value).toBe(`${user}'s page`);
+  expect(SelfWebSocket.log.filter((s) => s.url.includes(user))).toHaveLength(1);
+  const [eve, too] = [tab(jwt("eve")), tab(jwt("eve"))];
+  for (const t of [eve, too]) await refused(t);
+  for (const t of [a, b, eve, too]) t.c.close();
+});
+
+it("a tab that no leader takes opens its own socket, with its token", async () => {
+  const user = crypto.randomUUID();
+  const x = client(`room:of-${user}`, jwt(user), { multiTab: { ...shares(new FakeBrowser()), locks: { request: () => new Promise(() => undefined) } as never, clientIdTimeoutMs: 1, openTimeoutMs: 1 } });
+  await until(() => x.now().value).toBe(`${user}'s page`);
+  x.c.close();
+});
+
+it("the offer that a client makes is the one that the Worker reads: a JWT, and no token that is good for longer", () => {
   const read = (protocols: string[] | null) => upgradeOffer(new Headers(protocols ? { "sec-websocket-protocol": protocols.join(", ") } : {}));
-  for (const token of ["a.b-c_d.e", "session.x+/y==%3D", "~~~"]) {
-    const offer = upgradeProtocols(token);
-    // What RFC 6455 lets a subprotocol be made of.
-    for (const p of offer) expect(p).toMatch(/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/);
-    expect(read(offer)).toEqual({ token });
-  }
-  expect([null, "não", "a\nb"].map((t) => read(upgradeProtocols(t)))).toEqual([{ token: null }, { token: null }, { token: null }]);
-  expect([read(["graphql-ws"]), read(null), read(["ember", "ember.token.%"])]).toEqual([null, null, { token: null }]);
+  // What RFC 6455 lets a subprotocol be made of.
+  for (const p of upgradeProtocols("a.b-c_d.e")) expect(p).toMatch(/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/);
+  expect(read(upgradeProtocols("a.b-c_d.e"))).toEqual({ token: "a.b-c_d.e" });
+  for (const t of [null, "session.x+/y==%3D", "sess1on", "a.b.c, ember.token.d", "a.b.não"]) expect(upgradeProtocols(t)).toEqual(["ember"]);
+  expect([read(["ember"]), read(["graphql-ws"]), read(null), read(["ember", "ember.token."])]).toEqual([{ token: null }, null, null, { token: null }]);
 });

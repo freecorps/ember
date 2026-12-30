@@ -39,6 +39,7 @@ export const NOTHING_WRITTEN: Readonly<Record<number, string>> = {
     // A shard that runs nothing until it is migrated, or its runtime is newer.
     "MigrationRefused MigrationFailed StorageFormatTooNew RuntimeSchemaTooNew TransactionGuardOff",
   401: "unauthenticated",
+  403: "shard_refused",
   413: "too_large",
   429: "auth_unavailable",
   503: "auth_unavailable Unavailable",

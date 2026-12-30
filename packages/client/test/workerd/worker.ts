@@ -14,6 +14,9 @@ export const auth = {
   takes: 0,
 };
 
+/** Rooms that `admitShard` keeps from everyone. */
+export const shutRooms = new Set<string>();
+
 /** What `lists:page` reads by: a deploy that changes the code of a paginated query (cursors.workerd.test.ts). */
 export const lists = { by: "by_a" as "by_a" | "by_b", order: "asc" as "asc" | "desc" };
 
@@ -76,7 +79,7 @@ export default createEmberWorker({
   // Ephemeral channels (channels.workerd.test.ts): signed-in rooms, and one only alice may join.
   app: defineApp({
     // admit-shard.workerd.test.ts: a room `of-<user>` is that user's alone.
-    admitShard: (identity, { key }) => !key.startsWith("of-") || key === `of-${identity?.subject}`,
+    admitShard: (identity, { key }) => !shutRooms.has(key) && (!key.startsWith("of-") || key === `of-${identity?.subject}`),
     channels: {
       "room:*": { authorize: (identity) => identity !== null },
       vip: { authorize: (identity) => identity?.subject === "alice" },

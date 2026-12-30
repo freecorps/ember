@@ -705,6 +705,9 @@ describe("files: the headers a stored file is served with (proxy mode)", () => {
     const get = (o: { contentType?: string; download?: string }, change = (u: URL) => u) => SELF.fetch(change(new URL(abs(signer.getUrl(key, { ...o, now: Date.now(), expiresIn: 60 })))));
     const r = await get({});
     expect(r.headers.get("cache-control")).toBe("private, max-age=3600, immutable");
+    // One that is good for days stays in the browser's cache for as long (#1040).
+    const week = await SELF.fetch(abs(signer.getUrl(key, { now: Date.now(), expiresIn: 7 * 86_400 + 60 })));
+    expect(week.headers.get("cache-control")).toBe(`private, max-age=${7 * 86_400}, immutable`);
     expect(r.headers.get("content-language")).toBe("pt-BR");
     expect(await headersOf(r)).toEqual({ status: 200, type: "text/html", disposition: "attachment", policy });
     // A type the app signs into the URL is under the same rule.
@@ -836,7 +839,7 @@ describe("files: multipart create with the first part URLs", () => {
     const deps = {
       env: { SHARD: env.SHARD, EMBER_FILES: env.EMBER_FILES, ...creds } as never,
       rpc: (s: string) => shardStub(s) as unknown as FileRpc,
-      checkShard: (s: unknown) => (typeof s === "string" ? s : null), refusal: async () => null,
+      checkShard: (s: unknown) => (typeof s === "string" ? s : null), signedTickets: false,
     };
     const s3Calls: string[] = [];
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -966,7 +969,7 @@ describe("files: what a confirmation goes by", () => {
     // The event of the object in t/, after the client: no file waits at that key any more.
     calls.length = 0;
     const event = { action: "PutObject", object: { key: tmp, size: data.length } };
-    expect(await handleR2Event(event as never, { env: { ...env, EMBER_FILES: bucket } as never, rpc, checkShard: String, refusal: async () => null })).toEqual({ confirmed: [] });
+    expect(await handleR2Event(event as never, { env: { ...env, EMBER_FILES: bucket } as never, rpc, checkShard: String, signedTickets: false })).toEqual({ confirmed: [] });
     expect(calls).toEqual([]);
     // The client, once more.
     expect(await again()).toMatchObject({ ok: true });

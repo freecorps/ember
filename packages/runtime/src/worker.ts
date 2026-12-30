@@ -16,6 +16,7 @@ import { withOrigins } from "./origins.ts";
 import { metricsEnabled, recordCall, recordPrewarmEvent } from "./metrics.ts";
 import type { RestoreRpc } from "./restore.ts";
 import { MAX_LEASE_BATCH, MAX_QUERY_BATCH, revokeMatchError, type ActionJobClaim, type ActionJobOutcome, type MutationOutcome, type QueryBatchItem, type RevokeMatch, type SettleAnswer, type ShardStatus } from "./shard.ts";
+import { installOutsideCalls } from "./outside.ts";
 import { installSingletonHook, singletonScope, singletonScopesReady } from "./singletons.ts";
 import { isKnownShard, knownShardKinds } from "./shard-name.ts";
 import { refusedSocket, takeOffer, upgradeOffer, withoutOffer } from "./upgrade.ts";
@@ -487,6 +488,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
 
   const stub = (env: EmberEnv, shard: string) => shardStub(env, manifest, shard);
   const actions = (env: EmberEnv) => new ActionRunner(config, env, (shard) => stub(env, shard) as unknown as ShardApi);
+  installOutsideCalls(actions);
   /** An admin run as an identity obeys the shard's refusal, as `POST /api/action` does: no app code runs on a refused shard. */
   const runAdminAction = async (env: EmberEnv, fn: string, args: unknown, shard: string, identity: Identity | null) => {
     if (identity) {
@@ -495,7 +497,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     }
     return actions(env).run(fn, args, shard, identity, { internal: true, asJson: true });
   };
-  const storageDeps = (env: EmberEnv): StorageDeps => ({ env, checkShard, rpc: (shard) => stub(env, shard) as unknown as FileRpc, refusal: (shard) => refusal(env, null, shard, "upload", { fn: "/api/storage", kind: "http", shard }), ...(basePath ? { basePath } : {}) });
+  const storageDeps = (env: EmberEnv): StorageDeps => ({ env, checkShard, rpc: (shard) => stub(env, shard) as unknown as FileRpc, signedTickets: !!config.app?.admitShard, ...(basePath ? { basePath } : {}) });
   /** Whether `pathname` is under the mount point (always, without one). */
   const mounted = (pathname: string) => !basePath || pathname === basePath || pathname.startsWith(`${basePath}/`);
 
@@ -566,7 +568,9 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     try {
       if (await admitsShard(admit, identity ?? null, { shard, via, env: appEnv(env) as ShardAdmission["env"] })) return null;
     } catch (e) {
-      throw new PlatformFailure("unavailable", call, e);
+      // (Of a socket's upgrade too, which is `silent` otherwise: it is the app's function that failed.)
+      const { silent: _, ...told } = call;
+      throw new PlatformFailure("unavailable", told, e);
     }
     return `the app does not let this caller reach ${shard} (defineApp({ admitShard }))`;
   };
@@ -813,8 +817,13 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
             // The mark stays until the new copy is in the cache (a stale hit meanwhile starts no second refresh), and
             // goes on failure too (a later stale hit retries).
             ctx.waitUntil(
-              run(null)
-                .then((r) => (r.ok ? store(r.body) : undefined))
+              // (Or, the shard admitted no more, no copy: the next one that asks is refused.)
+              keptOut(env, null, shard, "http", call)
+                .then(async (no) => {
+                  if (no !== null) return void (await edge.delete(key));
+                  const r = await run(null);
+                  if (r.ok) await store(r.body);
+                })
                 .catch(() => undefined)
                 .finally(() => refreshing.delete(key.url)),
             );
@@ -823,7 +832,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
         }
       }
     }
-    // (A copy that the cache has is of a shard that was admitted.)
+    // (A copy that the cache has is of a shard that was admitted: asked again when it is refreshed.)
     const no = await refusal(env, null, shard, "http", call);
     if (no) return no;
     const r = await run(null);
@@ -887,7 +896,8 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
         if (admit) {
           const who = identity ?? (await verify(addressOf(request), offer?.token ?? null, false, ctx, upgrade));
           const no = await keptOut(env, who, shard, "socket", upgrade);
-          if (no !== null) return takeOffer(refusedSocket("shard_refused", who || offer ? no : `${no}: a socket is anonymous there unless its client has tokenInUpgrade: true`), offer);
+          // A token that is no longer good is said to be, as `hello` would: the client may have a newer one.
+          if (no !== null) return takeOffer(refusedSocket([...(who === null ? [{ code: "unauthenticated", message: "invalid token" }] : []), { code: "shard_refused", message: who || offer?.token ? no : `${no}: a socket is anonymous there unless its client has tokenInUpgrade: true, and a JWT` }]), offer);
         }
         const headers = new Headers(request.headers);
         withoutOffer(headers);
