@@ -193,7 +193,7 @@ describe("a part that fails", () => {
       const until = (waitsOf(i.parts).get("jobs")!.until = Date.now() + 3_600_000);
       expect(await turn(i)).not.toContain("jobs");
       expect(waitsOf(i.parts).get("jobs")).toEqual({ times: 1, until });
-      expect(i.storedAlarm).toBeGreaterThan(before);
+      expect(i.storedAlarm! - before, "the job is overdue all this while").toBeGreaterThanOrEqual(1_000);
       // Its time has come, and the fault is gone.
       waitsOf(i.parts).get("jobs")!.until = Date.now() - 1;
       i.dueJobs = dueJobs;
