@@ -49,19 +49,19 @@ const crashed = (n: string) => `${n}.ts: TypeScript itself crashed while checkin
 const ours = (d: string[]) => d.filter((l) => /^\w+\.ts/.test(l));
 
 it("a crash is one line for its file, and the errors of the others are all listed", async () => {
-  expect(await verifyMigration(dir, { compilerOptions })).toMatchObject({ crashes: [], unchecked: 0 });
+  expect(await verifyMigration(dir, { compilerOptions })).not.toHaveProperty("crashed");
   rig.on = (f) => (f.endsWith("/b.ts") ? "crash" : undefined);
   const v = await verifyMigration(dir, { compilerOptions });
   expect(ours(v.diagnostics).sort()).toEqual([crashed("b"), wrong("a"), wrong("c")].sort());
-  expect(v).toMatchObject({ unchecked: 1, crashes: [{ file: "b.ts", stack: expect.stringMatching(/No parent[\s\S]*\n\s+at /) }] });
+  expect(v.crashed).toEqual({ unchecked: 1, files: [{ file: "b.ts", stack: expect.stringMatching(/No parent[\s\S]*\n\s+at /) }] });
 });
 
 it("crash after crash: it stops, and counts the files it did not ask about", async () => {
   for (let i = 0; i < 9; i++) writeFileSync(join(dir, `d${i}.ts`), `export const wrong: string = 1;\n`);
   rig.on = () => "crash";
   const v = await verifyMigration(dir, { compilerOptions });
-  expect(v.crashes).toHaveLength(5);
-  expect(v.unchecked).toBeGreaterThanOrEqual(12);
+  expect(v.crashed!.files).toHaveLength(5);
+  expect(v.crashed!.unchecked).toBeGreaterThanOrEqual(12);
 });
 
 it("an exception that is not TypeScript's goes through", async () => {

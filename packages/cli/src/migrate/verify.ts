@@ -14,10 +14,11 @@ export interface VerifyResult {
   codegenWarnings: string[];
   /** `file:line: message` of the files of the functions directory (relative to it). */
   diagnostics: string[];
-  /** Files TypeScript itself crashed on, with the stack: each has its line in `diagnostics`, and the check is not whole. */
-  crashes: Array<{ file: string; stack: string }>;
-  /** Files whose type errors are not known: those of `crashes`, and the ones left when there were too many. */
-  unchecked: number;
+  /**
+   * TypeScript itself crashed: the check is not whole. `files`: on which, each with its line in `diagnostics` too;
+   * `unchecked`: how many files' type errors are not known, with the ones left when there were too many crashes.
+   */
+  crashed?: { files: Array<{ file: string; stack: string }>; unchecked: number };
 }
 
 /** After as many crashes the files left are not asked about: each one costs a new program. */
@@ -41,7 +42,7 @@ export async function verifyMigration(dir: string, opts: { root?: string; compil
   const root = opts.root ?? dirname(dir);
   const config = { project: "migrated", compatibilityDate: "2026-01-01", functionsDir: relative(root, dir), environments: {} } as unknown as EmberConfigFile;
   const project = projectFrom(root, config);
-  const out: VerifyResult = { codegenWarnings: [], diagnostics: [], crashes: [], unchecked: 0 };
+  const out: VerifyResult = { codegenWarnings: [], diagnostics: [] };
   try {
     const r = await codegen(project);
     out.codegenWarnings = [...r.warnings, ...r.errors];
@@ -77,11 +78,12 @@ export async function verifyMigration(dir: string, opts: { root?: string; compil
     } catch (e) {
       if (!isTypeScriptCrash(e)) throw e;
       const name = relative(dir, file);
-      out.crashes.push({ file: name, stack: String(e.stack ?? e) });
+      const crashed = (out.crashed ??= { files: [], unchecked: 0 });
+      crashed.files.push({ file: name, stack: String(e.stack ?? e) });
+      crashed.unchecked++;
       out.diagnostics.push(`${name}: TypeScript itself crashed while checking this file (${crashText(e)}): its type errors are not listed; run \`tsc --noEmit\` to see them`);
-      out.unchecked++;
-      if (out.crashes.length === MAX_CRASHES) {
-        out.unchecked += files.length - i - 1;
+      if (crashed.files.length === MAX_CRASHES) {
+        crashed.unchecked += files.length - i - 1;
         break;
       }
       // A checker that crashed answers `any` from then on.
