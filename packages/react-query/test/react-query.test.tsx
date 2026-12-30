@@ -2,7 +2,7 @@ import { InfiniteQueryObserver, QueryClient, QueryClientProvider, QueryObserver,
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { Suspense, useSyncExternalStore } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { EmberClient, FUNCTION_SHARD, anyApi, makeFunctionReference, memorySnapshotCache, unsafeRef, type FunctionReference } from "@freecorps/ember-client";
+import { EmberError, EmberClient, FUNCTION_SHARD, anyApi, makeFunctionReference, memorySnapshotCache, unsafeRef, type FunctionReference } from "@freecorps/ember-client";
 import { FakeEmberServer, FakeFunctionError } from "@freecorps/ember-client/testing";
 import { MemoryBackend, memoryStorage } from "@freecorps/ember-offline";
 import { defineSchema, defineTable, v } from "@freecorps/ember-server";
@@ -791,20 +791,21 @@ describe("another token source of the same person (`setAuth` with `samePerson`, 
   });
 
   /** A server whose reads only an admin has, and ana, who is one, with a list, a live query and a list that is disabled. */
-  async function adminScreen() {
+  async function adminScreen(o: { retry: number | false; retryDelay?: number } = { retry: false }) {
+    const x = { fails: false };
     const server = new FakeEmberServer({
       ident: true,
       verify: (t) => (t === "opaque" ? { subject: "bob" } : { subject: read(t).sub, claims: { role: read(t).role } }),
       queries: {
-        "same:named": (_db, _args, ctx) => (ctx.identity?.claims?.role === "admin" ? "for admins" : fail()),
-        "same:namedList": (_db, _args, ctx) => (ctx.identity?.claims?.role === "admin" ? { page: ["for admins"], isDone: true, continueCursor: "" } : fail()),
+        "same:named": (_db, _args, ctx) => (!x.fails && ctx.identity?.claims?.role === "admin" ? "for admins" : fail()),
+        "same:namedList": (_db, _args, ctx) => (!x.fails && ctx.identity?.claims?.role === "admin" ? { page: ["for admins"], isDone: true, continueCursor: "" } : fail()),
       },
     });
     const fail = (): never => {
       throw new FakeFunctionError("Forbidden", "admins only");
     };
     const ember = new EmberClient({ url: "https://ember.test", WebSocket: server.WebSocket, fetch: server.fetch, connectivity: null, heartbeat: false, defaultShard: SHARD, auth: () => jwt({ sub: "ana", org: "a", role: "admin" }) });
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const queryClient = new QueryClient({ defaultOptions: { queries: o } });
     new EmberQueryClient(ember, { ssr: false }).connect(queryClient);
     const listed = (numItems: number) => emberPaginatedQuery(namedList, {}, { numItems });
     await queryClient.fetchInfiniteQuery(listed(2));
@@ -814,8 +815,26 @@ describe("another token source of the same person (`setAuth` with `samePerson`, 
     new InfiniteQueryObserver(queryClient, { ...listed(2), enabled: false }).subscribe(() => {});
     const states = () => keys.map((k) => { const s = queryClient.getQueryState(k)!; return [s.status, s.data === undefined]; });
     await waitFor(() => expect(states()).toEqual([["success", false], ["success", false], ["success", false]]));
-    return { server, ember, queryClient, states };
+    return Object.assign(x, { server, ember, queryClient, states });
   }
+
+  it("what was read before stays beside a later error when the new token could read it again", async () => {
+    const x = await adminScreen();
+    x.ember.setAuth(() => jwt({ sub: "ana", org: "b", role: "admin" }), { samePerson: true });
+    await x.ember.query(named, { k: 1 } as never, { transport: "http" });
+    await waitFor(() => expect(x.queryClient.isFetching()).toBe(0));
+    x.fails = true;
+    await x.queryClient.refetchQueries({ predicate: (q) => q.queryKey[0] === "ember:paginated" });
+    expect(x.states()[1]).toEqual(["error", false]);
+    x.ember.close();
+  });
+
+  it("with TanStack's retries, what the new role may not read goes at the first that fails", async () => {
+    const x = await adminScreen({ retry: 3, retryDelay: 60_000 });
+    x.ember.setAuth(() => jwt({ sub: "ana", org: "a", role: "member" }), { samePerson: true });
+    await waitFor(() => expect(x.states()).toEqual([["error", true], ["pending", true], ["pending", true]]));
+    x.ember.close();
+  });
 
   it("what the new role may not read does not stay beside the error, nor in a list that is disabled", async () => {
     const x = await adminScreen();
@@ -831,7 +850,7 @@ describe("another token source of the same person (`setAuth` with `samePerson`, 
     x.ember.close();
   });
 
-  it("a list whose first page is on its way is asked for again", async () => {
+  it.each(["a page", "an error"])("a list whose first page is on its way is asked for again, once %s is here", async (said) => {
     const x = await screenOf();
     const late = emberPaginatedQuery(namedList, {}, { numItems: 7 });
     let release!: () => void;
@@ -841,15 +860,89 @@ describe("another token source of the same person (`setAuth` with `samePerson`, 
     (x.ember as unknown as { query: unknown }).query = async (...a: unknown[]) => {
       const page = (a[1] as { paginationOpts?: { numItems: number } }).paginationOpts?.numItems === 7;
       const answer = await query(...a);
-      if (page && ++asked === 1) await held;
+      if (page && ++asked === 1) {
+        await held;
+        if (said === "an error") throw new EmberError("Forbidden", "not with the role of before");
+      }
       return answer;
     };
     new InfiniteQueryObserver(x.queryClient, late).subscribe(() => {});
     await waitFor(() => expect(asked).toBe(1));
-    x.ember.setAuth(() => jwt({ sub: "ana", org: "b" }), { samePerson: true });
-    await waitFor(() => expect(asked).toBe(2));
+    x.ember.setAuth(() => jwt({ sub: "ana", org: "a", role: "admin" }), { samePerson: true });
+    await waitFor(() => expect(x.shown.named!.at(-1)).toBe(`ana a admin in ${SHARD}`));
     release();
-    await waitFor(() => expect((x.queryClient.getQueryData(late.queryKey) as { pages: Page[] } | undefined)?.pages[0]!.page).toEqual([`ana b undefined in ${SHARD}`]));
+    await waitFor(() => expect((x.queryClient.getQueryData(late.queryKey) as { pages: Page[] } | undefined)?.pages[0]!.page).toEqual([`ana a admin in ${SHARD}`]));
+    expect(asked).toBe(2);
+    x.ember.close();
+  });
+
+  it.each(["before", "after"])("what a loader asked for %s the source was replaced is not cancelled, and is of the new organization", async (when) => {
+    const x = await screenOf();
+    let answer!: (t: string) => void;
+    const said = new Promise<string>((r) => (answer = r));
+    const replace = () => x.ember.setAuth(() => said, { samePerson: true });
+    if (when === "after") replace();
+    const k = { k: 9 } as never;
+    const pages = (p: Promise<{ pages: Page[] }>) => p.then((d) => d.pages.map((one) => one.page[0]));
+    const loads = [
+      x.queryClient.fetchQuery(emberQuery(named, k)),
+      x.queryClient.ensureQueryData(emberQuery(mine, k)),
+      pages(x.queryClient.fetchInfiniteQuery(emberPaginatedQuery(namedList, k, { numItems: 9 })) as never),
+      pages(x.queryClient.fetchInfiniteQuery(emberPaginatedQuery(mineList, k, { numItems: 9 })) as never),
+    ];
+    if (when === "before") replace();
+    answer(jwt({ sub: "ana", org: "b" }));
+    const [here, there] = [`ana b undefined in ${SHARD}`, "ana b undefined in org:b"];
+    expect(await Promise.all(loads)).toEqual([here, there, [here], [there]]);
+    x.ember.close();
+  });
+
+  it("one more page, asked for while the list is read again, is not put beside those of before", async () => {
+    let hold: Promise<void> | undefined;
+    const server = new FakeEmberServer({
+      ident: true,
+      verify: (t) => ({ subject: read(t).sub, claims: { org: read(t).org } }),
+      queries: { "same:namedList": (_db, args, ctx) => { const { cursor } = (args as PageArgs).paginationOpts; return { page: [`${String(ctx.identity?.claims?.org)} ${cursor ?? "first"}`], isDone: cursor !== null, continueCursor: "next" }; } },
+    });
+    const fetch: typeof globalThis.fetch = async (i, o) => {
+      const answer = await server.fetch(i, o);
+      await hold;
+      return answer;
+    };
+    const ember = new EmberClient({ url: "https://ember.test", WebSocket: server.WebSocket, fetch, connectivity: null, heartbeat: false, defaultShard: SHARD, auth: () => jwt({ sub: "ana", org: "a" }) });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    new EmberQueryClient(ember, { ssr: false }).connect(queryClient);
+    const list = new InfiniteQueryObserver(queryClient, emberPaginatedQuery(namedList, {}, { numItems: 1 }));
+    const seen = new Set<string>();
+    const now = () => (list.getCurrentResult().data as { pages: Page[] } | undefined)?.pages.map((p) => p.page[0]).join(", ");
+    list.subscribe(() => void seen.add(now() ?? "-"));
+    await waitFor(() => expect(now()).toBe("a first"));
+    let release!: () => void;
+    hold = new Promise((r) => (release = r));
+    const before = server.httpRequests.length;
+    ember.setAuth(() => jwt({ sub: "ana", org: "b" }), { samePerson: true });
+    await waitFor(() => expect(server.httpRequests.length).toBeGreaterThan(before));
+    void list.fetchNextPage();
+    await new Promise((r) => setTimeout(r, 5));
+    release();
+    await waitFor(() => expect(now()).toBe("b first"));
+    await list.fetchNextPage();
+    expect([now(), [...seen].filter((v) => v.includes("a ") && v.includes("b "))]).toEqual(["b first, b next", []]);
+    ember.close();
+  });
+
+  it("a list of several pages that is loaded across the change does not mix them", async () => {
+    const x = await screenOf();
+    const query = x.ember.query.bind(x.ember) as (...a: unknown[]) => Promise<unknown>;
+    (x.ember as unknown as { query: unknown }).query = async (...a: unknown[]) => {
+      const { cursor } = (a[1] as PageArgs).paginationOpts;
+      const page = (await query(...a)) as Page;
+      if (cursor === null && page.page[0]!.startsWith("ana a")) queueMicrotask(() => queueMicrotask(() => queueMicrotask(() => x.ember.setAuth(() => jwt({ sub: "ana", org: "b" }), { samePerson: true }))));
+      return { ...page, isDone: cursor !== null, continueCursor: "next" };
+    };
+    const load = () => x.queryClient.fetchInfiniteQuery({ ...emberPaginatedQuery(namedList, {}, { numItems: 5 }), pages: 2, getNextPageParam: (p: Page) => (p.isDone ? null : p.continueCursor) } as never) as Promise<{ pages: Page[] }>;
+    const orgs = await load().then((d) => new Set(d.pages.map((p) => p.page[0])), (e: { code: string }) => e.code);
+    expect(orgs === "identity_changed" || (orgs as Set<string>).size === 1).toBe(true);
     x.ember.close();
   });
 

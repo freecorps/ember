@@ -291,6 +291,18 @@ describe("a source whose answer no longer says who is signed in", () => {
   });
 });
 
+it("a mutation that is called as the source stops naming her is not hers", async () => {
+  let token = jwt({ sub: "ana", org: "a" });
+  const x = await ana({ auth: () => token });
+  let call: Promise<string> | undefined;
+  x.c.onIdentityChange(() => (call ??= ended(x.c.mutation(send, { as: "whoever" }))));
+  token = "sess-bob";
+  x.s.expireAuth(SHARD);
+  await until(() => call);
+  expect([await call, x.s.rows(SHARD, "messages").map((m) => m.by)]).toEqual(["ran", ["bob@-"]]);
+  x.c.close();
+});
+
 describe("where nothing says who is signed in, it counts for nothing: everything goes at once", () => {
   const next = () => jwt({ sub: "ana", org: "a", iat: 2 });
   it("a token that does not say whose it is", async () => {

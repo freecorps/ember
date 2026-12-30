@@ -320,8 +320,6 @@ interface Live {
   /** Of a `fromAuth` function: where the token's claim leads, and the shard its value is from (`NOWHERE`: none). */
   route?: ClaimRoute | undefined;
   at?: string | undefined;
-  /** What it held when the token came to grant something else (`accessChanged`): not left beside an error. */
-  granted?: unknown;
 }
 
 /** A token with no such claim, or none at all. */
@@ -342,6 +340,8 @@ type ClaimRoute = NonNullable<ReturnType<EmberClient["claimRoute"]>>;
 /** `emberQueryKeyHashFn` of an ember key's hydration entry, from the key's own hash: no second encoding of the args. */
 const HASH_PREFIX = 'ember:["ember",';
 const HYDRATION_HASH_PREFIX = 'ember:["ember:hydration",';
+
+const isList = (q: Query): boolean => q.queryKey[0] === "ember:paginated";
 
 export class EmberQueryClient {
   readonly client: EmberClient;
@@ -457,6 +457,15 @@ export class EmberQueryClient {
     const opts = shard === undefined ? undefined : { shard };
     const cursor = (args.paginationOpts as { cursor?: unknown } | undefined)?.cursor;
     const first = cursor === null;
+    const query = this.queryAt(key);
+    if (query && !first) {
+      if (this.regranted.has(query) && query.state.fetchMeta?.fetchMore) {
+        // One more page of a list that is being read again: not beside those of before. All of it again, which drops this one.
+        queueMicrotask(() => this.readAll(query));
+      } else if ((this.pagesUnder.get(query) ?? this.access) !== this.access) {
+        return Promise.reject(new EmberError("identity_changed", "what the signed-in user may read changed while the list was read"));
+      }
+    }
     const read = (r: QueryReference, a: unknown, o: unknown) =>
       (this.client.query as (r: QueryReference, a: unknown, o: unknown) => Promise<unknown>)(r, a, o).then(
         (page) => {
@@ -469,16 +478,23 @@ export class EmberQueryClient {
           throw e;
         },
       );
+    const whole = () => {
+      if (first && query) this.pagesUnder.set(query, this.access);
+      return read(ref, args, opts);
+    };
     const route = this.client.claimRoute(ref, opts);
-    if (!route) return read(ref, args, opts);
+    if (!route) return first ? this.asOfNow(whole) : whole();
     this.stopClaims ??= route.onChange(() => this.claimsChanged());
     // Where the pages are: the claim's shard when page 1 is asked for (or, with the token not known yet, once read).
     const keep = () => {
       const now = route.current();
       if (typeof now === "string" && (first || !this.pageRoutes.has(key))) this.pageRoutes.set(key, { route, shard: now });
     };
-    keep();
-    return read(ref, args, opts).then((page) => {
+    const routed = () => {
+      keep();
+      return whole();
+    };
+    return (first ? this.asOfNow(routed) : routed()).then((page) => {
       if (!this.pageRoutes.has(key)) keep();
       return page;
     });
@@ -522,29 +538,59 @@ export class EmberQueryClient {
   /**
    * The same person, whose token now grants something else (`setAuth` with `samePerson`: another organization, a role). The
    * shard sends what is subscribed again by itself, and what is on the screen stays until then. Lists that are not live are
-   * read again, and what nobody shows nor subscribes to goes: nothing would say that it is of before. When the new token may
-   * not read it, the value of before does not stay beside the error.
+   * read again, and what nobody shows nor subscribes to goes: nothing would say that it is of before. When it cannot be read
+   * again, the value of before does not stay beside the error (`onCacheEvent`, `push`).
    */
   private accessChanged(): void {
     const qc = this.queryClient;
     if (!qc) return;
-    const list = (q: Query) => q.queryKey[0] === "ember:paginated";
-    qc.removeQueries({ predicate: (q) => q.getObserversCount() === 0 && !this.live.has(q.queryHash) && (list(q) || q.queryKey[0] === "ember:hydration" || this.keyOf(q.queryKey) !== undefined) });
-    for (const l of this.live.values()) l.granted = l.query.state.data;
+    // (Once for one change: what `claimsChanged` started over is read under the new one already.)
+    if (!this.moves) this.access++;
+    for (const l of this.live.values()) this.regranted.add(l.query);
     for (const q of qc.getQueryCache().getAll()) {
+      const list = isList(q);
+      if (!list && q.queryKey[0] !== "ember:hydration" && this.keyOf(q.queryKey) === undefined) continue;
+      const busy = q.state.fetchStatus !== "idle";
+      if (q.getObserversCount() === 0 && !this.live.has(q.queryHash)) {
+        // (A loader's, on its way: it is not cancelled, and `asOfNow` sees to its answer.)
+        if (busy) this.regranted.add(q);
+        else qc.removeQueries({ predicate: (x) => x === q });
+        continue;
+      }
       // (Those whose claim moved have started over: `claimsChanged` runs first.)
-      if (!list(q) || this.restarted?.has(q)) continue;
-      const it = { predicate: (x: Query) => x === q };
-      const { data } = q.state;
-      // A first page on its way was asked for with the token before, and an invalidation would join it. A disabled list is
-      // not read again, so nothing would say that it is old.
-      if (data === undefined || !q.isActive()) void qc.resetQueries(it).catch(() => {});
-      else void qc.invalidateQueries(it).then(() => void (q.state.status === "error" && q.state.data === data && q.setState({ data: undefined })), () => {});
+      if (!list || (busy && q.state.data === undefined)) continue;
+      // A disabled list is not read again, so nothing would say that it is old.
+      if (q.state.data === undefined || !q.isActive()) void qc.resetQueries({ predicate: (x) => x === q }).catch(() => {});
+      else this.readAll(q);
     }
   }
 
-  /** What the last `claimsChanged` started over. */
-  private restarted: Set<Query> | undefined;
+  /** How many times the token came to grant something else. */
+  private access = 0;
+  /** Queries with a value read before the last time, until they have a new one. */
+  private readonly regranted = new Set<Query>();
+  /** The `access` that a list's pages are read under. */
+  private readonly pagesUnder = new WeakMap<Query, number>();
+
+  private readAll(q: Query): void {
+    this.regranted.add(q);
+    this.queryClient?.invalidateQueries({ predicate: (x) => x === q }).catch(() => {});
+  }
+
+  /** What `read` answers, asked again when the token came to grant something else meanwhile: the answer may be of before. */
+  private asOfNow(read: () => Promise<unknown>): Promise<unknown> {
+    const at = this.access;
+    return read().then(
+      (v) => (at === this.access ? v : this.asOfNow(read)),
+      (e: unknown) => {
+        if (at === this.access) throw e;
+        return this.asOfNow(read);
+      },
+    );
+  }
+
+  /** Whether the last `claimsChanged` found any that moved. */
+  private moves = false;
 
   /** The token changed: `fromAuth` queries whose claim now points to another shard start over. */
   private claimsChanged(): void {
@@ -558,7 +604,7 @@ export class EmberQueryClient {
       l.at = now;
     }
     for (const q of qc.getQueryCache().getAll()) {
-      if (q.queryKey[0] !== "ember:paginated") continue;
+      if (!isList(q)) continue;
       const r = this.pageRoutes.get(q.queryKey);
       if (!r) continue;
       const now = r.route.current();
@@ -567,8 +613,11 @@ export class EmberQueryClient {
       this.pageRoutes.delete(q.queryKey);
       moved.add(q);
     }
-    this.restarted = moved;
-    if (!moved.size) return;
+    this.moves = moved.size > 0;
+    if (!this.moves) return;
+    this.access++;
+    // (A first page on its way is asked for again: `asOfNow`.)
+    for (const q of moved) if (isList(q) && q.state.fetchStatus !== "idle" && q.state.data === undefined) moved.delete(q);
     qc.removeQueries({ predicate: (q) => moved.has(q) && q.getObserversCount() === 0 && !this.live.has(q.queryHash) });
     qc.resetQueries({ predicate: (q) => moved.has(q) }).catch(() => {});
   }
@@ -641,7 +690,7 @@ export class EmberQueryClient {
     if (now.status === "error") return Promise.reject(now.error);
     // Observed: its live subscription (`watch`) brings the value.
     if (l) return new Promise((resolve, reject) => (l.fetching ??= []).push({ key, resolve, reject }));
-    return this.fetchOnce(ref, args, opts);
+    return this.asOfNow(() => this.fetchOnce(ref, args, opts));
   }
 
   /** The first snapshot of a query nobody observes (prefetch), over a subscription of its own. */
@@ -671,6 +720,13 @@ export class EmberQueryClient {
   }
 
   private onCacheEvent(e: QueryCacheNotifyEvent): void {
+    if (e.type === "removed") this.regranted.delete(e.query);
+    else if (e.type === "updated" && this.regranted.has(e.query)) {
+      const { type } = e.action;
+      if (type === "success" || type === "error") this.regranted.delete(e.query);
+      // (At the first try that fails: TanStack's others take seconds.)
+      if ((type === "error" || type === "failed") && e.query.state.data !== undefined) e.query.setState({ data: undefined, status: type === "error" ? "error" : "pending" });
+    }
     if (!this.keyOf(e.query.queryKey)) return;
     if (e.type === "added") {
       if (!this.cached) return;
@@ -834,7 +890,7 @@ export class EmberQueryClient {
         errorUpdatedAt: Date.now(),
         fetchFailureCount: st.fetchFailureCount + 1,
         fetchFailureReason: s.error,
-        ...(st.data !== undefined && st.data === l.granted ? { data: undefined } : {}),
+        ...(this.regranted.delete(l.query) ? { data: undefined } : {}),
       });
     }
   }

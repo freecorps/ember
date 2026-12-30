@@ -1910,15 +1910,18 @@ export class EmberClient {
   private forgetStored(): void {
     this.identityTold = true;
     // It named somebody before: caches outside the client are not this one's, whoever that is.
-    if (this.answeredAs !== undefined && this.answeredAs !== UNSAID && this.answeredAs !== "anon") {
+    const named = this.answeredAs !== undefined && this.answeredAs !== UNSAID && this.answeredAs !== "anon";
+    if (named) {
       this.answeredAs = UNSAID;
       this.identityChanged(true);
-      this.emitIdentityChange("identityChanged");
     }
-    if (!this.storedIdentity) return;
-    this.storedIdentity = null;
-    this.rereadLocal();
-    this.storeIdentity(null);
+    if (this.storedIdentity) {
+      this.storedIdentity = null;
+      this.rereadLocal();
+      this.storeIdentity(null);
+    }
+    // (Last: a mutation that a listener calls is not of the one before.)
+    if (named) this.emitIdentityChange("identityChanged");
   }
 
   private rememberIdentity(id: LocalIdentity | null): void {
