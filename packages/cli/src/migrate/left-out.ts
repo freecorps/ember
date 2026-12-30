@@ -21,6 +21,18 @@ export class FileError extends Error {
   }
 }
 
+/**
+ * Whether TypeScript has the files to convert (path → path in the folder) under the names they were given with (`nameOf`). A file that has
+ * another there is none that any rule sees: it would come out as it went in, and the report would say that all is converted (#1034).
+ */
+export function checkRead(src: string, files: ReadonlyMap<string, string>, nameOf: (path: string) => string | undefined): void {
+  const lost = [...files].filter(([path]) => nameOf(path) !== path);
+  if (!lost.length) return;
+  const is = (path: string) => nameOf(path) ?? "no file";
+  if (lost.length === files.size) throw new Error(`ember migrate convex read none of the ${files.size} code files in ${src}, so nothing was converted. That is a fault of the codemod and not of your code. Report it with this message (${lost[0]![0]} is ${is(lost[0]![0])} to TypeScript)`);
+  throw new FileError(new Map(lost.map(([path, f]) => [f, `TypeScript has it as ${is(path)}: an import may spell its name with other capital letters`])));
+}
+
 /** Does `run`: what it throws names the file it was about then, `at()` (a path in the folder; undefined: no one file). */
 export function inFile<T>(at: () => string | undefined, run: () => T): T {
   try {

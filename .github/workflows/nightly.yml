@@ -18,8 +18,11 @@ jobs:
       actions: read
     uses: ./.github/workflows/ci.yml
 
+  windows:
+    uses: ./.github/workflows/windows.yml
+
   report:
-    needs: ci
+    needs: [ci, windows]
     if: ${{ failure() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5

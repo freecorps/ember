@@ -416,6 +416,18 @@ export const me = query(async (ctx) => {
     expect(r.files.find((f) => f.file === "convex.config.ts")!.status).toBe("skipped");
   });
 
+  it("does not say that every function is converted when it found none (#1034)", () => {
+    const converted = "Nothing: every query and mutation converted.";
+    const none = snippet("none", { "limits.ts": "export const MAX = 3;\n" });
+    expect(none.report).not.toContain(converted);
+    expect(none.report).toMatch(/Nothing: no query or mutation was found in `.*migrate-none-\d+\/convex\/`/);
+    expect(snippet("empty", { "README.md": "none yet\n" }).report).toContain("no query or mutation was found");
+    // (One that was synchronous already is one.)
+    const some = snippet("some", { "a.ts": `${SERVER_IMPORTS}export const one = query({ args: {}, handler: () => 1 });\n` });
+    expect(some.manual).toBe(0);
+    expect(some.report).toContain(converted);
+  });
+
   it("maps imports: renamed types, DataModel and components to _generated/server, unknown names kept and reported", () => {
     const r = snippet("imports", {
       "lib.ts": `import type { GenericQueryCtx, UserIdentity, DocumentByName } from "convex/server";

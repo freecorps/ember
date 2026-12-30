@@ -5,8 +5,8 @@
 // and line), so a human can move a query into an app helper or port the component as an Ember component.
 
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import ts from "typescript";
+import { join } from "../paths.ts";
 import type { Analysis, Finding } from "./analyze.ts";
 import { BUILDERS } from "./apis.ts";
 import { readConvexAppConfig } from "./env.ts";

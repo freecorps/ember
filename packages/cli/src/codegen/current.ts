@@ -4,8 +4,9 @@
 
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { dirname, isAbsolute, join, relative } from "node:path";
 import type { Project } from "../config.ts";
+import { byPosix, posix as toPosix } from "../paths.ts";
 import type { EmberManifest } from "./index.ts";
 
 /** Bumped when the generated files change for the same sources (a manifest from before is not reused). */
@@ -24,9 +25,7 @@ export interface SourcesStamp {
   files?: string[];
 }
 
-const toPosix = (p: string) => p.split(sep).join("/");
-
-/** Every file under ember/ but `_generated`, dot files and node_modules (relative, sorted). */
+/** Every file under ember/ but `_generated`, dot files and node_modules (sorted as every system does). */
 function functionFiles(dir: string): string[] {
   const out: string[] = [];
   const walk = (d: string) => {
@@ -38,7 +37,7 @@ function functionFiles(dir: string): string[] {
     }
   };
   if (existsSync(dir)) walk(dir);
-  return out.sort();
+  return out.sort(byPosix());
 }
 
 /** A path `sources.files` may hold: relative (`../` allowed: a sibling workspace package), never under node_modules. */

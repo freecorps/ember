@@ -5,8 +5,8 @@
 // "use node" files) goes to a markdown report.
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join, relative, resolve, sep } from "node:path";
 import ts from "typescript";
+import { dirname, join, relative, resolve, sep } from "../paths.ts";
 import { Analysis, keyOf, type Finding } from "./analyze.ts";
 import { compatFile, NOT_CONVERTED_FILE } from "./auth-compat.ts";
 import { BETTER_AUTH_PKG } from "./auth-config.ts";
@@ -24,7 +24,7 @@ import { bufferItems } from "./buffers.ts";
 import { usesOf } from "./builders.ts";
 import { dbUsesItem } from "./db-uses.ts";
 import { idPatterns } from "./id-patterns.ts";
-import { errorText, FileError, inFile, isLeftOut, leftOutFile, NO_PARSE } from "./left-out.ts";
+import { checkRead, errorText, FileError, inFile, isLeftOut, leftOutFile, NO_PARSE } from "./left-out.ts";
 import { declares, effectsOf, loadedFrom, mayLoadLater, packagesOf, usersOf } from "./module-effects.ts";
 import { outsideModules, rebased } from "./outside.ts";
 import { type Packaged, packageItems } from "./package-functions.ts";
@@ -93,6 +93,8 @@ export interface MigrateResult {
   triggers: Array<{ module: string; name: string; table: string }>;
   /** The convex-helpers builders not converted, each refusing every call, with the functions behind it (builders.ts). */
   refused: RefusedBuilder[];
+  /** Whether the folder has a query or a mutation (one that was synchronous already too). */
+  hasFunctions: boolean;
   /** Functions made synchronous / that stay async, by role. */
   sync: { converted: number; handlers: number; helpers: number; blocked: number };
   /** Files written (absolute), empty on a dry run. */
@@ -118,14 +120,13 @@ export interface MigrateResult {
 }
 
 const CODE = /\.([cm]?ts|tsx|[cm]?js|jsx)$/;
-const posix = (p: string) => p.split(sep).join("/");
 
 function walk(dir: string, root = dir, out: string[] = []): string[] {
   for (const name of readdirSync(dir).sort()) {
     if (name === "node_modules" || name === "_generated" || name.startsWith(".")) continue;
     const p = join(dir, name);
     if (statSync(p).isDirectory()) walk(p, root, out);
-    else out.push(posix(relative(root, p)));
+    else out.push(relative(root, p));
   }
   return out;
 }
@@ -259,7 +260,7 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
   // (Only tests use them: test-files.ts converts these, and no rule for the app's code looks at them.)
   const resolveCode = (from: string, spec: string): string | undefined => {
     const to = ts.resolveModuleName(spec, join(src, from), compiler, host).resolvedModule?.resolvedFileName;
-    const f = to && posix(relative(src, to));
+    const f = to && relative(src, to);
     return f && known.has(f) ? f : undefined;
   };
   const tests = testFiles(code, start, resolveCode);
@@ -271,7 +272,9 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
   // (With what is not converted: its calls of the app's functions are read, callers.ts. What a test does says nothing of the app.)
   const others = [...new Set([...all.filter((f) => CODE.test(f) && !f.endsWith(".d.ts")), ...failed.keys()])].filter((f) => !tests.has(f)).map((f) => join(src, f)).filter((f) => !abs.has(f));
   const program = ts.createProgram([...abs.keys(), ...others], compiler, host);
-  const rel = (file: string) => abs.get(file) ?? posix(relative(src, file));
+  const rel = (file: string) => abs.get(file) ?? relative(src, file);
+  // (Every rule looks a file up by TypeScript's name for it: one that has another there would be left as it is without a word, #1034.)
+  checkRead(src, abs, (file) => program.getSourceFile(file)?.fileName);
   // (TypeScript makes something of a file that has a syntax error, and what it made of it is not what was meant.)
   const broken = [...abs].flatMap(([file, f]): Array<[string, string]> => {
     const sf = program.getSourceFile(file);
@@ -558,11 +561,11 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
     const r = rewriteTest(sf, {
       moduleOf: (spec) => {
         if (/^\.\.?(\/|$)/.test(spec)) {
-          const to = posix(join(dirname(f), spec)).replace(CODE, "");
+          const to = join(dirname(f), spec).replace(CODE, "");
           return to.startsWith("../") ? undefined : all.some((x) => x.replace(CODE, "") === `${to}/index`) ? `${to}/index` : to;
         }
         const to = ts.resolveModuleName(spec, join(src, f), compiler, host).resolvedModule?.resolvedFileName;
-        const path = to && !to.includes("/node_modules/") ? posix(relative(src, to)) : undefined;
+        const path = to && !to.includes("/node_modules/") ? relative(src, to) : undefined;
         if (path !== undefined && !path.startsWith("../")) return path.replace(/(\.d)?\.[cm]?[jt]sx?$/, "");
         // (An alias to what Convex generates, which may be in no commit.)
         return to === undefined ? /(?:^|\/)(_generated\/(?:api|server|dataModel))(?:\.js)?$/.exec(spec)?.[1] : undefined;
@@ -655,6 +658,7 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
     errors,
     triggers: st.triggers.map(({ module, name, table }) => ({ module, name, table })),
     refused: st.refused,
+    hasFunctions: st.refused.length > 0 || [...a.candidates.values()].some((c) => c.role === "handler"),
     sync: { converted: converted.length, handlers: converted.filter((c) => c.role === "handler").length, helpers: converted.filter((c) => c.role !== "handler").length, blocked: blocked.length },
     written,
     outputs: Object.fromEntries([...outputs].sort(([x], [y]) => x.localeCompare(y))),

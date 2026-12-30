@@ -5,8 +5,8 @@
 
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { builtinModules } from "node:module";
-import { dirname, join, relative, resolve, sep } from "node:path";
 import ts from "typescript";
+import { dirname, join, relative, resolve } from "../paths.ts";
 import { LIBRARIES, type Verdict } from "./libraries.ts";
 import { outsideModules } from "./outside.ts";
 
@@ -118,7 +118,7 @@ function walk(dir: string, root = dir, out: string[] = []): string[] {
     if (name === "node_modules" || name === "_generated" || name.startsWith(".")) continue;
     const p = join(dir, name);
     if (statSync(p).isDirectory()) walk(p, root, out);
-    else if (CODE.test(name) && !/\.d\.(ts|mts|cts)$/.test(name)) out.push(relative(root, p).split(sep).join("/"));
+    else if (CODE.test(name) && !/\.d\.(ts|mts|cts)$/.test(name)) out.push(relative(root, p));
   }
   return out;
 }
