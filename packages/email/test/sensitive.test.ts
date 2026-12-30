@@ -314,6 +314,7 @@ describe("what is left of a sensitive send", () => {
     h.advance(11 * 60_000);
     h.jobs().splice(0, h.jobs().length, ...h.jobs().filter((j) => j.fn !== "@email/lib:deliver"));
     h.mutate("@email/lib:maintain", {});
+    await h.tick();
     expect(h.get(plain)).toMatchObject({ status: "failed", error: { code: "E_DELIVERY_UNKNOWN" } });
     expect(h.mutate("@email/lib:claim", { emailId: id })).toBeNull();
     expect(h.mutate("@email/lib:sweepSensitive", {})).toBe(0);
