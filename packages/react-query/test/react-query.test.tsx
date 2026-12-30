@@ -902,12 +902,12 @@ describe("another token source of the same person (`setAuth` with `samePerson`, 
   });
 
   /** A list of two pages, each named by the org of the token it was read with. */
-  async function longList() {
+  async function longList(o: { maxPages?: number } = {}) {
     const x = { hold: undefined as Promise<void> | undefined, said: { sub: "ana", org: "a" } as Who & { exp?: number } };
     const server = new FakeEmberServer({
       ident: true,
       verify: (t) => ({ subject: read(t).sub, claims: { org: read(t).org } }),
-      queries: { "same:namedList": (_db, args, ctx) => { const { cursor } = (args as PageArgs).paginationOpts; return { page: [`${String(ctx.identity?.claims?.org)} ${cursor ?? "first"}`], isDone: cursor !== null, continueCursor: "next" }; } },
+      queries: { "same:namedList": (_db, args, ctx) => { const { cursor } = (args as PageArgs).paginationOpts; return { page: [`${String(ctx.identity?.claims?.org)} ${cursor ?? "first"}`], isDone: cursor === "last" || (cursor !== null && !o.maxPages), continueCursor: cursor === null ? "next" : "last" }; } },
     });
     const fetch: typeof globalThis.fetch = async (i, o) => {
       const answer = await server.fetch(i, o);
@@ -917,7 +917,7 @@ describe("another token source of the same person (`setAuth` with `samePerson`, 
     const ember = new EmberClient({ url: "https://ember.test", WebSocket: server.WebSocket, fetch, connectivity: null, heartbeat: false, defaultShard: SHARD, auth: () => jwt(x.said) });
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     new EmberQueryClient(ember, { ssr: false }).connect(queryClient);
-    const list = new InfiniteQueryObserver(queryClient, emberPaginatedQuery(namedList, {}, { numItems: 1 }));
+    const list = new InfiniteQueryObserver(queryClient, { ...emberPaginatedQuery(namedList, {}, { numItems: 1 }), ...o });
     const seen = new Set<string>();
     const now = () => (list.getCurrentResult().data as { pages: Page[] } | undefined)?.pages.map((p) => p.page[0]).join(", ");
     list.subscribe(() => void seen.add(now() ?? "-"));
@@ -977,6 +977,22 @@ describe("another token source of the same person (`setAuth` with `samePerson`, 
     await (x.ember as unknown as { fetchToken(): Promise<unknown> }).fetchToken();
     await x.list.fetchNextPage();
     expect([x.list.getCurrentResult().error, x.now()]).toEqual([null, "a first, b next"]);
+    x.ember.close();
+  });
+
+  it.each(["another source", "a renewal"])("a list with `maxPages` whose first page is no longer held is read again: %s", async (how) => {
+    const x = await longList({ maxPages: 2 });
+    await x.queryClient.fetchInfiniteQuery(emberPaginatedQuery(mineList, {}, { numItems: 1 })).catch(() => {});
+    await x.list.fetchNextPage();
+    await x.list.fetchNextPage();
+    expect(x.now()).toBe("a next, a last");
+    x.said = { sub: "ana", org: "b" };
+    if (how === "another source") x.ember.setAuth(() => jwt(x.said), { samePerson: true });
+    else {
+      await (x.ember as unknown as { fetchToken(): Promise<unknown> }).fetchToken();
+      await x.list.refetch();
+    }
+    await waitFor(() => expect([x.list.getCurrentResult().error, x.now()]).toEqual([null, "b next, b last"]));
     x.ember.close();
   });
 

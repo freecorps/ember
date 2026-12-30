@@ -458,7 +458,9 @@ export class EmberQueryClient {
     const cursor = (args.paginationOpts as { cursor?: unknown } | undefined)?.cursor;
     const first = cursor === null;
     const query = this.queryAt(key);
-    if (query && !first) {
+    // Whether a read of the whole list starts here: with `maxPages`, the first page that it holds may have a cursor.
+    const starts = first || cursor === (query?.state.data as { pageParams?: unknown[] } | undefined)?.pageParams?.[0];
+    if (query && !starts) {
       if (query.state.fetchMeta?.fetchMore) {
         // One more page of a list that is being read again, which TanStack stopped for it: not beside those of before. The list starts
         // over, empty: a screen that asks for more whenever none is on its way would else stop every read, without end.
@@ -480,11 +482,11 @@ export class EmberQueryClient {
         },
       );
     const whole = () => {
-      if (first && query) this.pagesUnder.set(query, this.access);
+      if (starts && query) this.pagesUnder.set(query, this.access);
       return read(ref, args, opts);
     };
     const route = this.client.claimRoute(ref, opts);
-    if (!route) return first ? this.asOfNow(whole) : whole();
+    if (!route) return starts ? this.asOfNow(whole) : whole();
     this.stopClaims ??= route.onChange(() => this.claimsChanged());
     // Where the pages are: the claim's shard when page 1 is asked for (or, with the token not known yet, once read).
     const keep = () => {
@@ -495,7 +497,7 @@ export class EmberQueryClient {
       keep();
       return whole();
     };
-    return (first ? this.asOfNow(routed) : routed()).then((page) => {
+    return (starts ? this.asOfNow(routed) : routed()).then((page) => {
       if (!this.pageRoutes.has(key)) keep();
       return page;
     });
