@@ -14,6 +14,7 @@ export const HELD_WAIT: unique symbol = Symbol("ember.testing.heldWait");
 export const APPLY_ROWS: unique symbol = Symbol("ember.testing.applyRows");
 export const ALONE: unique symbol = Symbol("ember.testing.alone");
 export const SHARD: unique symbol = Symbol("ember.testing.shard");
+export const DUE: unique symbol = Symbol("ember.testing.due");
 /** The option of `emberTest` that `convexTest` gives it. */
 export const AUTH_HOST: unique symbol = Symbol("ember.testing.authHost");
 
@@ -87,6 +88,13 @@ export interface HeldRunner {
   [ALONE]<T>(what: string, fn: () => Promise<T>): Promise<T>;
   /** A shard's database, and its queue of jobs. */
   [SHARD](shard: string): { driver: SqlDriver; queue(jobs: Job[]): void };
+  /** The rows of `.due()` indexes. */
+  [DUE]: {
+    /** Whether a turn has rows at the current clock. */
+    waits(): boolean;
+    /** Runs the turns whose time came before `at` (the current clock or earlier): what a job due at `at` finds done. */
+    before(at: number): Promise<void>;
+  };
   /** Rows of a source of replica tables, applied to a shard in one transaction, its triggers included. */
   [APPLY_ROWS](shard: string, source: string, rows: ReadonlyArray<{ table: string; id: string | number; op: "upsert" | "delete"; doc?: Record<string, unknown> }>): void;
 }

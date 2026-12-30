@@ -111,7 +111,7 @@ import { harnessReplicas } from "./replicas-layout.ts";
 import { HarnessDirectory } from "./directory.ts";
 import { exported } from "./exported.ts";
 import { activeEnv, openHarnessEnv } from "./harness-env.ts";
-import { ALONE, APPLY_ROWS, AUTH_HOST, CALL_APP, type AuthHost, type AuthRun, blobsOf, CTX_CALLS, type CtxCalls, ENV_OPEN, FILE_RULES, type FileRules, type FileRulesDefault, HELD_WAIT, type HeldEnd, type HeldKind, type HeldRunner, HeldRuns, type OfAnyApp, RUN_ACTION, RUN_HELD, SHARD } from "./held-run.ts";
+import { ALONE, APPLY_ROWS, AUTH_HOST, CALL_APP, type AuthHost, type AuthRun, blobsOf, CTX_CALLS, type CtxCalls, DUE, ENV_OPEN, FILE_RULES, type FileRules, type FileRulesDefault, HELD_WAIT, type HeldEnd, type HeldKind, type HeldRunner, HeldRuns, type OfAnyApp, RUN_ACTION, RUN_HELD, SHARD } from "./held-run.ts";
 import { systemReader } from "./system-tables.ts";
 import { fromTemplate, keepTemplate, templateKey, weightOf } from "./template.ts";
 import { thrown } from "./thrown.ts";
@@ -186,12 +186,23 @@ export interface ExecutionStats {
 /** An application error of `F`, as a test sees it (code and typed data). */
 export type AppErrorOf<S> = S extends ErrorSpec<infer C, infer D> ? Error & { readonly kind: "app"; readonly code: C; readonly data: D } : never;
 
+/**
+ * What the session store answers about a caller, for the `sensitive` mutations and actions, which ask it at every call.
+ * `null`: the session ended (they are refused, `unauthenticated`). An identity: what differs now from the token, such as a
+ * role that changed (they run with it; a claim that is not there is the token's, one that is `undefined` is gone). Every
+ * other function goes on with what the token says.
+ */
+export type SessionNow = Partial<Identity> | null;
+
 export interface EmberTest {
   query<Q extends Ref<"query">>(ref: Q, ...rest: ArgsAndOptions<Q, Options>): Promise<Q["_returnType"]>;
   mutation<M extends Ref<"mutation">>(ref: M, ...rest: ArgsAndOptions<M, Options>): Promise<M["_returnType"]>;
   action<A extends Ref<"action">>(ref: A, ...rest: ArgsAndOptions<A, Options>): Promise<A["_returnType"]>;
-  /** The same harness (same data and clock) calling as `identity`. */
-  withIdentity(identity: Identity | { subject: string; claims?: Record<string, unknown> }): EmberTest;
+  /**
+   * The same harness (same data and clock) calling as `identity`, which is what the caller's token says. `session`: what the
+   * session store says at the same moment (`SessionNow`), which only a `sensitive` function asks.
+   */
+  withIdentity(identity: Identity | { subject: string; claims?: Record<string, unknown> }, now?: { session?: SessionNow | undefined }): EmberTest;
   /** Runs `fn` in a mutation on `shard` (default: the default shard): set up or inspect data directly. */
   run<R>(fn: (ctx: OfAnyApp<MutationCtx>) => R, opts?: Options): Promise<R>;
   /** Jobs scheduled and not run yet, soonest first. */
@@ -299,6 +310,8 @@ export interface EmberTest {
   [Symbol.asyncDispose](): Promise<void>;
 }
 
+/** The due batches of one call, at one time: more have no end. */
+const MAX_DUE_BATCHES = 10_000;
 /** The runtime's `isValidShardName`. */
 const isShardName = (s: string): boolean => /^[A-Za-z][A-Za-z0-9_]{0,63}:[^\s]{1,190}$/.test(s);
 
@@ -716,12 +729,12 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       for (let w; (w = runs.wait("a due turn")); ) await w;
       return due.turn(shard);
     }, true);
-  /** The due turns at the current clock, until no row is due (at most `max` batches). */
-  const runDue = async (max: number): Promise<number> => {
+  /** The due turns at the current clock whose time came before `before`, until none is left (at most `MAX_DUE_BATCHES` batches). */
+  const runDue = async (before = Infinity): Promise<number> => {
     let n = 0;
     logLate();
-    for (let d = due.next(); d && d.at <= now(); d = due.next()) {
-      if (n >= max) throw new Error(`more than ${max} due batches at one time (a due handler that always leaves new rows due?)`);
+    for (let d = due.next(); d && d.at <= now() && d.at < before; d = due.next()) {
+      if (n >= MAX_DUE_BATCHES) throw new Error(`more than ${MAX_DUE_BATCHES} due batches at one time (a due handler that always leaves new rows due?)`);
       n += await dueTurn(d.shard);
       syncReplicated();
     }
@@ -806,8 +819,16 @@ export function emberTest(options: EmberTestOptions): EmberTest {
 
   const actionsOf = new WeakMap<EmberTest, (name: string, args: unknown, shard: string, http?: boolean, run?: AuthRun) => Promise<unknown>>();
   /** `system`: the harness's scheduled jobs, and what the app itself calls (no identity, no `fromAuth` claim check, as in the runtime). */
-  const make = (identity: Identity | null, system: false | "job" | "rpc" = false): EmberTest => {
+  const make = (identity: Identity | null, system: false | "job" | "rpc" = false, session?: Identity | null): EmberTest => {
     const auth = identity ? { identity } : system ? SYSTEM_AUTH : undefined;
+
+    /** A client's call of a `sensitive` function: the harness of what its session says now. Undefined: this one. */
+    const checked = (ref: AnyFunctionReference): EmberTest | undefined => {
+      const fn = session === undefined ? undefined : fns.get(getFunctionName(ref));
+      if (!fn || fn.type === "httpAction" || !fn.sensitive) return undefined;
+      if (!session || session.subject !== identity!.subject) throw errorFromWire({ code: "unauthenticated", message: "the session is no longer valid" });
+      return make(session);
+    };
 
     /** A query or an action a client calls: its answer is refused when it has no JSON, as a shard and the Worker do. */
     const toCaller = async <T>(ref: AnyFunctionReference, run: () => T | Promise<T>): Promise<T> => {
@@ -1266,7 +1287,10 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       mutation: (ref, ...rest) =>
         tracked(async () => {
           const { args, opts } = split(rest);
+          const as = checked(ref);
+          // (The shard is the one that the client chose, with its token.)
           const shard = shardOf(ref, args, opts?.shard, identity);
+          if (as) return (as.mutation as (...a: unknown[]) => Promise<never>)(ref, args, { shard });
           if (globalIndexes.fills(shard)) await filled(shard);
           for (let w; (w = runs.wait("t.mutation")); ) await w;
           return gated(shard, system || "client", () => runMutation(ref, args, shard));
@@ -1274,12 +1298,14 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       action: (ref, ...rest) =>
         tracked(async () => {
           const { args, opts } = split(rest);
+          const as = checked(ref);
+          if (as) return (as.action as (...a: unknown[]) => Promise<never>)(ref, args, opts);
           for (let w; (w = runs.wait("t.action")); ) await w;
           const shard = shardOf(ref, args, opts?.shard, identity);
           return toCaller(ref, () => runAction(getFunctionName(ref), args, shard));
         }),
       _action: (name, args, shard, run) => runAction(name, args, shard, false, run),
-      withIdentity: (id) => make(outsideIdentity({ ...id } as Identity)),
+      withIdentity: (id, { session: said } = {}) => make(outsideIdentity({ ...id } as Identity), false, said && outsideIdentity({ ...id, ...said, claims: { ...id.claims, ...said.claims } })),
       run: (fn, opts) => tracked(() => runInline(fn, opts)),
       [RUN_HELD]: (kind, fn, args, opts) => tracked(() => runHeld(kind, fn, args, opts)),
       [RUN_ACTION]: (fn, args, opts) => tracked(() => runGivenAction(fn, args, opts)),
@@ -1294,6 +1320,10 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       [SHARD]: (shard) => {
         engineOf(shard);
         return { driver: drivers.get(shard)!, queue: (added) => queue(shard, added, []) };
+      },
+      [DUE]: {
+        waits: () => (due.next()?.at ?? Infinity) <= now(),
+        before: async (at) => void (await runDue(at)),
       },
       [APPLY_ROWS]: (shard, source, rows) => {
         // The triggers read the `.replicated()` tables: convexTest has no `syncReplicas` for a test to call before it.
@@ -1371,7 +1401,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         for (let w; (w = runs.wait("t.syncReplicas")); ) await w;
         return syncReplicated();
       },
-      due: { run: () => runDue(10_000), rows: (shard) => (logLate(), due.rows(shard)) },
+      due: { run: () => runDue(), rows: (shard) => (logLate(), due.rows(shard)) },
       async runScheduled(id) {
         for (let w; (w = runs.wait("t.runScheduled")); ) await w;
         // An outside clock (convexTest) moves time without `advance`: a period it carried past releases here.
