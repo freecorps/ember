@@ -199,9 +199,9 @@ describe("ember keys rotate --tokens (the command)", () => {
         calls.push(`${init?.method ?? "GET"} ${url.hostname}${url.pathname.replace(/^.*\/scripts/, "")}`);
         return Response.json({ success: true, errors: [], result: init?.method === "PUT" ? null : [{ name: S, type: "secret_text" }] });
       });
-      await expect(main(["keys", "rotate", "--tokens", "--files"])).rejects.toThrow(/needs the project's admin token/);
+      await expect(main(["keys", "rotate", "--tokens", "--files", "--env", "prod"])).rejects.toThrow(/needs the project's admin token/);
       expect(calls).toEqual([]);
-      expect(await main(["keys", "rotate", "--tokens"])).toBe(0);
+      expect(await main(["keys", "rotate", "--tokens", "--env", "prod"])).toBe(0);
       expect(calls.map((c) => c.split(" ")[0])).toEqual(["GET", "PUT"]);
       expect(calls.every((c) => c.includes("api.cloudflare.com"))).toBe(true);
     } finally {

@@ -9,7 +9,7 @@ npx @freecorps/ember-cli init          # ember.json + a sample app in ember/ (--
 npm install @freecorps/ember-server @freecorps/ember-runtime @freecorps/ember-client
 npm install -D @freecorps/ember-cli    # then `npx ember ...`
 npx ember dev                          # local Worker (Miniflare/workerd), codegen on change
-npx ember deploy                       # to your Cloudflare account (wrangler login or CLOUDFLARE_API_TOKEN)
+npx ember deploy --env prod            # to your Cloudflare account (wrangler login or CLOUDFLARE_API_TOKEN)
 ```
 
 Node >= 22. `wrangler` (>= 4.40) is an optional peer: `ember dev --remote` needs it, and without
@@ -19,6 +19,14 @@ Node (>= 22.8) keeps the CLI's compiled code, about 6 MB for each project that i
 time. It is not kept in CI (`CI` is set), nor when another user could write to that folder or to one above it: with a
 `~/.cache` that its group may write to (umask 002, the default for users on Ubuntu) there is none.
 `NODE_COMPILE_CACHE` names another folder, also in CI; `NODE_DISABLE_COMPILE_CACHE=1` turns this off.
+
+## Which environment
+
+`--env <name>` names one of `environments` in `ember.json`. With more than one there, a command that writes, deletes, downloads
+data or reveals a secret stops without it: `deploy`, `destroy`, `domains add`, `restore`, `env set`, `env rm`,
+`env get --reveal`, `keys rotate` and `export --all`. (`--preview <branch>` names its environment itself.) A command that only
+reads takes `prod`, else the first one. A command that also takes `--url` (`run`, `import`, `export --shard`, `shards inspect`,
+`migrations`...) acts on the running `ember dev` without either.
 
 ## Commands
 
@@ -217,7 +225,7 @@ environments need a runtime with these checks (admin API level 14): redeploy old
 
 ```sh
 ember env set STRIPE_KEY --env prod                 # value from a hidden prompt or stdin, never argv
-ember env set STRIPE_KEY --from-env STRIPE_KEY      # CI
+ember env set STRIPE_KEY --from-env STRIPE_KEY --env prod   # CI
 ember env list --env prod                           # names only
 ember env set PUBLIC_URL https://app.example --var --env prod   # plain var in ember.json, sent by the next deploy
 ```
