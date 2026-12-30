@@ -57,7 +57,7 @@ function wiring(src: string): string[] {
   // `want(part, at)` puts a part's time among the candidates (#927: never before the wait of a part that failed).
   const want = all(from, (x) => ts.isVariableDeclaration(x) && text(x.name) === "want")[0];
   if (!calls(want, "candidates.push").some((c) => text(c).includes("this.parts.after(part,at)"))) problems.push("alarmCandidates' `want` does not push a candidate");
-  if (!calls(from, "want").some((c) => text(c).startsWith('want("authEvents",') && text(c).includes("this.nextInboxAt"))) problems.push("alarmCandidates does not push the inbox's time as a candidate");
+  if (!calls(from, "want").some((c) => text(c) === 'want("authEvents",Math.max(this.nextInboxAt,now))')) problems.push("alarmCandidates does not push the inbox's time as a candidate");
   if (!all(from, (x) => ts.isReturnStatement(x) && !!x.expression && text(x.expression) === "candidates").length) problems.push("alarmCandidates does not return its candidates");
   for (const [name, o] of Object.entries(RESETS)) {
     const body = methods.get(name);
