@@ -123,6 +123,22 @@ export function appCrons(x: unknown): CronDef[] {
   return list;
 }
 
+/**
+ * `list`, or an error when two of its crons have one name (#1106): the name is what `System` keeps a cron's last run by, and
+ * the shard its last minute. `cronJobs()` and a component refuse that by themselves; this is for a `CronDef[]`, and for the
+ * app's crons and its components' together.
+ */
+export function uniqueCrons<T extends { name: string }>(list: T[]): T[] {
+  const names = new Set<string>();
+  for (const c of list) {
+    const name = (c as T | null | undefined)?.name; // (An entry that is none is codegen's to refuse.)
+    if (name === undefined) continue;
+    if (names.has(name)) throw new Error(`cron "${name}" is defined twice: each cron needs a name of its own`);
+    names.add(name);
+  }
+  return list;
+}
+
 function nameOrNull(fn: CronDef["fn"]): string | null {
   try {
     return getFunctionName(fn as never);

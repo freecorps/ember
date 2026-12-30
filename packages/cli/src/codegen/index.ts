@@ -14,7 +14,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import type { ObjectShape, Shape } from "@freecorps/ember-values";
 import type { AuthTableDescriptor } from "@freecorps/ember-auth";
-import { composeApp, e2eeEnvelopeValidator, e2eeFunctionProblem, e2eeQueryOverlaps, type E2eeClientManifest, envDeclarationOf, type EnvDeclaration, isAppDefinition, isProjectionTable, isTriggersDefinition, resolveTriggers, shapeHasBlobs, schemaInService, splitFunctionName, type AppDefinition, type DashboardManifest, type E2eeManifest, type HttpRouter, type ReplicaTableSpec, type SchemaDefinition, type SchemaManifest, type TableManifest, type TypedRouteSpec } from "@freecorps/ember-server";
+import { composeApp, e2eeEnvelopeValidator, e2eeFunctionProblem, e2eeQueryOverlaps, type E2eeClientManifest, envDeclarationOf, type EnvDeclaration, isAppDefinition, isProjectionTable, isTriggersDefinition, resolveTriggers, shapeHasBlobs, schemaInService, splitFunctionName, uniqueCrons, type AppDefinition, type DashboardManifest, type E2eeManifest, type HttpRouter, type ReplicaTableSpec, type SchemaDefinition, type SchemaManifest, type TableManifest, type TypedRouteSpec } from "@freecorps/ember-server";
 import { authTodoWarning, explainAuthTodos } from "../auth-todo.ts";
 import { notMigratedWarning } from "../not-migrated.ts";
 import { authModeOf, dueRuntimeProblem, globalRuntimeProblem, loadProjectCode, projectionRuntimeProblem, projectionsOf, retainRuntimeProblem, runtimeColdRows, runtimeDueIndexes, runtimeGlobalIndexes, runtimeProjections, type LoadedProject } from "../build.ts";
@@ -483,7 +483,7 @@ export function buildManifest(loaded: LoadedProject): EmberManifest {
   const names = new Set(functions.map((f) => f.name));
   checkDueHandlers(composed.schema.manifest.tables, functions);
   // Component crons (hooks) are composed with absolute function names; they run like the app's.
-  const crons = [...loaded.crons, ...composed.crons].map((c, i) => {
+  const crons = uniqueCrons([...loaded.crons, ...composed.crons].map((c, i) => {
     const cron = (c ?? {}) as Record<string | symbol, unknown>;
     const fnRef = cron.fn as unknown;
     const fn = typeof fnRef === "string" ? fnRef : (fnRef as Record<symbol, unknown> | undefined)?.[Symbol.for("ember.functionName")];
@@ -491,7 +491,7 @@ export function buildManifest(loaded: LoadedProject): EmberManifest {
       throw new Error(`crons.ts: entry ${i} needs { name, schedule, shard, fn }`);
     if (!names.has(fn)) throw new Error(`crons.ts: "${cron.name}" runs unknown function "${fn}"`);
     return { name: cron.name, schedule: cron.schedule, shard: cron.shard, fn, ...(typeof cron.tz === "string" ? { tz: cron.tz } : {}) };
-  });
+  }));
   const app = loaded.app as { env?: Record<string, { isOptional: string }>; publicEnv?: readonly string[] } | undefined;
   const env = Object.entries(app?.env ?? {}).map(([name, val]) => ({ name, optional: val.isOptional === "optional", ...(app?.publicEnv?.includes(name) ? { public: true as const } : {}) }));
   const routes = ((loaded.http as HttpRouter | undefined)?.routes ?? []).flatMap((r) => (r.typed ? [r.typed] : []));
