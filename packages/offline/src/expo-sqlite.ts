@@ -7,7 +7,7 @@
 //   createEmberClient({ url, storage: expoSqliteStorage({ schema, queries: { messages } }) })
 
 import type { SqlDriver, SqlResult, SqlRow, SqlValue } from "@freecorps/ember-server";
-import { SqliteBackend } from "./sqlite.ts";
+import { SQLITE_COMPANIONS, SqliteBackend } from "./sqlite.ts";
 import { createOfflineStorage, type OfflineOptions, type OfflineStore } from "./store.ts";
 
 declare const require: (id: string) => any;
@@ -121,7 +121,7 @@ export function loadExpoSqlite(): OpenDatabaseSync | null {
   }
 }
 
-/** expo-sqlite's `deleteDatabaseSync` (database file, WAL and shm), when installed. */
+/** expo-sqlite's `deleteDatabaseSync`, when installed. */
 export function loadExpoSqliteDelete(): ((name: string) => void) | null {
   try {
     const m = require("expo-sqlite");
@@ -130,6 +130,26 @@ export function loadExpoSqliteDelete(): ((name: string) => void) | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * The database first: expo-sqlite refuses one that is open, and that one needs its WAL. Before 58 it deletes only the file
+ * that it is given, so a WAL that no clean close had emptied stayed, with its rows.
+ */
+function deleteAll(del: (name: string) => void, file: string): void {
+  const errors: unknown[] = [];
+  const tryOne = (f: string) => {
+    try {
+      del(f);
+    } catch (e) {
+      // (`DatabaseNotFoundException`, on both platforms.)
+      if (!/not found/i.test(String((e as Error)?.message ?? e))) errors.push(e);
+    }
+  };
+  tryOne(file);
+  // (One that stays does not keep the others.)
+  if (!errors.length) for (const x of SQLITE_COMPANIONS) tryOne(file + x);
+  if (errors.length) throw errors[0];
 }
 
 export interface ExpoSqliteStorageOptions extends OfflineOptions {
@@ -173,5 +193,5 @@ export function expoSqliteStorage(options: ExpoSqliteStorageOptions): OfflineSto
     return expoSqliteDriver(d);
   };
   const del = options.deleteDatabaseSync !== undefined ? options.deleteDatabaseSync : options.openDatabaseSync ? null : loadExpoSqliteDelete();
-  return createOfflineStorage(new SqliteBackend(options.schema, db, main, { ...options, ...(del ? { remove: (name: string) => del(`${name}.db`) } : {}) }), options);
+  return createOfflineStorage(new SqliteBackend(options.schema, db, main, { ...options, ...(del ? { remove: (name: string) => deleteAll(del, `${name}.db`) } : {}) }), options);
 }

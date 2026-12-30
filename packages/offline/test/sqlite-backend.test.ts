@@ -1,6 +1,6 @@
 // The SQLite backends' connection handling (PR 3B-1): shard databases open on demand under an LRU bound (migrated once
 // per session), expo-sqlite reuses prepared statements and relaxes fsync only where the server can resend the data.
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -291,6 +291,145 @@ describe("empty shard databases go; new ones vacuum incrementally", () => {
     await s.close();
   });
 
+  describe("clear() where a shard's file is damaged (#1012)", () => {
+    /** A device with a value in two shards and a mutation that waits, whose app starts again after `harm` was done to org:1's file. */
+    const device = async (harm: (path: string) => void, o: { remove?: boolean } = {}) => {
+      const dir = tmp();
+      const srv = engineServer();
+      srv.m("messages:send", { channel: "a", body: "a secret" });
+      const list = srv.q("messages:list", { channel: "a" });
+      const make = () =>
+        sqliteStorage({
+          schema,
+          queries: offlineQueries,
+          name: "m",
+          open: (n) => createNodeSqliteDriver(join(dir, `${n}.db`)),
+          ...(o.remove === false ? {} : { remove: (n: string) => rmSync(join(dir, `${n}.db`)) }),
+        });
+      const before = make();
+      await before.load();
+      await before.applyPatch(upd("org:1", list));
+      const [path] = files(dir).filter((f) => f !== "m.db").map((f) => join(dir, f));
+      await before.applyPatch(upd("org:2", list));
+      await before.persistPending.put({ mid: "x", shard: "org:1", fn: "messages:send", args: {}, createdAt: 1, identity: null } as never);
+      await before.close();
+      harm(path!);
+      const s = make();
+      await s.load();
+      return { s, list, make, damaged: path!, left: () => files(dir).filter((f) => f !== "m.db").map((f) => join(dir, f)) };
+    };
+    const noDatabase = (path: string) => writeFileSync(path, "not a database".repeat(1000));
+    /** The header is as it was: it opens, and the first look into a table fails. */
+    const badPages = (path: string) => {
+      const bytes = readFileSync(path);
+      writeFileSync(path, bytes.fill(0xff, 4096));
+    };
+
+    it.each([
+      ["it is no database", noDatabase],
+      ["its pages are", badPages],
+    ])("%s: the file goes, what waits stays, and the shard is stored again", async (_, harm) => {
+      const { s, list, make, damaged, left } = await device(harm);
+      await s.clear();
+      expect(left()).toEqual([]);
+      expect((s as unknown as { backend: SqliteBackend }).backend.storedShards()).toEqual([]);
+      expect((await s.persistPending.load()).map((r) => r.mid)).toEqual(["x"]);
+      await s.applyPatch(upd("org:1", list, 2));
+      expect(left()).toEqual([damaged]);
+      await s.close();
+      const again = make();
+      await again.load();
+      expect((await again.runQueryLocally(req("org:1")))!.value).toEqual(list);
+      await again.clear();
+      await again.close();
+    });
+
+    it("without `remove` it stays, and a read never deletes it", async () => {
+      const { s, damaged, left } = await device(noDatabase, { remove: false });
+      await expect(s.clear()).rejects.toThrow("file is not a database");
+      expect(left()).toContain(damaged);
+      await s.close();
+      const other = await device(noDatabase);
+      await expect(other.s.runQueryLocally(req("org:1"))).rejects.toThrow("file is not a database");
+      expect(other.left()).toContain(other.damaged);
+      await other.s.close();
+    });
+
+    it("one that another connection is writing to is not damaged: it stays, and the next clear() empties it", async () => {
+      const { s, damaged, left } = await device(() => undefined);
+      const other = createNodeSqliteDriver(damaged);
+      other.exec("BEGIN EXCLUSIVE");
+      await expect(s.clear()).rejects.toThrow("database is locked");
+      expect(left()).toEqual([damaged]);
+      other.exec("ROLLBACK");
+      other.close?.();
+      await s.clear();
+      expect((await s.runQueryLocally(req("org:1")))?.value ?? []).toEqual([]);
+      await s.close();
+    });
+
+    it("a file that cannot be deleted: it says so, and the next clear() tries again", async () => {
+      const { s, make, damaged, left } = await device(noDatabase);
+      const be = (s as unknown as { backend: { removeDb(n: string): void } }).backend;
+      const remove = be.removeDb;
+      be.removeDb = (n) => {
+        if (damaged.includes(n)) throw new Error("in use");
+        remove(n);
+      };
+      await expect(s.clear()).rejects.toThrow("in use");
+      expect(left()).toEqual([damaged]);
+      be.removeDb = remove;
+      await s.close();
+      // Also after a start: the shard is still in the list.
+      const next = make();
+      await next.load();
+      await next.clear();
+      expect(left()).toEqual([]);
+      await next.close();
+    });
+
+    it("one that is open and cannot be emptied is closed before its file goes, and opened as a new one", async () => {
+      const dir = tmp();
+      const srv = engineServer();
+      srv.m("messages:send", { channel: "a", body: "a secret" });
+      const list = srv.q("messages:list", { channel: "a" });
+      const events: string[] = [];
+      let malformed = false;
+      const make = () =>
+        sqliteStorage({
+          schema,
+          queries: offlineQueries,
+          name: "m",
+          open: (n) => {
+            const d = createNodeSqliteDriver(join(dir, `${n}.db`));
+            if (n === "m") return d;
+            return {
+              exec: (sql, ...p) => {
+                if (malformed && /^DELETE/.test(sql)) throw new Error("database disk image is malformed");
+                return d.exec(sql, ...p);
+              },
+              transaction: (f) => d.transaction(f),
+              close: () => (events.push("close"), d.close?.()),
+            };
+          },
+          remove: (n) => (events.push("remove"), rmSync(join(dir, `${n}.db`))),
+        });
+      const s = make();
+      await s.load();
+      await s.applyPatch(upd("org:1", list));
+      malformed = true;
+      await s.clear();
+      expect(events).toEqual(["close", "remove"]);
+      malformed = false;
+      await s.applyPatch(upd("org:1", list, 2));
+      await s.close();
+      const next = make();
+      await next.load();
+      expect((await next.runQueryLocally(req("org:1")))!.value).toEqual(list);
+      await next.close();
+    });
+  });
+
   it("new databases use auto_vacuum = INCREMENTAL; one created before keeps its mode", async () => {
     const dir = tmp();
     // A database from before: tables already there with auto_vacuum NONE.
@@ -333,6 +472,75 @@ describe("empty shard databases go; new ones vacuum incrementally", () => {
 });
 
 describe("expo-sqlite", () => {
+  it("clear() on a full disk takes the WAL too, which that close could not empty: up to 57 expo-sqlite deletes the one file it is given (#1012)", async () => {
+    const dir = tmp();
+    let [full, stuck] = [false, false];
+    /** One whose disk is full: no statement runs, and the checkpoint of a close fails, so that SQLite leaves the WAL. */
+    class Disk extends NodeExpoDatabase {
+      constructor(private readonly path: string) {
+        super(path);
+      }
+      override prepareSync(sql: string) {
+        if (full && !this.path.endsWith("m.db")) throw new Error("database or disk is full");
+        return super.prepareSync(sql);
+      }
+      override closeSync() {
+        const wal = full ? readFileSync(`${this.path}-wal`) : null;
+        super.closeSync();
+        if (wal) for (const x of ["-wal", "-journal"]) writeFileSync(`${this.path}${x}`, wal);
+      }
+    }
+    const s = expoSqliteStorage({
+      schema,
+      queries: offlineQueries,
+      name: "m",
+      openDatabaseSync: (n) => new Disk(join(dir, n)),
+      deleteDatabaseSync: (n) => {
+        if (!readdirSync(dir).includes(n)) throw new Error(`Database '${join(dir, n)}' not found`);
+        if (stuck && n.endsWith("-wal")) throw new Error(`Unable to delete the database file for '${n}' database`);
+        rmSync(join(dir, n));
+      },
+    });
+    const left = () => readdirSync(dir).filter((f) => !/^m\.db/.test(f));
+    const told = () => readdirSync(dir).filter((f) => readFileSync(join(dir, f)).includes("a secret"));
+    const srv = engineServer();
+    srv.m("messages:send", { channel: "a", body: "a secret" });
+    await s.load();
+    await s.applyPatch(upd("org:1", srv.q("messages:list", { channel: "a" })));
+    [full, stuck] = [true, true];
+    const why = await s.clear().then(() => null, (e: Error) => e);
+    expect([why?.message, (why?.cause as Error | undefined)?.message]).toEqual([expect.stringContaining("Unable to delete the database file"), "database or disk is full"]);
+    expect(told()).toEqual([expect.stringMatching(/^m-\w+\.db-wal$/)]);
+    stuck = false;
+    await s.clear();
+    expect([told(), left()]).toEqual([[], []]);
+    await s.close();
+  });
+
+  it("one that is open elsewhere is refused by expo-sqlite, and keeps its WAL", async () => {
+    const asked: string[] = [];
+    const dir = tmp();
+    const s = expoSqliteStorage({
+      schema,
+      queries: offlineQueries,
+      name: "m",
+      openDatabaseSync: (n) => new NodeExpoDatabase(join(dir, n)),
+      deleteDatabaseSync: (n) => {
+        asked.push(n);
+        throw new Error(`Unable to delete database '${n}' that is currently open. Close it prior to deletion.`);
+      },
+    });
+    await s.load();
+    const srv = engineServer();
+    await s.applyPatch(upd("org:1", srv.q("messages:list", { channel: "a" })));
+    const be = (s as unknown as { backend: SqliteBackend }).backend;
+    // (`SQLITE_PROTOCOL`: another connection has the locks.)
+    for (const why of ["locking protocol", "SQLITE_PROTOCOL: sqlite3 result code 15"]) expect([be.discard("org:1", new Error(why)), asked]).toEqual([false, []]);
+    expect(() => be.discard("org:1", new Error("disk I/O error"))).toThrow("currently open");
+    expect(asked).toEqual([expect.stringMatching(/^m-\w+\.db$/)]);
+    await s.close();
+  });
+
   it("prepares each statement once, and only the replica databases use synchronous = NORMAL", async () => {
     const srv = engineServer();
     for (let i = 0; i < 5; i++) srv.m("messages:send", { channel: "a", body: `m${i}` });

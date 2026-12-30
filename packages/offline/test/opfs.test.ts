@@ -43,7 +43,9 @@ function fakeOpfs() {
       let paused = false;
       const pool: SahPool = {
         OpfsSAHPoolDb: class {
-          constructor(file: string) {
+          constructor(name: string) {
+            // (As the real pool: encoded here, and not in `unlink`.)
+            const file = new URL(name, "file://localhost/").pathname;
             if (paused) throw new Error("pool paused");
             if (!fs.files.has(file)) {
               if (fs.files.size >= fs.capacity) throw new Error(`SAH pool is full. Cannot create file ${file}`);
@@ -293,6 +295,38 @@ describe("opfs storage (Node wiring over SQLite-Wasm)", () => {
     expect(opfs.dir(name)!.files.size).toBe(2);
     expect((await again.runQueryLocally({ ...at("org:2"), identity: null }))!.value).toEqual(list);
     await again.close();
+  });
+
+  it.each(["e", "my app", "aplicação"])("a shard left empty leaves none of the files that SQLite keeps beside a database in the pool either, in a storage named %j (#1012)", async (prefix) => {
+    const opfs = fakeOpfs();
+    const srv = engineServer();
+    srv.m("messages:send", { channel: "a", body: "hi" });
+    const list = srv.q("messages:list", { channel: "a" });
+    const args = { channel: "a" };
+    const name = `${prefix}-${Math.random().toString(36).slice(2)}`;
+    const s = await openOpfsStore({ name, schema, queries: offlineQueries, sqlite3: async () => opfs.module() });
+    await s.load();
+    const { files } = opfs.dir(name)!;
+    const main = [...files];
+    await s.applyPatch({ shard: "org:1", fn: "messages:list", args, argsJson: stableStringify(args), value: list, version: 1 });
+    const db = [...files].find((f) => !main.includes(f))!;
+    files.add(`${db}-journal`).add(`${db}-wal`);
+    await s.clear();
+    expect([...files]).toEqual(main);
+    await s.close();
+  });
+
+  it("a storage with `#` in its name, whose databases are all one file of the pool: no shard takes that file", async () => {
+    const opfs = fakeOpfs();
+    const name = `a#${Math.random().toString(36).slice(2)}`;
+    const s = await openOpfsStore({ name, schema, queries: offlineQueries, sqlite3: async () => opfs.module() });
+    await s.load();
+    const { files } = opfs.dir(name)!;
+    expect([...files]).toEqual(["/a"]);
+    const { removeDb } = (s as unknown as { backend: { removeDb(n: string): void } }).backend;
+    expect(() => removeDb(`${name}-1`)).toThrow('do not use "#" or "?"');
+    expect([...files]).toEqual(["/a"]);
+    await s.close();
   });
 
   it("shards opened while the pool grows top it up again once that growth settles; close waits for it", async () => {

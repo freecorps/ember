@@ -98,6 +98,18 @@ const t = {
     }
     return out;
   },
+  /** The files of the OPFS storage `name` that hold `text`. */
+  async holding(name: string, text: string): Promise<string[]> {
+    const out: string[] = [];
+    const walk = async (d: FileSystemDirectoryHandle): Promise<void> => {
+      for await (const [n, h] of (d as unknown as { entries(): AsyncIterable<[string, FileSystemHandle]> }).entries()) {
+        if (h.kind === "directory") await walk(h as FileSystemDirectoryHandle);
+        else if ((await (await (h as FileSystemFileHandle).getFile()).text()).includes(text)) out.push(n);
+      }
+    };
+    await walk(await (await navigator.storage.getDirectory()).getDirectoryHandle(`.ember-${name}`));
+    return out;
+  },
 };
 
 (globalThis as unknown as { t: typeof t }).t = t;
