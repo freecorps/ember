@@ -1528,24 +1528,19 @@ function sweepPending(ctx: Ctx, job: string): boolean {
   const kind = ctx.scheduler.get(job)?.state.kind;
   return kind === "pending" || kind === "inProgress";
 }
-/** Sends one `lib:sweep` run fails at most. */
-const SWEEP_BATCH = 200;
+/** Sends one `lib:sweep` run looks at, and how much of them it reads: a transaction reads 16 MiB, and failing one reads it again. */
+const SWEEP_PAGE = { numItems: 200, cursor: null, maximumBytesRead: 4 * 1024 * 1024 };
 /**
  * Fails the sends claimed past their lease; armed again for the oldest one still `sending`. Returns how many failed.
  * `by_claim` reads them oldest claim first, so the first one in its lease is the next sweep's time and everything
  * before it is past its lease. While `by_claim` backfills after a deploy, `by_status` (send order) stands in: a full
- * window may hide older claims after it, so the next sweep comes within `MAINTAIN_RETRY_MS`.
+ * page may hide older claims after it, so the next sweep comes within `MAINTAIN_RETRY_MS`.
  */
 function sweepSending(ctx: Ctx): number {
-  let rows: EmailDoc[];
-  let byClaim = true;
-  try {
-    rows = ctx.db.query("emails").withIndex("by_claim", (q) => q.eq("status", "sending")).take(SWEEP_BATCH) as EmailDoc[];
-  } catch (e) {
-    if ((e as EmberError).code !== "IndexNotReady") throw e;
-    byClaim = false;
-    rows = ctx.db.query("emails").withIndex("by_status", (q) => q.eq("status", "sending")).take(SWEEP_BATCH) as EmailDoc[];
-  }
+  const claimed = ifReady(() => ctx.db.query("emails").withIndex("by_claim", (q) => q.eq("status", "sending")).paginate(SWEEP_PAGE));
+  const byClaim = claimed !== undefined;
+  const { page, isDone } = claimed ?? ctx.db.query("emails").withIndex("by_status", (q) => q.eq("status", "sending")).paginate(SWEEP_PAGE);
+  const rows = page as EmailDoc[];
   let n = 0;
   let later = false;
   /** (As in `sweepSensitive`: the contents of sensitive sends are read here too.) */
@@ -1571,9 +1566,9 @@ function sweepSending(ctx: Ctx): number {
   }
   // This run is the pending sweep (or one ran by hand / by `lib:maintain`): forget it, or arm the next one if needed.
   const next =
-    n === SWEEP_BATCH || chars <= 0
+    (!isDone && n === rows.length) || chars <= 0
       ? ctx.now // more past their lease than one run takes
-      : later || (!byClaim && rows.length === SWEEP_BATCH)
+      : later || (!byClaim && !isDone)
         ? Math.min(ctx.now + MAINTAIN_RETRY_MS, (oldest ?? Infinity) + LEASE_MS)
         : oldest !== null
           ? oldest + LEASE_MS
@@ -2007,7 +2002,7 @@ export const emailFunctions = {
     }),
     /**
      * A send claimed more than LEASE_MS ago never finished (Worker died mid-send): fail it, never resend blind. Armed
-     * by `claim` (one job at a time; a run that finds nothing `sending` arms none); `lib:maintain` runs it too, daily.
+     * by `claim` (one job at a time; a run that finds nothing `sending` arms none); `lib:maintain` arms it too, daily.
      */
     sweep: internalMutation({
       args: {},
@@ -3074,7 +3069,7 @@ export const emailFunctions = {
     }),
 
     /**
-     * The one daily cron (04:00 UTC): the retention purge (`lib:purge`), and a fallback for what has its own job: fails
+     * The one daily cron (04:00 UTC): the retention purge (`lib:purge`), and a fallback for what has its own job: arms the sweep of
      * sends past their lease (`lib:sweep`, e.g. claimed by a version before the sweep job), wakes a snooze whose wake-up
      * job is gone, and fills `hasUnread` in on threads from before 0.7, a bounded batch per run, again at once while
      * there is more. Once that backfill finds nothing left it is marked done (`maintenance.hasUnread`) and never scans
@@ -3086,8 +3081,9 @@ export const emailFunctions = {
         let filled = 0;
         let woken = 0;
         let more = false;
-        const swept = sweepSending(ctx as unknown as Ctx);
-        // (In a run of its own: what is due may be much, and the rest of this does not wait for it.)
+        // (Each in a run of its own: what is due may be much, and the rest of this does not wait for it.)
+        const sending = ifReady(() => ctx.db.query("emails").withIndex("by_claim", (q) => q.eq("status", "sending")).first());
+        if (sending !== null) armSweep(ctx as unknown as Ctx, sending ? (sending.claimedAt ?? 0) + LEASE_MS : ctx.now);
         const hidden = ifReady(() => ctx.db.query("sensitive").withIndex("by_at").first());
         if (hidden) armJob(ctx as unknown as Ctx, "sensitive", hidden.at);
         // The purge was a cron of its own in the same minute; it continues in `lib:purge` jobs while there is more. A
@@ -3115,7 +3111,7 @@ export const emailFunctions = {
         } catch (e) {
           if ((e as EmberError).code !== "IndexNotReady") throw e;
           ctx.scheduler.runAfter(MAINTAIN_RETRY_MS, unsafeRef<"mutation">("lib:maintain"), {});
-          return { filled, more: false, waiting: true, ...(swept ? { swept } : {}), ...(purged ? { purged } : {}) };
+          return { filled, more: false, waiting: true, ...(purged ? { purged } : {}) };
         }
         // Every thread written since 0.7 has `hasUnread`: nothing left now means nothing left ever.
         if (!done && !more) setMaintenance(ctx as unknown as Ctx, "hasUnread", { done: true });
@@ -3134,7 +3130,7 @@ export const emailFunctions = {
           if ((e as EmberError).code !== "IndexNotReady") throw e;
         }
         if (more) ctx.scheduler.runAfter(0, unsafeRef<"mutation">("lib:maintain"), {});
-        return { filled, more, ...(woken ? { woken } : {}), ...(swept ? { swept } : {}), ...(purged ? { purged } : {}) };
+        return { filled, more, ...(woken ? { woken } : {}), ...(purged ? { purged } : {}) };
       },
     }),
   },

@@ -6,6 +6,14 @@ import { email, TransportError } from "../src/index.ts";
 import { describe, expect, test } from "vitest";
 import { event, fakeTransport, harness, inbound, inboxHarness, probe, schema } from "./harness.ts";
 
+/** As after a deploy that added `by_claim`. */
+function claimIndexBackfills(h: ReturnType<typeof harness>): void {
+  const tbl = String(h.driver.exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '%emails' AND name NOT LIKE '%\\_%' ESCAPE '\\'`).rows[0]!.name);
+  h.driver.exec(`CREATE TABLE IF NOT EXISTS "_ember_indexes" ("tbl" TEXT NOT NULL, "name" TEXT NOT NULL, "kind" TEXT NOT NULL, "cursor" INTEGER NOT NULL, "until" INTEGER NOT NULL, PRIMARY KEY ("tbl", "name")) STRICT`);
+  h.driver.exec(`INSERT INTO "_ember_indexes" VALUES (?, 'by_claim', 'db', 0, 0)`, tbl);
+  h.engine.migrate();
+}
+
 describe("sending", () => {
   test("send is atomic with the calling mutation; delivery goes through the transport", async () => {
     const h = harness();
@@ -179,15 +187,32 @@ describe("sending", () => {
     expect(fresh.every((id) => h.get(id).status === "sending")).toBe(true);
   });
 
+  test.each([["the sweep", false], ["the sweep while by_claim backfills", true]])("%s goes on in more runs when the bodies are more than a transaction reads", async (_, backfills) => {
+    const h = harness({ rateLimit: { rate: 1_000_000, period: 60_000 } });
+    fakeTransport();
+    const text = "x".repeat(400_000);
+    // 20 MB, where a transaction reads 16 MiB.
+    const ids = Array.from({ length: 50 }, (_, i) => h.mutate("@email/lib:send", { from: "x@acme.test", to: `u${i}@user.test`, subject: "s", text }).id as string);
+    for (const id of ids) h.mutate("@email/lib:claim", { emailId: id });
+    if (backfills) claimIndexBackfills(h);
+    // Its job was lost: the daily run arms it, and does not sweep by itself.
+    h.jobs().length = 0;
+    h.advance(11 * 60_000);
+    h.mutate("@email/lib:maintain", {});
+    expect([h.jobs().map((j) => j.fn), ids.filter((id) => h.get(id).status === "failed")]).toEqual([["@email/lib:sweep"], []]);
+    h.resetCounters();
+    await h.tick();
+    expect([ids.every((id) => h.get(id).status === "failed"), h.jobs()]).toEqual([true, []]);
+    // (Ten of them are 4 MB.)
+    expect(h.counters.scheduled["@email/lib:sweep"]).toBe(4);
+  });
+
   test("while by_claim backfills after a deploy, the sweep falls back to send order (and claims or maintain do not fail)", () => {
     const h = harness();
     fakeTransport();
     const r = h.mutate("app:signup", { email: "ana@user.test" });
     h.mutate("@email/lib:claim", { emailId: r.id });
-    const tbl = String(h.driver.exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '%emails' AND name NOT LIKE '%\\_%' ESCAPE '\\'`).rows[0]!.name);
-    h.driver.exec(`CREATE TABLE IF NOT EXISTS "_ember_indexes" ("tbl" TEXT NOT NULL, "name" TEXT NOT NULL, "kind" TEXT NOT NULL, "cursor" INTEGER NOT NULL, "until" INTEGER NOT NULL, PRIMARY KEY ("tbl", "name")) STRICT`);
-    h.driver.exec(`INSERT INTO "_ember_indexes" VALUES (?, 'by_claim', 'db', 0, 0)`, tbl);
-    h.engine.migrate();
+    claimIndexBackfills(h);
     expect(() => h.query("@email/lib:get", { id: r.id })).not.toThrow();
     h.advance(11 * 60_000);
     expect(h.mutate("@email/lib:sweep", {})).toBe(1);
