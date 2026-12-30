@@ -3,7 +3,7 @@
 // every release.
 
 import { existsSync, lstatSync, readFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve } from "../paths.ts";
 
 const PKG = "@convex-dev/better-auth";
 const LOCKS: ReadonlyArray<readonly [file: string, version: RegExp]> = [

@@ -5,12 +5,12 @@
 
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join, relative } from "node:path";
 import ts from "typescript";
+import { dirname, join, relative } from "../paths.ts";
 import { CLI_ROOT } from "../source.ts";
 import { editText, exportsOf, missingExport, rewriteTest, TEST_COMPONENTS, testComponents, testComponentsFile, type TestPlace, type TestResult } from "../migrate/test-files.ts";
 import { type Left, readConfig } from "./config.ts";
-import { type ClientOptions, findLayout, inside, type Layout, moduleOf, posix, readJson, Resolver, type Through } from "./find.ts";
+import { type ClientOptions, findLayout, inside, type Layout, moduleOf, readJson, Resolver, type Through } from "./find.ts";
 import { GUARD, MODULES } from "./names.ts";
 import { type Counted, type Holds, planNative } from "./native.ts";
 import { renderReport } from "./report.ts";
@@ -55,10 +55,10 @@ export function migrateClient(options: ClientOptions = {}): ClientResult {
   const layout = findLayout(options);
   const { cwd, convexDir, emberDir } = layout;
   if (!options.dryRun && !existsSync(join(emberDir, "_generated")))
-    throw new Error(`${posix(relative(cwd, join(emberDir, "_generated")))} is not there. The clients import from it: run \`ember migrate convex\` and \`ember codegen\` first (--dry-run and --check work without it)`);
+    throw new Error(`${relative(cwd, join(emberDir, "_generated"))} is not there. The clients import from it: run \`ember migrate convex\` and \`ember codegen\` first (--dry-run and --check work without it)`);
   const resolver = new Resolver(layout);
   const cx: Context = { resolver, uploads: uploadFunctions(layout), harnesses: resolver.harnesses(), ...(options.native && { native: true }) };
-  const name = (path: string) => posix(relative(cwd, path));
+  const name = (path: string) => relative(cwd, path);
 
   const findings: Finding[] = [];
   const out: { path: string; text: string }[] = [];
@@ -165,7 +165,7 @@ export function migrateClient(options: ClientOptions = {}): ClientResult {
       // (Its hooks are Ember's, and the `api` it gives them is Convex's until the alias is changed.)
       if (!t.types) p.stays.add(t.name);
     }
-    const config = JS_CONFIG.test(posix(path));
+    const config = JS_CONFIG.test(path);
     const { edits, needs, imports } = native?.plans.get(path) ?? { ...r, imports: r.edits.length };
     for (const n of needs) p.needs.add(n);
     for (const m of r.moved) p.moved.add(m);
@@ -190,7 +190,7 @@ export function migrateClient(options: ClientOptions = {}): ClientResult {
   // After the rest: an alias can lead to Ember's folder when nothing that is left needs the old one.
   let left: Left[] | undefined;
   for (const { path, source, edits, imports } of configs) {
-    const c = readConfig(path, source, { layout, resolver, severity: LINT_CONFIG.test(posix(path)) ? "review" : "manual", left: () => (left ??= importsLeft()) });
+    const c = readConfig(path, source, { layout, resolver, severity: LINT_CONFIG.test(path) ? "review" : "manual", left: () => (left ??= importsLeft()) });
     findings.push(...c.findings.map((f) => ({ file: name(path), ...f })));
     if (!edits.length && !c.edits.length) continue;
     files.push({ file: name(path), imports: imports + c.edits.length });
@@ -206,7 +206,7 @@ export function migrateClient(options: ClientOptions = {}): ClientResult {
     packageOf(path).stays.add(name(path));
   }
   for (const t of through.values()) {
-    const to = posix(relative(dirname(t.file), emberDir)) || ".";
+    const to = relative(dirname(t.file), emberDir) || ".";
     const what = t.package ? `\`${t.name}\` leads to the Convex folder. Make it lead to the same modules in \`${to}\`` : `the alias \`${t.name}\` leads to the Convex folder. Point it at the same place in \`${to}\`, here and in the config of the bundler and of the tests if they have it`;
     findings.push({ file: name(t.file), line: t.line, severity: "manual", code: "alias", message: `${what}: ${t.imports} import${t.imports === 1 ? "" : "s"} in ${t.files.size} file${t.files.size === 1 ? "" : "s"} go${t.imports === 1 ? "es" : ""} through it, and need${t.imports === 1 ? "s" : ""} no edit` });
   }
@@ -253,7 +253,7 @@ export function migrateClient(options: ClientOptions = {}): ClientResult {
 /** What the app's tests may install. With the Convex folder gone, only that Better Auth is there is known. */
 function installsOf({ convexDir, emberDir }: Layout): TestPlace["components"] {
   if (!existsSync(convexDir)) return { auth: new Set(existsSync(join(emberDir, "auth.config.ts")) ? ["betterAuth"] : []), local: [], entries: new Map(), triggers: new Set() };
-  const files = ts.sys.readDirectory(convexDir, [".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs"], ["**/node_modules", "**/_generated"]).map((f) => posix(relative(convexDir, f)));
+  const files = ts.sys.readDirectory(convexDir, [".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs"], ["**/node_modules", "**/_generated"]).map((f) => relative(convexDir, f));
   return testComponents(convexDir, files, (f) => readFileSync(join(convexDir, f), "utf8"));
 }
 
@@ -271,7 +271,7 @@ function globInEmber({ cwd, convexDir, emberDir }: Layout, file: string, pattern
     return convex.startsWith(dir) ? undefined : pattern;
   }
   const to = join(emberDir, dir.slice(convex.length));
-  const now = path!.startsWith("/") ? `/${posix(relative(cwd, to))}` : posix(relative(dirname(file), to));
+  const now = path!.startsWith("/") ? `/${relative(cwd, to)}` : relative(dirname(file), to);
   return `${not}${/^[./]/.test(now) ? now : `./${now}`}${now.endsWith("/") ? "" : "/"}${path!.slice(fixed.length)}`;
 }
 
@@ -354,7 +354,7 @@ function uploadFunctions({ convexDir, emberDir }: Layout): Set<string> {
       if (!source.includes("generateUploadUrl")) continue;
       for (const s of ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true).statements) {
         if (!ts.isVariableStatement(s)) continue;
-        for (const d of s.declarationList.declarations) if (ts.isIdentifier(d.name) && d.initializer?.getText().includes("generateUploadUrl")) found.add(`${posix(relative(dir, moduleOf(path)))}:${d.name.text}`);
+        for (const d of s.declarationList.declarations) if (ts.isIdentifier(d.name) && d.initializer?.getText().includes("generateUploadUrl")) found.add(`${relative(dir, moduleOf(path))}:${d.name.text}`);
       }
     }
   }
@@ -370,7 +370,7 @@ function inJson(path: string, layout: Layout, resolver: Resolver): (Omit<Finding
   return Object.entries(paths).flatMap(([alias, to]) => {
     if (layout.convexDir === layout.emberDir || !Array.isArray(to) || !to.some((t) => typeof t === "string" && /(^|\/)convex(\/|$)/.test(t))) return [];
     const line = lines.findIndex((l) => l.includes(JSON.stringify(alias))) + 1;
-    return [{ alias, line: Math.max(line, 1), severity: "review" as const, code: "alias", message: `the alias \`${alias}\` leads to the Convex folder: point it at \`${posix(relative(dirname(path), layout.emberDir))}\`, or remove it` }];
+    return [{ alias, line: Math.max(line, 1), severity: "review" as const, code: "alias", message: `the alias \`${alias}\` leads to the Convex folder: point it at \`${relative(dirname(path), layout.emberDir)}\`, or remove it` }];
   });
 }
 

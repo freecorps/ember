@@ -13,6 +13,7 @@ import { Analysis } from "../src/migrate/analyze.ts";
 import { migrateCommand } from "../src/migrate/command.ts";
 import { migrateConvex, rootsJson, type MigrateOptions, type MigrateResult } from "../src/migrate/index.ts";
 import { isLeftOut, leftOutFile } from "../src/migrate/left-out.ts";
+import { posix } from "../src/paths.ts";
 import { CONFIG, HTTP, setup } from "./better-auth-app.ts";
 import { convexGenerated } from "./convex-oracle.ts";
 import { TMP } from "./helpers.ts";
@@ -327,7 +328,7 @@ export const add = write({ args: { body: v.string() }, handler: async (ctx, a) =
     const dir = write(APP);
     const src = join(dir, "convex");
     const first = migrateConvex({ src, inPlace: true, leaveOut: true });
-    expect(first.written).toContain(join(src, "access.ts"));
+    expect(first.written).toContain(posix(join(src, "access.ts")));
     fails.clear();
     const text = readFileSync(join(src, "access.ts"), "utf8");
     for (const line of ACCESS.split("\n")) expect(text).toContain(line && `// ${line}`);

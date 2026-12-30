@@ -12,6 +12,7 @@ import ts from "typescript";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { RENAMED, SAME_NAME, VALUES_ONLY } from "../src/migrate/apis.ts";
 import { migrateConvex, verifyMigration, type MigrateResult } from "../src/migrate/index.ts";
+import { posix } from "../src/paths.ts";
 import { TMP } from "./helpers.ts";
 
 const FIXTURE = fileURLToPath(new URL("./fixtures/convex-app/convex", import.meta.url));
@@ -416,6 +417,18 @@ export const me = query(async (ctx) => {
     expect(r.files.find((f) => f.file === "convex.config.ts")!.status).toBe("skipped");
   });
 
+  it("does not say that every function is converted when it found none (#1034)", () => {
+    const converted = "Nothing: every query and mutation converted.";
+    const none = snippet("none", { "limits.ts": "export const MAX = 3;\n" });
+    expect(none.report).not.toContain(converted);
+    expect(none.report).toMatch(/Nothing: no query or mutation was found in `.*migrate-none-\d+\/convex\/`/);
+    expect(snippet("empty", { "README.md": "none yet\n" }).report).toContain("no query or mutation was found");
+    // (One that was synchronous already is one.)
+    const some = snippet("some", { "a.ts": `${SERVER_IMPORTS}export const one = query({ args: {}, handler: () => 1 });\n` });
+    expect(some.manual).toBe(0);
+    expect(some.report).toContain(converted);
+  });
+
   it("maps imports: renamed types, DataModel and components to _generated/server, unknown names kept and reported", () => {
     const r = snippet("imports", {
       "lib.ts": `import type { GenericQueryCtx, UserIdentity, DocumentByName } from "convex/server";
@@ -457,7 +470,7 @@ export const mutation = customMutation(raw, customCtx(triggers.wrapDB));
       const r = migrateConvex({ src: dir, inPlace: true });
       const text = readFileSync(join(dir, "triggers.ts"), "utf8");
       expect(text).toBe(`import { defineTriggers } from "./_generated/server";\nimport { notesTrigger } from "./fns";\n${registry}\nexport default defineTriggers({\n  notes: [notesTrigger],\n});\n`);
-      expect(r.written).toContain(join(dir, "triggers.ts"));
+      expect(r.written).toContain(posix(join(dir, "triggers.ts")));
       expect(r.files.find((f) => f.file === "triggers.ts")).toMatchObject({ status: "converted", changes: { triggers: 1 } });
       expect(readFileSync(join(dir, "fns.ts"), "utf8")).toContain("export const notesTrigger = ");
       // Again: nothing left to write.

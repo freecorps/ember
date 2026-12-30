@@ -8,12 +8,11 @@
 // rule of the codemod sees them as modules of the app, and none knows where they came from but by `Analysis.name`.
 
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import ts from "typescript";
+import { basename, dirname, join, posix, relative, resolve } from "../paths.ts";
 import type { Finding } from "./analyze.ts";
 
 const CODE = /\.([cm]?ts|tsx|[cm]?js|jsx)$/;
-const posix = (p: string) => p.split(sep).join("/");
 const within = (dir: string, file: string) => file === dir || file.startsWith(dir.endsWith("/") ? dir : `${dir}/`);
 /** Convex's server APIs (`convex/server`, `@convex-dev/better-auth`...), not the clients a front end imports. */
 const isConvex = (m: string) => /^(convex|convex-helpers|@convex-dev\/[^/]+)(\/|$)/.test(m) && !/^(convex|convex-helpers|@convex-dev\/[^/]+)\/(react|browser|nextjs|client)/.test(m);
@@ -94,14 +93,14 @@ class Project {
     this.src = src;
     this.root = projectRoot(src);
     // Convex's generated files may not be there (they are often not committed): an alias to one is read all the same.
-    const generated = new RegExp(`^${posix(src).replace(/[^\w/]/g, "\\$&")}/_generated/(api|server|dataModel)\\.d\\.ts$`);
-    this.host = { fileExists: (f) => generated.test(f) || ts.sys.fileExists(f), readFile: ts.sys.readFile, directoryExists: (d) => d === `${posix(src)}/_generated` || ts.sys.directoryExists(d), realpath: (f) => this.here(ts.sys.realpath?.(f) ?? f) };
+    const generated = new RegExp(`^${src.replace(/[^\w/]/g, "\\$&")}/_generated/(api|server|dataModel)\\.d\\.ts$`);
+    this.host = { fileExists: (f) => generated.test(f) || ts.sys.fileExists(f), readFile: ts.sys.readFile, directoryExists: (d) => d === `${src}/_generated` || ts.sys.directoryExists(d), realpath: (f) => this.here(ts.sys.realpath?.(f) ?? f) };
     this.real = posix(ts.sys.realpath?.(this.root) ?? this.root);
   }
 
   /** A real path as the project names it, when its own folder is reached through a link. */
   private here(file: string): string {
-    return within(this.real, posix(file)) ? `${posix(this.root)}${posix(file).slice(this.real.length)}` : file;
+    return within(this.real, posix(file)) ? `${this.root}${posix(file).slice(this.real.length)}` : file;
   }
   /** How the files of a folder resolve an import: `paths` and `baseUrl` of the nearest tsconfig.json, as Convex's bundler does. */
   config(dir: string): { options: ts.CompilerOptions; cache: ts.ModuleResolutionCache } {
@@ -192,20 +191,20 @@ class Project {
     const alias = !relativeTo && (mapped || spec.startsWith("#"));
     if (!relativeTo && !alias && !options.baseUrl && !this.isWorkspace(from, spec)) return { kind: "package" };
     if (relativeTo) {
-      const path = posix(resolve(dirname(from), spec));
+      const path = resolve(dirname(from), spec);
       if (/\/_generated(\/|$)/.test(path)) return { kind: "generated", path: path.replace(/(\.d)?\.[jt]s$/, ""), alias: false };
     }
     const found = ts.resolveModuleName(spec, from, options, this.host, cache).resolvedModule;
     const path = found?.resolvedFileName;
     if (path && !path.includes("/node_modules/")) {
-      if (within(`${posix(this.src)}/_generated`, path)) return { kind: "generated", path: path.replace(/(\.d)?\.[jt]s$/, ""), alias: true };
+      if (within(`${this.src}/_generated`, path)) return { kind: "generated", path: path.replace(/(\.d)?\.[jt]s$/, ""), alias: true };
       // Another package of the workspace, by its name or an alias: read to know whether it reaches Convex, and left as it is.
-      if (!relativeTo && !this.own(path) && !within(posix(this.src), path)) return { kind: "module", path, alias: false, linked: true };
+      if (!relativeTo && !this.own(path) && !within(this.src, path)) return { kind: "module", path, alias: false, linked: true };
       return { kind: CODE.test(path) && !/\.d\.[a-z]+$/.test(path) ? "module" : "asset", path, alias: !relativeTo };
     }
     if (path || (!relativeTo && !alias)) return { kind: !path && this.isLocal(from, spec) ? "unknown" : "package" };
     const plain = resolve(dirname(from), spec.replace(/\?[^/]*$/, ""));
-    return relativeTo && existsSync(plain) && statSync(plain).isFile() ? { kind: "asset", path: posix(plain), alias: false } : { kind: "unknown" };
+    return relativeTo && existsSync(plain) && statSync(plain).isFile() ? { kind: "asset", path: plain, alias: false } : { kind: "unknown" };
   }
 }
 
@@ -213,11 +212,10 @@ class Project {
  * The server modules that `files` (the folder's own, relative to `src`) import from outside it. `taken` are the folder's
  * paths, none of which a copy may have; `sibling`: the output is next to the folder, where its aliases mean the same.
  */
-export function outsideModules(srcDir: string, files: readonly string[], taken: readonly string[] = files, sibling = true): OutsideModules {
-  const src = posix(srcDir);
-  const project = new Project(srcDir);
+export function outsideModules(src: string, files: readonly string[], taken: readonly string[] = files, sibling = true): OutsideModules {
+  const project = new Project(src);
   const inside = (file: string) => within(src, file);
-  const name = (file: string) => posix(relative(srcDir, file));
+  const name = (file: string) => relative(src, file);
   const roots = files.filter((f) => !NOT_ROOT.test(basename(f))).map((f) => project.module(`${src}/${f}`));
   const left = new Set(files.filter((f) => NOT_ROOT.test(basename(f))).map((f) => `${src}/${f}`));
   for (const m of roots) for (const { to } of m.imports) if (to.kind === "module" && left.delete(to.path)) roots.push(project.module(to.path));
@@ -261,7 +259,7 @@ export function outsideModules(srcDir: string, files: readonly string[], taken: 
 
   const free = (dir: string): string => (taken.some((f) => f === dir || f.startsWith(`${dir}/`)) ? free(`_ember${dir[1]!.toUpperCase()}${dir.slice(2)}`) : dir);
   const place = `${src}/${free("_server")}`;
-  const moved = (path: string) => `${place}/${posix(relative(project.root, path))}`;
+  const moved = (path: string) => `${place}/${relative(project.root, path)}`;
   const texts = new Map<string, string>();
   const rewrite = (m: Module): void => {
     const copy = copied.has(m.file);
@@ -274,11 +272,11 @@ export function outsideModules(srcDir: string, files: readonly string[], taken: 
         // An alias to plain code means the same from the output, unless that is somewhere else.
         if (inside(m.file) && sibling && to.kind !== "generated" && !inside(to.path) && !copied.has(to.path)) continue;
         path = to.kind === "asset" ? to.path.replace(/\.d\.[mc]?ts$/, "") : to.path.replace(CODE, "") + (CODE.exec(literal.text)?.[0] ?? "");
-      } else if (literal.text.startsWith(".")) path = posix(resolve(dirname(m.file), literal.text));
+      } else if (literal.text.startsWith(".")) path = resolve(dirname(m.file), literal.text);
       else continue;
       const there = to.kind === "module" && copied.has(to.path) ? moved(path) : path;
       if (!copy && there === path && !(to.kind !== "unknown" && to.alias)) continue;
-      const spec = posix(relative(at, there)) || ".";
+      const spec = relative(at, there) || ".";
       const text = spec.startsWith(".") ? spec : `./${spec}`;
       if (text !== literal.text) e.push({ start: literal.getStart(m.sf) + 1, end: literal.end - 1, text });
     }
@@ -311,7 +309,7 @@ export function outsideModules(srcDir: string, files: readonly string[], taken: 
     texts,
     plain: [...seen.keys()].filter((f) => !reaches.has(f)).map(name),
     linked: new Set([...roots, ...seen.values()].flatMap((m) => m.imports.flatMap((i) => (i.to.kind === "module" && i.to.linked ? [name(i.to.path)] : [])))),
-    options: project.config(srcDir).options,
+    options: project.config(src).options,
     findings,
     review: (copy, state) => {
       const file = [...copied.keys()].find((f) => name(moved(f)) === copy)!;
@@ -328,8 +326,8 @@ export function rebased(text: string, file: string, src: string, outDir: string)
   for (const { literal } of importsOf(sf).reverse()) {
     if (!literal?.text.startsWith(".")) continue;
     const path = resolve(dirname(join(src, file)), literal.text);
-    if (within(posix(src), posix(path))) continue;
-    out = `${out.slice(0, literal.getStart(sf) + 1)}${posix(relative(dirname(join(outDir, file)), path))}${out.slice(literal.end - 1)}`;
+    if (within(src, path)) continue;
+    out = `${out.slice(0, literal.getStart(sf) + 1)}${relative(dirname(join(outDir, file)), path)}${out.slice(literal.end - 1)}`;
   }
   return out;
 }

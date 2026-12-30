@@ -3,9 +3,9 @@
 // Vitest's with that name). An alias of the functions folder is made to lead to Ember's; the rest is for a person.
 
 import { existsSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import ts from "typescript";
-import { inside, type Layout, posix, type Resolver } from "./find.ts";
+import { basename, dirname, isAbsolute, join, posix, relative, resolve } from "../paths.ts";
+import { inside, type Layout, type Resolver } from "./find.ts";
 import type { Edit, Finding } from "./rewrite.ts";
 import { configReader } from "./vite-alias.ts";
 
@@ -31,10 +31,10 @@ function braces(pattern: string): string[] {
 
 /** Whether a path or a pattern, written in `base`, names the folder `dir` or something in it. (`**\/*.ts` names no folder.) */
 function names(pattern: string, base: string, dir: string): boolean {
-  const wanted = posix(dir).split("/").filter(Boolean);
+  const wanted = dir.split("/").filter(Boolean);
   return braces(posix(pattern).replace(/^!/, "")).some((p) => {
     const up = /^(\.\.?(\/|$))*/.exec(p)![0];
-    const start = p.startsWith("/") ? [] : posix(resolve(base, up)).split("/").filter(Boolean);
+    const start = isAbsolute(p) ? [] : resolve(base, up).split("/").filter(Boolean);
     const own = p.slice(up.length).split("/").filter((x) => x && x !== ".");
     const segments = [...start, ...own];
     const matches = (i: number, j: number, end: number): boolean => {
@@ -60,7 +60,7 @@ export function readConfig(file: string, source: string, cx: { layout: Layout; r
     const line = sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1;
     if (!out.findings.some((f) => f.line === line)) out.findings.push({ line, severity, code: "config", message });
   };
-  const own = convexDir === emberDir ? undefined : posix(relative(cwd, emberDir)) || ".";
+  const own = convexDir === emberDir ? undefined : relative(cwd, emberDir) || ".";
   const config = configReader(sf, file);
 
   const inFunctions = (path: string): boolean => {
@@ -90,7 +90,7 @@ export function readConfig(file: string, source: string, cx: { layout: Layout; r
       if (done.has(to) || old === undefined || !isAbsolute(old) || !inside(convexDir, resolve(old))) continue;
       done.add(to);
       const now = join(emberDir, relative(convexDir, resolve(old)));
-      const target = posix(relative(dir, now)) || ".";
+      const target = relative(dir, now) || ".";
       const base = name.replace(/\/$/, "");
       const uses = cx.left().filter((l) => l.specifier === base || l.specifier.startsWith(`${base}/`));
       const lacks = uses.filter((l) => !hasModule(join(now, l.specifier.slice(base.length))));

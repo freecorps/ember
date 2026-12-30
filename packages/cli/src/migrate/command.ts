@@ -1,8 +1,8 @@
 // `ember migrate convex` argument handling (the codemod itself is in index.ts).
 
 import { writeFileSync } from "node:fs";
-import { relative } from "node:path";
 import { parseArgs } from "node:util";
+import { relative } from "../paths.ts";
 import { checkLibraries, libraryLines, migrateConvex, rootsJson } from "./index.ts";
 import { behind } from "./report.ts";
 import { verifyMigration } from "./verify.ts";

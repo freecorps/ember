@@ -1,7 +1,7 @@
 // The markdown report of `ember migrate convex`: summary, the root causes (roots.ts), the items that need a human
 // (manual first), "use node" files, generated errors and triggers, then what changed per file and the next steps.
 
-import { relative } from "node:path";
+import { relative } from "../paths.ts";
 import type { CronClass, CronReport } from "./crons.ts";
 import { librarySection } from "./deps.ts";
 import type { MigrateOptions, MigrateResult } from "./index.ts";
@@ -102,7 +102,7 @@ export function renderReport(r: Omit<MigrateResult, "report">, options: MigrateO
 
   const item = (f: (typeof r.findings)[number], box: boolean) => `- ${box ? "[ ] " : ""}\`${f.file}:${f.line}\` **${f.code}**: ${f.message}`;
   out.push("## Needs a decision", "");
-  out.push(manual.length ? manual.map((f) => item(f, true)).join("\n") : "Nothing: every query and mutation converted.", "");
+  out.push(manual.length ? manual.map((f) => item(f, true)).join("\n") : r.hasFunctions ? "Nothing: every query and mutation converted." : `Nothing: no query or mutation was found in \`${relative(process.cwd(), r.src) || "."}/\`. If the app has some, this is not its functions folder (\`--src\`).`, "");
   if (review.length) out.push("## To review", "", review.map((f) => item(f, false)).join("\n"), "");
   if (useNode.length) out.push('## "use node" files (PLAN §22 L13)', "", "| File | Imports |", "|---|---|", ...useNode.map((f) => `| \`${f.file}\` | ${esc(f.message.replace(/^.*imports: /, ""))} |`), "");
   out.push(...cronSection(r.crons));

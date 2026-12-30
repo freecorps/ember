@@ -177,16 +177,31 @@ export class CfClient {
 
 const backoff = (attempt: number) => Math.min(8000, 500 * 2 ** attempt) + Math.floor(Math.random() * 250);
 
+/**
+ * How to run `npx wrangler auth token`. On Windows npx is `npx.cmd`, which Node starts only through a shell. cmd.exe looks into the folder it
+ * runs in before PATH: not here.
+ */
+export function wranglerToken(platform: NodeJS.Platform = process.platform): { file: string; args: string[]; shell: boolean; env: Record<string, string> } {
+  const windows = platform === "win32";
+  return { file: windows ? "npx.cmd" : "npx", args: ["--yes", "wrangler", "auth", "token"], shell: windows, env: windows ? { NoDefaultCurrentDirectoryInExePath: "1" } : {} };
+}
+
 /** CLOUDFLARE_API_TOKEN, else the wrangler OAuth token (`npx wrangler auth token`). Never printed. */
 export function resolveToken(env: NodeJS.ProcessEnv = process.env): string {
   const t = env.CLOUDFLARE_API_TOKEN ?? env.CF_API_TOKEN;
   if (t) return t;
+  const { file, args, shell, env: more } = wranglerToken();
+  let why = "";
   try {
-    const out = execFileSync("npx", ["--yes", "wrangler", "auth", "token"], { stdio: ["ignore", "pipe", "ignore"], timeout: 60_000, cwd: tmpdir() }).toString();
+    const out = execFileSync(file, args, { stdio: ["ignore", "pipe", "ignore"], timeout: 60_000, cwd: tmpdir(), shell, env: { ...env, ...more } }).toString();
     const token = out.trim().split("\n").pop()?.trim();
     if (token) return token;
-  } catch {
-    // fall through
+  } catch (e) {
+    const { code, status } = e as NodeJS.ErrnoException & { status?: number | null };
+    if (code === "ENOENT") why = "npx was not found, so a login of wrangler could not be read";
+    else if (code === "ETIMEDOUT") why = "`npx wrangler auth token` gave no answer in 60 seconds";
+    // (On Windows also when there is no npx: the shell says so, and ends with 1.)
+    else why = `\`npx wrangler auth token\` failed${typeof status === "number" ? ` with exit code ${status}` : ""}`;
   }
-  throw new Error("No Cloudflare token: set CLOUDFLARE_API_TOKEN or log in with `npx wrangler login`.");
+  throw new Error(`No Cloudflare token: set CLOUDFLARE_API_TOKEN or log in with \`npx wrangler login\`${why && ` (${why})`}.`);
 }

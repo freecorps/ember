@@ -1,8 +1,8 @@
 // `ember migrate convex --verify`: `ember codegen` + `tsc --noEmit` on the converted folder, listing what is left.
 
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { dirname, join, relative, sep } from "node:path";
 import ts from "typescript";
+import { dirname, join, relative } from "../paths.ts";
 import { codegen } from "../codegen/index.ts";
 import { projectFrom, type EmberConfigFile } from "../config.ts";
 import { shareDeclarations } from "../shared-sources.ts";
@@ -31,7 +31,7 @@ function sources(dir: string, out: string[] = []): string[] {
  */
 export async function verifyMigration(dir: string, opts: { root?: string; compilerOptions?: ts.CompilerOptions } = {}): Promise<VerifyResult> {
   const root = opts.root ?? dirname(dir);
-  const config = { project: "migrated", compatibilityDate: "2026-01-01", functionsDir: relative(root, dir).split(sep).join("/"), environments: {} } as unknown as EmberConfigFile;
+  const config = { project: "migrated", compatibilityDate: "2026-01-01", functionsDir: relative(root, dir), environments: {} } as unknown as EmberConfigFile;
   const project = projectFrom(root, config);
   const out: VerifyResult = { codegenWarnings: [], diagnostics: [] };
   try {
@@ -63,7 +63,7 @@ export async function verifyMigration(dir: string, opts: { root?: string; compil
     if (d.file && relative(dir, d.file.fileName).startsWith("..")) continue; // only the converted code
     if (d.file && d.start !== undefined) {
       const { line } = d.file.getLineAndCharacterOfPosition(d.start);
-      out.diagnostics.push(`${relative(dir, d.file.fileName).split(sep).join("/")}:${line + 1}: ${msg}`);
+      out.diagnostics.push(`${relative(dir, d.file.fileName)}:${line + 1}: ${msg}`);
     } else out.diagnostics.push(String(msg));
   }
   return out;

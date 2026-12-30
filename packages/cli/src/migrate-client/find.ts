@@ -1,9 +1,9 @@
 // Where the client code is, and what its imports resolve to.
 
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import ts from "typescript";
+import { basename, dirname, extname, join, realpath, relative, resolve } from "../paths.ts";
 import { isConvex, isHarness, packageOf } from "./names.ts";
 import { viteAliases } from "./vite-alias.ts";
 
@@ -45,9 +45,8 @@ const SERVER = /^(\..*)\/_generated\/server(\.\w+)?$/;
 const SKIPPED = new Set(["node_modules", "dist", "build", "out", "coverage"]);
 
 /** With no link in it, also when the end of it does not exist. */
-const real = (path: string): string => (existsSync(path) ? realpathSync(path) : join(real(dirname(path)), basename(path)));
-export const inside = (dir: string, file: string): boolean => file === dir || file.startsWith(dir.endsWith(sep) ? dir : dir + sep);
-export const posix = (path: string): string => (sep === "/" ? path : path.split(sep).join("/"));
+const real = (path: string): string => (existsSync(path) ? realpath(path) : join(real(dirname(path)), basename(path)));
+export const inside = (dir: string, file: string): boolean => file === dir || file.startsWith(dir.endsWith("/") ? dir : `${dir}/`);
 export const readJson = (file: string): Record<string, unknown> | undefined => {
   try {
     return JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
@@ -99,18 +98,18 @@ export function findLayout(options: ClientOptions): Layout {
   const imported = new Set<string>();
   const files = [...new Set((options.src?.length ? options.src : ["."]).flatMap((s) => filesBelow(at(s))))].sort();
   for (const f of files) {
-    const source = CODE.test(f) && !f.split(sep).includes("node_modules") ? readFileSync(f, "utf8") : "";
+    const source = CODE.test(f) && !f.split("/").includes("node_modules") ? readFileSync(f, "utf8") : "";
     // (A text may hold such an import too, and is none.)
     if (source.includes("_generated/server")) for (const i of ts.preProcessFile(source, true, true).importedFiles) if (SERVER.test(i.fileName)) imported.add(resolve(dirname(f), SERVER.exec(i.fileName)![1]!));
   }
   const foreign = new Set<string>();
   const client = files.filter((f) => {
-    if (inside(convexDir, f) || inside(emberDir, f) || f.split(sep).includes("node_modules")) return false;
+    if (inside(convexDir, f) || inside(emberDir, f) || f.split("/").includes("node_modules")) return false;
     const dir = functionsAbove(dirname(f));
     if (dir) foreign.add(dir);
     return !dir;
   });
-  return { cwd, convexDir, emberDir, code: client.filter((f) => CODE.test(f)), other: client.filter((f) => OTHER.test(f)), json: client.filter((f) => JSON_CONFIG.test(posix(f))), foreign: [...foreign] };
+  return { cwd, convexDir, emberDir, code: client.filter((f) => CODE.test(f)), other: client.filter((f) => OTHER.test(f)), json: client.filter((f) => JSON_CONFIG.test(f)), foreign: [...foreign] };
 }
 
 /** The line of a JSON file that has the key `key`. */
@@ -150,7 +149,7 @@ export class Resolver {
       fileExists: (f) => generated.has(f) || ts.sys.fileExists(actual(f)),
       readFile: (f) => ts.sys.readFile(actual(f)),
       directoryExists: (d) => d === join(convexDir, "_generated") || d === join(emberDir, "_generated") || ts.sys.directoryExists(actual(d)),
-      realpath: (f) => (existsSync(f) ? realpathSync(f) : f),
+      realpath: (f) => (existsSync(f) ? realpath(f) : f),
       // (`paths` with no config of their own, `viteAliases`: theirs are absolute.)
       getCurrentDirectory: () => layout.cwd,
     };
@@ -232,7 +231,7 @@ export class Resolver {
   /** The module of the Convex functions folder that `resolved` is: `_generated/api`, `lib/format`. */
   functionsModule(resolved: string): string | undefined {
     const { convexDir, emberDir } = this.layout;
-    return convexDir !== emberDir && inside(convexDir, resolved) ? posix(relative(convexDir, moduleOf(resolved))) : undefined;
+    return convexDir !== emberDir && inside(convexDir, resolved) ? relative(convexDir, moduleOf(resolved)) : undefined;
   }
 
   ofEmber(resolved: string): boolean {
@@ -247,7 +246,7 @@ export class Resolver {
     const { convexDir, emberDir } = this.layout;
     const wanted = moduleOf(join(emberDir, relative(convexDir, resolved)));
     const from = (path: string) => {
-      const r = posix(relative(dirname(file), path));
+      const r = relative(dirname(file), path);
       return r.startsWith(".") ? r : `./${r}`;
     };
     const candidates: string[] = [];
@@ -272,7 +271,7 @@ export class Resolver {
 
   /** The name that a module of the functions has in the Ember folder. */
   emberName(module: string): string {
-    return posix(relative(this.layout.cwd, join(this.layout.emberDir, module)));
+    return relative(this.layout.cwd, join(this.layout.emberDir, module));
   }
 
   /**
@@ -339,7 +338,7 @@ export class Resolver {
       const path = join(d, "node_modules", name, "package.json");
       if (existsSync(path)) {
         // (A package of the workspace is read as the app's own code.)
-        if (!realpathSync(path).split(sep).includes("node_modules")) return false;
+        if (!realpath(path).split("/").includes("node_modules")) return false;
         const p = readJson(path) as Record<string, Record<string, unknown> | undefined> | undefined;
         return !!(p?.dependencies?.convex ?? p?.peerDependencies?.convex);
       }

@@ -2,8 +2,9 @@
 // loaded (`triggers.register("loans", …)`), so one that a function's file does not import did nothing in its runs. The CLI of Convex
 // bundles with esbuild, which leaves out an import that is only of types.
 
-import { dirname, posix } from "node:path";
+import { posix } from "node:path";
 import ts from "typescript";
+import { dirname } from "../paths.ts";
 import type { Analysis } from "./analyze.ts";
 
 export class Loads {

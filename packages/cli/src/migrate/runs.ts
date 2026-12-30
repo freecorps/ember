@@ -2,11 +2,11 @@
 // code: for `{ "types": "./index.ts", "default": "./dist/index.js" }` these are two files, and what the one says of a constant may not be so
 // in the other. So the bundler is asked: esbuild bundles the app's files with the settings of Convex's CLI (src/bundler/debugBundle.ts), for
 // the runtime that triggers run in. It writes nothing, runs no code of the app, and has no plugin: only the list of what loads what is used.
-import { existsSync, lstatSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import { isBuiltin } from "node:module";
-import { dirname, resolve } from "node:path";
 import * as esbuild from "esbuild";
 import ts from "typescript";
+import { dirname, realpath, resolve } from "../paths.ts";
 import type { Analysis } from "./analyze.ts";
 import { Loads } from "./loads.ts";
 import { isOwn, isTest } from "./references.ts";
@@ -166,6 +166,6 @@ export class Runs {
   }
 }
 
-const real = (f: string): string => (existsSync(f) ? realpathSync(f) : f).replaceAll("\\", "/");
+const real = (f: string): string => (existsSync(f) ? realpath(f) : f);
 /** `"use node"`: it runs elsewhere, and no trigger does there. */
 const isOfNode = (sf: ts.SourceFile): boolean => sf.statements.some((s) => ts.isExpressionStatement(s) && ts.isStringLiteral(s.expression) && s.expression.text === "use node");

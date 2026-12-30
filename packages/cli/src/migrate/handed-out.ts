@@ -6,8 +6,8 @@
 // place gave it, so that run calls it when it comes to this place itself, or when it goes to a package that may have kept it from
 // another run. Here: at which call a function is handed over, to which package, and where the app goes to that one.
 import { existsSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
 import ts from "typescript";
+import { dirname, join } from "../paths.ts";
 import { type Analysis, inType, isFnNode, outerOf, skipOuter } from "./analyze.ts";
 import { packageName } from "./auth-path.ts";
 

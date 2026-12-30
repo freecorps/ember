@@ -8,6 +8,8 @@ file starts with a comment that says more. The codemods (`src/migrate/`, `src/mi
 The suite is large: run one or two files at a time. Shared worlds: `test/fake-account.ts` (a Cloudflare account), `test/index-world.ts` and `test/fake-index-buckets.ts` (global indexes), `test/suites.ts` (projects that run a Vitest of their own).
 For the files of the codemod and codegen Node loads the sources that a test imports, as `bin/ember.js` does in the repository, and not Vite's module runner (`NATIVE` in `vitest.config.ts`, `test/native-sources.ts`), so a module mock would do nothing there: it throws. One that calls `vi.mock` is loaded by Vite, by its text, like every file outside these two (project `cli`); `test/native-sources.test.ts` names which is loaded which way, and why.
 
+**Windows.** TypeScript and git spell a path with `/` on every system, and `node:path` with `\` there. What compares the two takes its path functions from `src/paths.ts`: the codemods always (`test/paths.test.ts` holds it). A program that is a `.cmd` there needs a shell (`wranglerToken` in `src/deploy/cf.ts`). `.github/workflows/windows.yml` runs these on Windows, every night and for a pull request that changes them.
+
 ## Codegen
 
 - `src/codegen/index.ts`, and `returnTypes.ts` for the types that functions return. A type error comes from the program that inferred the module, after the files are written (`typeErrorsLater` for `ember dev`; #725, `test/codegen-type-errors.test.ts`). Printed types have no symbol-keyed members (#859, `test/codegen-symbol-keys.test.ts`).

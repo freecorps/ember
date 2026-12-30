@@ -2,8 +2,8 @@
 // The config is read, and not run: what it works out in another way than those here is no alias that this command knows.
 
 import { readFileSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
 import ts from "typescript";
+import { dirname, isAbsolute, join, resolve } from "../paths.ts";
 
 type Value = string | { url: string } | undefined;
 const unwrap = (n: ts.Expression): ts.Expression => (ts.isParenthesizedExpression(n) || ts.isAsExpression(n) || ts.isSatisfiesExpression(n) || ts.isNonNullExpression(n) ? unwrap(n.expression) : n);
