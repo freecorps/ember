@@ -6375,7 +6375,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         : state === "claimed" || state === "running" ? { kind: "inProgress" }
         : { kind: "pending" },
       attempts: r.attempts as number,
-      ...(terminal || r.last_error === null ? {} : { lastError: r.last_error as string }),
+      ...(terminal || r.last_error === null || beganOnce(r) ? {} : { lastError: r.last_error as string }),
     };
   }
 
@@ -7904,23 +7904,38 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.runningHere.add(job.id as number);
     const once = this.atMostOnce(fn);
     let began = false;
+    let refused = false;
+    /** The handler is next: from here on an `atMostOnce` run never begins again, and that is saved before it runs. */
+    const begin = async (): Promise<boolean> => {
+      if (once) {
+        const here = "WHERE id = ? AND job_id IS ? AND state = 'running'";
+        const of = [job.id as number, job.job_id as string | null] as const;
+        // (Given back or deleted while its module loaded.)
+        this.driver.exec(`UPDATE _jobs SET run_at = ?, last_error = ? ${here}`, Date.now() + RUNNING_RECOVERY_MS, BEGAN_ONCE, ...of);
+        this.jobChanged(job.job_id as string | null);
+        this.armAlarm();
+        await this.syncBeforeJobs();
+        refused = !this.driver.exec(`SELECT 1 AS x FROM _jobs ${here}`, ...of).rows.length;
+      }
+      return (began = !refused);
+    };
     try {
       // Mark running first so a concurrent alarm retry (or a late claim from the queue) cannot run it twice, with the
       // moment it is given back if this object dies mid-run (the alarm stays armed for it).
       const started = Date.now();
-      this.driver.exec("UPDATE _jobs SET state = 'running', run_at = ?, updated_at = ?, last_error = CASE WHEN ? THEN ? ELSE last_error END WHERE id = ?", started + RUNNING_RECOVERY_MS, started, once ? 1 : 0, BEGAN_ONCE, job.id as number);
+      this.driver.exec("UPDATE _jobs SET state = 'running', run_at = ?, updated_at = ? WHERE id = ?", started + RUNNING_RECOVERY_MS, started, job.id as number);
       this.jobChanged(job.job_id as string | null);
       // If the object dies mid-run, this alarm brings the job back. Both are durable at the action's first I/O, which
-      // waits for them; an action that kills before that takes them with it, so after a sign of a kill they are first. So are
-      // those of an `atMostOnce` one, always: without them it would begin again.
+      // waits for them; an action that kills before that takes them with it, so after a sign of a kill they are first.
       this.armAlarm();
-      if (careful || once) {
+      if (careful) {
         await this.syncBeforeJobs();
         // Deleted meanwhile (its row number may be another job's).
         if (!this.driver.exec("SELECT 1 AS x FROM _jobs WHERE id = ? AND job_id IS ? AND state = 'running'", job.id as number, job.job_id as string | null).rows.length) return true;
       }
       if (JOB_TEST_FLAG && jobKillTest.kill?.(fn, job.args as string)) this.ctx.abort("test: the isolate died in an action");
-      const out = await this.actionRunner().run(fn, msg.args, msg.shard, null, { internal: true, system: true, begin: () => (began = true), ...(job.job_id === null ? {} : { job: msg.jobId }) });
+      const out = await this.actionRunner().run(fn, msg.args, msg.shard, null, { internal: true, system: true, begin, ...(job.job_id === null ? {} : { job: msg.jobId }) });
+      if (refused) return true;
       if (!out.ok) throw Object.assign(new Error(out.error.message), { code: out.error.code });
       this.succeedJob(job);
     } catch (e) {
@@ -7944,7 +7959,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     for (const job of this.driver.exec("SELECT * FROM _jobs WHERE state = 'running' AND run_at <= ?", now).rows) {
       const once = beganOnce(job);
       if (this.runningHere.has(job.id as number)) {
-        if (once) {
+        // (Also one whose module still loads: given back, it would run beside itself.)
+        if (once || this.atMostOnce(job.fn as string)) {
           this.driver.exec("UPDATE _jobs SET run_at = ? WHERE id = ?", now + RUNNING_RECOVERY_MS, job.id as number);
           this.jobChanged(job.job_id as string | null);
           continue;
@@ -10348,7 +10364,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       gates: this.gates.size,
       dormant: this.dormant.size,
       // Jobs still to run, and failed ones (finished ones stay for `ctx.scheduler.get`: counted in `finishedJobs`).
-      jobs: ahead ? [] : (this.driver.exec("SELECT id, job_id, run_at, fn, kind, state, attempts, max_attempts, last_error, dedup_key FROM _jobs WHERE state NOT IN ('success', 'canceled') ORDER BY run_at, id").rows as unknown as JobRow[]),
+      jobs: ahead ? [] : (this.driver.exec("SELECT id, job_id, run_at, fn, kind, state, attempts, max_attempts, last_error, dedup_key FROM _jobs WHERE state NOT IN ('success', 'canceled') ORDER BY run_at, id").rows as unknown as JobRow[]).map((r) => (beganOnce({ ...r }) ? { ...r, last_error: null } : r)),
       finishedJobs: ahead ? 0 : Number(this.driver.exec("SELECT COUNT(*) AS n FROM _jobs WHERE state IN ('success', 'canceled')").rows[0]?.n ?? 0),
       bookmarks: ahead ? 0 : ((this.driver.exec("SELECT COUNT(*) AS n FROM _ember_bookmarks").rows[0]?.n as number) ?? 0),
       alarm: await this.ctx.storage.getAlarm(),

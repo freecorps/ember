@@ -335,8 +335,12 @@ export function leaseDeadline(c: { leaseMs: number; leaseUntil?: number | undefi
 
 /** The waits before each further try of a report that failed (±25 %), each on a new stub (#566). */
 export const SETTLE_TRY_WAITS_MS: readonly number[] = [250, 1_000, 3_000];
-/** No further try starts this long after its batch: a Queue consumer's invocation may take 15 minutes. */
-const SETTLE_TRIES_UNTIL_MS = 14 * 60_000;
+/** A Queue consumer's invocation may take this long, for its whole batch. */
+const INVOCATION_MS = 15 * 60_000;
+/** No further try starts this long after its batch. */
+const SETTLE_TRIES_UNTIL_MS = INVOCATION_MS - 60_000;
+/** What a job started within the first seconds of the batch has left of it: a longer lease asks for no more. */
+const INVOCATION_LEFT_MS = INVOCATION_MS - 30_000;
 
 /** One claimed job's outcome on its way to its shard. `until`: when its lease ends, given only if the shard checks the claim. */
 type Settling = { o: ActionJobOutcome; fn: string; msg: { ack(): void }; until?: number | undefined };
@@ -1314,7 +1318,8 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
       }
       const settles: Promise<void>[] = [];
       // The further tries of failed reports leave the batch's jobs their calls (half the invocation's), and itself its time.
-      const triesUntil = Date.now() + SETTLE_TRIES_UNTIL_MS;
+      const batchAt = Date.now();
+      const triesUntil = batchAt + SETTLE_TRIES_UNTIL_MS;
       const mayTry = (at: number) => at < triesUntil && runner.halfLeft;
       const settlers: Array<{ flush(): void }> = [];
       await Promise.all(
@@ -1379,6 +1384,13 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
                 // now rather than started this close to the end of the lease.
                 if (deadline !== undefined && Date.now() > deadline - leaseMs! / 2) {
                   console.warn(`ember: action job ${job.jobId} (${job.fn}) not started within half its lease; released to the shard`);
+                  settler.done({ o: { jobId: job.jobId, released: true, ...named }, fn: job.fn, msg, until }, reportBy);
+                  return;
+                }
+                // Cut off with its invocation, a run that began is lost for good: one that waited so long that its lease
+                // may not fit in what is left is the shard's too.
+                if (begins && batchAt + INVOCATION_MS - Date.now() < Math.min(leaseMs ?? 0, INVOCATION_LEFT_MS)) {
+                  console.warn(`ember: action job ${job.jobId} (${job.fn}) waited too long in its batch for an atMostOnce run; released to the shard`);
                   settler.done({ o: { jobId: job.jobId, released: true, ...named }, fn: job.fn, msg, until }, reportBy);
                   return;
                 }

@@ -28,17 +28,18 @@ async function next(s: string): Promise<ActionJobMessage> {
 }
 const deliver = async (body: ActionJobMessage, e: unknown = env) =>
   void (await worker.queue({ queue: "ember-actions", messages: [{ id: "1", body, attempts: 1, timestamp: new Date(), ack() {}, retry() {} }] } as never, e as never, {} as never));
-/** The env of a consumer whose call that begins the run is `answer`'s (`go` makes it). */
-const beginning = (answer: (go: () => Promise<unknown>) => Promise<unknown>) => ({
+/** The env of a consumer whose calls of these names are answered here (`go` makes the call). */
+const consumer = (answers: Record<string, (go: () => Promise<unknown>) => Promise<unknown>>) => ({
   ...env,
   SHARD: {
     idFromName: (n: string) => env.SHARD.idFromName(n),
     get: (id: DurableObjectId) =>
       new Proxy(env.SHARD.get(id) as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>, {
-        get: (t, k) => (k === "beginActionJob" ? (...a: unknown[]) => answer(() => t[k]!(...a)) : Reflect.get(t, k)),
+        get: (t, k) => (typeof k === "string" && Object.hasOwn(answers, k) ? (...a: unknown[]) => answers[k]!(() => t[k]!(...a)) : Reflect.get(t, k)),
       }),
   },
 });
+const beginning = (answer: (go: () => Promise<unknown>) => Promise<unknown>) => consumer({ beginActionJob: answer });
 /** As a consumer that claims the job, and says that it begins the run on its own. */
 const claim = async (s: string, m: ActionJobMessage) => (await shardStub(s).claimActionJobs(s, [m.jobId], true))[0]!;
 const begin = (s: string, m: ActionJobMessage, leaseUntil: number) => shardStub(s).beginActionJob(s, m.jobId, leaseUntil);
@@ -65,8 +66,14 @@ describe("action({ atMostOnce: true })", () => {
     const m = await sent(s);
     const c = await claim(s, m);
     expect(c).toMatchObject({ run: true, begin: true });
+    // By another claim's lease it does not begin.
+    expect(await begin(s, m, c.leaseUntil! + 1)).toEqual({ run: false });
+    expect(await row(s)).toMatchObject({ state: "claimed" });
     const run = await begin(s, m, c.leaseUntil!);
     expect(run.leaseUntil).toBeGreaterThan(c.leaseUntil!);
+    // The mark in its row is no error of the job.
+    expect(await inside(s, (i) => (i as unknown as { scheduledJob(id: string): object }).scheduledJob(m.jobId))).not.toHaveProperty("lastError");
+    expect((await shardStub(s).inspect()).jobs).toMatchObject([{ state: "running", last_error: null }]);
     // Also where the version of the app that ends it has the option no more.
     await inside(s, (_, sql) => void sql.exec("UPDATE _jobs SET fn = 'actions:count'"));
     await over(s);
@@ -166,6 +173,61 @@ describe("action({ atMostOnce: true })", () => {
     expect(runs(s)).toBe(1);
   });
 
+  it("one that the shard was about to run when it died has not begun: it runs", async () => {
+    const s = "once:loading";
+    await sent(s);
+    // As a module so big that the shard is out of memory while it loads, with the row saved.
+    await inside(s, (i) => {
+      const x = i as unknown as { ctx: DurableObjectState; actionRunner(): unknown };
+      x.actionRunner = () => ({ run: async () => (await x.ctx.storage.sync(), x.ctx.abort("killed by the test")) });
+    });
+    await over(s).catch(() => undefined);
+    await vi.waitFor(async () => {
+      await over(s);
+      expect(await row(s)).toMatchObject({ state: "success", attempts: 2 });
+    }, SOON);
+    expect(runs(s)).toBe(1);
+  });
+
+  it("the alarm still comes for a job that is due before the run's lease", async () => {
+    const s = "once:alarm";
+    const m = await sent(s);
+    const c = await claim(s, m);
+    await shardStub(s).enqueueJob(s, { fn: "actions:count", args: { label: s }, kind: "action", runAt: Date.now() + 60_000 });
+    const { next, at } = await inside(s, async (i, sql) => {
+      const x = i as unknown as { nextJobAt: number | null | undefined; armAlarm(): void };
+      x.armAlarm();
+      await i.beginActionJob(s, m.jobId, c.leaseUntil!);
+      return { next: x.nextJobAt, at: sql.exec("SELECT MIN(run_at) AS t FROM _jobs WHERE state IN ('pending', 'claimed', 'running', 'dispatched')").one().t };
+    });
+    expect(next ?? at).toBe(at);
+  });
+
+  it("one whose lease may not fit in what is left of the consumer's 15 minutes is left to the shard", async () => {
+    // The claim takes `waited` to reach the shard, by a clock that nothing else moves.
+    const after = async (s: string, waited: number, leaseMs: number) => {
+      const m = await sent(s);
+      let now = Date.now();
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+      let began = false;
+      const e = consumer({
+        claimActionJobs: async (go) => {
+          now += waited;
+          return ((await go()) as Array<{ leaseUntil: number }>).map((c) => ({ ...c, leaseMs, leaseUntil: now + leaseMs }));
+        },
+        beginActionJob: async () => ((began = true), { run: false }),
+      });
+      await deliver(m, e).finally(() => clock.mockRestore());
+      return began;
+    };
+    const min = 60_000;
+    expect(await after("once:fits", 2 * min, 12 * min)).toBe(true);
+    expect(await after("once:cut", 4 * min, 12 * min)).toBe(false);
+    // One that never fits is started where it did not wait.
+    expect(await after("once:long", 0, 20 * min)).toBe(true);
+    expect(await after("once:long-cut", min, 20 * min)).toBe(false);
+  });
+
   it("one that kills the shard it runs in, at once, is failed at the first loss", async () => {
     const s = "once:killed";
     await sent(s);
@@ -179,17 +241,19 @@ describe("action({ atMostOnce: true })", () => {
     expect(runs(s)).toBe(1);
   });
 
-  it("one that this instance still runs after 5 minutes is waited for", async () => {
-    const s = "once:slow";
-    await sent(s);
-    const at = await inside(s, async (i, sql) => {
-      sql.exec("UPDATE _jobs SET state = 'running', run_at = 1, last_error = ?", BEGAN_ONCE);
-      const x = i as unknown as { runningHere: Set<number>; giveBackLostActions(): void };
-      x.runningHere.add(sql.exec("SELECT id FROM _jobs").one().id as number);
-      x.giveBackLostActions();
-      return sql.exec("SELECT run_at FROM _jobs").one().run_at as number;
-    });
-    expect(await row(s)).toMatchObject({ state: "running", attempts: 0 });
-    expect(at).toBeGreaterThan(Date.now() + 60_000);
+  it("one that this instance still loads or runs after 5 minutes is waited for", async () => {
+    for (const mark of [null, BEGAN_ONCE]) {
+      const s = `once:slow${mark ? "" : "-load"}`;
+      await sent(s);
+      const at = await inside(s, async (i, sql) => {
+        sql.exec("UPDATE _jobs SET state = 'running', run_at = 1, last_error = ?", mark);
+        const x = i as unknown as { runningHere: Set<number>; giveBackLostActions(): void };
+        x.runningHere.add(sql.exec("SELECT id FROM _jobs").one().id as number);
+        x.giveBackLostActions();
+        return sql.exec("SELECT run_at FROM _jobs").one().run_at as number;
+      });
+      expect(await row(s)).toMatchObject({ state: "running", attempts: 0 });
+      expect(at).toBeGreaterThan(Date.now() + 60_000);
+    }
   });
 });
