@@ -971,6 +971,25 @@ describe("another token source of the same person (`setAuth` with `samePerson`, 
     x.ember.close();
   });
 
+  it.each(["observed", "cached"] as const)("a read that the app cancels while the new shard is asked does not bring the value of before back (%s)", async (subscribeTo) => {
+    const x = await screenOf(subscribeTo);
+    const key = emberQuery(mine, {}).queryKey;
+    // Org b's shard does not answer.
+    const attach = x.server.attach.bind(x.server);
+    (x.server as unknown as { attach: unknown }).attach = (ws: Parameters<typeof attach>[0]) => (attach(ws), ws.shard === "org:b" && ws.hold());
+    let answer!: (t: string) => void;
+    const said = new Promise<string>((r) => (answer = r));
+    x.ember.setAuth(() => said, { samePerson: true });
+    void x.queryClient.invalidateQueries(isMine);
+    answer(jwt({ sub: "ana", org: "b" }));
+    await waitFor(() => expect(x.queryClient.getQueryState(key)).toMatchObject({ data: undefined, fetchStatus: "fetching" }));
+    await x.queryClient.cancelQueries({ queryKey: key });
+    expect(x.queryClient.getQueryState(key)).toMatchObject({ data: undefined, fetchStatus: "idle" });
+    for (const ws of x.server.sockets) ws.release();
+    await waitFor(() => expect(x.queryClient.getQueryData(key)).toBe("ana b undefined in org:b"));
+    x.ember.close();
+  });
+
   it("a loader waiting when the new shard's value is here already gets it, and a query that nobody reads has it", async () => {
     const x = await screenOf("cached");
     const [waits, rests] = [emberQuery(mine, { k: 9 } as never), emberQuery(mine, { k: 8 } as never)];
@@ -1489,6 +1508,22 @@ describe('subscribeTo: "cached"', () => {
       x.mount()();
       expect(subscribe).toHaveBeenCalledTimes(1);
       expect([x.server.subscriptionCount("org:a"), x.server.subscriptionCount("org:b")]).toEqual([0, 1]);
+      x.ember.close();
+    });
+
+    it("a renewal does not answer a loader with what the guessed shard said", async () => {
+      const x = hydrated("org:default", false);
+      await waitFor(() => expect(x.state()[0]).toBe("error")); // that shard's refusal
+      const attach = x.server.attach.bind(x.server);
+      (x.server as unknown as { attach: unknown }).attach = (ws: Parameters<typeof attach>[0]) => (attach(ws), ws.hold());
+      const load = x.queryClient.fetchQuery({ ...x.options(), staleTime: 0 }).catch(String);
+      // The same claims, while org a's shard has not answered.
+      await (x.ember as unknown as { reauthAll(): Promise<void> }).reauthAll();
+      x.ember.setAuth(() => jwt("ana", "a"), { samePerson: true });
+      await (x.ember as unknown as { fetchToken(): Promise<unknown> }).fetchToken();
+      await waitFor(() => expect(x.server.sockets.size).toBeGreaterThan(1));
+      for (const ws of x.server.sockets) ws.release();
+      expect(await load).toBe("org:a ana");
       x.ember.close();
     });
 
