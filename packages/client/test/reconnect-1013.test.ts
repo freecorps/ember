@@ -137,11 +137,11 @@ describe("reconnection after a 1013 close (catalog slice 4c)", () => {
     });
     await after(500);
     fails = true;
-    await after(19_500);
+    await after(21_500);
     fails = false;
-    // (The backoff goes up to 1.6 s.)
-    const opened = await after(3_000);
-    expect([opened.length, opened[1]! <= 22]).toEqual([2, true]);
+    // (The backoff goes up to 1.6 s. With 10 s more for each try, they would be at about 10, 20 and 31 s.)
+    const [, second, ...more] = await after(3_000);
+    expect([second! >= 22 && second! <= 24, more]).toEqual([true, []]);
   });
 
   it("a client that does not give its token with the socket has one try each time, not another once it knows the token", async () => {
