@@ -9,6 +9,7 @@ import type { SystemReader } from "./system-tables.ts";
 /** The methods of `emberTest`'s harness that `convexTest` calls: not part of `EmberTest`'s API. */
 export const RUN_HELD: unique symbol = Symbol("ember.testing.runHeld");
 export const RUN_ACTION: unique symbol = Symbol("ember.testing.runAction");
+export const CALL_APP: unique symbol = Symbol("ember.testing.callApp");
 export const HELD_WAIT: unique symbol = Symbol("ember.testing.heldWait");
 export const APPLY_ROWS: unique symbol = Symbol("ember.testing.applyRows");
 export const ALONE: unique symbol = Symbol("ember.testing.alone");
@@ -78,6 +79,8 @@ export interface HeldEnd {
 export interface HeldRunner {
   [RUN_HELD](kind: HeldKind, fn: (ctx: never, args: never) => unknown, args: unknown, opts?: { shard?: string; end?: HeldEnd }): Promise<unknown>;
   [RUN_ACTION](fn: (ctx: never, args: never) => unknown, args: unknown, opts?: { shard?: string }): Promise<unknown>;
+  /** A function of the app, called by the app itself from outside its functions (`onShard`): internal ones too, with no identity and no claim to check. */
+  [CALL_APP](kind: "query" | "mutation", ref: unknown, args: unknown, shard: string): Promise<unknown>;
   /** Waits until no run is open (an error inside one: `HeldRuns.wait`). */
   [HELD_WAIT](what: string): Promise<void>;
   /** Runs `fn` alone, as a run is. */
@@ -88,7 +91,8 @@ export interface HeldRunner {
   [APPLY_ROWS](shard: string, source: string, rows: ReadonlyArray<{ table: string; id: string | number; op: "upsert" | "delete"; doc?: Record<string, unknown> }>): void;
 }
 
-type Hold = { open: boolean; done: Promise<void> };
+/** `transaction`: a shard's transaction is open for as long as it runs. Better Auth's work (commands, `ctx.authAdmin`) holds none. */
+type Hold = { open: boolean; transaction: boolean; done: Promise<void> };
 
 export class HeldRuns {
   private readonly inside = new AsyncLocalStorage<Hold>();
@@ -102,20 +106,25 @@ export class HeldRuns {
   /**
    * What to wait for: the end of the run that is open, or undefined when none is. Another run may take its place as this
    * one ends, so a caller asks again: `for (let w; (w = held.wait("t.query")); ) await w;`.
+   * A call that Better Auth's own work makes (`onShard` in a callback) is a part of what runs, and goes on.
    */
   wait(what: string): Promise<void> | undefined {
     if (!this.current) return undefined;
     if (this.isInside) {
+      if (!this.current.transaction) return undefined;
       throw new Error(`${what} inside t.run's callback (or a function given to t.mutation or t.query): it is one transaction, which would wait for itself. Use its ctx (ctx.runMutation, ctx.runQuery), or make the call after it`);
     }
     return this.current.done;
   }
 
   /** Runs `fn` alone: after the run that is open, if any, and with every other call waiting for it. */
-  async alone<T>(what: string, fn: () => Promise<T>): Promise<T> {
-    for (let w; (w = this.wait(what)); ) await w;
+  async alone<T>(what: string, fn: () => Promise<T>, transaction = false): Promise<T> {
+    // From inside Better Auth's own work: the commands that a mutation of `onShard` left wait for its end, on a timer that nobody
+    // awaits there. A test's `t.run` would be awaited.
+    if (transaction && this.isInside && !this.current?.transaction) throw new Error(`${what} inside a callback of the app's Better Auth: it would wait for itself. Call a function of the app with onShard(env, shard)`);
+    for (let w; (w = this.wait(what) ?? this.current?.done); ) await w;
     let end!: () => void;
-    const hold: Hold = { open: true, done: new Promise((resolve) => (end = resolve)) };
+    const hold: Hold = { open: true, transaction, done: new Promise((resolve) => (end = resolve)) };
     this.current = hold;
     try {
       return await this.inside.run(hold, fn);

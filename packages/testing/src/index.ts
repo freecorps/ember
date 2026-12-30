@@ -111,7 +111,7 @@ import { harnessReplicas } from "./replicas-layout.ts";
 import { HarnessDirectory } from "./directory.ts";
 import { exported } from "./exported.ts";
 import { activeEnv, openHarnessEnv } from "./harness-env.ts";
-import { ALONE, APPLY_ROWS, AUTH_HOST, type AuthHost, type AuthRun, blobsOf, CTX_CALLS, type CtxCalls, ENV_OPEN, FILE_RULES, type FileRules, type FileRulesDefault, HELD_WAIT, type HeldEnd, type HeldKind, type HeldRunner, HeldRuns, type OfAnyApp, RUN_ACTION, RUN_HELD, SHARD } from "./held-run.ts";
+import { ALONE, APPLY_ROWS, AUTH_HOST, CALL_APP, type AuthHost, type AuthRun, blobsOf, CTX_CALLS, type CtxCalls, ENV_OPEN, FILE_RULES, type FileRules, type FileRulesDefault, HELD_WAIT, type HeldEnd, type HeldKind, type HeldRunner, HeldRuns, type OfAnyApp, RUN_ACTION, RUN_HELD, SHARD } from "./held-run.ts";
 import { systemReader } from "./system-tables.ts";
 import { fromTemplate, keepTemplate, templateKey, weightOf } from "./template.ts";
 import { thrown } from "./thrown.ts";
@@ -805,8 +805,8 @@ export function emberTest(options: EmberTestOptions): EmberTest {
   };
 
   const actionsOf = new WeakMap<EmberTest, (name: string, args: unknown, shard: string, http?: boolean, run?: AuthRun) => Promise<unknown>>();
-  /** `system`: the harness's scheduled jobs (no identity, no `fromAuth` claim check, as in the runtime). */
-  const make = (identity: Identity | null, system = false): EmberTest => {
+  /** `system`: the harness's scheduled jobs, and what the app itself calls (no identity, no `fromAuth` claim check, as in the runtime). */
+  const make = (identity: Identity | null, system: false | "job" | "rpc" = false): EmberTest => {
     const auth = identity ? { identity } : system ? SYSTEM_AUTH : undefined;
 
     /** A query or an action a client calls: its answer is refused when it has no JSON, as a shard and the Worker do. */
@@ -1030,7 +1030,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       const i = jobs.indexOf(j);
       if (i >= 0) jobs.splice(i, 1);
       reach(j.runAt);
-      const system = make(null, true);
+      const system = make(null, "job");
       setState(j.id, { kind: "inProgress" });
       try {
         // A job is a call of its own for `lastStats` (inside `measure`, it counts there too).
@@ -1206,7 +1206,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         } finally {
           open = false;
         }
-      });
+      }, true);
 
     /** The next rows of `source` for `shard`: one transaction, with the triggers of the tables. */
     const applyRows: HeldRunner[typeof APPLY_ROWS] = (shard, source, rows) => {
@@ -1269,7 +1269,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
           const shard = shardOf(ref, args, opts?.shard, identity);
           if (globalIndexes.fills(shard)) await filled(shard);
           for (let w; (w = runs.wait("t.mutation")); ) await w;
-          return gated(shard, system ? "job" : "client", () => runMutation(ref, args, shard));
+          return gated(shard, system || "client", () => runMutation(ref, args, shard));
         }),
       action: (ref, ...rest) =>
         tracked(async () => {
@@ -1283,6 +1283,10 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       run: (fn, opts) => tracked(() => runInline(fn, opts)),
       [RUN_HELD]: (kind, fn, args, opts) => tracked(() => runHeld(kind, fn, args, opts)),
       [RUN_ACTION]: (fn, args, opts) => tracked(() => runGivenAction(fn, args, opts)),
+      [CALL_APP]: (kind, ref, args, shard) => {
+        const app = make(null, "rpc");
+        return (app[kind] as (ref: unknown, args: unknown, opts: Options) => Promise<unknown>)(ref, args, { shard });
+      },
       [HELD_WAIT]: async (what) => {
         for (let w; (w = runs.wait(what)); ) await w;
       },

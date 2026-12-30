@@ -1,12 +1,12 @@
 // `ctx.authCommands` and `ctx.authAdmin` in a `convexTest` whose Better Auth is registered (#242): applied by the Auth DO's
 // own code over the test's auth database, with the app's database hooks, and delivered to the organizations' shards. A gym.
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { type ActionCtx, anyApi, authCommandResult, componentBuilders, defineApp, defineComponent, defineSchema, defineShard, defineTable, defineTriggers, internalActionGeneric as internalAction, internalMutationGeneric as internalMutation, type MutationCtx, mutationGeneric as mutation, queryGeneric as query, runActionAs, unsafeRef, v } from "@freecorps/ember-server";
+import { type ActionCtx, anyApi, authCommandResult, componentBuilders, defineApp, defineComponent, defineSchema, defineShard, defineTable, defineTriggers, fromAuth, internalActionGeneric as internalAction, internalMutationGeneric as internalMutation, type MutationCtx, mutationGeneric as mutation, queryGeneric as query, runActionAs, unsafeRef, v } from "@freecorps/ember-server";
 import { convexTest, type ConvexTestModules, type ConvexTestOptions, type TestConvex } from "@freecorps/ember-testing/convex-test";
 import { getCurrentAdapter } from "@better-auth/core/context";
 import { organization } from "better-auth/plugins";
 import { sso } from "@better-auth/sso";
-import { defineAuth } from "../../src/index.ts";
+import { type AuthEnv, defineAuth, onShard } from "../../src/index.ts";
 import { bucketOfTag, shardOf } from "../../src/routing.ts";
 import { register } from "../../src/test.ts";
 
@@ -43,6 +43,9 @@ const gym = {
       return out;
     },
   }),
+  note: internalMutation({ args: { what: v.string() }, handler: (ctx, { what }) => log(ctx, what) }),
+  /** Of the caller's own gym: what the app itself calls has no claim to check. */
+  mine: internalMutation({ shard: { gym: fromAuth("org") as never }, args: { what: v.string() }, handler: (ctx, { what }) => log(ctx, what) }),
   done: internalMutation({ args: authCommandResult, handler: (ctx, r) => log(ctx, r.ok ? "done" : `failed: ${r.error!.code}`) }),
   admin: internalAction({ args: { model: v.string(), op: v.string(), args: v.array(v.any()) }, handler: (ctx, { model, op, args }) => call(ctx.authAdmin, [model, op as never, ...args]) }),
 };
@@ -407,6 +410,43 @@ describe("ctx.authCommands", () => {
     expect(await w.log(id)).toEqual(["insert owner", "failed: HookFailed"]);
     expect(warned.mock.calls).toEqual([[expect.stringMatching(/^convexTest: authCommands\.member\.create waits, and is tried again: .*the door is shut/)]]);
     expect(Date.now() - NOW).toBeGreaterThan(10 * 60_000);
+  });
+
+  it("a hook that calls the app: onShard, once per key and test (#1046)", async () => {
+    const note = (gymId: string, what: string) => ({ fn: unsafeRef<"mutation">("gym:note") as never, args: { what } as never, shard: `gym:${gymId}` });
+    const calling = defineAuth((env: AuthEnv) => ({
+      ...(config() as object),
+      databaseHooks: {
+        member: {
+          create: {
+            before: async (m: { organizationId: string; userId: string }) => {
+              const n = note(m.organizationId, `joins: ${m.userId.length > 0}`);
+              const once = () => onShard(env, n.shard).runMutation(n.fn, n.args, { key: m.userId });
+              await Promise.all([once(), once()]);
+              await once();
+              await expect(onShard(env, n.shard).runMutation(n.fn, n.args, { key: "" })).rejects.toMatchObject({ code: "ValidationError" });
+              await expect(onShard(env, "nope").runMutation(n.fn, n.args)).rejects.toMatchObject({ code: "bad_shard" });
+              await onShard(env, n.shard).runMutation(unsafeRef<"mutation">("gym:mine") as never, { what: `mine: ${String(env.WORD)}` } as never);
+              await expect(onShard(env, n.shard).runMutation(unsafeRef<"mutation">("gym:nobody") as never, {} as never)).rejects.toMatchObject({ code: "FunctionNotFound" });
+            },
+          },
+        },
+      },
+    }) as never);
+    for (let i = 0; i < 2; i++) {
+      const env = { WORD: "before" };
+      const w = start({ "../ember/auth.config.ts": { default: calling } }, { env });
+      const { id, bia } = await world(w);
+      env.WORD = "after";
+      await w.send([["member", "create", member(id, bia)]], id);
+      await w.finish();
+      expect((await w.log(id)).filter((l) => l.startsWith("mine"))).toEqual(["mine: after"]);
+      expect((await w.log(id)).filter((l) => l.startsWith("joins"))).toEqual(["joins: true"]); // three calls in the hook, with one key
+    }
+  });
+
+  it("onShard where no Ember runs says so", async () => {
+    await expect(onShard({}, "global:main").runQuery(unsafeRef<"query">("gym:log") as never, {} as never)).rejects.toThrow(/onShard: the app's functions cannot be reached here/);
   });
 
   it("a hook that waits for a call of the test", async () => {

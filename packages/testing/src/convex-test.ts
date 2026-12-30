@@ -33,10 +33,10 @@
 
 import type { ActionCtx, AnyDataModel, AppClaims, AppDefinition, DataModelFromSchema, GenericDataModel, GenericShards, GenericTables, HttpRouter, Identity, Job, Limits, ReplicaTableSpec, SchemaDefinition, TriggersDefinition } from "@freecorps/ember-server";
 import type { ArgsAndOptions, ErrorSpec, FunctionReference, ShardSpec, Visibility } from "@freecorps/ember-values";
-import { anyComponents, DEFAULT_LIMITS, EmberError, isAppDefinition, isAppError, MAX_LIMITS } from "@freecorps/ember-server";
+import { anyComponents, DEFAULT_LIMITS, EmberError, getFunctionName, isAppDefinition, isAppError, MAX_LIMITS } from "@freecorps/ember-server";
 import { exported } from "./exported.ts";
 import { lenientBeforeHarness, openHarnessEnv } from "./harness-env.ts";
-import { AUTH_HOST, type AuthHost, CTX_CALLS, CtxCalls, ENV_OPEN, FILE_RULES, type FileRules, type FileRulesDefault, type HeldKind, type HeldMutationCtx, type HeldQueryCtx, type HeldRunCtx, type HeldRunner, HELD_WAIT, type OfAnyApp, RUN_ACTION, RUN_HELD, SHARD } from "./held-run.ts";
+import { AUTH_HOST, type AuthHost, CALL_APP, CTX_CALLS, CtxCalls, ENV_OPEN, FILE_RULES, type FileRules, type FileRulesDefault, type HeldKind, type HeldMutationCtx, type HeldQueryCtx, type HeldRunCtx, type HeldRunner, HELD_WAIT, type OfAnyApp, RUN_ACTION, RUN_HELD, SHARD } from "./held-run.ts";
 import { emberTest, type EmberTest } from "./index.ts";
 import { authOpener, checkRegistration, type RegisteredComponent, withRegistered } from "./register-component.ts";
 import { convexSigner } from "./storage.ts";
@@ -68,6 +68,10 @@ export type TestIdentity = {
 
 type InlineFn = (ctx: never, args: never) => unknown;
 type AnySchema = SchemaDefinition<GenericTables, GenericShards>;
+/** Where `onShard` of `@freecorps/ember-auth` looks for how a call is made (its on-shard.ts). */
+const OUTSIDE_CALL: unique symbol = Symbol.for("ember.outsideCall") as never;
+/** As the runtime's `isValidShardName`. */
+const SHARD_NAME = /^[A-Za-z][A-Za-z0-9_]{0,63}:[^\s]{1,190}$/;
 /** The tables that Ember adds: Better Auth's (what `options.replicas` brings), and those of the app's projections. */
 type Added = `auth:${string}` | `projection:${string}`;
 /**
@@ -458,6 +462,23 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
     };
     sends.set(shard, { at, timer: later(at, send) });
   };
+  /** `onShard` of `@freecorps/ember-auth`, in a callback of the app's Better Auth: as the runtime's outside.ts. */
+  const outcomes = new Map<string, Promise<unknown>>();
+  const outsideCall = async (c: { shard: string; kind: "query" | "mutation"; ref: Ref<"query" | "mutation">; args: unknown; key?: string }): Promise<unknown> => {
+    const { key } = c;
+    if (typeof c.shard !== "string" || !SHARD_NAME.test(c.shard)) throw new EmberError("bad_shard", `Invalid shard ${JSON.stringify(c.shard)} (expected <kind>:<key>)`);
+    if (key !== undefined && (c.kind !== "mutation" || typeof key !== "string" || !key || key.length > 512)) throw new EmberError("ValidationError", "key: only a mutation takes one, a string of 1 to 512 characters");
+    const run = () => (base as EmberTest & HeldRunner)[CALL_APP](c.kind, c.ref, c.args, c.shard);
+    if (key === undefined) return run();
+    const of = JSON.stringify([c.shard, getFunctionName(c.ref), key]);
+    let answer = outcomes.get(of);
+    if (!answer) {
+      outcomes.set(of, (answer = run()));
+      // One that threw did nothing, and runs again.
+      answer.catch(() => outcomes.delete(of));
+    }
+    return structuredClone(await answer);
+  };
   /** The shards with a transaction, when no Auth is there to send their commands to. */
   const written = new Set<string>();
   /** Throws when commands are left that this test cannot apply. */
@@ -511,7 +532,9 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
     let replicas = opts.replicas ?? [];
     if (all.auth) {
       if (!authConfig) throw new Error(`t.registerComponent(${JSON.stringify(all.auth.name)}): Better Auth has the tables and the plugins of the app's ember/auth.config.ts, which is not among convexTest's modules`);
-      const opened = await all.auth.open({ config, env: opts.env ?? {}, now: wallClock, shards: opts.authShards });
+      // The test's own object, seen as it is at each read.
+      const callable = new Proxy(opts.env ?? {}, { get: (env, k) => (k === OUTSIDE_CALL ? outsideCall : Reflect.get(env, k)) });
+      const opened = await all.auth.open({ config, env: callable, now: wallClock, shards: opts.authShards });
       const profileSync = !!exported(loaded.users, "sync");
       auth = new AuthOfTest(all.auth.name, opened, () => base as EmberTest & HeldRunner, track, () => ({ triggers, profileSync }));
       replicas = [...replicas, ...opened.replicas.filter((r) => !replicas.some((x) => x.name === r.name))];

@@ -666,7 +666,7 @@ describe("the options, the routes and the triggers", () => {
     expect(config).toContain("defineAuth((env) => {");
     expect(config).toContain("const vars = env as Record<string, string | undefined>;");
     expect(config).toContain("clientId: vars.GITHUB_ID!");
-    expect(config).toMatch(/sendMagicLink: async \(\) => \{\s+todo\("magicLink.sendMagicLink \(auth\.ts:\d+\)"\);\s+\}/);
+    expect(config).toMatch(/sendMagicLink: \(\) => \{\s+todo\("magicLink.sendMagicLink \(auth\.ts:\d+\)"\);\s+\}/);
     expect(config).not.toMatch(/baseURL|authComponent|convex-dev|convex\(/);
     expect(found(r, "auth.ts")).toEqual(["manual auth-config"]);
   });

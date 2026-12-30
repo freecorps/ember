@@ -6,7 +6,7 @@ import type { BlobRef } from "@freecorps/ember-values";
 import { BLOB_GRACE_MS, BLOB_KEEP_BYTES, BLOBS_KEPT, BLOBS_NEW, deletedUpTo, setDeletedUpTo, TEXT_TYPE, type BlobBacklog, BLOB_BACKLOG_BYTES, TABLE_COLUMN } from "./blobs.ts";
 import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import { EmberError } from "./errors.ts";
-import { contentDisposition, FILES_TABLE, IS_BLOB, parseBlobKey, signedWindow, type FileStoreOptions, type GetUrlOptions } from "./files.ts";
+import { contentDisposition, FILES_TABLE, IS_BLOB, parseBlobKey, signedCacheControl, signedWindow, type FileStoreOptions, type GetUrlOptions } from "./files.ts";
 import { openImport } from "./import-window.ts";
 import { hex, hmacSha256 } from "./sigv4.ts";
 import { OLD_BODY } from "./storage-ids.ts";
@@ -101,7 +101,7 @@ export async function serveBlob(
   const t = readBlobTicket(query, o.secrets, o.equal);
   if (!t) return [403, "bad_signature", "invalid signature"];
   if (t.exp * 1000 < o.now) return [403, "expired", "the URL has expired"];
-  const headers = new Headers(blobHeaders(t));
+  const headers = new Headers({ ...blobHeaders(t), "cache-control": signedCacheControl(t.exp, o.now) });
   const bytes = await o.read(t);
   if (!bytes) return [404, "not_found", "no such body"];
   // The content of an id never changes.
