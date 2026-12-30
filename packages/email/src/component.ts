@@ -18,7 +18,7 @@
  * All the component's state lives in ONE shard (`config.shard`, default `global:main`): the queue and email()
  * hooks write there, so app code that calls `send` must run on that shard too.
  */
-import { componentBuilders, configFunction, type ConfigFunction, cronJobs, defineComponent, EMBED_PAGE_POLICY, EmberError, httpRouter, makeIdMicros, paginationOptsValidator, runQueryAsGiven, sha256Hex, unsafeRef, v, type ComponentCtx, type DataModelFromSchema, type FileId, type GenericId } from "@freecorps/ember-server";
+import { componentBuilders, configFunction, type ConfigFunction, cronJobs, defineComponent, EMBED_PAGE_POLICY, EmberError, httpRouter, makeIdMicros, paginationOptsValidator, runQueryAsGiven, sha256Hex, unsafeRef, v, type ComponentCtx, type DataModelFromSchema, type FileId, type GenericId, type PaginationResult } from "@freecorps/ember-server";
 import { rateLimit } from "@freecorps/ember-rate-limit";
 import {
   bareMessageId,
@@ -35,6 +35,7 @@ import {
 } from "./address.ts";
 import { nextStatus, parseDeliveryEvent, type DeliveryEvent, type EmailStatus } from "./events.ts";
 import { parseInbound, snippetOf, type AuthResults } from "./mime.ts";
+import type { ThreadEventRecord } from "./client.ts";
 import { addressV, emailSchema, errorV, TAG_COLORS, type TagColor } from "./schema.ts";
 import { sanitizeEmailHtml } from "./sanitize.ts";
 import { PREVIEW_PAGE, PREVIEW_ROUTE } from "./preview.ts";
@@ -228,6 +229,12 @@ export type SendInput = {
    */
   sensitive?: true | { deliverWithinMs?: number; keepMs?: number };
 };
+/** A row as this code writes it: its table says no more of these fields than that they are strings. `client.ts` promises them. */
+type Written<T extends "emails" | "threads" | "tags" | "threadEvents", F> = Omit<DataModelFromSchema<typeof emailSchema>[T]["document"], keyof F> & F;
+type EmailOut = Written<"emails", { status: EmailStatus }>;
+type ThreadOut = Written<"threads", { status: "open" | "waiting" | "closed" | "spam" }>;
+type TagOut = Written<"tags", { color: TagColor }>;
+type ThreadEventOut = Written<"threadEvents", Pick<ThreadEventRecord, "kind" | "data">>;
 export type SendResult = { id: GenericId<"emails">; status: EmailStatus; duplicate?: true; suppressed?: string[] };
 
 const HEADER_NAME = /^[A-Za-z0-9-]{1,100}$/;
@@ -1868,7 +1875,7 @@ export const emailFunctions = {
     }),
     get: query({ args: { id: v.string() }, handler: (ctx, { id }) => {
       const nid = ctx.db.normalizeId("emails", id);
-      return nid ? ctx.db.get(nid) : null;
+      return nid ? (ctx.db.get(nid) as EmailOut | null) : null;
     } }),
     list: query({
       args: { project: v.optional(v.string()), paginationOpts: pageV },
@@ -1877,7 +1884,7 @@ export const emailFunctions = {
           .query("emails")
           .withIndex("by_project", (q) => q.eq("project", a.project ?? "default"))
           .order("desc")
-          .paginate(a.paginationOpts ?? { numItems: 50, cursor: null }),
+          .paginate(a.paginationOpts ?? { numItems: 50, cursor: null }) as PaginationResult<EmailOut>,
     }),
     events: query({ args: { id: v.id("emails") }, handler: (ctx, { id }) => ctx.db.query("events").withIndex("by_email", (q) => q.eq("emailId", id)).collect() }),
     /** Counts per status for a project (aggregate, O(statuses)). */
@@ -2370,7 +2377,7 @@ export const emailFunctions = {
         const thread = id ? ctx.db.get(id) : null;
         if (!thread) return null;
         const messages = ctx.db.query("messages").withIndex("by_thread", (q) => q.eq("threadId", thread._id)).collect();
-        return { thread, messages };
+        return { thread: thread as ThreadOut, messages };
       },
     }),
     /**
@@ -2733,7 +2740,7 @@ export const emailFunctions = {
         const n = Math.max(1, Math.min(200, a.threads ?? 50));
         const threads = a.mailboxes.flatMap((mailbox) => ctx.db.query("threads").withIndex("by_mailbox_last", (q) => q.eq("mailbox", mailbox)).order("desc").take(n));
         const messages = threads.flatMap((t) => ctx.db.query("messages").withIndex("by_thread", (q) => q.eq("threadId", t._id)).collect());
-        return { threads, messages };
+        return { threads: threads as ThreadOut[], messages };
       },
     }),
     /** An internal note on a thread (never sent). */
@@ -2752,7 +2759,7 @@ export const emailFunctions = {
     /** A mailbox's tags, in their order. */
     tags: query({
       args: { mailbox: v.string() },
-      handler: (ctx, a) => ctx.db.query("tags").withIndex("by_mailbox", (q) => q.eq("mailbox", a.mailbox)).collect(),
+      handler: (ctx, a) => ctx.db.query("tags").withIndex("by_mailbox", (q) => q.eq("mailbox", a.mailbox)).collect() as TagOut[],
     }),
     /** A new tag of a mailbox: `name` unique in it (ignoring case), `color` from TAG_COLORS (default gray), `order` (default: last). */
     createTag: mutation({
@@ -2914,7 +2921,7 @@ export const emailFunctions = {
           if (t.snoozeJob) ctx.scheduler.cancel(t.snoozeJob);
           ctx.db.delete(t._id);
           dropMessages(c, t._id);
-          return { ok: true, status: "canceled", ...(m ? { messageId: m._id } : {}), threadDeleted: true };
+          return { ok: true, status: "canceled", ...(m ? { messageId: m._id } : {}), threadDeleted: true as const };
         }
         recordEvent(c, t, "scheduled_canceled", { emailId: e._id, ...(m ? { messageId: m._id } : {}) }, a.author);
         if (m) {
@@ -3064,7 +3071,7 @@ export const emailFunctions = {
           .withIndex("by_thread", (q) => q.eq("threadId", id))
           .order("desc")
           .take(n)
-          .reverse();
+          .reverse() as ThreadEventOut[];
       },
     }),
 

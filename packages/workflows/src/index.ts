@@ -41,9 +41,9 @@ export type WorkflowJournalStep = {
   status: JournalEntry["status"];
   attempts: number;
   result?: unknown;
-  error?: string;
+  error?: string | undefined;
   startedAt: number;
-  completedAt?: number;
+  completedAt?: number | undefined;
   batchEnd?: number;
 };
 export type WorkflowPage = { page: WorkflowSummary[]; isDone: boolean; continueCursor: string };

@@ -83,7 +83,7 @@ export type InboxCounts = CountsByStatus & { assignee?: CountsByStatus; tags: Re
 export type { CountBlock, CountsByStatus, TagColor };
 type ThreadStatus = "open" | "waiting" | "closed" | "spam";
 
-/** What `components.<name>` of the email component looks like (public functions). */
+/** What `components.<name>` of the email component looks like (public functions): `string` where the component's own argument is one. */
 export interface EmailComponentApi {
   lib: {
     send: Ref<"mutation", SendInput, SendResult>;
@@ -99,7 +99,7 @@ export interface EmailComponentApi {
     unsuppress: Ref<"mutation", { project?: string; email: string }, boolean>;
     suppressions: Ref<"query", { project?: string; paginationOpts?: PageOpts }, Page<{ email: string; reason: string; at: number }>>;
     /** `mailbox`: that mailbox's rules; `null`: the rules for every mailbox; absent: all. Newest first. */
-    senderRules: Ref<"query", { mailbox?: string | null; action?: SenderAction; paginationOpts?: PageOpts }, Page<SenderRule>>;
+    senderRules: Ref<"query", { mailbox?: string | null; /** A `SenderAction`. */ action?: string; paginationOpts?: PageOpts }, Page<SenderRule>>;
     /** Adds or changes the rule on (`pattern`, `mailbox`); `pattern` is an address or a domain (covers subdomains). */
     setSenderRule: Ref<"mutation", { mailbox?: string | null; pattern: string; action: SenderAction; note?: string | null; author?: string }, SenderRule>;
     removeSenderRule: Ref<"mutation", { ruleId?: string; mailbox?: string | null; pattern?: string }, boolean>;
@@ -157,8 +157,8 @@ export interface EmailComponentApi {
     >;
     recent: Ref<"query", { mailboxes: string[]; threads?: number }, { threads: ThreadRecord[]; messages: Array<Record<string, any>> }>;
     tags: Ref<"query", { mailbox: string }, TagRecord[]>;
-    createTag: Ref<"mutation", { mailbox: string; name: string; color?: TagColor; order?: number }, string>;
-    updateTag: Ref<"mutation", { tagId: string; name?: string; color?: TagColor; order?: number }, string>;
+    createTag: Ref<"mutation", { mailbox: string; name: string; /** A `TagColor`. */ color?: string; order?: number }, string>;
+    updateTag: Ref<"mutation", { tagId: string; name?: string; /** A `TagColor`. */ color?: string; order?: number }, string>;
     deleteTag: Ref<"mutation", { tagId: string }, { deleted: boolean }>;
     /** These three return the thread's tags as written. */
     setTags: Ref<"mutation", { threadId: string; tags: string[]; author?: string }, string[]>;
