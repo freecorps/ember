@@ -39,6 +39,9 @@ it("a schema that stores v.blob() bodies needs the files bucket, components' tab
   await run(schema({ kind: "string" }), {});
 });
 
+type Rule = { ruleId?: string; prefix: string; suffix?: string; actions: string[]; description?: string };
+const uploads = (prefix: string, more: Partial<Rule> = {}): Rule => ({ ruleId: `id-${prefix}`, prefix, actions: [...EVENT_ACTIONS], ...more });
+
 type Call = { method: string; path: string; json?: any; metadata?: any };
 
 function fakeCloudflare(state: {
@@ -46,7 +49,8 @@ function fakeCloudflare(state: {
   bucket: boolean;
   queue: boolean;
   consumer: boolean;
-  notification: boolean;
+  /** The files queue's rules: none, both as a deploy writes them, or these. */
+  notification: boolean | Rule[];
   secrets?: string[];
   canCreateTokens?: boolean;
   /** What the bucket's CORS / lifecycle GETs answer (unset: no rules yet); the PUTs store what they send. */
@@ -56,6 +60,7 @@ function fakeCloudflare(state: {
   subdomain?: { enabled: boolean; previews_enabled: boolean };
 }) {
   const calls: Call[] = [];
+  const rules = () => (Array.isArray(state.notification) ? state.notification : state.notification ? [uploads("f/"), uploads("t/")] : []);
   const ok = (result: unknown) => new Response(JSON.stringify({ success: true, errors: [], result }), { status: 200 });
   const no = (status: number, code: number, message: string) => new Response(JSON.stringify({ success: false, errors: [{ code, message }], result: null }), { status });
   const W = "/workers/scripts/ember-pics-prod";
@@ -112,10 +117,19 @@ function fakeCloudflare(state: {
       return ok({
         bucketName: "ember-pics-prod",
         // Production answers with a dashed UUID here and an undashed one from the Queues API.
-        queues: state.notification ? [{ queueId: "q-1", queueName: "ember-pics-prod-files", rules: ["f/", "t/"].map((prefix) => ({ prefix, actions: [...EVENT_ACTIONS] })) }] : [],
+        queues: rules().length ? [{ queueId: "q-1", queueName: "ember-pics-prod-files", rules: rules() }] : [],
       });
     if (m === "PUT /event_notifications/r2/ember-pics-prod/configuration/queues/q1") {
-      state.notification = true;
+      // Like R2: added to those it has, and refused when one overlaps (a prefix that begins the other, an action in both).
+      const added = (call.json.rules as Rule[]).map((r, i) => ({ ruleId: `new-${i}`, ...r }));
+      const overlap = (a: Rule, b: Rule) => (a.prefix.startsWith(b.prefix) || b.prefix.startsWith(a.prefix)) && a.actions.some((x) => b.actions.includes(x));
+      if (added.some((a) => rules().some((b) => overlap(a, b)))) return no(400, 11020, "The event notification rule overlaps an existing rule.");
+      state.notification = [...rules(), ...added];
+      return ok({});
+    }
+    if (m === "DELETE /event_notifications/r2/ember-pics-prod/configuration/queues/q1") {
+      const ids = call.json?.ruleIds as string[] | undefined;
+      state.notification = ids?.length ? rules().filter((r) => !ids.includes(r.ruleId!)) : [];
       return ok({});
     }
     if (m === "GET /tokens/permission_groups") return state.canCreateTokens ? ok([{ id: "pg-r2w", name: "Workers R2 Storage Bucket Item Write" }]) : no(403, 9109, "Unauthorized to access requested resource");
@@ -211,6 +225,33 @@ describe("ember deploy: files resources (mocked)", () => {
     expect(up.metadata.bindings.some((x: { name: string }) => x.name === "EMBER_STORAGE_SECRET")).toBe(false); // kept via keep_bindings
     expect(up.metadata.keep_bindings).toContain("secret_text");
     expect(r.files).toMatchObject({ mode: "s3", credentials: "kept" });
+  });
+
+  it("the files queue's rules: only what is missing is written, and only a wrong one goes first (#280)", async () => {
+    const repair = async (had: Rule[]) => {
+      const cf = fakeCloudflare({ workerExists: true, bucket: true, queue: true, consumer: true, notification: had });
+      await run(cf.fetchImpl);
+      const sent = cf.calls.filter((c) => c.method !== "GET" && c.path.startsWith("/event_notifications/"));
+      return { sent: sent.map((c) => [c.method, c.json.ruleIds ?? c.json.rules.map((r: Rule) => r.prefix)]), after: cf.state.notification as Rule[] };
+    };
+    const right = [expect.objectContaining({ prefix: "f/", actions: EVENT_ACTIONS }), expect.objectContaining({ prefix: "t/", actions: EVENT_ACTIONS })];
+    const theirs: Rule = { ruleId: "theirs", prefix: "logs/", actions: ["DeleteObject"] };
+    for (const [had, sent] of [
+      [[uploads("f/"), uploads("t/", { description: "older" })], []],
+      [[uploads("t/", { actions: [...EVENT_ACTIONS].reverse() })], [["PUT", ["f/"]]]],
+      [[uploads("t/"), theirs, uploads("f/", { actions: ["PutObject"] })], [["DELETE", ["id-f/"]], ["PUT", ["f/"]]]],
+      [[uploads("t/"), uploads("f/", { suffix: ".png" })], [["DELETE", ["id-f/"]], ["PUT", ["f/"]]]],
+      [[uploads("f/", { actions: ["PutObject"], ruleId: "a" }), uploads("f/", { actions: ["CopyObject"], ruleId: "b" })], [["DELETE", ["a", "b"]], ["PUT", ["f/", "t/"]]]],
+    ] satisfies Array<[Rule[], unknown[]]>) {
+      const r = await repair(had);
+      expect(r.sent, JSON.stringify(had)).toEqual(sent);
+      expect(r.after.filter((x) => x.ruleId !== "theirs").sort((a, b) => a.prefix.localeCompare(b.prefix)).map(({ prefix, actions, suffix }) => ({ prefix, actions: suffix ? [] : EVENT_ACTIONS.filter((a) => actions.includes(a)) }))).toEqual(right);
+      expect(r.after.includes(theirs)).toBe(had.includes(theirs));
+    }
+    // A wrong rule the API gives no id for: never a DELETE without ids, which takes the right ones too.
+    const cf = fakeCloudflare({ workerExists: true, bucket: true, queue: true, consumer: true, notification: [uploads("t/"), { prefix: "f/", actions: ["PutObject"] }] });
+    await expect(run(cf.fetchImpl)).rejects.toThrow(/overlaps/);
+    expect(cf.state.notification).toContainEqual(uploads("t/"));
   });
 
   it("a code-only redeploy reads CORS, lifecycle and workers.dev and writes none of them when they are already set", async () => {

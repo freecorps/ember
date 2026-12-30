@@ -45,7 +45,7 @@ export function isTypeScriptCrash(e: unknown): e is Error {
   return !!top && /[\\/]typescript[\\/]lib[\\/]/.test(top);
 }
 /** A crash as a warning quotes it: its first line. */
-const crashText = (e: Error) => `${e.message.startsWith("Debug Failure") ? "" : `${e.name}: `}${e.message.split("\n")[0]!.trim()}`;
+export const crashText = (e: Error) => `${e.message.startsWith("Debug Failure") ? "" : `${e.name}: `}${e.message.split("\n")[0]!.trim()}`;
 
 export interface NamedType {
   name: string;

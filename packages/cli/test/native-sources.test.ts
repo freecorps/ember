@@ -22,6 +22,7 @@ const BY_NODE = /^(migrate|codegen)-|^(codegen|native-sources)\.test\.ts$/;
 /** Of those, the ones that Vite loads all the same. The config sees it by their text, so one that only writes a mock down is among them. */
 const BY_VITE_ALL_THE_SAME = {
   "codegen-ts-crash.test.ts": "replaces `typescript`, to have it crash",
+  "migrate-verify-crash.test.ts": "replaces `typescript`, to have it crash",
   "migrate-left-out.test.ts": "replaces the codemod's rewrite.ts, to have it fail",
   "migrate-scale.test.ts": "replaces `typescript`, to count what is asked of it",
   "migrate-client.test.ts": "has mocks in the texts that it converts",

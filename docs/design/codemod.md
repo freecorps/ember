@@ -38,7 +38,7 @@ with a comment that says its rule in full: read that before you change it.
 | `migrate/parse.ts` | A module of which only the text is known, as `.ts` or as `.tsx` |
 | `migrate/report.ts`, `migrate/roots.ts` | The report, and its items by root cause. `roots.ts` only reports: it changes no conversion and no count (`test/migrate-roots.test.ts`, fixture `convex-roots`) |
 | `migrate/left-out.ts` | A file that the codemod throws on: what is written in its place (`test/migrate-left-out.test.ts`) |
-| `migrate/verify.ts` | `--verify`: `ember codegen` and `tsc` on the output |
+| `migrate/verify.ts` | `--verify`: `ember codegen` and `tsc` on the output, file by file: TypeScript itself crashing on one is a line for that file, and exit code 1 (`test/migrate-verify-crash.test.ts`) |
 
 ## What becomes synchronous
 
