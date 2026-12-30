@@ -127,6 +127,11 @@ export function retainRuntimeProblem(schema: { tables?: Record<string, unknown> 
   return `schema.ts declares .retain() on ${names.join(", ")}, but the bundled @freecorps/ember-runtime has no archive for old rows (its package.json has no "ember": { "coldRows" }): none would leave its shard, and one that left could not be read. Upgrade @freecorps/ember-runtime to a version with .retain(), or remove the call.`;
 }
 
+/** Whether the bundled `@freecorps/ember-runtime` reads `EMBER_ADMIN_HOST` (#1044; its package.json `"ember": { "adminHost": 1 }`): on an older one the workers.dev address would go on answering everything. */
+export function runtimeAdminHost(projectDir: string, cliRoot: string = CLI_ROOT): boolean {
+  return packageJsonOf("@freecorps/ember-runtime", projectDir, cliRoot)?.ember?.adminHost === 1;
+}
+
 /** The projections of the evaluated app. `composeApp` checked them. */
 export const projectionsOf = (loaded: Pick<LoadedProject, "app"> | undefined): ProjectionManifest[] => ((loaded?.app as AppDefinition | undefined)?.projections ?? []).map((p) => p.manifest);
 
@@ -139,7 +144,7 @@ export function runtimeSubscriptionReplica(projectDir: string, cliRoot: string =
   return packageJsonOf("@freecorps/ember-runtime", projectDir, cliRoot)?.ember?.subscriptionReplica === 1;
 }
 
-type PackageJson = { name?: string; version?: string; exports?: Record<string, unknown>; ember?: { directoryProtocol?: unknown; replicasLayout?: unknown; authShards?: unknown; dueIndexes?: unknown; sessionEvents?: unknown; subscriptionReplica?: unknown; globalIndexes?: unknown; projections?: unknown; coldRows?: unknown } };
+type PackageJson = { name?: string; version?: string; exports?: Record<string, unknown>; ember?: { directoryProtocol?: unknown; replicasLayout?: unknown; authShards?: unknown; dueIndexes?: unknown; sessionEvents?: unknown; subscriptionReplica?: unknown; globalIndexes?: unknown; projections?: unknown; coldRows?: unknown; adminHost?: unknown } };
 
 /** package.json of `name` as esbuild resolves it: the first `node_modules` copy from the project up, then from the CLI up. */
 function packageJsonOf(name: string, projectDir: string, cliRoot: string = CLI_ROOT): PackageJson | null {

@@ -62,6 +62,8 @@ export interface RotateOptions {
   worker: string;
   /** Deployment base URL. Not used by `--files` and `--tokens`, nor is `adminToken`: they only write Worker secrets. */
   url: string;
+  /** Where clients read `/api/auth/jwks`, when `url` does not serve it (`workersDev: "admin"`). */
+  publicUrl?: string;
   adminToken: string;
   kinds: RotateKind[];
   yes?: boolean;
@@ -735,7 +737,7 @@ async function rotateEmergency(o: RotateOptions, log: (l: string) => void, sleep
   }
   // The public set: every isolate answers it from a copy at most 60 s old (`publicJwks`), the new version's from the
   // rewritten secret.
-  await pollJwks(o.url, deleted, log, sleep, f, "--emergency");
+  await pollJwks(o.publicUrl ?? o.url, deleted, log, sleep, f, "--emergency");
   log(`  jwt: Satellites that embed this JWKS (SSO) need a redeploy; every client's next refresh renews at the Auth DO once`);
   return { kids, jwksSecret, emergency: { deletedKids: deleted, ...(grantKid ? { grantKid } : {}) } };
 }

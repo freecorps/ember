@@ -86,7 +86,16 @@ export interface EnvironmentConfig {
   queues?: QueueSettings;
   /** Overrides the project's `directory` (merged key by key). */
   directory?: DirectorySettings;
+  /** Overrides the project's `workersDev`. */
+  workersDev?: WorkersDev;
 }
+
+/**
+ * What the Worker's workers.dev address answers (ember.json `workersDev`). `"public"` (the default): everything. `"admin"`:
+ * only `/api/_ember/*`, which needs the admin token, so that clients come through a custom domain or a service binding
+ * while `ember` and the dashboard still reach the environment.
+ */
+export type WorkersDev = "public" | "admin";
 
 /**
  * The shard catalog's layout (ember.json `directory`, docs/design/catalog.md §2, §9.1, §15 row 19). On an existing
@@ -191,6 +200,8 @@ export interface EmberConfigFile {
   queues?: QueueSettings;
   /** The shard catalog's layout (`layout`, `buckets`, `paidPlan`); environments may override it. */
   directory?: DirectorySettings;
+  /** `"admin"`: the workers.dev address answers only the operators' API; environments may override it. */
+  workersDev?: WorkersDev;
 }
 
 export interface Project {
@@ -331,10 +342,14 @@ export function validateConfig(raw: unknown, where = CONFIG_FILE): EmberConfigFi
     if (o.buckets !== undefined && !(typeof o.buckets === "number" && Number.isInteger(o.buckets) && o.buckets >= 16 && o.buckets <= 4096 && (o.buckets & (o.buckets - 1)) === 0)) fail(`${at}.buckets must be a power of two from 16 to 4096`);
     if (o.paidPlan !== undefined && o.paidPlan !== true) fail(`${at}.paidPlan must be true or absent`);
   };
+  const checkWorkersDev = (w: unknown, at: string) => {
+    if (w !== undefined && w !== "public" && w !== "admin") fail(`${at} must be "public" or "admin" (the workers.dev address answers only the operators' API)`);
+  };
   checkLimits(c.limits, `"limits"`);
   checkPlacement(c.placement, `"placement"`);
   checkQueues(c.queues, `"queues"`);
   checkDirectory(c.directory, `"directory"`);
+  checkWorkersDev(c.workersDev, `"workersDev"`);
   for (const [name, e] of Object.entries(envs as object)) {
     if (!NAME.test(name)) fail(`environment "${name}" must match ${NAME}`);
     if (!e || typeof e !== "object") fail(`environment "${name}" must be an object`);
@@ -343,6 +358,7 @@ export function validateConfig(raw: unknown, where = CONFIG_FILE): EmberConfigFi
     checkPlacement((e as EnvironmentConfig).placement, `environments.${name}.placement`);
     checkQueues((e as EnvironmentConfig).queues, `environments.${name}.queues`);
     checkDirectory((e as EnvironmentConfig).directory, `environments.${name}.directory`);
+    checkWorkersDev((e as EnvironmentConfig).workersDev, `environments.${name}.workersDev`);
   }
   const worker = workerName(c.project as string, Object.keys(envs as object).sort((a, b) => b.length - a.length)[0]!);
   if (worker.length > 63) fail(`project + environment names are too long for a Worker name (${worker})`);
@@ -472,6 +488,11 @@ export function workerSettings(project: Project, env: string): { limits?: Worker
   const limits = { ...(project.config.limits ?? {}), ...(e?.limits ?? {}) };
   const placement = e?.placement ?? project.config.placement;
   return { ...(limits.cpuMs !== undefined ? { limits } : {}), ...(placement ? { placement } : {}) };
+}
+
+/** Whether an environment's workers.dev address answers only the operators' API (`workersDev`, the environment's value over the project's). */
+export function workersDevAdminOnly(project: Project, env: string): boolean {
+  return (envConfig(project, env)?.workersDev ?? project.config.workersDev) === "admin";
 }
 
 /** `queues.partitions` of an environment (the environment's value over the project's; default 1). */

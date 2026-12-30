@@ -99,6 +99,31 @@ plain code upload. Absent, Ember sends back whatever the Worker has (removing a 
 A rollback takes the settings of the version it goes back to: one that `ember deploy` 0.10 or 0.11 made as a plain code
 upload has no CPU limit and no placement.
 
+## `ember.json`: a backend that is not reached at workers.dev
+
+Every deploy leaves the Worker's `workers.dev` address on, since `ember` itself and the dashboard reach the environment there. With
+
+```json
+{ "workersDev": "admin", "auth": { "url": "https://app.example.com" } }
+```
+
+(or under one environment, which wins; `"public"` is the default) that address answers only `/api/_ember/*`, which needs the admin
+token. All else there is a 404 before a token is read or a Durable Object is woken: `/ws`, functions, files, `/api/auth/*` and your HTTP routes. Clients come
+through a custom domain (`ember domains add`) or a server of yours with a service binding to the Worker.
+
+- **The host is compared exactly**, so a server of yours on another `workers.dev` name can call the backend. A service binding carries
+  the host of the URL you give it: give it any but the backend's own `workers.dev` one (`https://backend.internal` will do).
+- With Better Auth in the project, `auth.url` must be set to the address clients use, or the deploy stops before it uploads.
+- The deploy asks the running Worker at `workers.dev` rather than at `auth.url`, so your server need not pass `/api/_ember/*` on. `--url` still wins.
+- `ember run` and `ember sentry sourcemaps upload` call what clients call: give them `--url` with the clients' address. `ember expo publish`
+  calls both, so its `--url` has to be one that passes `/api/_ember/*` on too, such as a custom domain of the Worker.
+- Another project that signs in with this one (SSO) must have `auth.from` as a URL: by name it is resolved to the `workers.dev` address. The deploy
+  stops, and says which, when one in service was.
+- Files served by the Worker (no R2 credentials) get relative URLs, which the client joins to its own. If you need them absolute, set the var `EMBER_PUBLIC_URL`.
+- A preview environment has only its `workers.dev` address: give `environments.preview` its own `"workersDev": "public"`.
+- It needs a runtime of the same release. A version from before the setting answers everything: during a `--gradual` deploy, or put back in
+  service outside `ember deploy`. So does the Worker after you rename the account's `workers.dev` subdomain, until the next deploy.
+
 ## `ember.json`: job queues
 
 ```jsonc

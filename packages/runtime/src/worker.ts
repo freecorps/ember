@@ -11,6 +11,7 @@ import { deliverIndexBatch, isIndexMessage, type ExternalIndexRpc, type IndexMes
 import { readLimited, readLimitedText } from "./body.ts";
 import { MAX_FRAME_BYTES } from "./protocol.ts";
 import { labelOf, messageOf, reportFunctionError } from "./on-error.ts";
+import { notForAdminHost } from "./admin-host.ts";
 import { withOrigins } from "./origins.ts";
 import { metricsEnabled, recordCall, recordPrewarmEvent } from "./metrics.ts";
 import type { RestoreRpc } from "./restore.ts";
@@ -1389,13 +1390,11 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     });
   // Pages on another origin (`defineApp({ origins })`, origins.ts): around all of `fetch`, so a failure has the headers too.
   const { origins } = config.app ?? {};
-  const answer: EmberWorker["fetch"] = !origins
-    ? onFetch
-    : (request, env, ctx) => {
-        const url = new URL(request.url);
-        const path = mounted(url.pathname) ? (basePath ? unmount(url, basePath) : url).pathname : "";
-        return withOrigins(origins, request, env, path, () => onFetch(request, env, ctx));
-      };
+  const unmountedPath = (url: URL) => (mounted(url.pathname) ? (basePath ? unmount(url, basePath) : url).pathname : "");
+  const answer: EmberWorker["fetch"] = (request, env, ctx) => {
+    if (notForAdminHost(request, env, unmountedPath)) return Promise.resolve(error(404, "not_found", 'this address answers only the operators\' API ("workersDev": "admin" in ember.json)'));
+    return origins ? withOrigins(origins, request, env, unmountedPath(new URL(request.url)), () => onFetch(request, env, ctx)) : onFetch(request, env, ctx);
+  };
   worker.fetch = (request, env, ctx) => (metricsEnabled(env) ? scoped(() => answer(request, env, ctx)) : answer(request, env, ctx));
   worker.scheduled = (controller, env, ctx) => (metricsEnabled(env) ? scoped(() => onScheduled(controller, env, ctx)) : onScheduled(controller, env, ctx));
   worker.queue = (batch, env, ctx) => (metricsEnabled(env) ? scoped(() => onQueue(batch, env, ctx)) : onQueue(batch, env, ctx));

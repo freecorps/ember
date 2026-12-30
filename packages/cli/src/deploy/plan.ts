@@ -186,6 +186,9 @@ export const LOCAL_DEV_VAR = "EMBER_LOCAL_DEV";
 /** What it does to a Worker that is not local, for the refusals (`isLocalDev` in the runtime has the uses). */
 export const LOCAL_DEV_EFFECT = "it turns Better Auth's rate limiter off, signs ctx.tokens with a key anybody can read in Ember's source, and lets a shard catalog whose storage was lost pass as a new one";
 
+/** The host name on which the Worker answers only the operators' API (runtime `admin-host.ts`), sent with `workersDev: "admin"`. */
+export const ADMIN_HOST_VAR = "EMBER_ADMIN_HOST";
+
 /**
  * Binding names the deploy itself adds (`buildMetadata`, the AI resources): a component may not ask for one, or the
  * Worker would get two bindings of that name (the runtime would read the component's as the platform's, or the
@@ -210,6 +213,7 @@ const PLATFORM_BINDINGS = new Set([
   QUEUE_PARTITIONS_VAR,
   QUEUE_DRAINING_VAR,
   LOCAL_DEV_VAR,
+  ADMIN_HOST_VAR,
   "EMBER_REPLICAS",
   "EMBER_REPLICAS_LAYOUT",
 ]);
