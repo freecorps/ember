@@ -4,6 +4,7 @@ import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
 import type { ActionJobMessage } from "../src/config.ts";
 import type { Shard } from "../src/index.ts";
+import { BEGAN_ONCE } from "../src/killed-jobs.ts";
 import { shardStub, SOON } from "./helpers.ts";
 import worker, { probes } from "./worker.ts";
 
@@ -17,14 +18,32 @@ const runs = (s: string) => probes.ran.get(s) ?? 0;
 /** Schedules one job of `fn` on the shard `s`, whose label is the shard's name, and takes its Queue message. */
 async function sent(s: string, args: object = {}, fn = "actions:once"): Promise<ActionJobMessage> {
   await shardStub(s).enqueueJob(s, { fn, args: { label: s, ...args }, kind: "action" });
+  return next(s);
+}
+async function next(s: string): Promise<ActionJobMessage> {
   await vi.waitFor(() => expect(probes.actions.map((m) => m.shard)).toContain(s), SOON);
   const m = probes.actions.find((x) => x.shard === s)!;
   probes.actions = probes.actions.filter((x) => x.shard !== s);
   return m;
 }
-const deliver = async (body: ActionJobMessage) =>
-  void (await worker.queue({ queue: "ember-actions", messages: [{ id: "1", body, attempts: 1, timestamp: new Date(), ack() {}, retry() {} }] } as never, env as never, {} as never));
-const claim = (s: string, m: ActionJobMessage) => shardStub(s).claimActionJobs(s, [m.jobId]);
+const deliver = async (body: ActionJobMessage, e: unknown = env) =>
+  void (await worker.queue({ queue: "ember-actions", messages: [{ id: "1", body, attempts: 1, timestamp: new Date(), ack() {}, retry() {} }] } as never, e as never, {} as never));
+/** The env of a consumer whose call that begins the run is `answer`'s (`go` makes it). */
+const beginning = (answer: (go: () => Promise<unknown>) => Promise<unknown>) => ({
+  ...env,
+  SHARD: {
+    idFromName: (n: string) => env.SHARD.idFromName(n),
+    get: (id: DurableObjectId) =>
+      new Proxy(env.SHARD.get(id) as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>, {
+        get: (t, k) => (k === "beginActionJob" ? (...a: unknown[]) => answer(() => t[k]!(...a)) : Reflect.get(t, k)),
+      }),
+  },
+});
+/** As a consumer that claims the job, and says that it begins the run on its own. */
+const claim = async (s: string, m: ActionJobMessage) => (await shardStub(s).claimActionJobs(s, [m.jobId], true))[0]!;
+const begin = (s: string, m: ActionJobMessage, leaseUntil: number) => shardStub(s).beginActionJob(s, m.jobId, leaseUntil);
+/** As one of the runtime before that. */
+const claimOld = async (s: string, m: ActionJobMessage) => (await shardStub(s).claimActionJobs(s, [m.jobId]))[0]!;
 /** The time in the job's row (its lease, or when a lost run is given back) goes by, and the alarm runs. */
 const over = (s: string) =>
   inside(s, async (i, sql) => {
@@ -41,17 +60,87 @@ describe("action({ atMostOnce: true })", () => {
     expect(runs(s)).toBe(1);
   });
 
-  it("one whose consumer claimed it and never reported is failed when its lease runs out, and not run", async () => {
+  it("one whose consumer began it and never reported is failed when its lease runs out, and not run", async () => {
     const s = "once:lost";
-    expect(await claim(s, await sent(s))).toMatchObject([{ run: true }]);
+    const m = await sent(s);
+    const c = await claim(s, m);
+    expect(c).toMatchObject({ run: true, begin: true });
+    const run = await begin(s, m, c.leaseUntil!);
+    expect(run.leaseUntil).toBeGreaterThan(c.leaseUntil!);
+    // Also where the version of the app that ends it has the option no more.
+    await inside(s, (_, sql) => void sql.exec("UPDATE _jobs SET fn = 'actions:count'"));
     await over(s);
     await ends(s, { state: "failed", attempts: 1, last_error: expect.stringMatching(/^JobLost: /) });
     expect(runs(s)).toBe(0);
   });
 
-  it("without the option, the same loss runs it again in the shard", async () => {
+  it("one whose consumer claimed it and died before it began still runs, in the shard and only there", async () => {
+    const s = "once:claimed";
+    const m = await sent(s);
+    const c = await claim(s, m);
+    await over(s);
+    await ends(s, { state: "success", last_error: null });
+    // The consumer was only slow.
+    expect(await begin(s, m, c.leaseUntil!)).toEqual({ run: false });
+    expect(runs(s)).toBe(1);
+  });
+
+  it("a consumer whose claim is over as it begins does not run it", async () => {
+    const s = "once:late";
+    const m = await sent(s);
+    await deliver(m, beginning(async (go) => (await over(s), go())));
+    await ends(s, { state: "success" });
+    expect(runs(s)).toBe(1);
+  });
+
+  it("one whose begin has no answer is not run: failed if it had reached the shard, run there if not", async () => {
+    const none = "once:no-answer";
+    await deliver(await sent(none), beginning(async (go) => (await go(), Promise.reject(new Error("Network connection lost.")))));
+    expect(await row(none)).toMatchObject({ state: "running" });
+    await over(none);
+    await ends(none, { state: "failed", last_error: expect.stringMatching(/^JobLost: /) });
+    expect(runs(none)).toBe(0);
+    const never = "once:no-begin";
+    await deliver(await sent(never), beginning(() => Promise.reject(new Error("Network connection lost."))));
+    await ends(never, { state: "success" });
+    expect(runs(never)).toBe(1);
+  });
+
+  it("one that fails before its handler has not begun: it is tried again", async () => {
+    const s = "once:gone";
+    // The consumer's version of the app does not have it yet.
+    await deliver({ ...(await sent(s)), fn: "actions:gone" });
+    expect(await row(s)).toMatchObject({ attempts: 1, last_error: expect.stringMatching(/^FunctionNotFound: /) });
+    await deliver(await next(s));
+    await ends(s, { state: "success", attempts: 2 });
+    expect(runs(s)).toBe(1);
+  });
+
+  it("for a consumer of the runtime before, it begins with the claim: lost, reported or given back", async () => {
+    const lost = "once:old-lost";
+    expect(await claimOld(lost, await sent(lost))).toMatchObject({ run: true });
+    await over(lost);
+    await ends(lost, { state: "failed", last_error: expect.stringMatching(/^JobLost: /) });
+    const done = "once:old-done";
+    const m = await sent(done);
+    await claimOld(done, m);
+    await shardStub(done).settleActionJob(done, m.jobId, null);
+    await ends(done, { state: "success", last_error: null });
+    const back = "once:old-back";
+    const b = await sent(back);
+    const { leaseUntil } = await claimOld(back, b);
+    const given = await inside(back, async (i, sql) => {
+      await i.settleActionJobs(back, [{ jobId: b.jobId, released: true, leaseUntil: leaseUntil! }]);
+      return sql.exec("SELECT state, last_error FROM _jobs").one();
+    });
+    expect(given).toEqual({ state: "claimed", last_error: null });
+    await ends(back, { state: "success" });
+    expect([runs(lost), runs(done), runs(back)]).toEqual([0, 0, 1]);
+  });
+
+  it("without the option, a claim that is lost runs it again in the shard", async () => {
     const s = "once:not";
-    expect(await claim(s, await sent(s, {}, "actions:count"))).toMatchObject([{ run: true }]);
+    expect(await claim(s, await sent(s, {}, "actions:count"))).toMatchObject({ run: true, begin: false });
     await over(s);
     await ends(s, { state: "success" });
     expect(runs(s)).toBe(1);
@@ -71,26 +160,30 @@ describe("action({ atMostOnce: true })", () => {
   it("one that its consumer gives back unstarted has not begun: the shard runs it", async () => {
     const s = "once:released";
     const m = await sent(s);
-    const [c] = await claim(s, m);
-    await shardStub(s).settleActionJobs(s, [{ jobId: m.jobId, released: true, leaseUntil: c!.leaseUntil! }]);
+    const c = await claim(s, m);
+    await shardStub(s).settleActionJobs(s, [{ jobId: m.jobId, released: true, leaseUntil: c.leaseUntil! }]);
     await ends(s, { state: "success" });
     expect(runs(s)).toBe(1);
   });
 
-  it("one that ran in the shard and was lost with it is failed at the first loss", async () => {
+  it("one that kills the shard it runs in, at once, is failed at the first loss", async () => {
     const s = "once:killed";
     await sent(s);
-    await inside(s, (_, sql) => void sql.exec("UPDATE _jobs SET state = 'running'"));
+    const state = await inside(s, (i) => (i as unknown as { ctx: DurableObjectState }).ctx);
+    probes.during.set(s, () => state.abort("killed by the test"));
+    await over(s).catch(() => undefined);
+    await vi.waitFor(() => expect(runs(s)).toBeGreaterThan(0), SOON);
+    probes.during.delete(s);
     await over(s);
-    await ends(s, { state: "failed", last_error: expect.stringMatching(/^JobKilled: /) });
-    expect(runs(s)).toBe(0);
+    await ends(s, { state: "failed", last_error: expect.stringMatching(/^JobLost: /) });
+    expect(runs(s)).toBe(1);
   });
 
   it("one that this instance still runs after 5 minutes is waited for", async () => {
     const s = "once:slow";
     await sent(s);
     const at = await inside(s, async (i, sql) => {
-      sql.exec("UPDATE _jobs SET state = 'running', run_at = 1");
+      sql.exec("UPDATE _jobs SET state = 'running', run_at = 1, last_error = ?", BEGAN_ONCE);
       const x = i as unknown as { runningHere: Set<number>; giveBackLostActions(): void };
       x.runningHere.add(sql.exec("SELECT id FROM _jobs").one().id as number);
       x.giveBackLostActions();

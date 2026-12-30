@@ -1,7 +1,7 @@
 import { admitsShard, claimShardOf, outsideIdentity, componentQueueName, type AnyRegisteredFunction, type QueryCache, composeApp, appCrons, isRuntimeFunction, flattenFunctions, type FunctionErrorKind, hookShard, matchRoute, MAX_HTTP_BODY_BYTES as SERVER_MAX_HTTP_BODY_BYTES, projectionApplyFunction, replicaApplyFunction, replicatedTablesOf, REPLICATED_SOURCE, resolveTriggers, schemaInService, type ComposedQueue, type InboundEmailMessage, type ShardAdmission } from "@freecorps/ember-server";
 import { isEmbedPage, withEmbedPolicy } from "./embed-policy.ts";
 import { unverifiedJwtPayload, type ShardSpec } from "@freecorps/ember-values";
-import { ActionRunner, DO_RPC_CAP_ERROR, runHandler, type ShardApi } from "./actions.ts";
+import { actionDispatch, ActionRunner, DO_RPC_CAP_ERROR, runHandler, type ShardApi } from "./actions.ts";
 import type { AdminShardRpc } from "./admin-api.ts";
 import { ADMIN_MODULE, adminDataFunctions } from "./admin-data.ts";
 import { appEnv, blobGraceOf, compactFormatOf, indexBuildBudgetOf, indexEnv, isValidShardName, resolvedCrons, setEmberConfig, type ActionJobMessage, type EmberAuthVerifyOptions, type EmberConfig, type EmberEnv, type ReplicationSourceRpc } from "./config.ts";
@@ -264,7 +264,8 @@ const NEVER_REVEALED = new Set(["BETTER_AUTH_SECRET"]);
 interface LeaseRpc {
   claimActionJob(shard: string, jobId: string): Promise<{ run: boolean }>;
   settleActionJob(shard: string, jobId: string, error: { code: string; message: string } | null): Promise<void>;
-  claimActionJobs(shard: string, jobIds: string[]): Promise<ActionJobClaim[]>;
+  claimActionJobs(shard: string, jobIds: string[], begins: true): Promise<ActionJobClaim[]>;
+  beginActionJob(shard: string, jobId: string, leaseUntil: number): Promise<ActionJobClaim>;
   /** Nothing is answered by a shard of the runtime before #566. */
   settleActionJobs(shard: string, outcomes: ActionJobOutcome[]): Promise<SettleAnswer | undefined>;
 }
@@ -1330,7 +1331,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
             try {
               const ids = group.map((g) => g.job.jobId);
               try {
-                claims = await owner().claimActionJobs(shard, ids);
+                claims = await owner().claimActionJobs(shard, ids, true);
               } catch (e) {
                 if (!missingRpc(e, "claimActionJobs")) throw e;
                 // A shard of the runtime before the batch RPCs (mid-deploy): as before them, each job is claimed when
@@ -1367,8 +1368,11 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
               // leaseMs`, never after the real end), so the quarter lease is all left for the settle's own transit.
               const reportBy = leaseMs !== undefined ? sentAt + leaseMs - leaseMs / 4 : undefined;
               // The claim an outcome is of, and whether this shard checks it (then its report may be sent again).
-              const named = typeof claim.leaseUntil === "number" ? { leaseUntil: claim.leaseUntil } : {};
-              const until = claim.checked === true && "leaseUntil" in named ? deadline : undefined;
+              const leaseUntil = typeof claim.leaseUntil === "number" ? claim.leaseUntil : undefined;
+              const named = leaseUntil !== undefined ? { leaseUntil } : {};
+              const until = claim.checked === true && leaseUntil !== undefined ? deadline : undefined;
+              // An `atMostOnce` one, by the shard's version of the app or by this one's: its run begins on the shard's word.
+              const begins = leaseUntil !== undefined && claim.begin !== undefined && (claim.begin || actionDispatch(config, g.job.fn).atMostOnce === true);
               tasks.push(async () => {
                 const { msg, job } = g;
                 // Claimed with the batch, not reached before half its lease went by (a long batch): left to the shard
@@ -1378,15 +1382,37 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
                   settler.done({ o: { jobId: job.jobId, released: true, ...named }, fn: job.fn, msg, until }, reportBy);
                   return;
                 }
+                // Of the run, once it began: its own lease.
+                let run = { named, until, reportBy };
+                let refused = false;
+                const begin = async (): Promise<boolean> => {
+                  const at = Date.now();
+                  try {
+                    const b = await owner().beginActionJob(shard, job.jobId, leaseUntil!);
+                    if (b.run) {
+                      run = { named: { leaseUntil: b.leaseUntil! }, until: leaseDeadline({ leaseMs: b.leaseMs!, leaseUntil: b.leaseUntil }, at, Date.now()), reportBy: at + (b.leaseMs! * 3) / 4 };
+                      return true;
+                    }
+                  } catch (e) {
+                    // It may have reached the shard, where the job then ends as lost: nobody knows, so it does not run.
+                    console.error(`ember: could not begin action job ${job.jobId} (${job.fn}) on ${shard}: ${messageOf(e)}`);
+                  }
+                  refused = true;
+                  return false;
+                };
                 let error: { code: string; message: string } | null;
                 try {
-                  const out = await runner.run(job.fn, jobArgs(job), job.shard, null, jobRun(job));
+                  const out = await runner.run(job.fn, jobArgs(job), job.shard, null, { ...jobRun(job), ...(begins ? { begin } : {}) });
                   error = out.ok ? null : { code: out.error.code, message: out.error.message };
                 } catch (e) {
                   error = { code: "internal", message: (e as Error)?.message ?? String(e) };
                 }
+                if (refused) {
+                  settler.done({ o: { jobId: job.jobId, released: true, ...named }, fn: job.fn, msg, until }, reportBy);
+                  return;
+                }
                 if (error) console.error(`ember: action job ${job.jobId} (${job.fn}) failed: ${error.code}: ${error.message}`);
-                settler.done({ o: { jobId: job.jobId, error, ...named }, fn: job.fn, msg, until }, reportBy);
+                settler.done({ o: { jobId: job.jobId, error, ...run.named }, fn: job.fn, msg, until: run.until }, run.reportBy);
               });
             });
           }

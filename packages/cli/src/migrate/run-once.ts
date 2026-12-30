@@ -12,7 +12,15 @@ const NAMED = 12;
 export function runOnceItem(a: Analysis): void {
   const refs = new References(a);
   const found = new Map<string, ts.CallExpression>();
-  const isScheduler = (on: ts.Expression) => (ts.isPropertyAccessExpression(on) ? on.name : on).getText() === "scheduler";
+  /** `ctx.scheduler`, `scheduler`, or a `const` that holds it. */
+  const isScheduler = (on: ts.Expression): boolean => {
+    if ((ts.isPropertyAccessExpression(on) ? on.name : on).getText() === "scheduler") return true;
+    const held = ts.isIdentifier(on) ? a.constInit(on) : undefined;
+    return !!held && ts.isPropertyAccessExpression(held) && held.name.text === "scheduler";
+  };
+  /** Both of `late ? internal.a : internal.b`. */
+  const each = (ref: ts.Expression): ts.Expression[] =>
+    ts.isParenthesizedExpression(ref) ? each(ref.expression) : ts.isConditionalExpression(ref) ? [...each(ref.whenTrue), ...each(ref.whenFalse)] : [ref];
   /** What the call gives the scheduler: `ctx.scheduler.runAfter(0, ref, args)`, `crons.daily("name", { hourUTC: 9 }, ref)`. */
   const given = (n: ts.CallExpression): ts.Expression | undefined => {
     const m = methodOf(n);
@@ -24,8 +32,9 @@ export function runOnceItem(a: Analysis): void {
   };
   a.eachFile((sf) => {
     const visit = (n: ts.Node): void => {
-      const ref = ts.isCallExpression(n) ? given(n) : undefined;
-      if (ref && isAction(a, refs, ref)) {
+      const args = ts.isCallExpression(n) ? given(n) : undefined;
+      for (const ref of args ? each(args) : []) {
+        if (!isAction(a, refs, ref)) continue;
         const name = refs.nameOf(ref) ?? ref.getText();
         if (!found.has(name)) found.set(name, n as ts.CallExpression);
       }

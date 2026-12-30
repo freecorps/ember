@@ -201,6 +201,11 @@ export interface RunActionOptions {
   job?: string;
   /** An HTTP action called it, itself or through others: it has no shard of its own to mint a token for. */
   http?: boolean;
+  /**
+   * Asked right before the handler runs, once its module has loaded and its arguments are good. False: it does not run
+   * (`NotBegun`). Never throws.
+   */
+  begin?: () => boolean | Promise<boolean>;
 }
 
 /**
@@ -340,6 +345,7 @@ export class ActionRunner {
         identity = as.identity;
       }
       const ctx = this.ctx(shard, identity, scope, system, opts.run ?? (opts.job === undefined ? undefined : { job: opts.job, writes: new Map() }), opts.http, f.visibility === "public" ? fn : null);
+      if (opts.begin && !(await opts.begin())) return fail("NotBegun", `${fn} did not run: its job is no longer this run's`);
       const value = answerOf(await runHandler((own) => f.handler({ ...own(ctx), fail: failApi(f) }, args)));
       if (f.returns) {
         const r = this.validate(fn, f.returns, value, "return value");

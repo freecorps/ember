@@ -37,6 +37,8 @@ export const probes = {
   flaky: new Map<string, number>(),
   /** Runs of `actions:count` / `actions:countLeased` by label (queue partitions: each job runs exactly once). */
   ran: new Map<string, number>(),
+  /** What `actions:once` does by label while it runs, before anything else. */
+  during: new Map<string, () => void>(),
   /** `users:sync` fails while > 0 (decremented per call): exercises outbox retries. */
   syncFailures: 0,
   syncCalls: 0,
@@ -464,6 +466,7 @@ const actions = {
     atMostOnce: true,
     handler: async (_ctx: ActionCtx, { label, fails }: { label: string; fails?: boolean }) => {
       probes.ran.set(label, (probes.ran.get(label) ?? 0) + 1);
+      probes.during.get(label)?.();
       if (fails) throw new Error("failed after its effect");
     },
   }),

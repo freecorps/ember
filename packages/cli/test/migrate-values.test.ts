@@ -230,6 +230,11 @@ describe("actions that the scheduler runs", () => {
     expect(found[0]!.message).toMatch(/^2 actions are run by the scheduler or a cron: `jobs:send` \(.*\), `jobs:charge` \(.*crons.*\)\. .*atMostOnce: true/);
   });
 
+  it("names both of a choice, and one given to a `const` that holds the scheduler", () => {
+    const [found] = items("const later = ctx.scheduler; await later.runAfter(0, Math.random() > 0.5 ? internal.jobs.send : (internal.jobs.charge), {});");
+    expect(found!.message).toMatch(/^2 actions .*`jobs:send` .*`jobs:charge` /);
+  });
+
   it("is none where only mutations are, or the action is called", () => {
     expect(items("await ctx.scheduler.runAfter(0, internal.jobs.note, {});")).toEqual([]);
     expect(convert({ "jobs.ts": JOBS, "a.ts": `${HEAD}export const go = internalAction({ args: {}, handler: async (ctx) => { await ctx.runAction(internal.jobs.send, {}); } });\n` }).r.findings.filter((f) => f.code === "scheduled-actions")).toEqual([]);
