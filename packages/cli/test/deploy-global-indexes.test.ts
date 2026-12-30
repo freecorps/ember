@@ -390,6 +390,31 @@ describe("--rebuild-index", () => {
   });
 });
 
+describe("--require-indexes", () => {
+  const codes = (r: Parameters<typeof deployExitCode>[0]) => [deployExitCode(r), deployExitCode(r, [], true)];
+
+  it("exits 1 when any index or projection is not complete at the end; without it the deploy only warns, and names the command that goes on", async () => {
+    const w = await world();
+    w.live.arm = () => ({ done: { [A]: 0 }, refused: { code: "MigrationRefused", message: "no" } });
+    const first = await w.run([ORDERS]);
+    expect(first.indexes).toMatchObject({ open: [ORDERS] });
+    expect(codes(first)).toEqual([0, 1]);
+    expect(w.lines.join("\n")).toContain("ember index ready --env prod goes on where this stopped, and so does the next deploy");
+    // A later deploy that builds nothing: the index of the one before is still open. The walk itself fails.
+    w.live.arm = () => Response.json({ ok: false, error: { code: "unauthorized", message: "bad token" } }, { status: 401 });
+    const second = await w.run([ORDERS]);
+    expect(second.indexes).toMatchObject({ built: [], open: [ORDERS] });
+    expect(codes(second)).toEqual([0, 1]);
+    expect(w.said()).toMatch(/stopped \(.*ember index ready --env prod goes on from there, and so does the next deploy/);
+    w.live.arm = () => ({});
+    for (const r of [await w.run([ORDERS]), await w.run([ORDERS]), await w.run([ORDERS], { dryRun: true })]) {
+      expect(r.indexes?.open).toBeUndefined();
+      expect(codes(r)).toEqual([0, 0]);
+    }
+    expect(codes(await w.run([]))).toEqual([0, 0]);
+  });
+});
+
 describe("a deploy that removes a global index", () => {
   it("takes `ready` back before the version without it, and deletes the entries after", async () => {
     const w = await world();
@@ -945,7 +970,7 @@ describe("the last lines of a build", () => {
   it("say what lookups answer meanwhile and what goes on with it", () => {
     const until = "Until then a lookup that finds nobody says complete: false";
     expect(say({ state: "ready", shards: 1 })).toBe("  global indexes: orders.by_ref: complete (1 shard asked)");
-    expect(say({ state: "incomplete", why: "W", shards: 2 })).toBe(`  warning: global indexes: orders.by_ref is not complete yet: W. ${until}\n    ember deploy --env prod goes on where this stopped`);
+    expect(say({ state: "incomplete", why: "W", shards: 2 })).toBe(`  warning: global indexes: orders.by_ref is not complete yet: W. ${until}\n    ember index ready --env prod goes on where this stopped, and so does the next deploy`);
     expect(say({ state: "restart", why: "W", spent: [] })).toBe(`  warning: global indexes: orders.by_ref is not complete yet: W. ${until}\n    ember deploy --env prod builds it again, from the start`);
     expect(say({ state: "overtaken", why: "W" })).toBe(`  warning: global indexes: orders.by_ref is not complete yet: W. ${until}\n    the later deploy goes on with it`);
     const two = [...builds, { id: B, name: "users.by_email", build: 7 }];

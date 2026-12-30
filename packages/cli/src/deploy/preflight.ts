@@ -4,7 +4,7 @@
 // rolled back: nothing is written. Exit 1 when any shard would refuse the schema or could not be checked, or when the
 // schema is a rollback (schema-history.ts) without --allow-schema-rollback, as the deploy itself would stop.
 
-import { DirectoryMismatchError, directoryStatus, OCCUPANCY_CHECK_FEATURE, occupancyCheck } from "../directory.ts";
+import { DirectoryMismatchError, directoryStatus, OCCUPANCY_CHECK_FEATURE, OCCUPANCY_TIMEOUT_MS, occupancyCheck } from "../directory.ts";
 import { apiUrl, checkCredentialUrl } from "../secure-url.ts";
 import { checkSchemaHistory, schemaHistoryWarning, schemaRollbackLines, type DeployHistoryRow, type SchemaHistoryCheck } from "./schema-history.ts";
 import { directFetch } from "../direct-fetch.ts";
@@ -583,7 +583,7 @@ async function catalogGaps(o: Pick<PreflightOptions, "url" | "adminToken" | "fet
     if (!(support.features ?? []).includes(OCCUPANCY_CHECK_FEATURE)) out.push({ shard: "*", error: "this runtime cannot cross-check the bucketed catalog's occupancy (shards-occupancy-cross-check): a bucketed environment is not checked complete before it" });
     else {
       try {
-        const c = await occupancyCheck(t);
+        const c = await occupancyCheck({ ...t, timeoutMs: o.timeoutMs ?? OCCUPANCY_TIMEOUT_MS }, o.sleep ? { sleep: o.sleep } : {});
         if (c.missing.length) out.push({ shard: "*", error: `the occupancy cross-check found ${c.missing.length} group(s) the directory root did not list (${c.missing.slice(0, 5).join(", ")}): run again once repaired` });
         for (const e of c.errors) out.push({ shard: "*", error: `the occupancy cross-check: ${e}` });
       } catch (e) {

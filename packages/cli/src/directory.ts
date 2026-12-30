@@ -163,19 +163,36 @@ export class DirectoryMismatchError extends Error {
  */
 export const OCCUPANCY_CHECK_FEATURE = "shards-occupancy-cross-check";
 
+/** One page of the cross-check asks the root and 64 buckets, which all start at the first one of a new environment: 15.7 s were measured (#1049). */
+export const OCCUPANCY_TIMEOUT_MS = 60_000;
+
+/** Whether the same read may be answered a moment later: a deadline, a 5xx, or no answer at all; never what the runtime decided. */
+const mayAnswerLater = (e: unknown): boolean => !(e instanceof AdminApiError) || e.code === "timeout" || e.status >= 500;
+
 /**
  * The occupancy cross-check over every bucket (catalog §4.5 "Cross-check on admin paths", V1): `GET
  * /shards/buckets?check=occupancy` in pages of 64 buckets. `missing`: each `kind@bucket` (or `ns:group@bucket`) a
  * bucket held while the root's occupancy lacked it (the runtime inserted it: a re-run can be complete); `errors`: the
  * buckets that could not be read. Either makes a run that needs completeness (the #203 guard, the scrub) not complete.
+ * A page that does not answer is asked again (after 0.5 and 2 s): it only reads, and what the first try started answers the next.
  */
-export async function occupancyCheck(t: AdminTarget): Promise<{ missing: string[]; errors: string[] }> {
+export async function occupancyCheck(t: AdminTarget, o: { sleep?: (ms: number) => Promise<void> } = {}): Promise<{ missing: string[]; errors: string[] }> {
+  const target = { ...t, timeoutMs: t.timeoutMs ?? OCCUPANCY_TIMEOUT_MS };
+  const read = async (from: number, waits = [500, 2000]): Promise<{ missing?: unknown; errors?: unknown; next?: unknown }> => {
+    try {
+      return await adminRequest(target, "GET", `/api/_ember/shards/buckets?check=occupancy&from=${from}&limit=64`);
+    } catch (e) {
+      if (!waits.length || !mayAnswerLater(e)) throw e;
+      await (o.sleep ?? sleep)(waits[0]!);
+      return read(from, waits.slice(1));
+    }
+  };
   const missing: string[] = [];
   const errors: string[] = [];
   for (let from: number | null = 0; from !== null; ) {
     let page: { missing?: unknown; errors?: unknown; next?: unknown };
     try {
-      page = await adminRequest(t, "GET", `/api/_ember/shards/buckets?check=occupancy&from=${from}&limit=64`);
+      page = await read(from);
     } catch (e) {
       // 409 `directory_mismatch` (§4.5): the root refuses every call until an operator acts; never a transient failure.
       if (e instanceof AdminApiError && e.code === "directory_mismatch") throw new DirectoryMismatchError(e.message.replace(/^.*?directory_mismatch: /, ""));
