@@ -68,12 +68,14 @@ export default defineSchema({
 
 ```ts
 // ember/messages.ts
+import { rateLimitErrors } from "@freecorps/ember-rate-limit";
 import { v } from "@freecorps/ember-server";
 import { mutation } from "./_generated/server";
 import { limiter } from "./limits";
 
 export const send = mutation({
   args: { body: v.string() },
+  errors: [rateLimitErrors.RateLimited], // so that the page can match it; a list names every error that the function throws
   handler: (ctx, { body }) => {
     const { subject } = ctx.auth.require();
     // No await. A refusal throws the app error RateLimited ({ name, retryAfter }); without `throws` it returns { ok, retryAfter }.
@@ -104,9 +106,24 @@ test("the fourth message at once is refused, and a minute later it is not", asyn
 });
 ```
 
-For a message in the page, throw an error of the app instead: without `throws`, `limiter.limit(...)` returns `{ ok, retryAfter }`
-(milliseconds), so `if (!ok) throw errors.TooMany({ retryAfter: retryAfter ?? 0 })`, and the page reads it with
-`isError(e, api.messages.send, "TooMany")`. `rateLimitErrors` in the page brings server code with it, and a typed `mutation.error` refuses it.
+```tsx
+// src/Send.tsx
+import { isError } from "@freecorps/ember-client";
+import { useMutationState } from "@freecorps/ember-react";
+import { api } from "../ember/_generated/api";
+
+export function Send({ body }: { body: string }) {
+  const send = useMutationState(api.messages.send);
+  // By the code, which `errors: [...]` declared. Do not import `rateLimitErrors` here: it brings server code into the page.
+  const refused = isError(send.error, api.messages.send, "RateLimited") ? Math.ceil(send.error.data.retryAfter / 1000) : 0;
+  return (
+    <>
+      <button disabled={send.isPending} onClick={() => void send.mutate({ body })}>Send</button>
+      {refused > 0 && <p>Too fast. Try again in {refused} s.</p>}
+    </>
+  );
+}
+```
 
 ## Rules for all of them
 

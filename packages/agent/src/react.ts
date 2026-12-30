@@ -8,7 +8,7 @@
 // carries the deltas of messages being streamed, so each batch reaches the client as one small row patch.
 
 import { usePaginatedQuery, useQuery, type UsePaginatedQueryResult } from "@freecorps/ember-react";
-import type { FunctionReference, PaginationOptions, Visibility } from "@freecorps/ember-values";
+import type { ErrorSpec, FunctionReference, PaginationOptions, Visibility } from "@freecorps/ember-values";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ListMessagesResult, StreamArgs } from "./agent.ts";
 import type { AgentMessage } from "./component.ts";
@@ -22,7 +22,7 @@ export type ThreadMessagesQuery<Args extends { threadId: string }> = FunctionRef
   Visibility,
   Args & { paginationOpts: PaginationOptions; streamArgs?: StreamArgs },
   ListMessagesResult,
-  never,
+  ErrorSpec,
   null
 >;
 

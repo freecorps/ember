@@ -12,7 +12,8 @@ export default defineApp().use(workpool, { name: "aiPool" }).use(workpool, { nam
 // ember/ai.ts
 import { v } from "@freecorps/ember-server";
 import { Workpool, vOnCompleteArgs } from "@freecorps/ember-workpool";
-import { components, internal, internalMutation, mutation, query } from "./_generated/server";
+import { internal } from "./_generated/api";
+import { components, internalMutation, mutation, query } from "./_generated/server";
 
 const pool = new Workpool(components.aiPool, { maxParallelism: 4, retry: { maxAttempts: 5, initialBackoffMs: 1000, base: 2 } });
 

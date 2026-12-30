@@ -165,7 +165,7 @@ export const send = mutation({
 **How codegen discovers errors** (since TypeScript has no `throws`):
 
 1. **Call-graph inference** (best effort, via the type checker): in the handler body and in project functions it calls (resolved by the checker, up to N levels), codegen looks for `throw errors.X(...)` and `ctx.fail.X(...)`, as well as `ctx.runQuery/runMutation(ref)`, whose errors propagate. A call inside `try` only propagates if the `catch` rethrows.
-2. **Declaration** (`errors: [...]`): this is the contract. Codegen warns if inference finds an error outside the list ("`send` may throw `Forbidden` (lib/authz.ts:40) and does not declare it") and fails under `--strict`.
+2. **Declaration** (`errors: [...]`): this is the contract. Codegen warns if inference finds an error outside the list ("`send` may throw `Forbidden` (lib/authz.ts:40) and does not declare it") and fails under `--strict`. It is also how a component's error, which inference does not see, gets into the contract (`errors: [rateLimitErrors.RateLimited]`).
 3. Errors added by middleware (`.use()`, §3.8) are included automatically.
 4. Optional, at the type level: when `errors` is declared, `ctx.fail` exposes only the codes in the list. This gives a compile-time error when trying to throw something undeclared.
 

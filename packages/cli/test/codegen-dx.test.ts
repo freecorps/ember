@@ -124,6 +124,15 @@ export const safe = mutation({
 });
 `;
 
+// As a package has it: errors that no module of the app exports, thrown by a component that the function calls (#1136).
+const PACKAGE = `import { defineErrors, v } from "@freecorps/ember-server";
+export const poolErrors = defineErrors({ PoolFull: { data: v.object({ retryAfter: v.number() }) } });
+`;
+const POOL = `import { mutation } from "./_generated/server";
+import { poolErrors } from "../package";
+export const join = mutation({ args: {}, errors: [poolErrors.PoolFull], handler: () => null });
+`;
+
 // A client of the generated API: exact types, typed errors, no server code.
 const CLIENT = `import { EmberClient, isError, type Errors } from "@freecorps/ember-client";
 import { api } from "./ember/_generated/api";
@@ -152,6 +161,7 @@ export async function main() {
     if (isError(e, api.rooms.post, "Banned")) assert<Equals<typeof e.data, { until: number }>>();
     if (errors.RoomNotFound.is(e)) assert<Equals<typeof e.data, { roomId: string }>>();
     if (isError(e, errors.Forbidden)) assert<Equals<typeof e.data, undefined>>();
+    if (isError(e, api.pool.join, "PoolFull")) assert<Equals<typeof e.data, { retryAfter: number }>>();
   }
 }
 `;
@@ -276,6 +286,8 @@ describe("codegen DX (docs/design/dx.md)", () => {
     writeFileSync(join(project.dir, "lib", "guard.ts"), LIB);
     writeFileSync(join(project.dir, "lib", "builders.ts"), BUILDERS);
     writeFileSync(join(project.dir, "rooms.ts"), ROOMS);
+    writeFileSync(join(project.dir, "pool.ts"), POOL);
+    writeFileSync(join(project.root, "package.ts"), PACKAGE);
     writeFileSync(join(project.root, "client.ts"), CLIENT);
     writeFileSync(join(project.root, "client_error.ts"), CLIENT_ERROR);
     // What an editor reads (tsserver picks the options from here).
@@ -309,7 +321,8 @@ describe("codegen DX (docs/design/dx.md)", () => {
     expect(fn("messages:send").errors).toEqual(["MessageTooLong"]);
     expect(fn("messages:edit").errors).toEqual(["MessageNotFound", "MessageTooLong"]);
     expect(result.warnings.filter((w) => !w.includes("node_modules"))).toEqual([expect.stringMatching(/^rooms:close may throw Forbidden \(ember\/rooms\.ts:\d+\) but does not declare it in `errors`$/)]);
-    expect(m.errors?.map((e) => e.code)).toEqual(["MessageTooLong", "MessageNotFound", "RoomNotFound", "Forbidden", "Banned"]);
+    expect(m.errors?.map((e) => e.code)).toEqual(["MessageTooLong", "MessageNotFound", "RoomNotFound", "Forbidden", "Banned", "PoolFull"]);
+    expect(fn("pool:join")).toMatchObject({ errors: ["PoolFull"], errorsDeclared: true });
   });
 
   it("emits errors for clients (types and runtime refs, no server code)", async () => {

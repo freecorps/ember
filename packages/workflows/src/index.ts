@@ -73,7 +73,8 @@ export type WorkflowDefinition<Args, Ret> = RegisteredAction<"internal", { workf
 type SyncCtx = { db: unknown; runQuery(fn: any, args?: any): any; runMutation?(fn: any, args?: any): any };
 type AsyncCtx = { runAction(fn: any, args?: any): Promise<any>; runQuery(fn: any, args?: any): Promise<any>; runMutation(fn: any, args?: any): Promise<any> };
 
-type WorkflowRef<A> = FunctionReference<"action", "internal", { workflowId: string; args: A; journal: JournalEntry[] }, Outcome> | string;
+/** The arguments make it a workflow. (Not its answer: in codegen's references it is `Outcome` as it goes over the wire, with a `null`.) */
+type WorkflowRef<A> = FunctionReference<"action", "internal", { workflowId: string; args: A; journal: JournalEntry[] }, unknown> | string;
 
 export type OnComplete = { workflowId: string; outcome: { kind: "success"; result: unknown } | { kind: "failed"; error: string } | { kind: "canceled" }; context: unknown };
 

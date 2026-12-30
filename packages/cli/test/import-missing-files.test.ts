@@ -218,6 +218,23 @@ describe("the exit code of an import that lacks files", () => {
     expect(await ember(s, [from, zip.bare])).toEqual([0, []]);
   });
 
+  it("import convex --dry-run: 1 when the import would leave a document out, 0 with --allow-missing or when all are valid (#1137)", async () => {
+    const zip = async (name: string, org: unknown) => {
+      const w = new ZipWriter(join(root, name));
+      await w.add("_tables/documents.jsonl", `${JSON.stringify({ name: "notes", id: NOTES })}\n`);
+      await w.add("notes/documents.jsonl", [{ org: "acme" }, { org }].map((d, i) => `${JSON.stringify({ _id: makeConvexId(NOTES, rnd), _creationTime: i, ...d })}\n`).join(""));
+      await w.close();
+      return join(root, name);
+    };
+    const s = shard();
+    const [good, bad] = [await zip("dry-good.zip", "acme"), await zip("dry-bad.zip", 5)];
+    const dry = async (...args: string[]) => [(await ember(s, ["convex", ...args, "--dry-run"]))[0], lines.filter((l) => /^(error|warning): 1 invalid document/.test(l))];
+    expect(await dry(good)).toEqual([0, []]);
+    expect(await dry(bad)).toEqual([1, ["error: 1 invalid document(s), which the import would leave out; --allow-missing accepts it"]]);
+    expect(await dry(bad, "--allow-missing")).toEqual([0, ["warning: 1 invalid document(s), which the import would leave out"]]);
+    expect(s.statuses).toEqual([]);
+  });
+
   it("import convex --from-deployment: also in a run with nothing new for the shard, until a ZIP brought the file", async () => {
     const s = shard();
     let ts = 10;

@@ -30,7 +30,7 @@ Next: add an `ember.json` at the root with `"functionsDir"` pointing to the conv
 
 ## How it decides what becomes synchronous
 
-It uses the TypeScript compiler API (the same dependency as codegen, without ts-morph), building a `Program` over the entire directory (and the server modules outside it, below): symbols resolve across modules, so `ctx` can have any name, `const { db } = ctx` and `const db = ctx.db` are tracked, and a `helper(ctx)` call reaches the helper's declaration even through imports. The `convex` package does not need to be installed, nor does Convex's `_generated/` need to be present: context types are recognized by name when their declaration lies outside the project, and the type checker is only consulted for an `await` that no rule covers.
+It uses the TypeScript compiler API (the same dependency as codegen, without ts-morph), building a `Program` over the entire directory (and the server modules outside it, below): symbols resolve across modules, so `ctx` can have any name, `const { db } = ctx` and `const db = ctx.db` are tracked, and a `helper(ctx)` call reaches the helper's declaration even through imports. The `convex` package does not need to be installed, nor does Convex's `_generated/` need to be present: context types are recognized by name when their declaration lies outside the project (with `_generated/` there, more is known: a helper whose types come from it can stay `async`, with an item in the report, when it is missing), and the type checker is only consulted for an `await` that no rule covers.
 
 **Candidates** to become synchronous:
 

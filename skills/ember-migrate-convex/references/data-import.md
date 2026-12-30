@@ -20,8 +20,8 @@ other systems hold stay good. New documents get Ember ids (`books_01KB3V9QZT8MWX
      notes                            2 read         1 valid       1 invalid       0 skipped  1 shard(s)
      invalid notes jh7081040g2081040g2081040g209hs3 (global:main): body: Missing required field
    ```
-   **It exits 0 with invalid documents too**, and the import then leaves them out. Read the `invalid` and `skipped`
-   columns. Go on when both are 0, or when the user accepted what is missing.
+   **With invalid documents it exits 1**, and an import would leave them out (0.13.4 and older exit 0: read the columns). `skipped`
+   ones do not change the exit code. Go on when both columns are 0, or when the user accepted what is missing (`--allow-missing`).
 4. **Load it into the local runtime.** Both commands need the same admin token. Any text does for a local one:
 
    ```sh

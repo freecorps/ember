@@ -325,7 +325,8 @@ Commands:
                                           gives a document another shard than an earlier one stops; --fresh sends all
                                           again, and names the copies that stay in the old shards;
                                           --dry-run reads, routes and validates without uploading, and with --fresh
-                                          counts those copies. Dev by default.
+                                          counts those copies; it exits 1 when documents are invalid, which an import
+                                          leaves out (--allow-missing accepts that). Dev by default.
                                           --plan makes the plan, prints it and its digest (which document and file goes
                                           to which shard), and sends nothing; the same command with --digest d instead sends it,
                                           and stops when its plan is another one. --partition 1/4 --digest d loads one
@@ -1641,7 +1642,10 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         ...(values.plan ? { plan: true } : {}), ...(values.digest === undefined ? {} : { digest: values.digest }), ...(partition ? { partition } : {}), log });
       if (values.json) console.log(JSON.stringify(r, (_k, x) => (typeof x === "bigint" ? x.toString() : x), 2));
       else printImportReport(r);
-      return exitWhole(importLacks(r.missing ?? []), values["allow-missing"]);
+      // A dry run is asked what the import would do: one that leaves documents out is no pass (#1137).
+      const invalid = dryRun ? Object.values(r.tables).reduce((n, t) => n + t.invalid, 0) : 0;
+      const lacks = [importLacks(r.missing ?? []), invalid ? `${invalid} invalid document(s), which the import would leave out` : null].filter((x) => x !== null);
+      return exitWhole(lacks.length ? lacks.join("; ") : null, values["allow-missing"]);
     }
     case "e2ee": {
       const { values, positionals } = parseArgs({
