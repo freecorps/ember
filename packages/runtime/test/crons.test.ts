@@ -192,6 +192,8 @@ describe("a tick whose answer is lost (#1096)", () => {
         expect(await system.tick(minute * 60_000)).toMatchObject({ dispatched: [{ name: "lost", minute }], errors: [] });
         expect(await waiting(shard)).toEqual([]);
         expect(await ran(shard)).toBe(runs);
+        // Nor is a minute before it, whose call was slower than the next one's.
+        expect(await shardStub(shard).enqueueJob(shard, { fn, args: { label: "late" }, cron: { name: "lost", minute: minute - 1 } })).toEqual({ id: null });
         // Another minute is another job.
         await system.tick((minute + 61) * 60_000);
         expect(await waiting(shard)).toEqual([fn]);
