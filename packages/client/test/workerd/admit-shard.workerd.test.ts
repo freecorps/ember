@@ -395,12 +395,12 @@ it("the offer that a client makes is the one that the Worker reads: a JWT, and n
   expect([read(["ember"]), read(["graphql-ws"]), read(null), read(["ember", "ember.token."])]).toEqual([{ token: null }, null, null, { token: null }]);
 });
 
-it("a visitor over the limit of organizationExists waits, with no error on the screen, and gets in by itself", async () => {
+it.each(["alone", "in shared tabs"])("a visitor over the limit of organizationExists, %s, waits with no error on the screen, and gets in by itself", async (how) => {
   const org = `shop-${crypto.randomUUID()}`;
   orgsThere.add(org);
   orgLimit.open = false;
   try {
-    const x = client(`room:${org}`, null);
+    const x = client(`room:${org}`, null, how === "alone" ? {} : { multiTab: shares(new FakeBrowser()) });
     await until(() => x.errors.length).toBeGreaterThan(1);
     expect([x.now().status, new Set(x.errors), await exists(`room:${org}`)]).toEqual(["loading", new Set(["rate_limited"]), false]);
     orgLimit.open = true;

@@ -115,8 +115,8 @@ through a custom domain (`ember domains add`) or a server of yours with a servic
   the host of the URL you give it: give it any but the backend's own `workers.dev` one (`https://backend.internal` will do).
 - With Better Auth in the project, `auth.url` must be set to the address clients use, or the deploy stops before it uploads.
 - The deploy asks the running Worker at `workers.dev` rather than at `auth.url`, so your server need not pass `/api/_ember/*` on. `--url` still wins.
-- `ember run` and `ember sentry sourcemaps upload` call what clients call: give them `--url` with the clients' address. `ember expo publish`
-  calls both, so its `--url` has to be one that passes `/api/_ember/*` on too, such as a custom domain of the Worker.
+- `ember sentry sourcemaps upload --env <env>` goes to `workers.dev`, which serves its two routes. `ember run` calls what clients call: give it
+  `--url` with the clients' address. `ember expo publish` calls both, so its `--url` has to be one that passes `/api/_ember/*` on too, such as a custom domain of the Worker.
 - Another project that signs in with this one (SSO) must have `auth.from` as a URL: by name it is resolved to the `workers.dev` address. The deploy
   stops, and says which, when one in service was.
 - Files served by the Worker (no R2 credentials) get relative URLs, which the client joins to its own. If you need them absolute, set the var `EMBER_PUBLIC_URL`.

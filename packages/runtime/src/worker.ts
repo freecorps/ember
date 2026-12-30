@@ -1,4 +1,4 @@
-import { admitsShard, claimShardOf, outsideIdentity, componentQueueName, type AnyRegisteredFunction, type QueryCache, composeApp, appCrons, isRuntimeFunction, flattenFunctions, type FunctionErrorKind, hookShard, matchRoute, MAX_HTTP_BODY_BYTES as SERVER_MAX_HTTP_BODY_BYTES, projectionApplyFunction, replicaApplyFunction, replicatedTablesOf, REPLICATED_SOURCE, resolveTriggers, schemaInService, uniqueCrons, type ComposedQueue, type InboundEmailMessage, type ShardAdmission } from "@freecorps/ember-server";
+import { addressKey, admitsShard, claimShardOf, outsideIdentity, componentQueueName, type AnyRegisteredFunction, type QueryCache, composeApp, appCrons, isRuntimeFunction, flattenFunctions, type FunctionErrorKind, hookShard, matchRoute, MAX_HTTP_BODY_BYTES as SERVER_MAX_HTTP_BODY_BYTES, projectionApplyFunction, replicaApplyFunction, replicatedTablesOf, REPLICATED_SOURCE, resolveTriggers, schemaInService, uniqueCrons, type ComposedQueue, type InboundEmailMessage, type ShardAdmission } from "@freecorps/ember-server";
 import { isEmbedPage, withEmbedPolicy } from "./embed-policy.ts";
 import { unverifiedJwtPayload, type ShardSpec } from "@freecorps/ember-values";
 import { actionDispatch, ActionRunner, DO_RPC_CAP_ERROR, runHandler, type ShardApi } from "./actions.ts";
@@ -576,7 +576,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     const { request, env, ctx } = by;
     try {
       const organizationExists = organizationsOf({ env, ctx, origin: new URL(request.url).origin });
-      if (await admitsShard(admit, identity ?? null, { shard, via, env: appEnv(env) as ShardAdmission["env"], ip: addressOf(request), organizationExists })) return null;
+      if (await admitsShard(admit, identity ?? null, { shard, via, env: appEnv(env) as ShardAdmission["env"], ip: addressOf(request), ipKey: addressKey(addressOf(request)), organizationExists })) return null;
     } catch (e) {
       if (e instanceof AdmissionLimited) return { code: "rate_limited", message: `too many shards that are not known here were asked for: retry in ${ADMISSION_RETRY_S} s` };
       // (Of a socket's upgrade too, which is `silent` otherwise: it is the app's function that failed.)

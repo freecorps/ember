@@ -568,7 +568,7 @@ export function defineApp<const Env extends PropertyValidators = {}>(
   if (opts.onError !== undefined && typeof opts.onError !== "function") throw new Error("defineApp: onError must be a function ((report, env) => void | Promise<void>)");
   const onError = opts.onError;
   const origins = appOrigins(opts.origins);
-  if (opts.admitShard !== undefined && typeof opts.admitShard !== "function") throw new Error("defineApp: admitShard must be a function ((identity, { shard, kind, key, via, env }) => boolean | Promise<boolean>)");
+  if (opts.admitShard !== undefined && typeof opts.admitShard !== "function") throw new Error("defineApp: admitShard must be a function ((identity, { shard, kind, key, via, env, ip, ipKey, organizationExists }) => boolean | Promise<boolean>)");
   const admitShard = opts.admitShard as AdmitShard | undefined;
   const publicEnv = checkPublicEnv(opts.publicEnv, env);
   for (const [k, val] of Object.entries(env)) {

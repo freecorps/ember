@@ -429,11 +429,11 @@ describe("edgeLimit (Cloudflare Rate Limiting binding)", () => {
 
   test("is a limit for organizationExists of admitShard, by address", async () => {
     const app = defineApp({
-      admitShard: async (_identity, { kind, key, env, ip, organizationExists }) => kind !== "org" || (await organizationExists(key, { limit: async () => (await edgeLimit({ env }, "LOOKUPS", ip ?? "")).ok })),
+      admitShard: async (_identity, { kind, key, env, ipKey, organizationExists }) => kind !== "org" || (await organizationExists(key, { limit: async () => (await edgeLimit({ env }, "LOOKUPS", ipKey)).ok })),
     });
     const keys: string[] = [];
     const env = { LOOKUPS: { limit: async ({ key }: { key: string }) => (keys.push(key), { success: key !== "192.0.2.9" }) } };
-    const visit = (ip: string) => app.admitShard!(null, { shard: "org:a", kind: "org", key: "a", via: "http", env, ip, organizationExists: async (_id, o) => (await o!.limit!()) });
+    const visit = (ipKey: string) => app.admitShard!(null, { shard: "org:a", kind: "org", key: "a", via: "http", env, ip: null, ipKey, organizationExists: async (_id, o) => (await o!.limit!()) });
     expect([await visit("192.0.2.1"), await visit("192.0.2.9"), keys]).toEqual([true, false, ["192.0.2.1", "192.0.2.9"]]);
   });
 });
