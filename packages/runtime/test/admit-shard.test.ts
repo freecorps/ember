@@ -6,6 +6,7 @@ import { createExecutionContext, env, listDurableObjectIds, waitOnExecutionConte
 import { defineApp, type AdmitShard } from "@freecorps/ember-server";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getEmberConfig, setEmberConfig, type EmberAuthHook } from "../src/config.ts";
+import { organizations } from "../src/organizations.ts";
 import { createEmberWorker, type EmberWorker } from "../src/worker.ts";
 import { input } from "./worker.ts";
 
@@ -217,16 +218,55 @@ describe("organizationExists", () => {
     x.there.add(org);
     for (const w of [x.worker, x.worker, x.isolate()]) expect((await visit(w, org)).status).toBe(200);
     expect([x.reads.length, x.ips.at(-1)]).toEqual([3, null]);
+    // An isolate remembers by itself (a `workers.dev` address has no such cache).
+    await caches.default.delete(`https://ember.test/__ember/organization/${org}`);
+    expect([(await visit(x.worker, org)).status, x.reads.length]).toEqual([200, 3]);
   });
 
   it("what is asked at once is one question, and a no of it is everybody's", async () => {
     let answer!: (v: Awaited<ReturnType<Read>>) => void;
     const [x, org] = [shops({ read: () => new Promise((ok) => (answer = ok)) }), crypto.randomUUID()];
-    const all = Promise.all([1, 2, 3].map(() => visit(x.worker, org)));
+    const all = [1, 2, 3].map(() => visit(x.worker, org));
     await vi.waitUntil(() => x.ips.length === 3 && answer);
     answer({ ok: true, value: null });
-    expect((await all).map((r) => r.status)).toEqual([403, 403, 403]);
+    expect((await Promise.all(all)).map((r) => r.status)).toEqual([403, 403, 403]);
     expect(x.reads).toEqual([org]);
+  });
+
+  it("who joins a question under way makes the Auth object do nothing more: the limit is not asked", async () => {
+    const org = crypto.randomUUID();
+    let answer: (() => void) | undefined;
+    // (Without the location's cache, which would be asked first.)
+    vi.stubGlobal("caches", undefined);
+    try {
+      const exists = organizations({ apply: async () => [], read: () => new Promise((ok) => (answer = () => ok({ ok: true, value: { id: org } }))) })({ env: env as never, ctx: { waitUntil: () => undefined } as never, origin: "https://ember.test" });
+      const first = exists(org);
+      await vi.waitUntil(() => answer);
+      const joined = exists(org, { limit: () => false });
+      answer!();
+      expect(await Promise.all([first, joined])).toEqual([true, true]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("a question whose request is gone, with its timers: who joined it is not kept waiting, and the next one asks anew", async () => {
+    const org = crypto.randomUUID();
+    let reads = 0;
+    const by = organizations({ apply: async () => [], read: () => (++reads === 1 ? new Promise(() => {}) : Promise.resolve({ ok: true, value: { id: org } })) })({ env: env as never, ctx: { waitUntil: () => undefined } as never, origin: "https://ember.test" });
+    const gone = vi.spyOn(globalThis, "setTimeout").mockReturnValue(0 as never);
+    void by(org);
+    await vi.waitUntil(() => gone.mock.calls.length);
+    gone.mockRestore();
+    vi.useFakeTimers();
+    try {
+      const joined = by(org).catch((e: { code: string }) => e.code);
+      for (let i = 0; i < 6; i++) await vi.advanceTimersByTimeAsync(500);
+      expect([await joined, reads]).toEqual(["Unavailable", 1]);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect([await by(org), reads]).toEqual([true, 2]);
   });
 
   it("the limit counts what is asked of the Auth object, not visits; over it 429, which onError is not told", async () => {
