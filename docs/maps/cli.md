@@ -13,6 +13,7 @@ For the files of the codemod and codegen Node loads the sources that a test impo
 ## Codegen
 
 - `src/codegen/index.ts`, and `returnTypes.ts` for the types that functions return. A type error comes from the program that inferred the module, after the files are written (`typeErrorsLater` for `ember dev`; #725, `test/codegen-type-errors.test.ts`). Printed types have no symbol-keyed members (#859, `test/codegen-symbol-keys.test.ts`).
+- The modules are checked with our own compiler options, and with the `types` (and then the `lib`) of the nearest tsconfig.json to `ember/` (`compilerOptionsOf` in `returnTypes.ts`, #1039). What `_generated` was made from is in `.ember/codegen/sources.json` (`current.ts`), never in a generated file.
 - An error of the evaluated app is mapped to its file and line in `src/eval-error.ts` (`test/eval-error.test.ts`); a crash of TypeScript itself is one function's warning (`isTypeScriptCrash`, `test/codegen-ts-crash.test.ts`) (#245).
 - `src/modules.ts` says what is a module of functions: a file with two dots in its name is none (`test/modules.test.ts`). `src/not-migrated.ts` warns about builders that refuse every call.
 - `todo()` in ember/auth.config.ts (#238) is recorded, warned about and refused by the deploy in `src/auth-todo.ts`; one that codegen does not reach, by its marker in the built Worker (`test/auth-todo.test.ts`, `test/auth-todo-worker.test.ts`).

@@ -21,7 +21,7 @@ import { authModeOf, dueRuntimeProblem, globalRuntimeProblem, loadProjectCode, p
 import type { Project } from "../config.ts";
 import { discover } from "../modules.ts";
 import { aiGuidelines } from "./ai.ts";
-import { outsideFiles, sourcesHash, type SourcesStamp } from "./current.ts";
+import { keepSources, outsideFiles, sourcesHash, type SourcesStamp } from "./current.ts";
 import type { FunctionTypeInfo, NamedType, TypeOracle } from "./returnTypes.ts";
 import { BLOB_CONTENT, propKey, shapeToTs } from "./shapeToTs.ts";
 
@@ -90,11 +90,6 @@ export interface EmberManifest {
    * with absolute function names (contracts.md "Declarative screens"). Not part of the schema hash.
    */
   dashboards?: DashboardManifest[];
-  /**
-   * manifest.json only: what it was generated from (a hash of the sources), so `ember types` and `ember openapi`
-   * reuse a current one without evaluating the project (codegen/current.ts).
-   */
-  sources?: SourcesStamp;
 }
 
 /** A replica table (`ember.replicate` in auth.config.ts, PLAN §22 L3) as codegen types it. */
@@ -124,7 +119,7 @@ export interface CodegenResult {
   contracts: Map<string, string>;
   /** The evaluated project (pass to `buildWorker({ loaded })` so the same rebuild does not evaluate it twice). */
   loaded: LoadedProject;
-  /** What it was generated from (manifest.json `sources`): the hash and the files outside ember/ that were read. */
+  /** What it was generated from (codegen/current.ts): the hash and the files outside ember/ that were read. */
   sources?: SourcesStamp;
   /** With `typeErrorsLater`: finds the type errors of the app's modules, as `warnings` would list them. Before the next codegen. */
   typeErrors?: () => string[];
@@ -195,7 +190,9 @@ export async function codegen(project: Project, opts: CodegenOptions = {}): Prom
   generated.set("dataModel.js", `${HEADER}export {};\n`);
   if (!opts.check) {
     mkdirSync(out, { recursive: true });
-    for (const name of ["server.d.ts", "dataModel.js"]) writeIfChanged(out, name, generated.get(name)!, []);
+    writeIfChanged(out, "dataModel.js", generated.get("dataModel.js")!, []);
+    // server.d.ts names the replica tables, known only once the code is evaluated: the one there is kept until then.
+    if (!existsSync(join(out, "server.d.ts"))) writeFileSync(join(out, "server.d.ts"), generated.get("server.d.ts")!);
     // server.js carries the env declaration: a current one is kept while the code is evaluated (the final write
     // updates it); one of another shape (missing, older codegen) gets the stub, which checks no declared var.
     const server = join(out, "server.js");
@@ -357,7 +354,7 @@ export async function codegen(project: Project, opts: CodegenOptions = {}): Prom
   generated.set("types.d.ts", typesDts(named, blobs));
   const outside = outsideFiles(project, [...oracle.programFiles(), ...(loaded.inputs ?? [])]);
   const sources: SourcesStamp = { hash: sourcesHash(project, outside), ...(outside.length ? { files: outside } : {}) };
-  generated.set("manifest.json", JSON.stringify({ ...manifest, sources }, null, 2) + "\n");
+  generated.set("manifest.json", JSON.stringify(manifest, null, 2) + "\n");
   generated.set("ai/guidelines.md", aiGuidelines(manifest, rendered.contracts));
 
   // 5. Write (or compare).
@@ -368,6 +365,7 @@ export async function codegen(project: Project, opts: CodegenOptions = {}): Prom
       if (onDisk(name) !== text) stale.push(name);
     } else writeIfChanged(out, name, text, written);
   }
+  if (!opts.check) keepSources(project, sources, generated.get("manifest.json")!, rendered.text);
   // 6. Type errors of the pass that settled (it checked the modules against the final api.d.ts). Only warnings: nothing waits.
   const typeErrors = () => oracle.diagnostics();
   if (!opts.typeErrorsLater) warnings.splice(typeErrorsAt, 0, ...typeErrors());

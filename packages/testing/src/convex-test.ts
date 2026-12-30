@@ -31,12 +31,12 @@
 // - identities: `withIdentity({ subject, issuer, tokenIdentifier, name, email, ...claims })` becomes an Ember
 //   identity `{ subject, issuer, claims: { tokenIdentifier, name, email, ...claims } }` (the shape the server sees).
 
-import type { ActionCtx, AnyClaims, AnyDataModel, AppDefinition, Auth, DataModelFromSchema, GenericDataModel, GenericShards, GenericTables, HttpRouter, Identity, Job, Limits, ReplicaTableSpec, SchemaDefinition, TriggersDefinition } from "@freecorps/ember-server";
+import type { ActionCtx, AnyDataModel, AppClaims, AppDefinition, DataModelFromSchema, GenericDataModel, GenericShards, GenericTables, HttpRouter, Identity, Job, Limits, ReplicaTableSpec, SchemaDefinition, TriggersDefinition } from "@freecorps/ember-server";
 import type { ArgsAndOptions, ErrorSpec, FunctionReference, ShardSpec, Visibility } from "@freecorps/ember-values";
 import { anyComponents, DEFAULT_LIMITS, EmberError, isAppDefinition, isAppError, MAX_LIMITS } from "@freecorps/ember-server";
 import { exported } from "./exported.ts";
 import { lenientBeforeHarness, openHarnessEnv } from "./harness-env.ts";
-import { AUTH_HOST, type AuthHost, CTX_CALLS, CtxCalls, ENV_OPEN, FILE_RULES, type FileRules, type FileRulesDefault, type HeldKind, type HeldMutationCtx, type HeldQueryCtx, type HeldRunCtx, type HeldRunner, HELD_WAIT, RUN_ACTION, RUN_HELD, SHARD } from "./held-run.ts";
+import { AUTH_HOST, type AuthHost, CTX_CALLS, CtxCalls, ENV_OPEN, FILE_RULES, type FileRules, type FileRulesDefault, type HeldKind, type HeldMutationCtx, type HeldQueryCtx, type HeldRunCtx, type HeldRunner, HELD_WAIT, type OfAnyApp, RUN_ACTION, RUN_HELD, SHARD } from "./held-run.ts";
 import { emberTest, type EmberTest } from "./index.ts";
 import { authOpener, checkRegistration, type RegisteredComponent, withRegistered } from "./register-component.ts";
 import { convexSigner } from "./storage.ts";
@@ -77,11 +77,6 @@ type Added = `auth:${string}` | `projection:${string}`;
 type AppTables<DM> = string extends keyof DM ? AnyDataModel : { [T in keyof DM as T extends Added ? never : T]: DM[T] } & { [table in Added]: AnyDataModel[string] };
 type DataModelOf<S> = S extends SchemaDefinition<infer T, infer _> ? (string extends keyof T ? AnyDataModel : AppTables<DataModelFromSchema<S>>) : AnyDataModel;
 
-/**
- * `ctx.auth` that the app's own functions take, whether its data model has `auth:user` or not (`typeof schema` does not tell):
- * `t.run((ctx) => total(ctx))`, as in Convex.
- */
-type OfAnyApp<Ctx> = Omit<Ctx, "auth"> & { auth: Auth<AnyClaims, AnyDataModel[string]["document"]> & Auth<AnyClaims, never> };
 /** `ctx` of `t.run`: a mutation's (synchronous db, scheduler), and `ctx.storage.store` and `get`, asynchronous as an action's. */
 export type TestRunCtx<DM extends GenericDataModel = AnyDataModel> = OfAnyApp<HeldRunCtx<DM>>;
 /** `ctx` of a function given to `t.query` and `t.mutation`. */
@@ -101,7 +96,7 @@ interface Calls<DM extends GenericDataModel> {
   mutation<R>(fn: (ctx: TestMutationCtx<DM>, args: Record<string, unknown>) => R | Promise<R>, ...rest: InlineRest): Promise<R>;
   mutation<M extends Ref<"mutation">>(ref: M, ...rest: ArgsAndOptions<M, Options>): Promise<M["_returnType"]>;
   /** An action of the app, or one written here. */
-  action<R>(fn: (ctx: ActionCtx<DM>, args: Record<string, unknown>) => R | Promise<R>, ...rest: InlineRest): Promise<R>;
+  action<R>(fn: (ctx: ActionCtx<DM, AppClaims>, args: Record<string, unknown>) => R | Promise<R>, ...rest: InlineRest): Promise<R>;
   action<A extends Ref<"action">>(ref: A, ...rest: ArgsAndOptions<A, Options>): Promise<A["_returnType"]>;
   /**
    * Runs `fn` as one mutation (set up or inspect data), whatever it awaits: an error undoes all of it, files included,

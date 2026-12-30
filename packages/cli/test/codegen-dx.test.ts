@@ -8,6 +8,7 @@ import ts from "typescript";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { contractsFromApiDts } from "../src/codegen/contracts.ts";
 import { currentManifest, sourcesHash } from "../src/codegen/current.ts";
+import { TypeOracle } from "../src/codegen/returnTypes.ts";
 import { codegen, type CodegenResult } from "../src/codegen/index.ts";
 import type { Project } from "../src/config.ts";
 import { posix } from "../src/paths.ts";
@@ -362,7 +363,7 @@ describe("codegen DX (docs/design/dx.md)", () => {
     writeFileSync(join(project.dir, "rooms.ts"), ROOMS.replace("count: number;", "count: number; extra: boolean;").replace("last: all.at(-1)?.body ?? null }", "last: all.at(-1)?.body ?? null, extra: true }"));
     const r = await codegen(project, { check: true });
     // RoomSummary is printed by name: only its definition changes (and manifest.json's hash of the sources).
-    expect(r.stale).toEqual(["types.d.ts", "manifest.json"]);
+    expect(r.stale).toEqual(["types.d.ts"]);
     expect(gen("types.d.ts")).not.toContain("extra");
     writeFileSync(join(project.dir, "rooms.ts"), ROOMS);
   });
@@ -404,7 +405,7 @@ describe("codegen DX (docs/design/dx.md)", () => {
     writeFileSync(join(project.dir, "shared_user.ts"), 'import type { Shared } from "../shared";\nimport { query } from "./_generated/server";\nexport const shared = query((): Shared => ({ n: 1 }));\n');
     await codegen(project);
     // Imported for its type only, it is still a source.
-    expect(currentManifest(project)?.manifest.sources?.files).toContain("shared.ts");
+    expect(currentManifest(project)?.sources.files).toContain("shared.ts");
     writeFileSync(join(project.root, "shared.ts"), "export type Shared = { n: number; m: string };\n");
     expect(currentManifest(project)).toBeNull();
     rmSync(join(project.dir, "shared_user.ts"));
@@ -429,7 +430,7 @@ describe("codegen DX (docs/design/dx.md)", () => {
         'import { httpRouter } from "@freecorps/ember-server";\nimport { shape } from "../route-shapes";\n\nexport default httpRouter().route({ method: "GET", path: "/ok", returns: shape, handler: async () => ({ ok: true }) });\n',
       );
       await codegen(project);
-      const files = currentManifest(project)?.manifest.sources?.files ?? [];
+      const files = currentManifest(project)?.sources.files ?? [];
       expect(files).toEqual(expect.arrayContaining([siblingRel, `../${basename(sibling)}/package.json`, "route-shapes.ts"]));
       writeFileSync(join(sibling, "package.json"), JSON.stringify({ name: "shared", types: "types2.d.ts" }));
       expect(currentManifest(project)).toBeNull();
@@ -452,21 +453,67 @@ describe("codegen DX (docs/design/dx.md)", () => {
     }
   });
 
-  it("a manifest naming paths codegen never writes (absolute, node_modules) is not trusted", async () => {
+  it("a stamp naming paths codegen never writes (absolute, node_modules), or of other generated files, is not trusted", async () => {
     await codegen(project);
-    const file = join(project.generatedDir, "manifest.json");
+    const file = join(project.stateDir, "codegen", "sources.json");
     const original = readFileSync(file, "utf8");
-    const m = JSON.parse(original) as { sources: { hash: string; files?: string[] } };
-    try {
-      for (const bad of ["/etc/hosts", "node_modules/x/index.ts", "../a/node_modules/b.ts"]) {
-        // With a matching hash: only the paths make it refused.
-        const files = [...(m.sources.files ?? []), bad];
-        writeFileSync(file, JSON.stringify({ ...m, sources: { hash: sourcesHash(project, files), files } }));
-        expect(currentManifest(project)).toBeNull();
-      }
-    } finally {
-      writeFileSync(file, original);
+    const stamp = JSON.parse(original) as { files?: string[] };
+    for (const bad of ["/etc/hosts", "node_modules/x/index.ts", "../a/node_modules/b.ts"]) {
+      // With a matching hash: only the paths make it refused.
+      const files = [...(stamp.files ?? []), bad];
+      writeFileSync(file, JSON.stringify({ ...stamp, hash: sourcesHash(project, files), files }));
+      expect(currentManifest(project)).toBeNull();
+    }
+    writeFileSync(file, original);
+    expect(currentManifest(project)).not.toBeNull();
+    // `_generated` of another commit, checked out over sources that did not change.
+    for (const name of ["manifest.json", "api.d.ts"]) {
+      const generated = join(project.generatedDir, name);
+      const own = readFileSync(generated, "utf8");
+      writeFileSync(generated, `${own}\n`);
+      expect(currentManifest(project)).toBeNull();
+      writeFileSync(generated, own);
     }
     expect(currentManifest(project)).not.toBeNull();
+  });
+
+  it("an edit that changes nothing of the contract changes no generated file: an app may commit them (#1039)", async () => {
+    await codegen(project);
+    const file = join(project.dir, "lib", "guard.ts");
+    writeFileSync(file, `// A comment first.\n${LIB}`);
+    // (api.d.ts.map says at which line a function is, and this one declares none.)
+    expect((await codegen(project)).written).toEqual([]);
+    writeFileSync(file, LIB);
+    expect((await codegen(project)).written).toEqual([]);
+  });
+
+  it("the modules see the global types that the app's tsconfig.json names, as its editor does (#1039)", async () => {
+    // The one that `ember init` writes, and the nearest to the modules.
+    const at = join(project.dir, "tsconfig.json");
+    const own = readFileSync(at, "utf8");
+    const module = join(project.dir, "globals.ts");
+    const types = join(project.root, "globals.d.ts");
+    const oracle = new TypeOracle();
+    const seen = async () => {
+      const r = await codegen(project, { oracle });
+      return [r.contracts.get("globals:region"), r.warnings.filter((w) => w.includes("globals.ts")).length];
+    };
+    writeFileSync(types, "declare const deployment: { region: \"eu\" | \"us\" };\n");
+    writeFileSync(module, 'import { action } from "./_generated/server";\nexport const region = action(async () => deployment.region);\n');
+    try {
+      const [returns, problems] = await seen();
+      expect(returns).toContain("any");
+      expect(problems).toBeGreaterThan(0);
+      // Through `extends` (a path is from the first tsconfig.json, as for `tsc`), and by an oracle that has checked the module without it (`ember dev`).
+      writeFileSync(join(project.root, "tsconfig.base.json"), JSON.stringify({ compilerOptions: { types: ["../globals"] } }));
+      writeFileSync(at, JSON.stringify({ extends: "../tsconfig.base.json" }));
+      expect(await seen()).toEqual([expect.stringContaining('"eu" | "us"'), 0]);
+      // Both are sources of what was generated.
+      expect(currentManifest(project)?.sources.files).toEqual(expect.arrayContaining(["globals.d.ts", "tsconfig.base.json"]));
+    } finally {
+      writeFileSync(at, own);
+      for (const f of [module, types, join(project.root, "tsconfig.base.json")]) rmSync(f, { force: true });
+      await codegen(project);
+    }
   });
 });

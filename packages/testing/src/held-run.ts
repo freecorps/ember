@@ -3,7 +3,7 @@
 // rejects. Until then every other call of the harness waits, as in convex-test: one connection has one transaction, so a
 // call that went on would write inside it, and be undone with it.
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { ActionStorage, AnyDataModel, AppStorage, AuthAdminHost, FileSigner, GenericDataModel, Job, MutationCtx, QueryCtx, SqlDriver, StoredFile } from "@freecorps/ember-server";
+import type { ActionStorage, AnyDataModel, AppClaims, AppStorage, Auth, AuthAdminHost, FileSigner, GenericDataModel, Job, MutationCtx, QueryCtx, SqlDriver, StoredFile } from "@freecorps/ember-server";
 import type { SystemReader } from "./system-tables.ts";
 
 /** The methods of `emberTest`'s harness that `convexTest` calls: not part of `EmberTest`'s API. */
@@ -49,6 +49,11 @@ export interface AuthHost {
 }
 
 type WithSystem<C extends { db: unknown }> = Omit<C, "db"> & { db: C["db"] & { /** Convex's system tables. (An app's functions have none on Ember: `ctx.scheduler`, `ctx.storage`.) */ system: SystemReader } };
+/**
+ * `ctx.auth` that the app's own functions take: `t.run((ctx) => total(ctx))`, as in Convex. Neither `emberTest` nor `convexTest` is told the
+ * claims of `ember/auth.config.ts`, nor whether its data model has `auth:user`.
+ */
+export type OfAnyApp<Ctx> = Omit<Ctx, "auth"> & { auth: Auth<AppClaims, AnyDataModel[string]["document"]> & Auth<AppClaims, never> };
 export type HeldMutationCtx<DM extends GenericDataModel = AnyDataModel> = WithSystem<MutationCtx<DM>>;
 export type HeldQueryCtx<DM extends GenericDataModel = AnyDataModel> = WithSystem<QueryCtx<DM>>;
 /** The ctx of `t.run`'s callback: a mutation's, and what an action does to files as Convex's `t.run` has it. */
