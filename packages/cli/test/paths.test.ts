@@ -3,7 +3,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "n
 import { tmpdir } from "node:os";
 import { join, posix, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { resolveToken, wranglerToken } from "../src/deploy/cf.ts";
 import { checkRead, FileError } from "../src/migrate/left-out.ts";
 import { byPosix, slashed } from "../src/paths.ts";
@@ -60,13 +60,15 @@ it("a file that TypeScript has under another name is not passed over in silence 
 });
 
 it("runs npx through a shell on Windows, where it is a .cmd (#1074)", () => {
-  expect(wranglerToken("win32")).toMatchObject({ file: "npx.cmd", shell: true });
-  expect(wranglerToken("linux")).toMatchObject({ file: "npx", shell: false });
+  expect(wranglerToken("win32")).toMatchObject({ file: "npx.cmd --yes wrangler auth token", args: [], shell: true });
+  expect(wranglerToken("linux")).toMatchObject({ file: "npx", args: ["--yes", "wrangler", "auth", "token"], shell: false });
 });
 
 it("takes the token of wrangler's login, and says so when npx is not there (#1074)", () => {
   const bin = mkdtempSync(join(tmpdir(), "ember-npx-"));
   dirs.push(bin);
+  // (Node says DEP0190 once in a process, at the first such call.)
+  const warned = vi.spyOn(process, "emitWarning");
   expect(() => resolveToken({ PATH: bin })).toThrow(process.platform === "win32" ? /`npx wrangler auth token` failed with exit code/ : /npx was not found/);
   // (What wrangler prints before it is no token.)
   if (process.platform === "win32") writeFileSync(join(bin, "npx.cmd"), "@echo off\r\necho a notice\r\necho token-of-%4\r\n");
@@ -74,4 +76,6 @@ it("takes the token of wrangler's login, and says so when npx is not there (#107
   const env = { ...process.env, PATH: bin, Path: bin, CLOUDFLARE_API_TOKEN: undefined, CF_API_TOKEN: undefined };
   expect(resolveToken(env)).toBe("token-of-token");
   expect(resolveToken({ ...env, CLOUDFLARE_API_TOKEN: "own" })).toBe("own");
+  expect(warned).not.toHaveBeenCalled();
+  warned.mockRestore();
 });
