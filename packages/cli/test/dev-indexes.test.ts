@@ -1,6 +1,7 @@
 // Global indexes end to end in `ember dev` (#248 slice 2c2): a real build, the Worker that ships, local shards and buckets.
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { Miniflare } from "miniflare";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { loadProject } from "../src/config.ts";
 import { dev, type DevSession } from "../src/dev.ts";
@@ -122,6 +123,26 @@ it("buckets that are not those the build was announced to: a new build, by the n
   expect(kept().indexes[id]!.ready).toBe(kept().indexes[id]!.build);
   await built("x@example.com", ["room:a", "room:b"]);
 }, 120_000);
+
+it("a new state with an index: the runtime is not restarted after the session says that it is ready (#1047)", async () => {
+  await session!.close();
+  rmSync(join(dir, ".ember/state"), { recursive: true, force: true });
+  const setOptions = vi.spyOn(Miniflare.prototype, "setOptions");
+  let before = -1;
+  lines.length = 0;
+  session = await dev(loadProject(dir), {
+    port: 0,
+    log: (l) => {
+      lines.push(l);
+      if (l.startsWith("ember dev: ")) before = setOptions.mock.calls.length;
+    },
+  });
+  await session.idle();
+  expect(said()).toEqual([expect.stringMatching(/complete/)]);
+  expect(before).toBeGreaterThan(0);
+  expect(setOptions.mock.calls.length).toBe(before);
+  setOptions.mockRestore();
+}, 60_000);
 
 it("a local state in the global layout refuses an index, naming the state to delete", async () => {
   const { codegen } = await import("../src/codegen/index.ts");

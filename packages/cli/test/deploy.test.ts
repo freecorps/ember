@@ -585,6 +585,54 @@ describe("ember deploy with ember/auth.config.ts (mocked Cloudflare API)", () =>
     const live = fakeCloudflare({ exists: true, classes: ["Shard", "System", "Auth"] });
     await expect(run(live.fetchImpl)).rejects.toThrow(/Auth/);
   });
+
+  describe("auth.url that does not lead to the Worker yet", () => {
+    const WORKER = "https://ember-chat-prod.acme.workers.dev/api/_ember/keys/rotate-emergency";
+    const PUBLIC = "https://app.example.com/api/auth/jwks";
+    const OTHER = { keys: [{ ...JWKS.keys[0]!, kid: "of-another-app" }] };
+    /** A first deploy with an admin token; `worker` and `open` answer the admin API and the public URL, by the number of the call. */
+    const first = async (worker: (i: number) => Response, open: () => Response, jwksTimeoutMs?: number) => {
+      const cf = fakeCloudflare({ exists: false, classes: [] });
+      const hits: string[] = [];
+      const lines: string[] = [];
+      const fetchImpl = (async (input: any, init?: RequestInit) => {
+        const url = String(input);
+        if (url !== WORKER && url !== PUBLIC) return cf.fetchImpl(input, init);
+        hits.push(url);
+        if (url === PUBLIC) return open();
+        expect(new Headers(init?.headers).get("authorization")).toBe("Bearer adm");
+        return worker(hits.filter((h) => h === WORKER).length);
+      }) as typeof fetch;
+      const custom = projectFrom(root, { ...config, auth: { url: "https://app.example.com" } });
+      const r = await deploy(custom, { env: "prod", token: "test-token", adminToken: "adm", fetch: fetchImpl, prebuilt: authBuild, registry: false, sleep: async () => {}, ...(jwksTimeoutMs !== undefined ? { jwksTimeoutMs } : {}), log: (l) => lines.push(l) });
+      return { jwks: r.auth?.jwks, put: secretPuts(cf).map((c) => JSON.parse((c.json as { text: string }).text)), hits, lines };
+    };
+    const notYet = () => new Response("error code: 1042", { status: 404 });
+    const refuses = (status: number, code: string) => () => Response.json({ ok: false, error: { code, message: code } }, { status });
+
+    it("the keys come from the Worker's own address, never from the app that still answers there", async () => {
+      const r = await first((i) => (i < 3 ? notYet() : Response.json({ ok: true, ...JWKS, order: "newest-first" })), () => Response.json(OTHER));
+      expect(r).toMatchObject({ jwks: "embedded", put: [JWKS], hits: [WORKER, WORKER, WORKER] });
+    });
+
+    it("N Auth shards: each one's live key first", async () => {
+      const keys = ["a1", "a2", "b1"].map((kid) => ({ ...JWKS.keys[0]!, kid }));
+      const shards = [{ shard: 0, kids: ["a1", "a2"], order: "newest-first" }, { shard: 1, kids: ["b1"], order: "newest-first" }];
+      const r = await first(() => Response.json({ ok: true, keys, shards }), notYet, 0);
+      expect(r.put[0].keys.map((k: { kid: string }) => k.kid)).toEqual(["a1", "b1", "a2"]);
+    });
+
+    it.each([[404, "not_found"], [501, "jwks_read_unsupported"]])("a runtime without that read (%i %s): the public URL, as before", async (status, code) => {
+      const r = await first(refuses(status, code), () => Response.json(JWKS));
+      expect(r).toMatchObject({ jwks: "embedded", put: [JWKS], hits: [WORKER, PUBLIC] });
+    });
+
+    it("neither answers in time: a warning, and nothing is written", async () => {
+      const r = await first(refuses(503, "auth_unavailable"), notYet, 0);
+      expect(r).toMatchObject({ jwks: "failed", put: [], hits: [WORKER, PUBLIC] });
+      expect(r.lines.join("\n")).toMatch(/EMBER_AUTH_JWKS not set/);
+    });
+  });
 });
 
 describe("component bindings", () => {

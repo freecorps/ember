@@ -79,6 +79,13 @@ describe(".dev.vars", () => {
       const d = loadDevVars(p);
       expect(d.vars).toEqual({ OK: "1" });
       expect(d.warnings.join("\n")).toMatch(/EMBER_AUTH_SECRET ignored/);
+      // The one that the app may set, as in `vars` of a deployed environment (#1041).
+      writeFileSync(join(p.root, ".dev.vars"), "EMBER_PUBLIC_URL=http://localhost:3000\n");
+      expect(loadDevVars(p)).toMatchObject({ vars: { EMBER_PUBLIC_URL: "http://localhost:3000" }, warnings: [] });
+      writeFileSync(join(p.root, ".dev.vars"), "EMBER_PUBLIC_URL=localhost:3000\n");
+      const bad = loadDevVars(p);
+      expect(bad.vars).toEqual({});
+      expect(bad.warnings).toEqual([expect.stringMatching(/EMBER_PUBLIC_URL ignored .*not an http\(s\) URL/)]);
     } finally {
       cleanup(p);
     }

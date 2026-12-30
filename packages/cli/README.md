@@ -237,7 +237,12 @@ deploy a new version of the Worker. If the schema has `.due()` indexes, the next
 not deploy and wakes every shard again (`due arm`, above): safe, but about 33 minutes for 100,000 shards at the default
 50/s (`--due-arm-rate`). Secrets changed together, before one deploy, cost one walk; `--var` costs none.
 
-In `ember dev` the same names come from `.dev.vars` next to `ember.json`. Names starting with `EMBER_` belong to Ember.
+In `ember dev` the same names come from `.dev.vars` next to `ember.json`. Names starting with `EMBER_` belong to Ember,
+except `EMBER_PUBLIC_URL`: set it when the app reaches Ember through its own origin (`http://localhost:3000` behind a
+dev proxy), and file URLs have that origin instead of `ember dev`'s port.
+
+One `ember dev` runs per project: a second one says where the first answers and stops, since both would write the same
+local state. `ember dev --no-persist --port <other>` runs beside it with an empty state.
 
 ## Programmatic API
 

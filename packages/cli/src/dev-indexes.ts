@@ -82,8 +82,16 @@ export class DevIndexes {
     return { [DIRECTORY_SECRET]: this.state.secret, [GIDX_VAR]: JSON.stringify(Object.fromEntries(this.builds.map((b) => [b.id, b.build]))) };
   }
 
-  /** Once it runs: what is left to do for its indexes. `restart` runs the same code with the new `vars`. Never throws. */
+  /** Once it runs: what is left to do for its indexes, `begin` and then `finish`. Never throws. */
   async settle(target: AdminTarget, restart: () => Promise<void>, log: (line: string) => void): Promise<void> {
+    if (await this.begin(target, restart, log)) await this.finish(target, log);
+  }
+
+  /**
+   * Starts the builds of the indexes that this state has not seen: `restart` runs the same code with the new `vars`, and after it nothing here
+   * restarts the runtime (#1047: a session says that it is ready only then). Never throws; false: it did not get there, and the next reload does.
+   */
+  async begin(target: AdminTarget, restart: () => Promise<void>, log: (line: string) => void): Promise<boolean> {
     try {
       await this.erase(target);
       const had = this.builds;
@@ -92,16 +100,30 @@ export class DevIndexes {
         await this.start(target, fresh);
         await restart();
       }
+      return true;
+    } catch (e) {
+      this.failed(e, log);
+      return false;
+    }
+  }
+
+  /** The rows of the shards, for every build that is not whole yet. Never throws. */
+  async finish(target: AdminTarget, log: (line: string) => void): Promise<void> {
+    try {
       const open = this.builds.filter((b) => this.state.indexes[b.id]!.ready !== b.build);
       if (!open.length) return;
-      const shards = await this.finish(target, open);
+      const shards = await this.walk(target, open);
       const rowless = await rowlessOf({ target }, open);
       const whole = open.filter((b) => !rowless.some((x) => x.name === b.name));
       if (whole.length) log(`${nounOf(whole)}: ${names(whole)}: complete (${shards} shard${shards === 1 ? "" : "s"} asked)`);
       for (const x of rowless) log(`warning: projections: ${rowlessText(x)}`);
     } catch (e) {
-      log(`warning: ${nounOf(this.indexes)}: a build did not end (${(e as Error).message}): ${incompleteText(this.indexes)}. The next reload goes on with it`);
+      this.failed(e, log);
     }
+  }
+
+  private failed(e: unknown, log: (line: string) => void): void {
+    log(`warning: ${nounOf(this.indexes)}: a build did not end (${(e as Error).message}): ${incompleteText(this.indexes)}. The next reload goes on with it`);
   }
 
   private async erase(target: AdminTarget): Promise<void> {
@@ -138,7 +160,7 @@ export class DevIndexes {
   }
 
   /** The walk of the deploy, over the local shards. The answer is how many there are. */
-  private async finish(target: AdminTarget, builds: readonly IndexBuild[]): Promise<number> {
+  private async walk(target: AdminTarget, builds: readonly IndexBuild[]): Promise<number> {
     const said = await announce({ target }, builds.map((b) => ({ ...b, since: this.state.indexes[b.id]!.removed + 1 })));
     for (const [i, b] of builds.entries()) this.heard(b, said[i]!.least, incsDigest(said[i]!.incs));
     const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, Math.min(ms, 250)));

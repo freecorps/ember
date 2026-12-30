@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { refuseAuthTodos } from "../auth-todo.ts";
 import { deployOrigins, originsOf } from "../origins.ts";
-import { embeddedJwks, embeddedJwksNote } from "../auth-jwks.ts";
+import { embeddedJwksNote, embeddedJwksOf, type JwksAnswer } from "../auth-jwks.ts";
 import { buildWorker, dueRuntimeProblem, globalRuntimeProblem, projectionRuntimeProblem, projectionsOf, retainRuntimeProblem, runtimeAdminHost, runtimeVersion, type WorkerBuild, type WorkerModule } from "../build.ts";
 import { codegen, storesBlobs } from "../codegen/index.ts";
 import { authSettings, isDerivedPreview, queuePartitions, resolveDirectory, resolveEnv, SESSION_LOOKUP_SECRET_DEFAULT, workerName, workersDevAdminOnly, workerSettings, type Project } from "../config.ts";
@@ -37,7 +37,7 @@ import { E2EE_ALLOW_VAR, E2EE_PLANNER_VERSION, formatE2eeAllow, type AppOrigins,
 export const E2EE_SEEN_VAR = "EMBER_E2EE_SEEN";
 import { E2eeCoverageError, e2eeDeployGuard, throwE2eeRefusals, type E2eeGuardReport } from "./preflight.ts";
 import { claimsVersionWarnings, getSessionLines } from "./claims.ts";
-import { checkCredentialUrl } from "../secure-url.ts";
+import { apiUrl, checkCredentialUrl } from "../secure-url.ts";
 import { bareWorker } from "./bare-worker.ts";
 import { decideReplicasLayout, ensureReplicasBucket, isReplicasReserved, readMigrationStep, readPreviousReplicated, readReplicasLayout, readReplicasPause, readReplicasStatus, replicasBucketName, ReplicasFloorError, type ReplicasDecision } from "./replicas.ts";
 
@@ -1173,14 +1173,20 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
           break;
         }
         case "auth-jwks": {
-          const fetched = await fetchJwks(`${authUrl}/api/auth/jwks`, opts.fetch ?? fetch, opts.jwksTimeoutMs ?? 90_000, opts.sleep);
+          const fetched = await fetchJwks(`${authUrl}/api/auth/jwks`, {
+            fetch: opts.fetch ?? fetch,
+            timeoutMs: opts.jwksTimeoutMs ?? 90_000,
+            ...(opts.sleep ? { sleep: opts.sleep } : {}),
+            // `auth.url` may not lead here yet (no DNS, or still another app, whose keys must not be taken): the Worker's own address does.
+            ...(adminToken && url && url !== authUrl ? { admin: { url, adminToken, env: env.name } } : {}),
+          });
           // Only the newest keys that fit in a secret (5 KB): the Worker verifies the others through the Auth DO.
           // The set says its order (`order: "newest-first"`, from the Auth DO that ordered it) or is read order-agnostically.
-          const fit = fetched ? embeddedJwks(fetched) : null;
+          const fit = fetched ? embeddedJwksOf(fetched) : null;
           const note = fit && embeddedJwksNote(fit);
           if (!fit?.text) {
             jwks = "failed";
-            log(fit ? `  warning: ${note}` : `  warning: ${authUrl}/api/auth/jwks did not answer; EMBER_AUTH_JWKS not set (the next deploy retries; verify falls back to the Auth DO)`);
+            log(fit ? `  warning: ${note}` : `  warning: the auth keys could not be read (${authUrl}/api/auth/jwks did not answer); EMBER_AUTH_JWKS not set (the next deploy retries; verify falls back to the Auth DO)`);
             break;
           }
           await client.call(step.method, step.path, { name: "EMBER_AUTH_JWKS", text: fit.text, type: "secret_text" });
@@ -1383,20 +1389,41 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
 }
 
 
-/** GET the Auth DO's JWKS through the public URL, retrying while a fresh workers.dev route propagates. */
-async function fetchJwks(url: string, fetchImpl: typeof fetch, timeoutMs: number, sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))) {
-  const end = Date.now() + timeoutMs;
-  for (let i = 0; ; i++) {
+/**
+ * The Auth DO's JWKS, retrying while a fresh workers.dev route propagates: through `admin` (`GET keys/rotate-emergency`, the Auth DO's own
+ * answer) when it is given, else through the public URL, which is also the last try of an `admin` that never answered.
+ */
+async function fetchJwks(
+  publicUrl: string,
+  o: { fetch: typeof fetch; timeoutMs: number; sleep?: (ms: number) => Promise<void>; admin?: { url: string; adminToken: string; env: string } },
+): Promise<(JwksAnswer & { shards?: unknown }) | null> {
+  const sleep = o.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  type Body = { keys?: unknown; order?: unknown; shards?: unknown; error?: { code?: unknown } } | null;
+  const read = async (url: string, headers: Record<string, string>): Promise<{ set: (JwksAnswer & { shards?: unknown }) | null; without: boolean }> => {
     try {
-      const res = await fetchImpl(url, { headers: { accept: "application/json" } });
-      if (res.ok) {
-        const body = (await res.json()) as { keys?: unknown; order?: unknown };
-        if (Array.isArray(body?.keys) && body.keys.length) return { keys: body.keys as Array<Record<string, unknown>>, order: body.order };
-      }
+      const res = await o.fetch(url, { headers });
+      const body = (await res.json().catch(() => null)) as Body;
+      if (res.ok && Array.isArray(body?.keys) && body.keys.length) return { set: { keys: body.keys as JwksAnswer["keys"], order: body.order, ...(body.shards !== undefined ? { shards: body.shards } : {}) }, without: false };
+      // The runtime itself says so (a route that is not there yet answers 404 too, but not in its words): it has no such read.
+      return { set: null, without: (res.status === 404 || res.status === 501) && typeof body?.error?.code === "string" };
     } catch {
-      // not reachable yet
+      return { set: null, without: false }; // not reachable yet
     }
-    if (Date.now() >= end) return null;
+  };
+  const open = () => read(publicUrl, { accept: "application/json" });
+  let admin = o.admin;
+  const end = Date.now() + o.timeoutMs;
+  for (let i = 0; ; i++) {
+    if (admin) {
+      const { set, without } = await read(apiUrl(checkCredentialUrl(admin.url), "/api/_ember/keys/rotate-emergency").href, { authorization: `Bearer ${admin.adminToken}`, "x-ember-env": admin.env, "cache-control": "no-cache" });
+      if (set) return set;
+      if (without) admin = undefined;
+    }
+    const late = Date.now() >= end;
+    if (!admin || late) {
+      const { set } = await open();
+      if (set || late) return set;
+    }
     await sleep(Math.min(5000, 500 * 2 ** i));
   }
 }

@@ -136,14 +136,21 @@ export interface DevVars {
   warnings: string[];
 }
 
-/** `.dev.vars` of the project (or none). Warns when the file is not gitignored or sets EMBER_* names. */
+/** The one name of ember's that `.dev.vars` may set: the origin of file URLs, which a deployed environment sets in its `vars`. */
+const DEV_PUBLIC_URL = "EMBER_PUBLIC_URL";
+
+/** `.dev.vars` of the project (or none). Warns when the file is not gitignored or sets EMBER_* names (but `EMBER_PUBLIC_URL`). */
 export function loadDevVars(project: Project): DevVars {
   const file = join(project.root, DEV_VARS_FILE);
   if (!existsSync(file)) return { vars: {}, file: null, warnings: [] };
   const vars = parseDevVars(readFileSync(file, "utf8"), file);
   const warnings: string[] = [];
   for (const k of Object.keys(vars)) {
-    if (isManagedName(k)) {
+    if (k === DEV_PUBLIC_URL) {
+      if (/^https?:$/.test(URL.canParse(vars[k]!) ? new URL(vars[k]!).protocol : "")) continue;
+      warnings.push(`${DEV_VARS_FILE}: ${k} ignored (${JSON.stringify(vars[k])} is not an http(s) URL)`);
+      delete vars[k];
+    } else if (isManagedName(k)) {
       warnings.push(`${DEV_VARS_FILE}: ${k} ignored (EMBER_* names are managed by ember)`);
       delete vars[k];
     }
