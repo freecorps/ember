@@ -45,6 +45,22 @@ How it works:
   that shard reads an empty table and `ctx.db.replicaStatus(table).state` is `pending`. `ctx.shards.list/fanOut` in
   actions go over the shards the test has used.
 
+## Sessions: `sensitive` functions
+
+An identity is what the caller's token says. A `sensitive: true` mutation or action asks the session store at every call, and
+the second argument of `withIdentity` is what that answers now:
+
+```ts
+const token = { subject: "ana", claims: { role: "owner" } };
+const signedOut = t.withIdentity(token, { session: null });
+await expect(signedOut.mutation(api.team.remove, { id })).rejects.toMatchObject({ code: "unauthenticated" });
+const demoted = t.withIdentity(token, { session: { claims: { role: "member" } } });   // `remove` runs with this role
+```
+
+Only the function that the test calls is checked, as in production: not those it runs with `ctx.runMutation`. One that is
+not `sensitive` goes on with the token's identity, so a test of this kind shows which functions lack the flag. Without
+`session`, it is the identity. `convexTest`'s `withIdentity` takes it too, in Convex's form (`{ session: { role: "member" } }`).
+
 ## Due indexes: `.due()`
 
 `t.advance(ms)` runs due turns and jobs in time order, in every shard the test has used:
@@ -209,6 +225,10 @@ await t.finishAllScheduledFunctions(vi.runAllTimers);
   error, and so are those two calls while a command waits; what a command may be named by is still what the `ember.shards`
   of the suite's `ember/auth.config.ts` allows, and with no such file among the modules `ctx.authCommands` is an error too.
 - `finishAllScheduledFunctions` ends with the rows of `.replicated()` tables in every shard of the test.
+- The rows of a `.due()` index are delivered by `finishAllScheduledFunctions` and `finishInProgressScheduledFunctions`, once the
+  test's clock is at their time, and before a job that was due after them. They are no timer: `vi.runAllTimers` does not jump to
+  a session that expires in 30 days, so move the clock first (`vi.advanceTimersByTime(ms)`). A due handler that throws fails
+  neither call: `(await t.ember()).due.rows()` has its error.
 - `transactionLimits`: `true`, `false` and `{}` change nothing, as Ember's limits always hold: the app's
   (`defineApp({ limits })`), or the option `limits`. With values, `documentsRead`, `bytesRead` and `bytesWritten` are the app's
   limits in that test, for the error (`TooManyDocumentsRead`, …) and for `ctx.meta.getTransactionMetrics()`; a function's own

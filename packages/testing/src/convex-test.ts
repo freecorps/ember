@@ -36,7 +36,7 @@ import type { ArgsAndOptions, ErrorSpec, FunctionReference, ShardSpec, Visibilit
 import { anyComponents, DEFAULT_LIMITS, EmberError, getFunctionName, isAppDefinition, isAppError, MAX_LIMITS } from "@freecorps/ember-server";
 import { exported } from "./exported.ts";
 import { lenientBeforeHarness, openHarnessEnv } from "./harness-env.ts";
-import { AUTH_HOST, type AuthHost, CALL_APP, CTX_CALLS, CtxCalls, ENV_OPEN, FILE_RULES, type FileRules, type FileRulesDefault, type HeldKind, type HeldMutationCtx, type HeldQueryCtx, type HeldRunCtx, type HeldRunner, HELD_WAIT, type OfAnyApp, RUN_ACTION, RUN_HELD, SHARD } from "./held-run.ts";
+import { AUTH_HOST, type AuthHost, CALL_APP, CTX_CALLS, CtxCalls, DUE, ENV_OPEN, FILE_RULES, type FileRules, type FileRulesDefault, type HeldKind, type HeldMutationCtx, type HeldQueryCtx, type HeldRunCtx, type HeldRunner, HELD_WAIT, type OfAnyApp, RUN_ACTION, RUN_HELD, SHARD } from "./held-run.ts";
 import { emberTest, type EmberTest } from "./index.ts";
 import { authOpener, checkRegistration, type RegisteredComponent, withRegistered } from "./register-component.ts";
 import { convexSigner } from "./storage.ts";
@@ -107,13 +107,18 @@ interface Calls<DM extends GenericDataModel> {
    * and the harness's other calls wait until it ends. Inside it, use its `ctx` and not `t`.
    */
   run<R>(fn: (ctx: TestRunCtx<DM>) => R | Promise<R>, opts?: Options): Promise<R>;
-  /** The same backend, calling as this identity. */
-  withIdentity(identity: TestIdentity): Calls<DM>;
+  /**
+   * The same backend, calling as this identity. `session` (Ember's own): what the session store says of the caller now, which a
+   * `sensitive` mutation or action asks at every call. `null`: the session ended, and they are refused (`unauthenticated`).
+   * An identity: they run with it, and every other function with the first. Its `subject` and `issuer` are the first's, unless given.
+   */
+  withIdentity(identity: TestIdentity, now?: { session?: TestIdentity | null | undefined }): Calls<DM>;
   /** The app's HTTP routes (`http` module's default export): `t.fetch("/webhook", { method: "POST", body })`. */
   fetch(pathQueryFragment: string, init?: RequestInit): Promise<Response>;
   /**
    * Waits for the scheduled functions that already started (their timers fired), and what they start meanwhile. A command
-   * of `ctx.authCommands` is one: due as soon as its mutation commits.
+   * of `ctx.authCommands` is one: due as soon as its mutation commits. So is the delivery of the rows of a `.due()` index
+   * whose time has come at the test's clock.
    */
   finishInProgressScheduledFunctions(): Promise<void>;
   /**
@@ -122,7 +127,8 @@ interface Calls<DM extends GenericDataModel> {
    * is a set of functions that ran; a turn that only waits for a timer is none. It is
    * called again and again while one runs, which may wait for a timer itself. As in convex-test, a function whose timer
    * `advanceTimers` cannot fire (scheduled for later, before `vi.useFakeTimers()`) is left out, without an error. The commands
-   * of `ctx.authCommands` are applied too, and the `onComplete` of each runs. The other shards then have what was written in
+   * of `ctx.authCommands` are applied too, and the `onComplete` of each runs. The rows of a `.due()` index are delivered once the
+   * test's clock is at their time; it is no timer, so a row due later stays (`vi.advanceTimersByTime` first). The other shards then have what was written in
    * `.replicated()` tables.
    */
   finishAllScheduledFunctions(advanceTimers: () => void, maxIterations?: number): Promise<void>;
@@ -153,7 +159,7 @@ interface Root<DM extends GenericDataModel> extends Calls<DM> {
    */
   registerComponent<Api = unknown>(name: string, schema: AnySchema, modules: ConvexTestModules): Api;
   /** The same backend, calling as this identity. */
-  withIdentity(identity: TestIdentity): Root<DM>;
+  withIdentity(identity: TestIdentity, now?: { session?: TestIdentity | null | undefined }): Root<DM>;
 }
 
 /** What a test calls, over a data model (the `DataModel` of `_generated/server`): what `t.withIdentity(...)` gives. */
@@ -166,7 +172,7 @@ export type TestConvexForDataModelAndIdentity<DM extends GenericDataModel> = Tes
 /** `TestConvex<typeof schema>`, as Convex's: the `t` of a helper that takes one. */
 export interface TestConvex<S extends AnySchema = AnySchema> extends Root<DataModelOf<S>> {
   /** The same backend, calling as this identity. */
-  withIdentity(identity: TestIdentity): TestConvex<S>;
+  withIdentity(identity: TestIdentity, now?: { session?: TestIdentity | null | undefined }): TestConvex<S>;
 }
 
 /** `register` of a component's test entry, `(t, name)`: `Api` is what it answers, the references to its functions. */
@@ -397,7 +403,7 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
     timers.set(timer, due);
     return timer;
   };
-  const start = ({ id, fn }: Job) => {
+  const start = ({ id, fn, runAt }: Job) => {
     // Started on the next microtask, not inside the timer callback: `vi.runAllTimers()` then fires only the timers
     // that exist now, and the timers the job arms wait for the next round (as in convex-test).
     unsynced = true;
@@ -405,6 +411,8 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
     calls.heard();
     track(
       Promise.resolve()
+        // The rows that were due before it. (Those that never end are the error of `startDue`, not of this job.)
+        .then(() => (base as EmberTest & HeldRunner)[DUE].before(runAt).catch(() => undefined))
         .then(() => base!.runScheduled(id))
         .then(
           () => {
@@ -610,13 +618,22 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
   const finishInProgress = async () => {
     while (inProgress.size) await Promise.all([...inProgress]);
   };
+  /** Starts the delivery of the rows of `.due()` indexes whose time has come. False: there is none. */
+  const startDue = (t: EmberTest): boolean => {
+    if (closed || !(t as EmberTest & HeldRunner)[DUE].waits()) return false;
+    unsynced = true;
+    runs("the delivery of .due() rows");
+    track(t.due.run());
+    return true;
+  };
 
-  const make = (identity: Identity | null): TestConvex => {
+  const make = (identity: Identity | null, session?: Identity | null): TestConvex => {
     const as = async (what: string) => {
       const t = await load();
       if (!identity) return t;
       if (auth) await (t as EmberTest & HeldRunner)[HELD_WAIT](what);
-      return t.withIdentity(auth ? await auth.identity(identity) : identity);
+      const full = (i: Identity) => (auth ? auth.identity(i) : i);
+      return t.withIdentity(await full(identity), { session: session && (await full(session)) });
     };
     /** `t.query`, `t.mutation`, `t.action`: of a function of the app, or of one written in the call. */
     const call = (type: "query" | "mutation" | "action") =>
@@ -652,11 +669,15 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
         registered.push({ name, schema, modules });
         return anyComponents[name] as Api;
       },
-      withIdentity: (i) => make(toIdentity(i)),
+      withIdentity: (i, { session: said } = {}) => {
+        const id = toIdentity(i);
+        return make(id, said && toIdentity({ subject: id.subject, issuer: id.issuer!, ...said }));
+      },
       fetch: told(async (path: string, init?: RequestInit) => (await as("t.fetch")).fetch(path, init)) as never,
       finishInProgressScheduledFunctions: async () => {
-        await load();
+        const t = await load();
         await finishInProgress();
+        while (startDue(t)) await finishInProgress();
         checkCommands();
       },
       finishAllScheduledFunctions: async (advanceTimers, maxIterations = 100) => {
@@ -685,6 +706,8 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
             unsynced = false;
             track(t.syncReplicas());
           }
+          // (After them: a trigger may have written a row that is due.)
+          if (!inProgress.size) startDue(t);
           if (!inProgress.size) {
             // A timer from before the timers were faked fires by itself, within a few turns when it is due.
             if (!timers.size) return;
