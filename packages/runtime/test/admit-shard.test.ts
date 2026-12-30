@@ -140,6 +140,25 @@ describe("admitShard", () => {
     }
   });
 
+  it("a refresh whose question fails is told to onError, and leaves the copy", async () => {
+    let bug = false;
+    const worker = withApp(() => { if (bug) throw new Error("a bug"); return true; });
+    const shard = `org:${crypto.randomUUID()}`;
+    const get = async () => (await call(worker, `/api/query/cached:swr?args=%7B%22channel%22%3A%22c%22%7D&shard=${shard}`)).res.headers.get("x-ember-cache");
+    const t0 = Date.now();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(t0);
+      expect(await get()).toBe("MISS");
+      bug = true;
+      vi.setSystemTime(t0 + 1500);
+      expect([await get(), told]).toEqual(["STALE", ["cached:swr unavailable"]]);
+      expect(await get()).toBe("STALE");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("a socket whose question fails: a 503, told to onError", async () => {
     const { status } = await call(withApp(() => { throw new Error("a bug"); }), `/ws?shard=org:${crypto.randomUUID()}`, { headers: { upgrade: "websocket" } });
     expect([status, told]).toEqual([503, ["GET /ws unavailable"]]);

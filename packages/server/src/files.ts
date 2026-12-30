@@ -807,10 +807,10 @@ export class FileStore {
     return this.exec(`SELECT * FROM ${q(FILES_TABLE)} WHERE "key" = ? AND "state" = 'pending' ORDER BY "created_at"`, key).map(toRow);
   }
 
-  /** (A file's own token may be from before they were signed, or from an action's `store`.) */
+  /** (A file's own token may be from before they were signed, from an action's `store`, or signed by a secret that is gone since.) */
   private ticketToken(shard: string, id: string, token: string): string {
     const { ticketSecret } = this.options;
-    return ticketSecret && !token.includes(".") ? signedToken(ticketSecret, shard, id, token) : token;
+    return ticketSecret ? signedToken(ticketSecret, shard, id, token.split(".")[0]!) : token;
   }
 
   generateUploadUrl(opts: UploadOptions = {}, now: number): UploadTicket {
@@ -971,10 +971,14 @@ export class FileStore {
 
   // -------------------------------------------------------------------- runtime (Shard RPC) side
 
-  /** The pending upload behind (id, token); throws on a bad token. `token: null` = trusted caller. */
+  /**
+   * The pending upload behind (id, token); throws on a bad token. `token: null` = trusted caller. The random part says which
+   * upload it is: a ticket for a file that is there is signed anew. That part alone is no signed ticket's token.
+   */
   uploadTarget(id: string, token: string | null): FileRow {
     const r = this.get(id);
-    if (!r || (token !== null && !sameToken(r.token, token) && !sameToken(r.token, token.split(".")[0]!))) throw err("FileNotFound", `Upload ${id} not found`);
+    const isOf = (own: string, t: string) => sameToken(own, t) || (t.includes(".") && sameToken(own.split(".")[0]!, t.split(".")[0]!));
+    if (!r || (token !== null && !isOf(r.token, token))) throw err("FileNotFound", `Upload ${id} not found`);
     return r;
   }
 

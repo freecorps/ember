@@ -819,11 +819,15 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
             ctx.waitUntil(
               // (Or, the shard admitted no more, no copy: the next one that asks is refused.)
               keptOut(env, null, shard, "http", call)
-                .then(async (no) => {
-                  if (no !== null) return void (await edge.delete(key));
-                  const r = await run(null);
-                  if (r.ok) await store(r.body);
-                })
+                .then(
+                  async (no) => {
+                    if (no !== null) return void (await edge.delete(key));
+                    const r = await run(null);
+                    if (r.ok) await store(r.body);
+                  },
+                  // (The app's own function threw: told, though this caller has an answer. The shard's failures stay silent.)
+                  (e: unknown) => void failed(request, env, ctx, e),
+                )
                 .catch(() => undefined)
                 .finally(() => refreshing.delete(key.url)),
             );

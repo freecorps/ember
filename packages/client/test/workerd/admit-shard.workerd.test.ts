@@ -3,7 +3,7 @@
  * with the upgrade, and a shard that nobody may reach is never made.
  */
 import { env, listDurableObjectIds } from "cloudflare:test";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { EmberClient, memorySnapshotCache, unsafeRef, type EmberClientOptions } from "../../src/index.ts";
 import { FakeBrowser } from "../../src/testing.ts";
 import { upgradeProtocols } from "../../src/upgrade.ts";
@@ -98,6 +98,81 @@ it("a token that is no longer good is said to be: the source is asked for a fres
   await refused(y);
   expect(y.errors).toEqual(["unauthenticated", "shard_refused"]);
   y.c.close();
+});
+
+it("a source whose tokens all differ does not end the backoff of the shards that refuse them", async () => {
+  // Opaque tokens minted at each call, tokens with a claim that moves, and ones that are never good; two shards, which share the source.
+  const moving = (n: number) => `x.${btoa(JSON.stringify({ sub: "eve", n })).replace(/=+$/, "")}.good`;
+  for (const mint of [(n: number) => `good:eve-${n}`, moving, (n: number) => jwt("eve", `bad${n}`)]) {
+    const [one, two] = [`room:of-${crypto.randomUUID()}`, `room:of-${crypto.randomUUID()}`];
+    let n = 0;
+    // The waits of a shard end at 2, 8, 32, 128, 512 and 2048 ms: once the last is asked for, the sixth try was refused.
+    const waits = vi.spyOn(globalThis, "setTimeout");
+    const x = client(one, null, { auth: async () => mint(n++), backoff: { initialMs: 2, factor: 4, maxMs: 2_048 } });
+    x.c.watchQuery(whose, { closed: [] }, { shard: two }).subscribe(() => undefined);
+    await until(() => waits.mock.calls.some(([, ms]) => ms! >= 1_024 && ms! <= 2_048)).toBe(true);
+    waits.mockRestore();
+    const opened = SelfWebSocket.log.filter((s) => s.url.includes(encodeURIComponent(one)) || s.url.includes(encodeURIComponent(two)));
+    // Six of each shard at most, and one.
+    expect(opened.length).toBeLessThanOrEqual(13);
+    x.c.close();
+  }
+});
+
+it("a refused client whose token was bad gets in at once with another of the same user", async () => {
+  const user = crypto.randomUUID();
+  let end = "bad";
+  const x = client(`room:of-${user}`, null, { ...PATIENT, auth: async () => jwt(user, end) });
+  await refused(x);
+  end = "good";
+  x.c.setAuth(async () => jwt(user, end));
+  await until(() => x.now().value).toBe(`${user}'s page`);
+  x.c.close();
+});
+
+it("the source is replaced, and the one before fails: nobody waits for the backoff", async () => {
+  const user = crypto.randomUUID();
+  let fail: ((e: Error) => void) | undefined;
+  const x = client(`room:of-${user}`, null, { ...PATIENT, auth: () => new Promise<string>((_, no) => (fail = no)) });
+  await until(() => typeof fail).toBe("function");
+  let later!: (t: string) => void;
+  x.c.setAuth(() => new Promise<string>((ok) => (later = ok)));
+  fail!(new Error("the session ended"));
+  await until(() => typeof later).toBe("function");
+  later(jwt(user));
+  await until(() => x.now().value).toBe(`${user}'s page`);
+  expect(x.errors).toEqual([]);
+  x.c.close();
+});
+
+it("the source gives another token while the socket opens: the refusal is of the one that was offered", async () => {
+  const user = crypto.randomUUID();
+  let [n, asked] = [0, false];
+  // Another shard's socket asks the source, before this one has said `hello`.
+  const another = () => {
+    if (asked) return;
+    asked = true;
+    x.c.watchQuery(whose, { closed: [] }, { shard: `room:${crypto.randomUUID()}` }).subscribe(() => undefined);
+  };
+  class Watched extends SelfWebSocket {
+    constructor(url: string, protocols?: string[]) {
+      super(url, protocols);
+      queueMicrotask(another);
+    }
+  }
+  const x = client(`room:of-${user}`, null, { ...PATIENT, WebSocket: Watched, auth: async () => jwt(n++ ? user : "eve") });
+  await until(() => x.now().value).toBe(`${user}'s page`);
+  expect(x.errors).toEqual([]);
+  x.c.close();
+});
+
+it("a subscription made while a refused socket waits is refused too", async () => {
+  const x = client(`room:of-${crypto.randomUUID()}`, jwt("eve"), PATIENT);
+  await refused(x);
+  const late = x.c.watchQuery(whose, { closed: ["another"] });
+  late.subscribe(() => undefined);
+  expect(late.getSnapshot()).toMatchObject({ status: "error", error: { code: "shard_refused" } });
+  x.c.close();
 });
 
 it("a value kept from before is not shown beside the refusal", async () => {

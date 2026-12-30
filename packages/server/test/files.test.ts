@@ -664,6 +664,22 @@ describe("ctx.storage.generateUploadUrl", () => {
     expect(() => store.uploadTarget(t.storageId, other.token)).toThrow(/not found/);
   });
 
+  test("a ticket for a file that is there is signed by the secret of now, whatever signed the one it came with", () => {
+    const driver = createNodeSqliteDriver();
+    setup("proxy", undefined, undefined, driver);
+    const by = (secret: string) => FileStore.ofDriver(driver, { shard: () => "org:acme", ticketSecret: secret, knownUploads: "skip", signer: proxySigner({ secret }) });
+    const first = by("s0").generateUploadUrl({ sha256: SHA }, Date.now());
+    by("s0").markReady(first.storageId, { size: 3, etag: null }, Date.now());
+    // Two rotations later the first secret is gone.
+    const store = by("s2");
+    const again = store.generateUploadUrl({ sha256: SHA }, Date.now());
+    expect(again).toMatchObject({ storageId: first.storageId, exists: true });
+    expect(isUploadToken(["s2", "s1"], again.shard, again.storageId, again.token)).toBe(true);
+    for (const t of [first.token, again.token]) expect(store.uploadTarget(first.storageId, t).id).toBe(first.storageId);
+    // The part that is not signed is no token of a signed ticket.
+    expect(() => store.uploadTarget(first.storageId, first.token.split(".")[0]!)).toThrow(/not found/);
+  });
+
   test("sha256 unknown or multipart: tmp key; multipart has no URL", () => {
     const { upload, store } = setup();
     const a = upload({ contentType: "text/plain" });
