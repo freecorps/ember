@@ -46,6 +46,23 @@ const until = async (cond: () => boolean, what: string, ms = 5_000) => {
   }
 };
 
+it("a file that nothing references goes once a job is a day later than it, and not before", async () => {
+  const fns = {
+    save: action({ handler: async (ctx) => ctx.storage.store("draft") }),
+    later: mutation({ args: { ms: v.number() }, handler: (ctx, { ms }) => void ctx.scheduler.runAfter(ms, unsafeRef<"mutation">("fns:nothing")) }),
+    nothing: mutation({ handler: () => {} }),
+  };
+  const api = anyApi as unknown as ApiFromModules<{ fns: typeof fns }>;
+  const t = emberTest({ schema: defineSchema({}), modules: { fns } });
+  const id = await t.action(api.fns.save);
+  const left = async (ms: number) => {
+    await t.mutation(api.fns.later, { ms });
+    await t.finishScheduled();
+    return (await t.run((ctx) => ctx.storage.getMetadata(id))) !== null;
+  };
+  expect([await left(3_600_000), await left(24 * 3_600_000)]).toEqual([true, false]);
+});
+
 it("a function that returns nothing answers null, to the test and to an action", async () => {
   const nothing = () => {};
   const fns = {

@@ -155,7 +155,7 @@ export const move = new Migrations<DataModel>(component).define({ table: "messag
         ),
       );
       await codegen(project, { oracle });
-      expect(currentManifest(project)?.manifest.sources?.files).toContain("roles.ts");
+      expect(currentManifest(project)?.sources.files).toContain("roles.ts");
       writeFileSync(join(project.root, "roles.ts"), 'export type Role = "admin" | "member" | "guest";\n');
       expect(currentManifest(project)).toBeNull();
     } finally {

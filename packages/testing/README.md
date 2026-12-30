@@ -73,7 +73,8 @@ from a shard:
 `ctx.storage` of actions and HTTP actions (`store`, `get`, `open`, `getUrl`, `getMetadata`, `delete`, `generateUploadUrl`)
 works in memory: the shard's real `_files` table, a Map in place of the R2 bucket. Ids, metadata (`sha256` lowercase
 hex, `size`, `contentType`, `state`), dedup by content per shard (`storage.fileIds` of `app`), reference counts (`FileInUse`) and the GC (an
-explicit `delete` at once, a file nothing references after 24 h of `t.advance`, unless `app` has `storage.unreferenced: "keep"`) are the runtime's.
+explicit `delete` at once, a file nothing references once 24 h have passed on the clock, unless `app` has `storage.unreferenced: "keep"`) are the runtime's.
+`t.finishScheduled()` moves the clock to its last job and no further: to see such a file go, `await t.advance(24 * 3_600_000)`.
 
 ```ts
 const id = await t.action(api.files.save, { text: "hello" });   // ctx.storage.store("hello", { contentType: "text/plain" })
