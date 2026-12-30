@@ -752,6 +752,8 @@ export interface JobInput {
   kind?: "mutation" | "action";
   runAt?: number;
   dedupKey?: string;
+  /** The cron and the minute this job is for: a minute the shard has scheduled, or one before it, is no second job (#1096). */
+  cron?: { name: string; minute: number };
   maxAttempts?: number;
 }
 
@@ -6269,9 +6271,23 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   // ------------------------------------------------------------------ scheduler
 
-  /** The job's id (`job_id`), or null when `dedupKey` (or `jobId`) is already taken. */
+  /** The job's id (`job_id`), or null when `dedupKey` (or `jobId`) is already taken, or the cron's minute scheduled. */
   private insertJob(job: JobInput): string | null {
     this.warmAll();
+    const { cron } = job;
+    if (!cron) return this.insertRow(job);
+    // The dedup key alone does not hold: a job that succeeds or is canceled gives it up, with `retainMs: 0` its row goes
+    // too, and `System` sends a minute again whose answer it lost. The two are saved together, or neither.
+    const key = `cron:${cron.name}`;
+    if (Number(this.getMeta(key) ?? -Infinity) >= cron.minute) return null;
+    return this.driver.transaction(() => {
+      const id = this.insertRow(job);
+      this.setMeta(key, String(cron.minute));
+      return id;
+    });
+  }
+
+  private insertRow(job: JobInput): string | null {
     const now = Date.now();
     const maxAttempts = job.maxAttempts ?? this.cfg.scheduler?.maxAttempts ?? 5;
     const jobId = job.jobId ?? makeId("job", now, Math.random);

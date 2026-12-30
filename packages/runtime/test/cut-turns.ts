@@ -527,6 +527,10 @@ export const turns: Record<string, Turn> = {
     single: true,
     keeps: true,
   },
+  "a cron's job and the minute it is for": {
+    run: (i, _s, shard) => i.enqueueJob(shard, { fn: "t:job", args: { n: 1 }, runAt: Date.now() + later, jobId: "ticked", cron: { name: "tick", minute: 7 } } as never),
+    pair: (d) => rowsOf(d, "_jobs").some((r) => r.includes("ticked")) === (metaOf(d, "cron:tick") === "7"),
+  },
   "a cancelled job that leased a due row": {
     setup: (i, s, shard) => leasedBy(i, s, shard, "leaser", { fn: "t:job", args: { n: 1 } }),
     run: (i, _s, shard) => i.cancelJob(shard, "leaser"),

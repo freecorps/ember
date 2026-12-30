@@ -101,7 +101,7 @@ Slice 1 sets it only after a `sync()`, and only when the boot migrated.
 on workerd it was rolled back when the transaction threw, when a savepoint around it threw, and with a refused commit. It costs
 nothing more. On Cloudflare too (R24): after a memory kill with the guard, the alarm was the one from before in 24 of 24, whether it had been
 set or deleted. Without the guard a deleted alarm stays deleted (4 of 4). The file RPCs do the same. `enqueueJob` is one
-statement of its own, so it arms first.
+statement of its own (for a cron, one transaction: the job and the minute it is for, #1096), so it arms first.
 
 **The arm can write,** so it is not a read at the end of a transaction. Everything `alarmCandidates` reaches in
 `packages/runtime` and `packages/server` was read, and the writes made while arming were logged over the whole runtime suite. These
@@ -154,7 +154,7 @@ could. The next commit of an instance arms from every table, and on a shard with
 | Where | Verdict |
 |---|---|
 | Commit and its alarm; file RPC and its GC alarm; upgrade, bookmark, marks and `deploy_version`; migration, `due.migrated`, `backfill` flag and bucket report; import's documents, deletes and epoch; `importFinish` and the flag; job end and due lease; bookmark and inbox marks; registration ack and owed announcement; dedup rotation; gate, report and re-fence states; `restoreFinish`'s applied state with the inbox audit and fence debt; the layout commit and its unpause; the publisher's `reconcile` and log GC; inbox apply; `sizeTick` and its flag | **One transaction** |
-| `enqueueJob`: the alarm, then the job | Safe by order: an alarm with nothing to do arms again |
+| `enqueueJob`: the alarm, then the job (a cron's with its minute, in one transaction) | Safe by order: an alarm with nothing to do arms again |
 | Import: the hold, then the documents | Safe by order: the hold expires after 15 min |
 | Restore: `restore_pending`, then the platform's bookmark; publisher: the ledger row and `pub_intent`, then the R2 PUT | Safe by order: the intent is durable first |
 | Commits of an alarm turn (jobs, due batches, inbox, Auth commands, GC, maintenance, backfill, storage upgrade), then the next alarm | Repaired by the platform's retry of the alarm, which arms from every table |
