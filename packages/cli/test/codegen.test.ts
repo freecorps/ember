@@ -97,6 +97,8 @@ it("a cron whose function has no name is an error that says the file and the ent
     }
     crons(good, `{ name: "b", schedule: "@daily", shard: "global:main", fn: "_ember:replicaApply" }`);
     await expect(codegen(project)).rejects.toThrow('crons.ts: "b" runs unknown function "_ember:replicaApply"');
+    crons(good, good);
+    await expect(codegen(project)).rejects.toThrow(/cron ".*" is defined twice/);
   } finally {
     cleanup(project);
   }
