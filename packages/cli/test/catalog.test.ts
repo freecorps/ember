@@ -7,6 +7,7 @@ import { compareCodePoints, E2EE_PLANNER_VERSION } from "@freecorps/ember-server
 import { isShardName, registryShards, runtimeFeatures, wholeCatalog } from "../src/catalog.ts";
 import { e2eeDeployGuard } from "../src/deploy/preflight.ts";
 import { D1Registry } from "../src/registry.ts";
+import { AdminApiError } from "../src/shards.ts";
 import { fakeAccount } from "./fake-account.ts";
 
 async function registry() {
@@ -141,7 +142,7 @@ describe("the #203 guard's single rule (catalog §6.3), in both layouts", () => 
   const S2 = "2".repeat(64);
   type Status = { layout: "global" | "buckets"; root: "none" | "decided" | "unknown" | "pending"; mismatch?: string; rootLayout?: false };
   /** A runtime at level 23 with the directory endpoints; `extra` features (`shards-occupancy-cross-check`), `protocol` in capabilities. */
-  function guarded(o: { status: Status | "down"; extra?: string[]; protocol?: number | null; kindsAll?: boolean; listDown?: boolean; lossy?: boolean; losses?: { since: number; acked: number; rows: unknown[]; pending?: string[] } | null; registry?: { since: number; acked: number; quarantined?: string[] }; occupancy?: { missing: unknown[]; errors: unknown[] } | "down" | { mismatch: string } }) {
+  function guarded(o: { status: Status | "down"; extra?: string[]; protocol?: number | null; kindsAll?: boolean; listDown?: boolean; lossy?: boolean; losses?: { since: number; acked: number; rows: unknown[]; pending?: string[] } | null; registry?: { since: number; acked: number; quarantined?: string[] }; occupancy?: { missing: unknown[]; errors: unknown[] } | "down" | { mismatch: string }; /** The cross-check's first answers, each instead of the one above. */ late?: Array<() => Response> }) {
     const seen: string[] = [];
     const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(String(input));
@@ -166,6 +167,8 @@ describe("the #203 guard's single rule (catalog §6.3), in both layouts", () => 
       }
       // The occupancy cross-check (level 32, slice 6b′): one page of every bucket.
       if (url.pathname === "/api/_ember/shards/buckets" && url.searchParams.get("check") === "occupancy") {
+        const late = o.late?.shift();
+        if (late) return late();
         const c = o.occupancy ?? { missing: [], errors: [] };
         if (c !== "down" && "mismatch" in c) return json({ ok: false, error: { code: "directory_mismatch", message: c.mismatch } }, 409);
         return c === "down" ? json({ ok: false, error: { code: "directory_unavailable", message: "the root could not be read" } }, 503) : json({ ok: true, n: 32, check: "occupancy", ...c, next: null });
@@ -247,6 +250,23 @@ describe("the #203 guard's single rule (catalog §6.3), in both layouts", () => 
     const r = await old.run();
     expect(r).toMatchObject({ complete: false, unchecked: [{ shard: "*", error: expect.stringMatching(/cannot cross-check .*shards-occupancy-cross-check/) }] });
     expect(old.seen.some((p) => p.includes("check=occupancy"))).toBe(false);
+  });
+
+  it("a cross-check that does not answer is asked again (the buckets of a new environment all start at the first one), one the runtime refuses is not", async () => {
+    const asked = (g: ReturnType<typeof guarded>) => g.seen.filter((p) => p.includes("check=occupancy")).length;
+    const timeout = () => {
+      throw new AdminApiError("no answer within 60 s", "timeout", 0);
+    };
+    const slow = guarded({ ...BUCKETS_OK, late: [timeout, () => new Response("<html>", { status: 503 })] });
+    expect(await slow.run()).toMatchObject({ unchecked: [], complete: true });
+    expect(asked(slow)).toBe(3);
+    const down = guarded({ ...BUCKETS_OK, occupancy: "down" });
+    expect(await down.run()).toMatchObject({ complete: false, unchecked: [{ shard: "*", error: expect.stringMatching(/could not run .*directory_unavailable/) }] });
+    expect(asked(down)).toBe(3);
+    for (const refused of [guarded({ ...BUCKETS_OK, occupancy: { mismatch: "m" } }), guarded({ ...BUCKETS_OK, late: [() => Response.json({ ok: false, error: { code: "unauthorized", message: "no" } }, { status: 401 })] })]) {
+      expect((await refused.run()).complete).toBe(false);
+      expect(asked(refused)).toBe(1);
+    }
   });
 
   it("a decided root that lost its layout in a bucketed environment (B1, `rootLayout: false`) is a gap", async () => {

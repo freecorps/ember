@@ -57,7 +57,14 @@ export interface IndexDeployOptions {
   log(line: string): void;
 }
 
-export type IndexDeployReport = { kept: IndexBuild[]; built: IndexBuild[]; removed: string[]; outcome?: BuildOutcome };
+export type IndexDeployReport = {
+  kept: IndexBuild[];
+  built: IndexBuild[];
+  removed: string[];
+  outcome?: BuildOutcome;
+  /** The names of those that are not complete at the end of the deploy, or that nobody could ask about; absent: none. */
+  open?: string[];
+};
 
 /** What the upload carries, and what has to happen around it. */
 export interface IndexDeploy {
@@ -371,6 +378,8 @@ export async function planIndexDeploy(o: IndexDeployOptions): Promise<IndexDeplo
   const finish = async (before?: () => Promise<void>, stop?: string) => {
     const ended = twice && !report.built.length;
     if (ended) report.outcome = { state: "incomplete", why: "this deploy ended before its second version", shards: 0 };
+    const left = (names: readonly string[]) => void (names.length && (report.open = [...new Set([...(report.open ?? []), ...names])]));
+    if (ended) left(starts.map((i) => i.name));
     if (ended) warn(`this deploy ended before its second version, so ${list(starts)} ${starts.length === 1 ? "has" : "have"} no build yet, and no ${starts.some((i) => i.projection) ? "answer" : "lookup"} of ${starts.length === 1 ? "it" : "them"} is complete. Run ember deploy again: it goes on from here`);
     const named = [...report.kept, ...report.built];
     if (!named.length) return;
@@ -386,16 +395,19 @@ export async function planIndexDeploy(o: IndexDeployOptions): Promise<IndexDeplo
       if (why) {
         const r: BuildOutcome = { state: "incomplete", why, shards: 0 };
         report.outcome ??= r;
+        left(open.map((b) => b.name));
         for (const l of outcomeLines(open, r, env)) log(l);
         return;
       }
       await before?.().catch((e: unknown) => log(`  warning: ${(e as Error).message}`));
       const r = await finishBuilds({ ...caller(), exec, project, env, builds: open, served: (since) => servedVersions(o.client, o.worker, since), log, ...(o.now ? { now: o.now } : {}) });
       report.outcome ??= r;
+      left(open.map((b) => b.name).filter((name) => !isComplete(r, name)));
       for (const l of outcomeLines(open, r, env)) log(l);
     } catch (e) {
       report.outcome ??= { state: "incomplete", why: (e as Error).message, shards: 0 };
-      warn(`the build of ${list(named)} stopped (${(e as Error).message}). Until it ends, ${incompleteText(named)}. Run ember deploy again: it goes on from there`);
+      left(named.map((b) => b.name));
+      warn(`the build of ${list(named)} stopped (${(e as Error).message}). Until it ends, ${incompleteText(named)}. ember index ready --env ${env} goes on from there, and so does the next deploy`);
     }
   };
   return { var: report.kept.length ? gidxVar(report.kept) : null, secret: keyed && !hadSecret ? randomBytes(32).toString("base64url") : null, twice, goLive, recorded, second, finish, close, report };
@@ -404,6 +416,10 @@ export async function planIndexDeploy(o: IndexDeployOptions): Promise<IndexDeplo
 /** `global:main` holds the marker of an open bucket layout and its Worker has no layout secret: exception (c) of §4. */
 export const layoutSecretMissing = (env: string) =>
   `warning: global indexes: global:main runs without EMBER_DIR_LAYOUT, although its shard catalog has moved to the buckets. Until the secret is back it sends nothing to the index buckets, and a lookup may say complete: true without what it wrote. Look at the registry's record with \`ember shards directory status --env ${env}\`, then deploy again: the deploy sends the secret`;
+
+/** Whether the index or projection `name`, one of those that the walk was for, answers `complete: true` after it. */
+export const isComplete = (r: BuildOutcome, name: string): boolean =>
+  !r.rowless?.some((x) => x.name === name) && (r.state === "ready" || ((r.state === "overtaken" || r.state === "incomplete") && !!r.complete?.includes(name)));
 
 /** What the operator reads at the end of a build that ran. */
 export function outcomeLines(builds: readonly IndexBuild[], { rowless = [], ...r }: BuildOutcome, env: string): string[] {
@@ -418,6 +434,6 @@ export function outcomeLines(builds: readonly IndexBuild[], { rowless = [], ...r
   if (r.state === "ready") return [`  ${noun}: ${what}: complete (${r.shards} shard${r.shards === 1 ? "" : "s"} asked)${r.accepted ? `, without the rows of ${r.accepted.length} shard${r.accepted.length === 1 ? "" : "s"} accepted as missing: ${r.accepted.slice(0, 5).join(", ")}${r.accepted.length > 5 ? ", ..." : ""}` : ""}`];
   const out = [`  warning: ${noun}: ${what} ${builds.length === 1 ? "is" : "are"} not complete yet: ${r.why}. ${"lookups" in r && r.lookups ? r.lookups : `Until then ${incompleteText(builds)}`}`];
   if (r.state === "incomplete") for (const f of r.report?.failed.slice(0, 5) ?? []) out.push(`    ${f.shard}: ${f.error}`);
-  out.push(r.state === "restart" || (r.state === "overtaken" && r.lookups) ? `    ember deploy --env ${env} builds it again, from the start` : r.state === "overtaken" ? "    the later deploy goes on with it" : `    ember deploy --env ${env} goes on where this stopped`);
+  out.push(r.state === "restart" || (r.state === "overtaken" && r.lookups) ? `    ember deploy --env ${env} builds it again, from the start` : r.state === "overtaken" ? "    the later deploy goes on with it" : `    ember index ready --env ${env} goes on where this stopped, and so does the next deploy`);
   return out;
 }

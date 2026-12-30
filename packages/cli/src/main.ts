@@ -113,6 +113,7 @@ Commands:
          [--dashboard | --no-dashboard] [--allow-schema-rollback] [--allow-missing-env]
          [--allow-e2ee-migration] [--allow-e2ee-downgrade] [--place-key-out file]
          [--no-due-arm | --due-arm-rate N] [--allow-stale-lookups] [--rebuild-index name ...]
+         [--require-indexes]
                                           Deploy ember-<project>-<env> through the Cloudflare API. --wait polls
                                           global:main (+ --shard) until migrated; fails on a refused migration.
                                           Stops before uploading when the app schema is one this env already left
@@ -147,7 +148,9 @@ Commands:
                                           (also one whose version changed), goes live twice
                                           with the same code (the Durable Objects restart both times), then asks
                                           every shard for its rows: until that ends a lookup that finds nobody says
-                                          complete: false, and the next deploy goes on where it stopped. It needs
+                                          complete: false. If it stops, the deploy warns and exits 0 (1 with
+                                          --require-indexes), and ember index ready, or the next deploy, goes on
+                                          where it stopped. It needs
                                           EMBER_ADMIN_TOKEN and refuses --gradual. One that removes an index stops
                                           when an index bucket does not answer; --allow-stale-lookups goes live all
                                           the same: for a while a lookup of it may say nobody has a key that
@@ -880,6 +883,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           "due-arm-rate": { type: "string" },
           "allow-stale-lookups": { type: "boolean" },
           "rebuild-index": { type: "string", multiple: true },
+          "require-indexes": { type: "boolean" },
         },
       });
       const allowSchemaRollback = !!values["allow-schema-rollback"];
@@ -891,7 +895,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         const project = loadProject();
         const name = previewOf(project, values.preview);
         if (values.destroy) {
-          const clash = (["dry-run", "wait", "gradual", "message", "wait-timeout", "dashboard", "no-dashboard", "allow-schema-rollback", "allow-missing-env", "allow-e2ee-migration", "allow-e2ee-downgrade", "url", "admin-token", "shard", "no-due-arm", "due-arm-rate", "allow-stale-lookups", "rebuild-index"] as const).filter((k) => values[k] !== undefined);
+          const clash = (["dry-run", "wait", "gradual", "message", "wait-timeout", "dashboard", "no-dashboard", "allow-schema-rollback", "allow-missing-env", "allow-e2ee-migration", "allow-e2ee-downgrade", "url", "admin-token", "shard", "no-due-arm", "due-arm-rate", "allow-stale-lookups", "rebuild-index", "require-indexes"] as const).filter((k) => values[k] !== undefined);
           if (clash.length) throw new Error(`--destroy deletes the preview: it does not take ${clash.map((k) => `--${k}`).join(", ")}`);
           // --destroy is the explicit ask: a preview's data is disposable by definition (no --yes, CI runs it on branch delete).
           const r = await destroy(project, { env: name, yes: true, ...(values.registry ? { registryName: values.registry } : {}) });
@@ -902,7 +906,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       }
       if (values.preflight && values["allow-missing-env"]) throw new Error("--preflight uploads nothing: it does not take --allow-missing-env");
       if (values.preflight) {
-        const clash = (["dry-run", "wait", "gradual", "message", "wait-timeout", "dashboard", "no-dashboard", "no-due-arm", "due-arm-rate", "allow-stale-lookups", "rebuild-index"] as const).filter((k) => values[k] !== undefined);
+        const clash = (["dry-run", "wait", "gradual", "message", "wait-timeout", "dashboard", "no-dashboard", "no-due-arm", "due-arm-rate", "allow-stale-lookups", "rebuild-index", "require-indexes"] as const).filter((k) => values[k] !== undefined);
         if (clash.length) throw new Error(`--preflight uploads nothing: it does not take ${clash.map((k) => `--${k}`).join(", ")}`);
         const project = loadProject();
         const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
@@ -993,7 +997,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         }),
       });
       // A dry run prints its whole plan and the finding, then fails like the real deploy would.
-      return deployExitCode(result, values["rebuild-index"]);
+      return deployExitCode(result, values["rebuild-index"], values["require-indexes"]);
     }
     case "run": {
       const { values, positionals } = parseArgs({

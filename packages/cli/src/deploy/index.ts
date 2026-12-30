@@ -26,7 +26,7 @@ import { activeVersionBindings, bindsPartitions, createPartitionQueues, desiredP
 import { ensureAiResources, namespaceWarnings, planAiResources, pruneAiResources, wireIndexingQueue, type AiResources, type AiState, type SchemaManifestLike } from "./ai.ts";
 import { D1Registry, ensureFingerprint, findDatabase, gitRemote, noopRegistry, registryName, type ProjectRegistry } from "../registry.ts";
 import { deployDirectory, openDirectoryDeploy, versionDirectoryReader, type DirectoryDeploy } from "./directory.ts";
-import { DIRECTORY_SECRET, IndexDeployError, planIndexDeploy, rebuildProblem, type IndexDeploy, type IndexDeployReport } from "./global-indexes.ts";
+import { DIRECTORY_SECRET, IndexDeployError, isComplete, planIndexDeploy, rebuildProblem, type IndexDeploy, type IndexDeployReport } from "./global-indexes.ts";
 import { GIDX_VAR } from "../global-indexes.ts";
 import { directoryStatus } from "../directory.ts";
 import { checkSchemaHistory, SchemaRollbackError, schemaHistoryWarning, schemaRollbackLines, type SchemaHistoryCheck } from "./schema-history.ts";
@@ -250,11 +250,14 @@ export interface DeployResult {
 /**
  * `ember deploy`'s exit code: 1 for a dry run that found a schema rollback without --allow-schema-rollback, and for a deploy
  * whose `--rebuild-index` (`rebuilt`) did not end with every one of those indexes built and complete, or did not learn it.
+ * `requireIndexes` (`--require-indexes`): also for one that ended with any global index or projection not complete.
  */
-export function deployExitCode(r: Pick<DeployResult, "schemaHistory" | "indexes" | "dryRun">, rebuilt: readonly string[] = []): 0 | 1 {
+export function deployExitCode(r: Pick<DeployResult, "schemaHistory" | "indexes" | "dryRun">, rebuilt: readonly string[] = [], requireIndexes = false): 0 | 1 {
   if (r.schemaHistory?.status === "rollback" && !r.schemaHistory.allowed) return 1;
-  const { outcome, built = [] } = r.indexes ?? {};
-  return !r.dryRun && rebuilt.length && !rebuilt.every((name) => !outcome?.rowless?.some((x) => x.name === name) && ((outcome?.state === "ready" && built.some((b) => b.name === name)) || ((outcome?.state === "overtaken" || outcome?.state === "incomplete") && outcome.complete?.includes(name)))) ? 1 : 0;
+  if (r.dryRun) return 0;
+  const { outcome, built = [], open } = r.indexes ?? {};
+  if (requireIndexes && open?.length) return 1;
+  return rebuilt.every((name) => outcome && isComplete(outcome, name) && (outcome.state !== "ready" || built.some((b) => b.name === name))) ? 0 : 1;
 }
 
 /**
