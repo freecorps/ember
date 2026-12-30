@@ -228,6 +228,45 @@ describe("action({ atMostOnce: true })", () => {
     expect(await after("once:long-cut", min, 20 * min)).toBe(false);
   });
 
+  it("the shard starts none that may not end before its alarm does: the next alarm runs it", async () => {
+    const s = "once:turn";
+    for (let k = 0; k < 4; k++) await shardStub(s).enqueueJob(s, { fn: "actions:once", args: { label: s }, kind: "action" });
+    await vi.waitFor(async () => expect(await inside(s, (_, sql) => sql.exec("SELECT state FROM _jobs").toArray().map((r) => r.state))).toEqual(Array(4).fill("dispatched")), SOON);
+    let now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    // Each takes 4 minutes, of a lease of 5: they begin at 0, 4 and 8, and the fourth would at 12.
+    probes.during.set(s, () => void (now += 4 * 60_000));
+    try {
+      expect(await inside(s, async (i, sql) => (sql.exec("UPDATE _jobs SET run_at = 1"), await i.alarm(), runs(s)))).toBe(3);
+    } finally {
+      clock.mockRestore();
+      probes.during.delete(s);
+    }
+    await vi.waitFor(async () => {
+      await over(s);
+      expect(await inside(s, (_, sql) => sql.exec("SELECT state FROM _jobs").toArray().map((r) => r.state))).toEqual(Array(4).fill("success"));
+    }, SOON);
+    expect(runs(s)).toBe(4);
+  });
+
+  it("one that is no longer this run's as its handler is next does not run, and is not charged", async () => {
+    const s = "once:refused";
+    await sent(s);
+    await inside(s, (i, sql) => {
+      const x = i as unknown as { actionRunner(): { run(...a: unknown[]): Promise<unknown> } };
+      const runner = x.actionRunner.bind(i);
+      x.actionRunner = () => {
+        x.actionRunner = runner;
+        return { run: (...a) => (sql.exec("UPDATE _jobs SET state = 'claimed', run_at = 1"), runner().run(...a)) };
+      };
+    });
+    await vi.waitFor(async () => {
+      await over(s);
+      expect(await row(s)).toMatchObject({ state: "success", attempts: 1 });
+    }, SOON);
+    expect(runs(s)).toBe(1);
+  });
+
   it("one that kills the shard it runs in, at once, is failed at the first loss", async () => {
     const s = "once:killed";
     await sent(s);

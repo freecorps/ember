@@ -69,6 +69,12 @@ export const JOB_LOST = { code: "JobLost", message: "the run began, or was about
  */
 export const BEGAN_ONCE = "atMostOnce: the run began";
 export const beganOnce = (job: Record<string, unknown>): boolean => job.state === "running" && job.last_error === BEGAN_ONCE;
+/** The platform ends a Queue consumer's invocation, and an alarm, after this long: with all that it runs. */
+export const INVOCATION_MS = 15 * 60_000;
+/** What a job started within the first seconds has left of it: a longer lease asks for no more. */
+const INVOCATION_LEFT_MS = INVOCATION_MS - 30_000;
+/** Whether an `atMostOnce` run may start now, in an invocation since `from`: one cut off with it is lost for good. */
+export const fitsInvocation = (from: number, leaseMs: number): boolean => from + INVOCATION_MS - Date.now() >= Math.min(leaseMs, INVOCATION_LEFT_MS);
 /** The error of an inbox entry whose subscriber was running when the shard stopped (#235). */
 export const SUBSCRIBER_KILLED = { code: "SubscriberKilled", message: "the shard stopped while this subscriber was running (its CPU or memory limit, or a restart)" };
 export const subscriberKilled = (error: string | null): boolean => error?.startsWith(`${SUBSCRIBER_KILLED.code}:`) ?? false;

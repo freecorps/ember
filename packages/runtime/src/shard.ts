@@ -190,7 +190,7 @@ import { REPLICA_APPLY_FN } from "./replication.ts";
 import { forgetLineage, GROUP_MAX_BYTES, GROUP_MAX_ROWS, layoutCommitted, layoutOf, PAUSE_RETRY_MS, Publisher, readPause, readVerified, REPLICAS_TEST_FLAG, replicasTest, replicatedTableSizes, sameTl, writePause, writeVerified, type RepPause } from "./replicated-publish.ts";
 import { cacheApiLayer, headSourceFor, Puller, type HeadCacheLayer, type PullApplyOutcome } from "./replicated-pull.ts";
 import { DUE_TEST_FLAG, dueFallbackMs, DueIndexes, dueTest, type DueInspection, type DueItem, type DueListed, type DueParkedPage } from "./due.ts";
-import { BEGAN_ONCE, beganOnce, JOB_KILLED, JOB_LOST, JOB_TEST_FLAG, JobKills, jobKey, jobKillTest, KILLED_NO_ROOM, KILLED_SQL, LATE_JOB_MS, SUBSCRIBER_KILLED, SubscriberKills, subscriberKilled, SUSPECTS_TURN_MS, wasKilled, type JobKey, type JobTurn, type SubscriberMark } from "./killed-jobs.ts";
+import { BEGAN_ONCE, beganOnce, fitsInvocation, JOB_KILLED, JOB_LOST, JOB_TEST_FLAG, JobKills, jobKey, jobKillTest, KILLED_NO_ROOM, KILLED_SQL, LATE_JOB_MS, SUBSCRIBER_KILLED, SubscriberKills, subscriberKilled, SUSPECTS_TURN_MS, wasKilled, type JobKey, type JobTurn, type SubscriberMark } from "./killed-jobs.ts";
 import { ADMIN_EDITS } from "./admin-data.ts";
 import { messageOf, reportFunctionError } from "./on-error.ts";
 import { isLocalDev } from "./local-dev.ts";
@@ -8237,7 +8237,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         if (this.getMeta(UPGRADE) !== null) this.upgradeTurn();
       });
       const jobs: AlarmJobs = { retry, ran: 0, but: null, gateFailed: false };
-      if (kind === "normal") await parts.run("jobs", () => this.jobsTurn(jobs));
+      if (kind === "normal") await parts.run("jobs", () => this.jobsTurn(jobs, started));
       if (JOB_TEST_FLAG && jobKillTest.afterJobs?.(this.shardName ?? "", kind)) this.ctx.abort("test: the isolate died in a task");
       await parts.run("due", () => (this.due.active ? this.dueTurn(jobs.gateFailed) : undefined));
       if (kind === "normal") await parts.run("authEvents", () => this.authEventsTurn(retry, started));
@@ -8292,8 +8292,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (again !== null && !this.readOnlyStop) this.writeAlarm(again);
   }
 
-  /** The due jobs of an alarm turn, but for the suspects of a kill (`turn.but`), which are left for the end. */
-  private async jobsTurn(turn: AlarmJobs): Promise<void> {
+  /** The due jobs of an alarm turn that `started` then, but for the suspects of a kill (`turn.but`), which are left for the end. */
+  private async jobsTurn(turn: AlarmJobs, started: number): Promise<void> {
     // The shard's action route (partition), once per turn: it depends only on the env and the shard name.
     let actionRoute: QueueRoute | undefined;
     const routeActions = () => (actionRoute ??= routeQueue(this.env, "actions", this.shardName ?? ""));
@@ -8322,6 +8322,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         }
         const room = MAX_JOBS_PER_ALARM - turn.ran;
         if (job.kind === "action") {
+          // One that would run here, and may not end before the alarm does, is the first of the next alarm.
+          if (turn.ran && this.atMostOnce(job.fn as string) && !this.queuesAction(job) && !fitsInvocation(started, this.actionLease(job.fn as string))) break;
           const route = this.cfg.dispatchAction ? undefined : routeActions();
           const batchable = typeof (route?.producer as ActionQueue | undefined)?.sendBatch === "function";
           const batch = room > 1 && batchable && this.queuesAction(job) ? this.dueRun(now, Math.min(ACTION_JOB_GROUP, room), (j) => j.kind === "action" && this.queuesAction(j), but) : [job];
