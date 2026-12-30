@@ -146,9 +146,11 @@ function writeIfChanged(dir: string, name: string, text: string, written: string
 }
 
 const ERROR_FACTORY = Symbol.for("ember.errorFactory");
+const isFunction = (x: unknown) => typeof x === "object" && x !== null && IS_FUNCTION in x;
 /**
  * The app's error codes: every `defineErrors` entry its modules export (directly or as `export const errors =
- * defineErrors(...)`), in module order. One code defined twice with different data is refused.
+ * defineErrors(...)`), in module order, and those that a function declares (`errors: [rateLimitErrors.RateLimited]`: a
+ * component's, which no module of the app exports; #1136). One code defined twice with different data is refused.
  */
 function errorsOf(modules: Record<string, unknown>): ErrorManifest[] {
   const out = new Map<string, ErrorManifest>();
@@ -166,6 +168,14 @@ function errorsOf(modules: Record<string, unknown>): ErrorManifest[] {
     for (const x of Object.values((mod ?? {}) as Record<string, unknown>)) {
       add(x, path);
       if (x && typeof x === "object" && !Array.isArray(x)) for (const y of Object.values(x as Record<string, unknown>)) add(y, path);
+    }
+  }
+  for (const [path, mod] of Object.entries(modules)) {
+    for (const x of Object.values((mod ?? {}) as Record<string, unknown>)) {
+      // Only of a function: a placeholder of `ember migrate convex` throws when a property is read.
+      if (!isFunction(x)) continue;
+      const declared = (x as { errors?: unknown }).errors;
+      if (Array.isArray(declared)) for (const e of declared) add(e, path);
     }
   }
   return [...out.values()];

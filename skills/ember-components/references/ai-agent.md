@@ -85,8 +85,7 @@ export const send = mutation({
 export const messages = query({
   args: { threadId: v.string(), paginationOpts: paginationOptsValidator, streamArgs: vStreamArgs },
   handler: (ctx, args) => {
-    // No error of `defineErrors` in this query: `useThreadMessages` does not take one that has them (0.13.4).
-    if (!owns(ctx, args.threadId)) throw new Error("Thread not found");
+    if (!owns(ctx, args.threadId)) throw errors.ThreadNotFound();
     return assistant.listMessages(ctx, args);
   },
 });
@@ -168,7 +167,7 @@ test("a message waits for its answer, and only its owner reads it", async () => 
   expect(page.map((m) => [m.role, m.status])).toEqual([["assistant", "pending"], ["user", "success"]]);
   expect(t.scheduled()).toHaveLength(1);
   const bia = t.withIdentity({ subject: "bia" });
-  await expect(bia.query(api.assistant.messages, args)).rejects.toThrow("Thread not found");
+  await expectError(bia.query(api.assistant.messages, args), api.assistant.messages, "ThreadNotFound");
   await expectError(bia.mutation(api.assistant.stop, { threadId }), api.assistant.stop, "ThreadNotFound");
 });
 ```

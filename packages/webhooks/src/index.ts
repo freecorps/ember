@@ -114,7 +114,8 @@ export interface WebhooksComponentApi {
 type SyncReadCtx = { db: unknown; runQuery(fn: unknown, args?: unknown): unknown };
 type SyncWriteCtx = SyncReadCtx & { runMutation(fn: unknown, args?: unknown): unknown };
 type AsyncCtx = { runQuery(fn: unknown, args?: unknown): Promise<unknown>; runMutation(fn: unknown, args?: unknown): Promise<unknown> };
-type R<Sync, T> = Sync extends AsyncCtx ? Promise<T> : T;
+// By `db`, as `isSync`: a mutation's `runMutation` gives `any`, so its ctx passes for an `AsyncCtx` too.
+type R<X, T> = X extends { db: unknown } ? T : Promise<T>;
 
 const isSync = (ctx: SyncReadCtx | AsyncCtx): ctx is SyncReadCtx => "db" in ctx;
 

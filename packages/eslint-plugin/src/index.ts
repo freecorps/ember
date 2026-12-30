@@ -3,7 +3,7 @@
 //
 //   // eslint.config.js
 //   import ember from "@freecorps/eslint-plugin-ember";
-//   export default [ember.configs.recommended];
+//   export default [ember.configs.recommended];   // (with `files` and a TypeScript parser: README)
 
 import type { Rule as ESLintRule } from "eslint";
 

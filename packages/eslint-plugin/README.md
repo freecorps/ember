@@ -2,12 +2,22 @@
 
 ESLint rules that keep Ember code on the typed path. They need no type information.
 
+```sh
+npm install -D eslint @freecorps/eslint-plugin-ember @typescript-eslint/parser
+```
+
 ```js
 // eslint.config.js
 import ember from "@freecorps/eslint-plugin-ember";
+import parser from "@typescript-eslint/parser";
 
-export default [ember.configs.recommended];
+export default [
+  { files: ["ember/**/*.ts", "src/**/*.{ts,tsx}"], ignores: ["ember/_generated/**"], languageOptions: { parser }, ...ember.configs.recommended },
+];
 ```
+
+ESLint reads no `.ts` file by itself, so `files` and `parser` are needed. An app that has them already (`typescript-eslint`)
+adds only `ember.configs.recommended`.
 
 | Rule | Recommended | What it catches |
 |---|---|---|

@@ -43,6 +43,8 @@ npx ember dev                          # local workerd (Miniflare) + live codege
 npx ember deploy --env prod            # deploy to your Cloudflare account (wrangler login or CLOUDFLARE_API_TOKEN)
 ```
 
+> Install `@freecorps/ember-cli` before `npx ember`: without it npx downloads `ember`, the CLI of Ember.js, which is another project.
+
 Add a frontend adapter as needed: `@freecorps/ember-react`, `@freecorps/ember-react-query` (TanStack Query), or `@freecorps/ember-react-native` (Expo / React Native).
 
 ### Define your schema, write functions, subscribe in React

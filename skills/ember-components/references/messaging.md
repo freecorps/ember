@@ -129,7 +129,7 @@ const hooks = new Webhooks(components.webhooks);
 /** Returns { endpointId, secret }: show the secret to the customer once. */
 export const addEndpoint = internalMutation({
   args: { url: v.string() },
-  handler: (ctx, { url }) => ctx.runMutation(components.webhooks.lib.createEndpoint, { url, events: ["invoice.*"] }),
+  handler: (ctx, { url }) => hooks.createEndpoint(ctx, { url, events: ["invoice.*"] }),
 });
 
 export const markPaid = internalMutation({
@@ -160,8 +160,6 @@ export async function handle(request: Request, secret: string): Promise<Response
 }
 ```
 
-- What a function **returns** from this component goes through `components.webhooks.lib.*`, as above: in 0.13.4 the types of the
-  `Webhooks` helper say Promise also in a mutation or a query, where it returns the value, and the handler is refused.
 - Endpoints are per shard: an org's endpoints are in its `org:` shard, and `send` there reaches only them.
 - Only a 2xx is a success. A 4xx other than 408 and 429, or a redirect, ends the delivery at once as `dead`; `hooks.replay(ctx, deliveryId)` sends it again.
 - Set `"resources": { "actions": true }` in `ember.json` so that deliveries go out in parallel.

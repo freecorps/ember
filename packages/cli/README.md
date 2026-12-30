@@ -12,7 +12,9 @@ npx ember dev                          # local Worker (Miniflare/workerd), codeg
 npx ember deploy --env prod            # to your Cloudflare account (wrangler login or CLOUDFLARE_API_TOKEN)
 ```
 
-Node >= 22. `wrangler` (>= 4.40) is an optional peer: `ember dev --remote` needs it, and without
+Install the CLI before `npx ember`: without it npx downloads `ember`, the CLI of Ember.js, which is another project.
+
+Node >= 24 (or Bun): that is what is tested. The CLI starts on Node 22 too. `wrangler` (>= 4.40) is an optional peer: `ember dev --remote` needs it, and without
 `CLOUDFLARE_API_TOKEN` the CLI asks `npx wrangler auth token` for credentials. So that the next command starts faster,
 Node (>= 22.8) keeps the CLI's compiled code, about 6 MB for each project that installs the CLI, in
 `freecorps-ember/compile-cache` in `$XDG_CACHE_HOME` or `~/.cache` (Windows: `%LOCALAPPDATA%`). You can delete it at any

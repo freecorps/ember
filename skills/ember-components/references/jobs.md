@@ -126,8 +126,7 @@ export const start = mutation({
   args: { email: v.string() },
   handler: (ctx, { email }) => {
     const trialId = ctx.db.insert("trials", { email, state: "running" });
-    // By its name, "<module>:<export>": the reference `internal.trials.trial` runs too, but its type is refused here (0.13.4).
-    const workflowId = workflow.start(ctx, "trials:trial", { trialId, email });
+    const workflowId = workflow.start(ctx, internal.trials.trial, { trialId, email });
     return { trialId, workflowId };
   },
 });

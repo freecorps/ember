@@ -48,7 +48,9 @@ await limiter.limit(ctx, "signUp");
 - `SECOND`, `MINUTE`, `HOUR`, `DAY`; `assertAllowed(name, result)`; `RATE_LIMITED`.
 - Typed error: a refusal with `throws: true` (or `assertAllowed`) throws `rateLimitErrors.RateLimited`, an app error
   made with `defineErrors` (`kind: "app"`, HTTP status 429, `data: { name, retryAfter }`):
-  `rateLimitErrors.RateLimited.is(e)` on the server, `isError(e, rateLimitErrors.RateLimited)` on the client.
+  `rateLimitErrors.RateLimited.is(e)` on the server. Codegen does not see an error that a component throws: declare it
+  on the function, `errors: [rateLimitErrors.RateLimited]` (with every other error that it throws), and the client matches it
+  typed, `isError(e, api.messages.send, "RateLimited")`, also on `useMutationState(...).error`.
 - GC of expired buckets: each row records when its bucket is full again (the same as no row, so deleting it gives
   nobody extra tokens). One job per shard (`lib:gc`) deletes those rows in batches and reschedules itself while rows
   remain; none runs once the table is empty. Configure with `config.gc`: `{ ttlMs?: 0, batchSize?: 500,
