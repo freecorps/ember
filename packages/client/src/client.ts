@@ -316,7 +316,14 @@ export interface ConnectionState {
   readonly shards: Readonly<Record<string, ShardConnectionState>>;
   /** All shards that are needed are open. */
   readonly connected: boolean;
+  /**
+   * A socket was open at least once since the client was made, for any shard: before that nothing was lost, it is still
+   * loading. A shard that the client turns to later (another organization) is in `shards`.
+   */
+  readonly hasEverConnected: boolean;
   readonly pendingMutations: number;
+  /** Calls of `action` that have not ended. They are not queued: a tab that closes may cut one short. */
+  readonly pendingActions: number;
 }
 
 // ------------------------------------------------------------------------------------------------ internals
@@ -3557,11 +3564,13 @@ export class EmberClient {
 
   /**
    * Run a mutation over the shard's socket. The optimistic update (if any) is applied right away over confirmed
-   * results and re-applied on every server change until the result arrives; a rejection rolls it back.
+   * results and re-applied on every server change until the result arrives; a rejection rolls it back. A client that
+   * cannot open a socket (`realtime` is false) rejects at once with `no_websocket`, and stores nothing: `mutateOverHttp`.
    */
   mutation<M extends MutationReference>(ref: M, ...rest: ArgsAndOptions<M, MutationOptions<M["_args"]>>): Promise<M["_returnType"]> {
     const [args, opts] = rest as unknown as [M["_args"] | undefined, MutationOptions<M["_args"]> | undefined];
     if (this.closed) return Promise.reject(new EmberError("closed", "client closed"));
+    if (!this.WS) return Promise.reject(new EmberError("no_websocket", `client.mutation goes over a WebSocket, and this client has none: call ${getFunctionName(ref)} with mutateOverHttp(client, ref, args)`, undefined, { outcome: "rejected" }));
     let a: Record<string, unknown>;
     try {
       // The arguments as they are now: the frame may go out much later (a token to wait for, offline), and the object
@@ -3677,6 +3686,17 @@ export class EmberClient {
    * again with a newer one only when both are JWTs of the same user; else it rejects with `unauthenticated`.
    */
   async action<A extends ActionReference>(ref: A, ...rest: ArgsAndOptions<A, ShardOptions>): Promise<A["_returnType"]> {
+    this.actions++;
+    this.emitState();
+    try {
+      return await this.runAction(ref, ...rest);
+    } finally {
+      this.actions--;
+      this.emitState();
+    }
+  }
+
+  private async runAction<A extends ActionReference>(ref: A, ...rest: ArgsAndOptions<A, ShardOptions>): Promise<A["_returnType"]> {
     const [args, opts] = rest as unknown as [A["_args"] | undefined, ShardOptions | undefined];
     const by = this.asker();
     const a = toArgs(args);
@@ -3878,6 +3898,10 @@ export class EmberClient {
     }
   }
 
+  private everOpen = false;
+  /** Actions under way. */
+  private actions = 0;
+
   private buildState(): ConnectionState {
     const shards: Record<string, ShardConnectionState> = {};
     let connected = true;
@@ -3885,7 +3909,7 @@ export class EmberClient {
       shards[k] = c.state;
       if (this.needed(c) && c.state !== "open") connected = false;
     }
-    return Object.freeze({ online: this.online, shards: Object.freeze(shards), connected, pendingMutations: this.pending.length });
+    return Object.freeze({ online: this.online, shards: Object.freeze(shards), connected, hasEverConnected: this.everOpen, pendingMutations: this.pending.length, pendingActions: this.actions });
   }
 
   private emitState(): void {
@@ -3894,7 +3918,9 @@ export class EmberClient {
     const same =
       prev.online === next.online &&
       prev.connected === next.connected &&
+      prev.hasEverConnected === next.hasEverConnected &&
       prev.pendingMutations === next.pendingMutations &&
+      prev.pendingActions === next.pendingActions &&
       Object.keys(prev.shards).length === Object.keys(next.shards).length &&
       Object.entries(next.shards).every(([k, v]) => prev.shards[k] === v);
     if (same) return;
@@ -5114,6 +5140,7 @@ export class EmberClient {
       } else this.dropAcks(conn);
     }
     conn.state = "open";
+    this.everOpen = true;
     for (const qid of unsubs) this.send(conn, { t: "unsub", qid });
     if (!conn.tokenRefused) {
       conn.bad = undefined;

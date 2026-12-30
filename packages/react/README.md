@@ -44,7 +44,8 @@ function Room({ roomId }: { roomId: Id<"rooms"> }) {
 | `useAction(ref)` | a function calling the action over HTTP; `.safe(args)` |
 | `useActionState(ref)` | `{ run, isPending, data, error, result, reset, reducer }`; `reducer` plugs into React 19's `useActionState` |
 | `usePaginatedQuery(ref, args, { initialNumItems })` | `{ results, status, isLoading, loadMore(n) }`; each page is its own live query; new args start over with that render's `initialNumItems` |
-| `useConnectionState(select?, equals?)` | online flag, per-shard socket state, unconfirmed mutations (or the part `select` picks) |
+| `useConnectionState(select?, equals?)` | online flag, per-shard socket state, `hasEverConnected`, unconfirmed mutations, actions under way (or the part `select` picks) |
+| `useClaim(name)` | one claim of the token in use, `{ status, value }`: it changes as the `fromAuth` queries move to another shard. For the screen only: it gives no right |
 | `<EmberHydrate state>` | hands `client.dehydrate()` (as is or `encodeJson`ed) to the client before its children render |
 | `usePreloadedQuery(preloaded)` | the live value of a `preloadQuery(client, ref, args)` / `fetchForHydration` result: the preloaded value at once, then live |
 | `useEmberClient()` | the `EmberClient` of the nearest `EmberProvider` |

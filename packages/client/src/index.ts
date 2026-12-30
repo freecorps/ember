@@ -1,5 +1,6 @@
 export * from "./client.ts";
 export { watchAuth, type AuthState } from "./auth.ts";
+export { watchClaim, type ClaimState } from "./claim.ts";
 export { mutateOverHttp } from "./http-mutation.ts";
 export { watchPaginatedQuery, type PaginatedQueryHandle, type PaginatedSnapshot, type PaginationStatus } from "./paginate.ts";
 export * from "./errors.ts";

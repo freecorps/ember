@@ -19,9 +19,11 @@ import {
   stableStringify,
   toResult,
   unsafeRef,
+  watchClaim,
   watchPaginatedQuery,
   type ArgsAndOptions,
   type ArgsOrSkipAndOptions,
+  type ClaimState,
   type ConnectionState,
   type EmberClient,
   type EmberErrorOf,
@@ -563,7 +565,8 @@ export function useActionState<A extends ActionReference>(ref: A, ...options: Ho
 }
 
 /**
- * Online flag, per-shard socket state and the number of unconfirmed mutations. With `select`, only that part:
+ * Online flag, per-shard socket state, whether a socket was ever open, and the number of unconfirmed mutations and of actions
+ * under way: without `select` the component renders again at the start and end of each. With `select`, only that part:
  * `useConnectionState((s) => s.pendingMutations > 0)` re-renders when it flips, not on every socket change.
  */
 export function useConnectionState(): ConnectionState;
@@ -574,6 +577,16 @@ export function useConnectionState<S>(select?: (state: ConnectionState) => S, eq
   const get = useCallback(() => client.connectionState(), [client]);
   const pick = useCallback((s: ConnectionState) => (select ? select(s) : s), [select]);
   return useSelected<ConnectionState, ConnectionState | S>(subscribe, get, pick, (equals ?? (select ? shallowEqual : Object.is)) as (a: ConnectionState | S, b: ConnectionState | S) => boolean);
+}
+
+/**
+ * One claim of the token in use (`watchClaim`): `const { value } = useClaim("activeOrganizationId")` changes as the `fromAuth`
+ * subscriptions move to the new organization. For the screen only: it gives no right, `ctx.auth` in the function does.
+ */
+export function useClaim(name: string): ClaimState {
+  const client = useEmberClient();
+  const claim = useMemo(() => watchClaim(client, name), [client, name]);
+  return useSyncExternalStore(claim.subscribe, claim.getSnapshot, claim.getSnapshot);
 }
 
 // ------------------------------------------------------------------------------------------------ hydration
@@ -675,4 +688,4 @@ export function usePaginatedQuery<Q extends PaginatedQueryReference>(
   return useMemo(() => ({ results: snap.results, status: snap.status, isLoading: snap.isLoading, loadMore }), [snap, loadMore]);
 }
 
-export type { QuerySnapshot, ConnectionState } from "@freecorps/ember-client";
+export type { ClaimState, QuerySnapshot, ConnectionState } from "@freecorps/ember-client";

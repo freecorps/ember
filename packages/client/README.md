@@ -59,6 +59,13 @@ The optimistic update itself (`store.getAllQueries` / `store.setQuery`) is in
   with `refreshing: true` (the source is asked again, later each time). "Past" is by the token's own life (`exp - iat`)
   when it has an `iat`: a device whose clock is wrong renews its tokens on time. When the source starts to answer for someone
   else, the open sockets are given the new token before anybody is told, and the status is `"loading"` until each has it.
+- `watchClaim(client, "activeOrganizationId")`: one claim of the token in use, as a store of
+  `{ status: "loading" | "known" | "signedOut" | "opaque", value }`. Its listeners hear of a change in the same turn in which
+  the subscriptions of `fromAuth` functions move to another shard, so the screen changes with them. It is `"loading"` until the
+  token source answers (again after `setAuth`), and `"opaque"` for a token that is not a JWT. It gives no right: the client
+  reads the token without checking it, and what somebody may do is decided by `ctx.auth` in the function.
+- `connectionState()`: `online`, `connected`, the state of each shard's socket (`shards`), `hasEverConnected` (false: still
+  loading, and not a lost connection), `pendingMutations`, and `pendingActions` (to ask before the tab is closed).
 - `mutateOverHttp(client, ref, args, { shard }?)`: a mutation as one `POST`, for scripts, servers and a page about to
   go. See "Mutations over HTTP".
 - Errors: `EmberError` (`code`, `data`, `kind: "app" | "system"`), `isError(e, ref, code)`, `isAppError`, `errorRef`.

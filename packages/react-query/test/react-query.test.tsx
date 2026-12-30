@@ -1,5 +1,6 @@
-import { QueryClient, QueryClientProvider, QueryObserver, dehydrate, hydrate, useMutation, useQuery } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, QueryObserver, dehydrate, hydrate, useMutation, useQuery, useSuspenseQuery, type UseSuspenseQueryOptions } from "@tanstack/react-query";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { Suspense, useSyncExternalStore } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EmberClient, FUNCTION_SHARD, anyApi, makeFunctionReference, memorySnapshotCache, unsafeRef, type FunctionReference } from "@freecorps/ember-client";
 import { FakeEmberServer, FakeFunctionError } from "@freecorps/ember-client/testing";
@@ -1093,5 +1094,44 @@ describe("readKey: queries under keys of another format", () => {
     off();
     server.ember.close();
     ember.close();
+  });
+});
+
+describe("a component that watches the connection beside one that reads a query", () => {
+  // `client.subscribe` tells of the connection in the same call, and React warns of a component that is updated while another renders.
+  function Connection({ ember }: { ember: EmberClient }) {
+    const state = useSyncExternalStore((l) => ember.onConnectionStateChange(l), () => ember.connectionState());
+    return <div data-testid="open">{String(state.connected && state.hasEverConnected)}</div>;
+  }
+  function Suspended() {
+    const { data } = useSuspenseQuery(emberQuery(api.messages.list, { channel: "a" }) as unknown as UseSuspenseQueryOptions<string[]>);
+    return <div data-testid="list">{data.join(",") || "empty"}</div>;
+  }
+  it.each([
+    ["observed", "useQuery", <List channel="a" />],
+    ["cached", "useQuery", <List channel="a" />],
+    ["observed", "useSuspenseQuery", <Suspended />],
+    ["cached", "useSuspenseQuery", <Suspended />],
+  ] as const)("subscribeTo %s, %s: React does not warn", async (subscribeTo, _hook, list) => {
+    const warned = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const { ember, wrap, eqc, queryClient } = setup(undefined, { subscribeTo });
+      const ui = (show: boolean) => (
+        <>
+          <Connection ember={ember} />
+          <Suspense fallback="...">{show && list}</Suspense>
+        </>
+      );
+      // The watcher first: only a mounted one can be updated.
+      const view = wrap(ui(false));
+      view.rerender(<QueryClientProvider client={queryClient}>{ui(true)}</QueryClientProvider>);
+      await waitFor(() => expect(screen.getByTestId("list").textContent).toBe("empty"));
+      await waitFor(() => expect(screen.getByTestId("open").textContent).toBe("true"));
+      expect(warned.mock.calls.map((c) => String(c[0])).filter((m) => m.includes("while rendering a different component"))).toEqual([]);
+      eqc.disconnect();
+      ember.close();
+    } finally {
+      warned.mockRestore();
+    }
   });
 });

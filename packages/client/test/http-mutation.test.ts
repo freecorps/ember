@@ -2,7 +2,7 @@
 // it is sent again: a token refused before anything ran.
 import { describe, expect, it, vi } from "vitest";
 import { v } from "@freecorps/ember-values";
-import { composePlugins, EmberClient, mutateOverHttp, unsafeRef, type EmberClientOptions } from "../src/index.ts";
+import { composePlugins, EmberClient, MemoryPendingStorage, mutateOverHttp, unsafeRef, type EmberClientOptions, type EmberError, type PendingMutationRecord } from "../src/index.ts";
 import { makeClient, messagesServer, SHARD, tick } from "./helpers.ts";
 
 const send = unsafeRef<"mutation">("messages:send");
@@ -281,5 +281,49 @@ describe("mutateOverHttp", () => {
       expect(e.outcome).toBe(Object.isFrozen(thrown) ? undefined : "unknown");
       c.close();
     }
+  });
+});
+
+describe("a client with no WebSocket", () => {
+  it("`client.mutation` rejects at once, names mutateOverHttp, and stores nothing to be sent later", async () => {
+    const put: unknown[] = [];
+    const storage = new (class extends MemoryPendingStorage {
+      override put(r: PendingMutationRecord) {
+        put.push(r);
+        return super.put(r);
+      }
+    })();
+    const { c, sent } = client([], { storage });
+    const e = await c.mutation(send, { channel: "a", body: "hi" }, { optimisticUpdate: () => { throw new Error("ran"); } }).catch((x: unknown) => x as EmberError);
+    expect(e).toMatchObject({ code: "no_websocket", outcome: "rejected" });
+    expect((e as EmberError).message).toContain("mutateOverHttp");
+    expect([put, sent, c.connectionState().pendingMutations]).toEqual([[], [], 0]);
+    c.close();
+  });
+});
+
+describe("connectionState", () => {
+  it("counts the actions under way, over HTTP and before any socket, and says whether one was ever open", async () => {
+    const answers: Array<(r: Response) => void> = [];
+    const server = messagesServer();
+    const c = makeClient(server, { fetch: (() => new Promise<Response>((r) => answers.push(r))) as never });
+    const seen: number[] = [];
+    c.onConnectionStateChange(() => seen.push(c.connectionState().pendingActions));
+    const act = unsafeRef<"action">("files:make");
+    const both = [c.action(act, {}), c.action(act, {}).catch(() => "failed")];
+    expect(c.connectionState()).toMatchObject({ pendingActions: 2, pendingMutations: 0, hasEverConnected: false });
+    await vi.waitFor(() => expect(answers).toHaveLength(2));
+    answers[0]!(json({ ok: true, value: 1 })());
+    answers[1]!(json(refusal("nope"), 400)());
+    expect(await Promise.all(both)).toEqual([1, "failed"]);
+    expect(seen).toEqual([1, 2, 1, 0]);
+    c.subscribe(unsafeRef<"query">("messages:count"), {}, {}, () => {});
+    await vi.waitFor(() => expect(c.connectionState()).toMatchObject({ connected: true, hasEverConnected: true }));
+    server.refuseConnections = 1_000;
+    server.dropAll();
+    await vi.waitFor(() => expect(c.connectionState().connected).toBe(false));
+    // Lost, and not "still loading".
+    expect(c.connectionState().hasEverConnected).toBe(true);
+    c.close();
   });
 });
