@@ -987,7 +987,7 @@ runtime without the preflight endpoint) stops it before anything is uploaded (`E
 shards); retry once they answer. So does anything that leaves the shard list or the plans unknown: no shard catalog
 (the registry off, `registry: false`: only `global:main` could be asked), a prebuilt input without its schema
 manifest, or a first deploy (no Worker to ask, and nothing for an allowance to relax). The plans must also come from
-the Worker being deployed: the guard URL (`--url`, else the auth URL, else workers.dev) receives the admin token, as
+the Worker being deployed: the guard URL (`--url`, else the auth URL, else workers.dev; with `"workersDev": "admin"` workers.dev before the auth URL) receives the admin token, as
 `--wait` does, so point it only at your own deployment; with a flag its capabilities answer must name one of the
 script's active versions (read from the Cloudflare API), and every shard is then asked pinned to that version
 (`cloudflare-workers-version-overrides`). A URL that serves another Worker (staging behind a custom domain, say), or

@@ -12,7 +12,7 @@ import { deployOrigins, originsOf } from "../origins.ts";
 import { embeddedJwks, embeddedJwksNote } from "../auth-jwks.ts";
 import { buildWorker, dueRuntimeProblem, globalRuntimeProblem, projectionRuntimeProblem, projectionsOf, retainRuntimeProblem, runtimeAdminHost, runtimeVersion, type WorkerBuild, type WorkerModule } from "../build.ts";
 import { codegen, storesBlobs } from "../codegen/index.ts";
-import { authSettings, queuePartitions, resolveDirectory, resolveEnv, SESSION_LOOKUP_SECRET_DEFAULT, workerName, workersDevAdminOnly, workerSettings, type Project } from "../config.ts";
+import { authSettings, isDerivedPreview, queuePartitions, resolveDirectory, resolveEnv, SESSION_LOOKUP_SECRET_DEFAULT, workerName, workersDevAdminOnly, workerSettings, type Project } from "../config.ts";
 import { CfClient, CloudflareApiError, listed, resolveToken, UnlistedError } from "./cf.ts";
 import { createR2Credentials, ensureFilesResources, filesBucketName, filesQueueName, wireFilesQueue, type FilesState } from "./files.ts";
 import { componentQueues, deleteComponentQueues, ensureComponentQueues, loadComponentQueueState, queueBindings, saveComponentQueueState, wireComponentQueues } from "./queues.ts";
@@ -30,7 +30,7 @@ import { DIRECTORY_SECRET, IndexDeployError, planIndexDeploy, rebuildProblem, ty
 import { GIDX_VAR } from "../global-indexes.ts";
 import { directoryStatus } from "../directory.ts";
 import { checkSchemaHistory, SchemaRollbackError, schemaHistoryWarning, schemaRollbackLines, type SchemaHistoryCheck } from "./schema-history.ts";
-import { parseAuthFrom, resolveAuthFrom, withAuthFrom, type SsoRegistry } from "../sso.ts";
+import { linkedAt, parseAuthFrom, resolveAuthFrom, withAuthFrom, type SsoRegistry } from "../sso.ts";
 import { E2EE_ALLOW_VAR, E2EE_PLANNER_VERSION, formatE2eeAllow, type AppOrigins, type ProjectionManifest, replicatedDeployNotes, type SchemaManifest, type TableManifest } from "@freecorps/ember-server";
 
 /** Set on every upload once the app has used `.e2ee()` (see the deploy's vars); read by the runtime's capabilities. */
@@ -466,7 +466,7 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
   const localAuth = build.auth?.kind === "local";
   const authCfg = authSettings(project, env.name);
   // Clients sign in at `auth.url`, the issuer of their tokens, so it has to be an address that answers them.
-  const authElsewhere = `ember.json "workersDev": "admin" leaves nobody to sign in at the workers.dev address: set auth.url to the address clients use (or environments.${env.name}.workersDev to "public")`;
+  const authElsewhere = `ember.json "workersDev": "admin" leaves nobody to sign in at the workers.dev address: ${isDerivedPreview(project, env.name) ? 'a preview has no other: set environments.preview.workersDev to "public"' : `set auth.url to the address clients use (or environments.${env.name}.workersDev to "public")`}`;
   if (adminOnly && localAuth && !authCfg.url) throw new Error(authElsewhere);
   const accountId = opts.accountId ?? env.config.account ?? c.account ?? process.env.CLOUDFLARE_ACCOUNT_ID;
   const filesOn = !!c.resources?.files;
@@ -736,7 +736,11 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
     workersDev = await subdomain();
     // Never deployed as if the setting were not there: the address would answer everything.
     if (!workersDev) throw new Error(`"workersDev": "admin": the account's workers.dev subdomain could not be read, or it has none; nothing was uploaded`);
-    if (localAuth && new URL(authCfg.url!).hostname === new URL(workersDev).hostname) throw new Error(authElsewhere);
+    if (localAuth && new URL(authCfg.url!).hostname.replace(/\.$/, "") === new URL(workersDev).hostname) throw new Error(authElsewhere);
+    if (localAuth && "exec" in registry) {
+      const there = await linkedAt(registry as unknown as SsoRegistry, `${c.project}/${env.name}`, workersDev);
+      if (there.length) throw new Error(`"workersDev": "admin" would end the sign-in of ${there.join(", ")}: ${there.length === 1 ? "its" : "their"} auth.from names this project, and was resolved to ${workersDev}. Set auth.from to ${authCfg.url} there and deploy ${there.length === 1 ? "it" : "them"} first; nothing was uploaded`);
+    }
   }
   // Auth shards (#217 c6d, deploy/auth-shards.ts): N sticky, the place key generated once; refused here, before any write.
   const authShards = localAuth
@@ -1162,7 +1166,7 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
           if (!same) await client.call(step.method, step.path, step.body);
           workersDevOn = true;
           url = workersDev ?? (await subdomain());
-          if (adminOnly) log(`  workers.dev: ${url} answers only /api/_ember/* ("workersDev": "admin" in ember.json)`);
+          if (adminOnly) log(`  workers.dev: ${url} answers only /api/_ember/* ("workersDev": "admin" in ember.json)${splitDeploy() ? "; the version before this one, which still takes traffic, answers as it was deployed" : ""}`);
           break;
         }
         case "auth-jwks": {
@@ -1260,6 +1264,8 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
         }
         case "registry":
           await record(versionId);
+          // One whose `auth.from` became a URL is linked by name no more.
+          if (!ssoLink && "exec" in registry) await (registry as unknown as SsoRegistry).exec("DELETE FROM auth_links WHERE project = ? AND env = ?", c.project, env.name);
           if (ssoLink && "exec" in registry) {
             await (registry as unknown as SsoRegistry).exec(
               "INSERT INTO auth_links (project, env, identity_project, identity_url, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (project, env) DO UPDATE SET identity_project = excluded.identity_project, identity_url = excluded.identity_url",

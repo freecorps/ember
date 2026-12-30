@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { loadProject, validateConfig, workersDevAdminOnly } from "../src/config.ts";
 import { deploy, type DeployOptions } from "../src/deploy/index.ts";
+import { D1Registry } from "../src/registry.ts";
 import { fakeAccount } from "./fake-account.ts";
 import { TMP } from "./helpers.ts";
 
@@ -15,8 +16,8 @@ const HOST = "ember-app-prod.acme.workers.dev";
 const base = { project: "app", account: "acc", compatibilityDate: "2026-10-01", environments: { prod: {} } };
 let n = 0;
 
-function setup(config: object, o: { auth?: boolean; runtime?: object } = {}) {
-  const cf = fakeAccount({ versions: true });
+function setup(config: object, o: { auth?: boolean; runtime?: object; cf?: ReturnType<typeof fakeAccount> } = {}) {
+  const cf = o.cf ?? fakeAccount({ versions: true });
   const dir = join(root, `p${n++}`);
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "ember.json"), JSON.stringify({ ...base, ...config }));
@@ -95,10 +96,28 @@ describe('"workersDev"', () => {
       expect(t.writes()).toBe(0);
     };
     await refused(setup({ workersDev: "admin" }, { auth: true }), /set auth\.url to the address clients use/);
-    await refused(setup({ workersDev: "admin", auth: { url: `https://${HOST}/` } }, { auth: true }), /set auth\.url to the address clients use/);
+    for (const url of [`https://${HOST}/`, `https://${HOST}.`]) await refused(setup({ workersDev: "admin", auth: { url } }, { auth: true }), /set auth\.url to the address clients use/);
     await refused(setup({ workersDev: "admin" }, { runtime: { ember: { coldRows: 1 } } }), /needs a newer @freecorps\/ember-runtime/);
     const t = setup({ workersDev: "admin" });
     t.flags.noSubdomain = true;
     await refused(t, /subdomain could not be read/);
+    const preview = setup({ workersDev: "admin", auth: { url: "https://app.example.com" }, environments: { prod: {}, preview: {} } }, { auth: true });
+    await expect(preview.go({ env: "preview-x" })).rejects.toThrow('set environments.preview.workersDev to "public"');
+  });
+
+  it("is refused while another project in service signs in at that address by this one's name, and no more once its auth.from is a URL", async () => {
+    const t = setup({ workersDev: "admin", auth: { url: "https://app.example.com" } }, { auth: true });
+    const registry = await D1Registry.open(t.cf.client, "reg");
+    const link = (project: string, identity: string, url: string) => registry.exec("INSERT INTO auth_links (project, env, identity_project, identity_url, created_at) VALUES (?, 'prod', ?, ?, 0)", project, identity, url);
+    const site = setup({ project: "site" }, { cf: t.cf });
+    await site.go({ registry });
+    await link("gone", "app/prod", `https://${HOST}`);
+    await link("other", "id/prod", "https://ember-id-prod.acme.workers.dev");
+    await registry.exec("INSERT OR REPLACE INTO auth_links (project, env, identity_project, identity_url, created_at) VALUES ('site', 'prod', 'app/prod', ?, 0)", `https://${HOST}`);
+    await expect(t.go({ registry })).rejects.toThrow(/would end the sign-in of site\/prod: .* Set auth\.from to https:\/\/app\.example\.com there/);
+    expect(t.cf.calls.some((c) => c.metadata && c.path.includes("ember-app-prod"))).toBe(false);
+    await site.go({ registry });
+    await t.go({ registry });
+    expect(t.vars()).toMatchObject({ EMBER_ADMIN_HOST: HOST });
   });
 });

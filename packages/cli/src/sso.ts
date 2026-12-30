@@ -43,6 +43,15 @@ export async function resolveAuthFrom(registry: SsoRegistry, from: { project: st
   return { project: from.project, env: pick.env, url: pick.url.replace(/\/+$/, "") };
 }
 
+/** The environments (`<project>/<env>`) in service whose `auth.from` names `identity`, and was resolved to `url`. */
+export async function linkedAt(registry: SsoRegistry, identity: string, url: string): Promise<string[]> {
+  const rows = await registry.exec(
+    "SELECT l.project, l.env FROM auth_links l JOIN environments e ON e.project = l.project AND e.env = l.env WHERE l.identity_project = ? AND l.identity_url = ? ORDER BY l.project, l.env",
+    identity, url,
+  );
+  return rows.map((r) => `${String(r.project)}/${String(r.env)}`);
+}
+
 /**
  * The project with `auth.from` replaced by a URL for `env` (the env override wins in `authSettings`). A derived preview
  * (`preview-<slug>`) gets it on `environments.preview`, the entry it derives from, in this copy only: declaring the
