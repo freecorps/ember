@@ -1,6 +1,5 @@
 // The parts of a shard's alarm turn (`Shard.alarm`), each of which fails by itself (#927): it is logged, it waits longer after each failure,
 // and the others go on. In memory only: a new instance of the object tries a part again at once, and its wait begins anew.
-import { READ_ONLY_CODES } from "./turn-guard.ts";
 
 /**
  * Every part, in the order of the turn, with the parts it does not run without. Most need none: that one comes after another only saves a turn.
@@ -32,24 +31,30 @@ const NEEDS = {
   projections: [],
   projectionPulls: [],
   indexes: [],
-  arm: [],
 } as const satisfies Record<string, readonly string[]>;
 export type AlarmPart = keyof typeof NEEDS;
 export const ALARM_PARTS = Object.keys(NEEDS) as AlarmPart[];
-export const needsOf = (part: AlarmPart): readonly AlarmPart[] => NEEDS[part];
+const needsOf = (part: AlarmPart): readonly AlarmPart[] => NEEDS[part];
 
 const FIRST_WAIT_MS = 1_000;
 export const MAX_WAIT_MS = 60_000;
 
+type Failure = { times: number; until: number };
+/** The arm reads when `part` has work: that may fail too, and is no failure of the part. */
+type Read = `the time of ${AlarmPart | "the next alarm"}`;
+
 export class AlarmParts {
   private readonly shard: () => string;
-  /** The parts whose last run failed. */
-  private readonly failed = new Map<AlarmPart, { times: number; until: number }>();
-  /** Those that failed or were left out in this turn: one that needs them does not run, even if their wait ended meanwhile. */
+  private readonly stopped: () => boolean;
+  /** What failed the last time it ran. */
+  private readonly failed = new Map<AlarmPart | Read, Failure>();
+  /** The parts that failed or were left out in this turn: one that needs them does not run, even if their wait ended meanwhile. */
   private readonly out = new Set<AlarmPart>();
 
-  constructor(shard: () => string) {
+  /** `stopped`: the shard must not write any more (turn-guard.ts). An error then ends the whole turn. */
+  constructor(shard: () => string, stopped: () => boolean) {
     this.shard = shard;
+    this.stopped = stopped;
   }
 
   beginTurn(): void {
@@ -61,24 +66,26 @@ export class AlarmParts {
     return this.until(part) > Date.now();
   }
 
-  /**
-   * Runs `part`. Undefined when it failed or waits. The error of a shard that must not write (turn-guard.ts) is thrown: that ends the whole turn.
-   */
+  /** Runs `part`. Undefined when it threw or waits. */
   async run<T>(part: AlarmPart, f: () => T | Promise<T>): Promise<T | undefined> {
     if (this.waits(part) || needsOf(part).some((p) => this.out.has(p))) return void this.out.add(part);
+    const before = this.failed.get(part);
     try {
       const r = await f();
-      this.failed.delete(part);
+      // (Unless it caught its own error, and said so: `fail`.)
+      if (this.failed.get(part) === before) this.failed.delete(part);
       return r;
     } catch (e) {
-      if (READ_ONLY_CODES.includes((e as { code?: string } | null)?.code ?? "")) throw e;
-      const times = (this.failed.get(part)?.times ?? 0) + 1;
-      const wait = Math.min(FIRST_WAIT_MS * 2 ** (times - 1), MAX_WAIT_MS);
-      this.failed.set(part, { times, until: Date.now() + wait });
-      this.out.add(part);
-      console.error(`ember: ${this.shard()}: a part of the alarm failed: ${part} (${times} in a row; again in ${wait / 1000} s, the other parts go on)`, e);
+      if (this.stopped()) throw e;
+      this.fail(part, e);
       return undefined;
     }
+  }
+
+  /** `part` failed: also for one that catches its own error, so that it waits too. */
+  fail(part: AlarmPart, e: unknown): void {
+    this.out.add(part);
+    this.record(part, e);
   }
 
   /** The time of an alarm for `part`, which has work at `at`: not before its wait ends, or the alarm would fire without end for a part that does not run. */
@@ -86,9 +93,35 @@ export class AlarmParts {
     return Math.max(at, this.until(part));
   }
 
-  /** When the wait of `part`, and of those it needs, ends. 0: none waits. */
+  /** When the wait of `part`, and of those it needs, ends. 0: none failed. */
   until(part: AlarmPart): number {
     if (!this.failed.size) return 0;
     return Math.max(this.failed.get(part)?.until ?? 0, ...needsOf(part).map((p) => this.failed.get(p)?.until ?? 0));
+  }
+
+  /** Runs `f`, which reads when `part` has work. Null when that went well, else the time of the alarm that asks again. */
+  read(part: AlarmPart | "the next alarm", f: () => void): number | null {
+    const name: Read = `the time of ${part}`;
+    try {
+      f();
+      this.failed.delete(name);
+      return null;
+    } catch (e) {
+      return this.record(name, e);
+    }
+  }
+
+  private record(what: AlarmPart | Read, e: unknown): number {
+    const now = Date.now();
+    let f = this.failed.get(what);
+    // One more error of the same turn, or of a call outside it, while it waits: no longer wait.
+    if (f && f.until > now) f = { ...f };
+    else {
+      const times = (f?.times ?? 0) + 1;
+      f = { times, until: now + Math.min(FIRST_WAIT_MS * 2 ** (times - 1), MAX_WAIT_MS) };
+    }
+    this.failed.set(what, f);
+    console.error(`ember: ${this.shard()}: a part of the alarm failed: ${what} (${f.times} in a row; again in ${Math.ceil((f.until - now) / 1000)} s, the other parts go on)`, e);
+    return f.until;
   }
 }
