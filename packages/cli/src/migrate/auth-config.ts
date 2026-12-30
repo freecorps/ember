@@ -12,7 +12,7 @@
 import { posix } from "node:path";
 import ts from "typescript";
 import type { AuthTodoAdds } from "@freecorps/ember-auth";
-import { isAsync, isFnNode, isTypeOnly, keyOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
+import { isFnNode, isTypeOnly, keyOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
 import { envWrites, loadedBy, outer, quiet, type OptionsPath, type Problem, sharedPackage, writeOf } from "./auth-path.ts";
 import { Edits, reindent } from "./edits.ts";
 
@@ -988,8 +988,10 @@ export class AuthConfigWriter {
     const why = this.blocked(fn, { imports: new Map(), decls: new Set() }, new Set());
     const from = `${this.name}:${this.a.line(fn)}`;
     this.forget(fn, fn.getStart(this.sf), fn.end);
-    this.e.replace(fn.getStart(this.sf), fn.end, `${prefix}${isAsync(fn) ? "async " : ""}${this.thrower(fn, `${path} (${from})`)}`);
-    this.manual.push({ node: fn, message: `the callback \`${path}\` uses ${why ?? "the Convex ctx"}, which ember/auth.config.ts does not have (Better Auth runs in the Auth Durable Object): a \`todo(…)\` is there, which throws when Better Auth calls it, and \`ember deploy\` refuses until you port it. Use what \`defineAuth((env) => …)\` has: a provider's HTTP API through fetch, or a binding of \`env\`` });
+    // Never `async`: Better Auth only logs what a sender's promise rejects with, and answers that the email went out (#1037). What it
+    // throws as it is called goes to the client as an error.
+    this.e.replace(fn.getStart(this.sf), fn.end, `${prefix}${this.thrower(fn, `${path} (${from})`)}`);
+    this.manual.push({ node: fn, message: `the callback \`${path}\` uses ${why ?? "the Convex ctx"}, which ember/auth.config.ts does not have (Better Auth runs in the Auth Durable Object): a \`todo(…)\` is there, which throws when Better Auth calls it, and \`ember deploy\` refuses until you port it. Use what \`defineAuth((env) => …)\` has: a provider's HTTP API through fetch, a binding of \`env\`, or a function of the app with \`onShard(env, shard)\` of @freecorps/ember-auth` });
   }
   /** The object the variables are read from. */
   private get vars(): string {

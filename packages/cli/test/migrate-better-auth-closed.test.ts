@@ -138,6 +138,8 @@ describe("options on the way to betterAuth()", () => {
     const r = migrateConvex({ src: join(dir, "convex"), out: join(dir, "ember") });
     expect(manual(r, "auth-config")).toHaveLength(4);
     for (const m of manual(r, "auth-config")) expect(m).toMatch(/`todo\(…\)`.*`ember deploy` refuses/);
+    // A sender's throws as Better Auth calls it: it only logs what a promise rejects with (#1037; auth's test/node/send-sites.test.ts).
+    expect(config(r)).toMatch(/sendVerificationEmail: \(\) => \{\s*todo\(/);
     // Codegen runs none of them, and says nothing of them.
     const v = await verify(join(dir, "ember"), false);
     expect(v.codegenError).toBeUndefined();

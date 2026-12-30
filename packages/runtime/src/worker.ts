@@ -16,6 +16,7 @@ import { withOrigins } from "./origins.ts";
 import { metricsEnabled, recordCall, recordPrewarmEvent } from "./metrics.ts";
 import type { RestoreRpc } from "./restore.ts";
 import { MAX_LEASE_BATCH, MAX_QUERY_BATCH, revokeMatchError, type ActionJobClaim, type ActionJobOutcome, type MutationOutcome, type QueryBatchItem, type RevokeMatch, type SettleAnswer, type ShardStatus } from "./shard.ts";
+import { installOutsideCalls } from "./outside.ts";
 import { installSingletonHook, singletonScope, singletonScopesReady } from "./singletons.ts";
 import { isKnownShard, knownShardKinds } from "./shard-name.ts";
 import { hasSystemBinding, shardStub, singletonStub } from "./stubs.ts";
@@ -486,6 +487,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
 
   const stub = (env: EmberEnv, shard: string) => shardStub(env, manifest, shard);
   const actions = (env: EmberEnv) => new ActionRunner(config, env, (shard) => stub(env, shard) as unknown as ShardApi);
+  installOutsideCalls(actions);
   /** An admin run as an identity obeys the shard's refusal, as `POST /api/action` does: no app code runs on a refused shard. */
   const runAdminAction = async (env: EmberEnv, fn: string, args: unknown, shard: string, identity: Identity | null) => {
     if (identity) {

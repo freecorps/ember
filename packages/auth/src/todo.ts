@@ -24,7 +24,7 @@ const MARKER = "ember:auth-todo-left";
  * An option of `defineAuth` left to write: `emailAndPassword: todo("emailAndPassword (convex/auth.ts:12)")`. It throws
  * where it runs. `ember codegen` warns about the ones it reaches and goes on, and `ember deploy` refuses while the code
  * has any, one inside a callback or behind a condition too. (There a throw is not a refusal: Better Auth only logs the
- * error of a `sendVerificationEmail`, and the user of an `after` hook that throws is already stored.) `adds`:
+ * error of an `async` `sendVerificationEmail`, and the user of an `after` hook that throws is already stored.) `adds`:
  * `"plugin"` in place of an element of `plugins`, `"tables"` for an option that may add tables or fields; the warning then
  * says that they are not in the generated types.
  */

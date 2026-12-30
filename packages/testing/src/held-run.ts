@@ -83,7 +83,8 @@ export interface HeldRunner {
   [APPLY_ROWS](shard: string, source: string, rows: ReadonlyArray<{ table: string; id: string | number; op: "upsert" | "delete"; doc?: Record<string, unknown> }>): void;
 }
 
-type Hold = { open: boolean; done: Promise<void> };
+/** `transaction`: a shard's transaction is open for as long as it runs. Better Auth's work (commands, `ctx.authAdmin`) holds none. */
+type Hold = { open: boolean; transaction: boolean; done: Promise<void> };
 
 export class HeldRuns {
   private readonly inside = new AsyncLocalStorage<Hold>();
@@ -97,20 +98,25 @@ export class HeldRuns {
   /**
    * What to wait for: the end of the run that is open, or undefined when none is. Another run may take its place as this
    * one ends, so a caller asks again: `for (let w; (w = held.wait("t.query")); ) await w;`.
+   * A call that Better Auth's own work makes (`onShard` in a callback) is a part of what runs, and goes on.
    */
   wait(what: string): Promise<void> | undefined {
     if (!this.current) return undefined;
     if (this.isInside) {
+      if (!this.current.transaction) return undefined;
       throw new Error(`${what} inside t.run's callback (or a function given to t.mutation or t.query): it is one transaction, which would wait for itself. Use its ctx (ctx.runMutation, ctx.runQuery), or make the call after it`);
     }
     return this.current.done;
   }
 
   /** Runs `fn` alone: after the run that is open, if any, and with every other call waiting for it. */
-  async alone<T>(what: string, fn: () => Promise<T>): Promise<T> {
-    for (let w; (w = this.wait(what)); ) await w;
+  async alone<T>(what: string, fn: () => Promise<T>, transaction = false): Promise<T> {
+    // From inside Better Auth's own work: the commands that a mutation of `onShard` left wait for its end, on a timer that nobody
+    // awaits there. A test's `t.run` would be awaited.
+    if (transaction && this.isInside && !this.current?.transaction) throw new Error(`${what} inside a callback of the app's Better Auth: it would wait for itself. Call a function of the app with onShard(env, shard)`);
+    for (let w; (w = this.wait(what) ?? this.current?.done); ) await w;
     let end!: () => void;
-    const hold: Hold = { open: true, done: new Promise((resolve) => (end = resolve)) };
+    const hold: Hold = { open: true, transaction, done: new Promise((resolve) => (end = resolve)) };
     this.current = hold;
     try {
       return await this.inside.run(hold, fn);

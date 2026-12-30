@@ -1206,7 +1206,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         } finally {
           open = false;
         }
-      });
+      }, true);
 
     /** The next rows of `source` for `shard`: one transaction, with the triggers of the tables. */
     const applyRows: HeldRunner[typeof APPLY_ROWS] = (shard, source, rows) => {
