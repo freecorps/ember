@@ -178,12 +178,13 @@ export class CfClient {
 const backoff = (attempt: number) => Math.min(8000, 500 * 2 ** attempt) + Math.floor(Math.random() * 250);
 
 /**
- * How to run `npx wrangler auth token`. On Windows npx is `npx.cmd`, which Node starts only through a shell. cmd.exe looks into the folder it
- * runs in before PATH: not here.
+ * How to run `npx wrangler auth token`. On Windows npx is `npx.cmd`, which Node starts only through a shell: the whole line then,
+ * since Node warns of arguments beside it (DEP0190). cmd.exe looks into the folder it runs in before PATH: not here.
  */
 export function wranglerToken(platform: NodeJS.Platform = process.platform): { file: string; args: string[]; shell: boolean; env: Record<string, string> } {
-  const windows = platform === "win32";
-  return { file: windows ? "npx.cmd" : "npx", args: ["--yes", "wrangler", "auth", "token"], shell: windows, env: windows ? { NoDefaultCurrentDirectoryInExePath: "1" } : {} };
+  const args = ["--yes", "wrangler", "auth", "token"];
+  if (platform !== "win32") return { file: "npx", args, shell: false, env: {} };
+  return { file: `npx.cmd ${args.join(" ")}`, args: [], shell: true, env: { NoDefaultCurrentDirectoryInExePath: "1" } };
 }
 
 /** CLOUDFLARE_API_TOKEN, else the wrangler OAuth token (`npx wrangler auth token`). Never printed. */
