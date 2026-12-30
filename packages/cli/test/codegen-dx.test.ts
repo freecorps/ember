@@ -516,4 +516,24 @@ describe("codegen DX (docs/design/dx.md)", () => {
       await codegen(project);
     }
   });
+
+  it("a built-in that a package of `types` declares more of (`URL`, by Node's) keeps its name; one that the app does is written out", async () => {
+    const at = join(project.dir, "tsconfig.json");
+    const own = readFileSync(at, "utf8");
+    const module = join(project.dir, "globals.ts");
+    const types = join(project.root, "globals.d.ts");
+    const seen = async () => (await codegen(project, { oracle: new TypeOracle() })).contracts.get("globals:where");
+    writeFileSync(module, 'import { action } from "./_generated/server";\nexport const where = action(async () => ({ at: new URL("https://a.b"), on: null as unknown as ScreenOrientation }));\n');
+    writeFileSync(types, "interface ScreenOrientation { tilt: number }\n");
+    try {
+      writeFileSync(at, JSON.stringify({ compilerOptions: { types: ["node", "../globals"] } }));
+      const text = await seen();
+      expect(text).toContain("at: URL;");
+      expect(text).toContain("tilt: number;");
+    } finally {
+      writeFileSync(at, own);
+      for (const f of [module, types]) rmSync(f, { force: true });
+      await codegen(project);
+    }
+  });
 });

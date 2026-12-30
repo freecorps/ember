@@ -237,8 +237,8 @@ describe("an app of the four components", () => {
   });
   test("it has the types of the real entries", () => {
     expect({ error: v.codegenError, types: v.diagnostics }).toEqual({ error: undefined, types: [] });
-    // (The deltas of a stream are `any[]` in Convex's agent too: `vStreamDelta`.)
-    expect(v.codegenWarnings).toEqual([expect.stringMatching(/^replies:list: return type contains `any`/)]);
+    // (Read with the `types` of the nearest tsconfig.json, this package's: Node's, whose `Buffer` the data of a file part may be.)
+    expect(v.codegenWarnings).toEqual([]);
   });
   test("it runs", async () => {
     const t = await load(a.dir, ["limits", "pools", "loans", "fixes", "chat", "replies"]);

@@ -1134,8 +1134,10 @@ class TypePrinter {
   }
 
   private declaredByLib(symbol: ts.Symbol): boolean {
-    const decls = symbol.getDeclarations() ?? [];
-    return decls.length > 0 && decls.every((d) => this.program.isSourceFileDefaultLibrary(d.getSourceFile()));
+    const files = (symbol.getDeclarations() ?? []).map((d) => d.getSourceFile());
+    const isLib = (f: ts.SourceFile) => this.program.isSourceFileDefaultLibrary(f);
+    // (A package may declare more of one, as `@types/node` does of `URL`. Where the app does, its own members have to be written.)
+    return files.some(isLib) && files.every((f) => isLib(f) || /[\\/]node_modules[\\/]/.test(f.fileName));
   }
 }
 
