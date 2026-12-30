@@ -108,6 +108,17 @@ export function Room({ roomId }: { roomId: Id<"rooms"> }) {
 }
 ```
 
+### Teach your coding agent
+
+Claude Code, Codex, Cursor and other agents learn Ember from the skills in [`skills/`](skills): how it differs from Convex, which shard to choose, what each error means, and samples that Ember's CI compiles and runs.
+
+```sh
+npx skills add freecorps/ember         # choose the skills and the agents; writes only to this project
+npx skills update                      # later: the text of the newest Ember
+```
+
+`ember codegen` adds what they cannot know: `ember/_generated/ai/guidelines.md` lists your app's own tables, functions and errors.
+
 ---
 
 ## Architecture
