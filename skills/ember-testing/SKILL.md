@@ -38,7 +38,7 @@ npx ember codegen && npx vitest run
 
 | Call | Does |
 |---|---|
-| `t.query(ref, args, { shard })`, `t.mutation`, `t.action` | Calls as a client does, and routes as a client does. Internal functions too. `shard` has the type `` `org:${string}` ``, not `string`: type a helper's parameter so |
+| `t.query(ref, args, { shard })`, `t.mutation`, `t.action` | Calls as a client does, and routes as a client does. Internal functions too. `shard` has the type `` `org:${string}` ``, so a helper that takes a shard declares its parameter with that type, not `string` |
 | `t.withIdentity({ subject: "ana", claims: { org: "acme" } })` | The same data, as this signed-in user. `fromAuth("org")` reads `claims.org` |
 | `t.run((ctx) => ctx.db.insert("rooms", { name: "a" }), { shard })` | Sets up or looks at data directly, past every check |
 | `t.seedReplica("auth:member", [{ id: "m1", organizationId: "acme", userId: "ana", role: "owner", createdAt: 0 }], { shard: "org:acme" })` | Rows that Better Auth would have copied there. It adds or changes by `id`; `{ id: "m1", delete: true }` removes |

@@ -94,7 +94,10 @@ export const page = query({
       .paginate(paginationOpts),
 });
 
-/** Full text: notes with any of the words, best match first, the last word also as a beginning. */
+/**
+ * Full text: notes with any of the words, the last word also as a beginning. Each index gives its best match first; two indexes
+ * have no common order, so here the notes found by their title come before those found only by their body.
+ */
 export const search = query({
   args: { projectId: v.id("projects"), text: v.string(), limit: v.number().int().min(1).max(500).default(20) },
   handler: (ctx, { projectId, text, limit }) => {

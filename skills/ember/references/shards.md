@@ -94,7 +94,9 @@ export const phonesLeft = internalQuery({
   args: { plan: v.string() },
   handler: (ctx, { plan }) => {
     const limits = ctx.db.query("plans").withIndex("by_name", (q) => q.eq("name", plan)).unique();
-    return (limits?.maxPhones ?? 0) - ctx.db.query("phones").take(1000).length;
+    if (!limits) return 0;
+    // One more than the plan allows is enough to know. (To count many rows, declare an aggregate: data.md.)
+    return Math.max(0, limits.maxPhones - ctx.db.query("phones").take(limits.maxPhones + 1).length);
   },
 });
 
@@ -121,7 +123,7 @@ export const deliver = internalAction({
   },
 });
 
-/** A report over every organization. */
+/** A report over every organization. (Up to 1,000 phones in each: beyond that, an aggregate.) */
 export const count = internalQuery({ shard: "org", handler: (ctx) => ctx.db.query("phones").take(1000).length });
 
 export const report = internalAction({
