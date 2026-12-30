@@ -315,6 +315,8 @@ interface Live {
    * new identity); until then a `queryFn` reads over HTTP, as whoever is signed in now.
    */
   stale?: QuerySnapshot | undefined;
+  /** Not subscribed yet (`watch`). */
+  later?: boolean;
 }
 
 /** Where a `fromAuth` paginated query's pages were read: the shard of the token's claim then. */
@@ -604,8 +606,16 @@ export class EmberQueryClient {
         if (s.status === "success") resolve(s.value);
         else reject(s.error);
       };
-      off = this.client.subscribe(ref, args, opts, done);
-      if (settled) off();
+      // Not in this call: `useSuspenseQuery` makes it while React renders, and a subscription tells the components that watch the
+      // connection, which React does not let update then.
+      queueMicrotask(() => {
+        try {
+          off = this.client.subscribe(ref, args, opts, done);
+        } catch (e) {
+          return reject(e);
+        }
+        if (settled) off();
+      });
     });
   }
 
@@ -613,7 +623,7 @@ export class EmberQueryClient {
     if (!this.keyOf(e.query.queryKey)) return;
     if (e.type === "added") {
       if (!this.cached) return;
-      if (e.query.state.data === undefined) return this.watch(e.query);
+      if (e.query.state.data === undefined) return this.watch(e.query, true);
       // Hydrated: what it resumes from (`emberHydrationKey`) may come after it, in the same `hydrate`.
       queueMicrotask(() => this.queryClient?.getQueryCache().get(e.query.queryHash) === e.query && this.watch(e.query));
     } else if (e.type === "observerAdded") {
@@ -644,7 +654,8 @@ export class EmberQueryClient {
     this.idle.delete(hash);
   }
 
-  private watch(query: Query<any, any, any, any>): void {
+  /** `later`: subscribes after this turn, as in `fetchOnce` (a hook adds its query while React renders). What reads it meanwhile waits for that subscription. */
+  private watch(query: Query<any, any, any, any>, later = false): void {
     if (this.ssr) return;
     const key = this.keyOf(query.queryKey);
     if (!key || key[3] === "skip") return;
@@ -674,7 +685,9 @@ export class EmberQueryClient {
       // Hydrated before any `emberQuery` of the function was called here (`"cached"` follows it at once).
       if (meta) live.shard = { shard: meta.shard };
     }
-    this.follow(live, key, ref);
+    if (!later) return this.follow(live, key, ref);
+    live.later = true;
+    queueMicrotask(() => live.later && this.live.get(hash) === live && this.follow(live, key, knownRef(key, query)));
   }
 
   /** Subscribes `live`, in place of the subscription it has. */
@@ -682,6 +695,7 @@ export class EmberQueryClient {
     const { fn, args, opts } = this.target(key);
     const hash = live.query.queryHash;
     const before = live.off;
+    live.later = false;
     const off = this.client.subscribe(ref ?? unsafeRef<"query">(fn), args, opts ?? live.shard, (s) => this.push(hash, s));
     before();
     // That value may have made a cache listener remove the query (`unwatch` ran the placeholder): let go at once.

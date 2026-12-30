@@ -7,7 +7,7 @@ import { EmberClient, anyApi, unsafeRef, type FunctionReference } from "@freecor
 import { FakeEmberServer, FakeFunctionError } from "@freecorps/ember-client/testing";
 import { MemoryBackend, memoryStorage } from "@freecorps/ember-offline";
 import { defineSchema, defineTable, v } from "@freecorps/ember-server";
-import { EmberProvider, useConnectionState, useMutation, usePaginatedQuery, useQueries, useQuery, useQuerySnapshot, useSuspenseQuery, type PaginationResult } from "../src/index.ts";
+import { EmberProvider, useClaim, useConnectionState, useMutation, usePaginatedQuery, useQueries, useQuery, useQuerySnapshot, useSuspenseQuery, type PaginationResult } from "../src/index.ts";
 
 const SHARD = "org:acme";
 
@@ -713,5 +713,23 @@ describe("useSuspenseQuery", () => {
       vi.useRealTimers();
       client.close();
     }
+  });
+});
+
+describe("useClaim", () => {
+  it("shows the claim of the token in use, and the next one when the token changes", async () => {
+    const jwt = (org: string) => `x.${btoa(JSON.stringify({ sub: "ana", org }))}.y`;
+    let org = "a";
+    const client = new EmberClient({ url: "https://ember.test", WebSocket: null, connectivity: null, auth: () => jwt(org) });
+    const Org = () => {
+      const { status, value } = useClaim("org");
+      return <p data-testid="org">{status === "known" ? String(value) : status}</p>;
+    };
+    render(<EmberProvider client={client}><Org /></EmberProvider>);
+    await waitFor(() => expect(screen.getByTestId("org").textContent).toBe("a"));
+    org = "b";
+    await act(() => (client as unknown as { fetchToken(): Promise<unknown> }).fetchToken());
+    expect(screen.getByTestId("org").textContent).toBe("b");
+    client.close();
   });
 });

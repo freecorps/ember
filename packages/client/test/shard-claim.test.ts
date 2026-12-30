@@ -3,7 +3,7 @@
 // checks it). When the token's claim changes (another active org), subscriptions move to the new shard.
 import { describe, expect, it, vi } from "vitest";
 import { socketIdentityKey } from "../src/multitab.ts";
-import { FUNCTION_SHARD, makeFunctionReference, watchPaginatedQuery, type FunctionReference, type OnShardLike, type QuerySnapshot } from "../src/index.ts";
+import { FUNCTION_SHARD, makeFunctionReference, watchClaim, watchPaginatedQuery, type FunctionReference, type OnShardLike, type QuerySnapshot } from "../src/index.ts";
 import { FakeFunctionError, type FakeCtx } from "../src/testing.ts";
 import { makeClient, messagesServer, tick, until } from "./helpers.ts";
 
@@ -284,6 +284,83 @@ describe("fromAuth routing", () => {
     await until(() => h.getSnapshot().results[0] === "org:b/x");
     expect(h.getSnapshot()).toMatchObject({ results: ["org:b/x"], status: "Exhausted" });
     off();
+    c.close();
+  });
+});
+
+describe("watchClaim", () => {
+  /** Every state of the claim from now on, and the shard of the subscription at that moment. */
+  function follow(c: ReturnType<typeof makeClient>, name = "org") {
+    const w = watchClaim(c, name);
+    const show = () => {
+      const { status, value } = w.getSnapshot();
+      return status === "known" ? value : status;
+    };
+    const seen: unknown[] = [show()];
+    const off = w.subscribe(() => seen.push(show()));
+    return { seen, off, now: w.getSnapshot };
+  }
+
+  it("moves in the same turn as the subscriptions of `fromAuth` functions, and stays while the token is renewed", async () => {
+    let token = Promise.resolve(jwt({ sub: "ana", org: "a" }));
+    const c = makeClient(server(), { auth: () => token });
+    const renew = () => (c as unknown as { fetchToken(): Promise<unknown> }).fetchToken();
+    const claim = follow(c);
+    expect(claim.seen).toEqual(["loading"]);
+    await until(() => claim.seen.length === 2);
+    const watched = c.watchQuery(list, {});
+    /** What the subscription's listeners and the claim's said, in one row with the turns that passed. */
+    const order: string[] = [];
+    watched.subscribe(() => order.push(`list ${watched.getSnapshot().status}`));
+    const w = watchClaim(c, "org");
+    w.subscribe(() => order.push(`claim ${String(w.getSnapshot().value)}`));
+    await until(() => watched.getSnapshot().status === "success");
+    order.length = 0;
+    let answer!: (t: string) => void;
+    token = new Promise((r) => (answer = r));
+    const renewed = renew();
+    expect(claim.now()).toEqual({ status: "known", value: "a" });
+    answer(jwt({ sub: "ana", org: "b" }));
+    await renewed;
+    expect(order).toEqual(["list loading", "claim b"]);
+    expect(claim.seen).toEqual(["loading", "a", "b"]);
+    // The same claim in a newer token is no change.
+    token = Promise.resolve(jwt({ sub: "ana", org: "b", iat: 5 }));
+    await renew();
+    await tick(5);
+    expect(claim.seen).toEqual(["loading", "a", "b"]);
+    claim.off();
+    c.close();
+  });
+
+  it("says why there is no claim: no source, signed out, an opaque token, a token without it", async () => {
+    const c = makeClient(server());
+    const claim = follow(c);
+    c.setAuth(() => "opaque");
+    await until(() => claim.seen.at(-1) === "opaque");
+    c.setAuth(() => jwt({ sub: "ana" }));
+    await until(() => claim.now().status === "known");
+    expect(claim.now()).toEqual({ status: "known", value: undefined });
+    c.setAuth(() => null);
+    await until(() => claim.seen.at(-1) === "signedOut");
+    c.setAuth(() => jwt({ sub: "bia", org: "b" }));
+    await until(() => claim.seen.at(-1) === "b");
+    c.clearAuth();
+    // Between two sources never the claim of the one before.
+    expect(claim.seen).toEqual(["signedOut", "loading", "opaque", "loading", undefined, "loading", "signedOut", "loading", "b", "signedOut"]);
+    expect(follow(c, "toString").now().value).toBeUndefined();
+    c.close();
+  });
+
+  it("a claim that is an object is the same one while it says the same", async () => {
+    let n = 0;
+    const c = makeClient(server(), { auth: () => jwt({ sub: "ana", roles: { a: ["x"] }, n: n++ }) });
+    const claim = follow(c, "roles");
+    await until(() => claim.now().status === "known");
+    const before = claim.now();
+    await (c as unknown as { fetchToken(): Promise<unknown> }).fetchToken();
+    expect(n).toBe(2);
+    expect(claim.now()).toBe(before);
     c.close();
   });
 });
