@@ -166,6 +166,16 @@ Everything in R2 except the maps lives under day prefixes (`events/`, `spill/`, 
 cron deletes the prefixes older than `retentionDays` (30), in batches of 5000 objects. R2 lifecycle rules cannot be set
 from a component; if you set one on the bucket for `sentry/`, keep it at least as long.
 
+Issues stay for ever unless you say otherwise. An issue holds the message and the stack of its latest event, so if you
+promise a time limit for personal data, set one here too:
+
+```ts
+.use(sentry, { config: { projects, retentionDays: 30, issueRetentionDays: 90 } })
+```
+
+A daily cron then deletes each issue whose last event came more than 90 days ago, resolved and ignored ones too (up to
+a day later). If the error comes back, it is a new issue and alerts as one. An issue that still gets events stays.
+
 ## Dashboard
 
 The component adds an "Errors" screen: issues (filters by status, level, release and project; resolve, ignore,

@@ -49,6 +49,11 @@ export const installConfigValidator = v.object({
   bucket: v.optional(v.string()),
   /** Days raw events, attachments and replays are kept in R2 (default 30). */
   retentionDays: v.optional(v.number()),
+  /**
+   * Days an issue is kept after its last event (default: for ever). The row goes, with its title, its stack and its
+   * counts, whatever its status is; the same error after that is a new issue, and alerts as one.
+   */
+  issueRetentionDays: v.optional(v.number()),
   limits: v.optional(
     v.object({
       /** Request body as sent (compressed), default 10 MiB. */
@@ -140,7 +145,7 @@ export function checkConfig(c: SentryInstallConfig): void {
     if (!p.keys.length || p.keys.some((k) => !/^[A-Za-z0-9_-]{8,128}$/.test(k))) bad(`projects[${i}].keys must be 8-128 letters, digits, _ or -`);
     for (const k of ["sampleRate", "transactionSampleRate"] as const) if (p[k] !== undefined && !(p[k]! >= 0 && p[k]! <= 1)) bad(`projects[${i}].${k} must be in 0..1`);
   }
-  if (c.retentionDays !== undefined && !(Number.isInteger(c.retentionDays) && c.retentionDays >= 1 && c.retentionDays <= 3650)) bad("retentionDays must be an integer in 1..3650");
+  for (const k of ["retentionDays", "issueRetentionDays"] as const) if (c[k] !== undefined && !(Number.isInteger(c[k]) && c[k] >= 1 && c[k] <= 3650)) bad(`${k} must be an integer in 1..3650`);
   for (const [k, n] of Object.entries(c.limits ?? {})) if (n !== undefined && !(Number.isInteger(n) && n > 0 && n <= 100 * MiB)) bad(`limits.${k} must be a positive integer up to 100 MiB`);
   if (c.rateLimit && c.rateLimit.perMinute !== undefined && !(c.rateLimit.perMinute > 0)) bad("rateLimit.perMinute must be > 0");
   const alerts = [c.alerts, ...c.projects.map((p) => (p.alerts === false ? undefined : p.alerts))];
