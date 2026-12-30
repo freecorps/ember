@@ -141,7 +141,7 @@ route and never read from the object:
 | `X-Content-Type-Options` | `nosniff` | the same |
 | `Content-Security-Policy` | `default-src 'none'; sandbox` | the same |
 | `ETag` | `"<id>"` (the content of an id never changes) | the same |
-| `Cache-Control` | `private, max-age=3600, immutable` | the same |
+| `Cache-Control` | `private, max-age=<the whole hours that the URL has left, one at least>, immutable` | the same |
 | `Access-Control-Allow-Origin` | `*`, as the other storage routes | the same |
 
 Status codes are equal too: 200, `HEAD`, 304 for a matching `If-None-Match`, 403 for a bad or expired signature, 404 when

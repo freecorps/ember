@@ -35,6 +35,7 @@ import {
   parseFileKey,
   partPlan,
   proxyGetSignature,
+  signedCacheControl,
   serveBlob,
   proxySigner,
   s3ObjectUrl,
@@ -493,7 +494,7 @@ export async function handleStorageRequest(request: Request, url: URL, deps: Sto
     if (meta?.contentEncoding) headers.set("content-encoding", meta.contentEncoding);
     if (meta?.contentLanguage) headers.set("content-language", meta.contentLanguage);
     headers.set("etag", obj.httpEtag);
-    headers.set("cache-control", "private, max-age=3600, immutable");
+    headers.set("cache-control", signedCacheControl(exp, Date.now()));
     if (!("body" in obj)) return new Response(null, { status: 304, headers });
     const range = (obj as R2ObjectBody & { range?: { offset?: number; length?: number } }).range;
     if (range && request.headers.has("range") && range.offset !== undefined) {
