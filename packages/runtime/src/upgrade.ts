@@ -26,7 +26,7 @@ export function takeOffer(res: Response, offer: { token: string | null } | null)
 }
 
 /** A socket that says why it is refused, and ends: a browser tells a page nothing of an upgrade that failed. */
-export function refusedSocket(why: Array<{ code: string; message: string }>): Response {
+export function refusedSocket(why: Array<{ code: string; message: string; offered?: true }>): Response {
   const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
   server.accept();
   for (const e of why) server.send(JSON.stringify({ t: "err", ...e }));

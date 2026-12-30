@@ -901,7 +901,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
           const who = identity ?? (await verify(addressOf(request), offer?.token ?? null, false, ctx, upgrade));
           const no = await keptOut(env, who, shard, "socket", upgrade);
           // A token that is no longer good is said to be, as `hello` would: the client may have a newer one.
-          if (no !== null) return takeOffer(refusedSocket([...(who === null ? [{ code: "unauthenticated", message: "invalid token" }] : []), { code: "shard_refused", message: who || offer?.token ? no : `${no}: a socket is anonymous there unless its client has tokenInUpgrade: true, and a JWT` }]), offer);
+          if (no !== null) return takeOffer(refusedSocket([...(who === null ? [{ code: "unauthenticated", message: "invalid token", offered: true as const }] : []), { code: "shard_refused", message: who || offer?.token ? no : `${no}: a socket is anonymous there unless its client has tokenInUpgrade: true, and a JWT` }]), offer);
         }
         const headers = new Headers(request.headers);
         withoutOffer(headers);

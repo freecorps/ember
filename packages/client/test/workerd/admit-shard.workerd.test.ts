@@ -2,9 +2,9 @@
  * `defineApp({ admitShard })` and `tokenInUpgrade` (#1043) against the real runtime: who may reach a shard is judged by the token that comes
  * with the upgrade, and a shard that nobody may reach is never made.
  */
-import { env, listDurableObjectIds } from "cloudflare:test";
+import { env, listDurableObjectIds, SELF } from "cloudflare:test";
 import { expect, it, vi } from "vitest";
-import { EmberClient, memorySnapshotCache, unsafeRef, type EmberClientOptions } from "../../src/index.ts";
+import { EmberClient, memorySnapshotCache, unsafeRef, watchAuth, type EmberClientOptions } from "../../src/index.ts";
 import { FakeBrowser } from "../../src/testing.ts";
 import { upgradeProtocols } from "../../src/upgrade.ts";
 import { upgradeOffer } from "../../../runtime/src/upgrade.ts";
@@ -32,8 +32,8 @@ function client(shard: string, token: string | null, o: Partial<EmberClientOptio
   open.push(c);
   const w = c.watchQuery(whose, { closed: [] });
   const seen: unknown[] = [];
-  w.subscribe(() => void seen.push(w.getSnapshot().value));
-  return { c, errors, seen, now: () => w.getSnapshot() };
+  const end = w.subscribe(() => void seen.push(w.getSnapshot().value));
+  return { c, errors, seen, end, now: () => w.getSnapshot() };
 }
 const shares = (browser: FakeBrowser) => {
   const { locks, BroadcastChannel } = browser.tab();
@@ -166,12 +166,109 @@ it("the source gives another token while the socket opens: the refusal is of the
   x.c.close();
 });
 
-it("a subscription made while a refused socket waits is refused too", async () => {
-  const x = client(`room:of-${crypto.randomUUID()}`, jwt("eve"), PATIENT);
+it("the token offered was no longer good, and `hello` has a newer one: nobody is told that this one is refused", async () => {
+  const user = crypto.randomUUID();
+  let asked = false;
+  class Watched extends SelfWebSocket {
+    constructor(url: string, protocols?: string[]) {
+      super(url, protocols);
+      queueMicrotask(() => {
+        if (asked) return;
+        asked = true;
+        x.c.watchQuery(whose, { closed: [] }, { shard: `room:${crypto.randomUUID()}` }).subscribe(() => undefined);
+      });
+    }
+  }
+  const x = client(`room:of-${user}`, null, { ...PATIENT, WebSocket: Watched, auth: async () => jwt(user, asked ? "good" : "bad") });
+  const auth = watchAuth(x.c);
+  const states: string[] = [];
+  auth.subscribe(() => void states.push(auth.getSnapshot().status));
+  await until(() => x.now().value).toBe(`${user}'s page`);
+  expect([states.includes("refused"), x.errors]).toEqual([false, []]);
+  x.c.close();
+});
+
+it("another token comes between the refusal and the end of the socket: no waiting", async () => {
+  const user = crypto.randomUUID();
+  /** Its `close` comes when the test says so: in a browser, a round trip after the frame. */
+  let end: (() => void) | undefined;
+  class Far extends SelfWebSocket {
+    constructor(url: string, protocols?: string[]) {
+      super(url, protocols);
+      let told: ((e: unknown) => void) | null = null;
+      Object.defineProperty(this, "onclose", { get: () => told && ((e: unknown) => void (end ??= () => told?.(e))), set: (f) => void (told = f) });
+    }
+  }
+  let who = "eve";
+  const x = client(`room:of-${user}`, null, { ...PATIENT, WebSocket: Far, auth: async () => jwt(who) });
   await refused(x);
-  const late = x.c.watchQuery(whose, { closed: ["another"] });
+  await until(() => typeof end).toBe("function");
+  who = user;
+  // Another shard's socket asks the source.
+  const other = x.c.watchQuery(whose, { closed: [] }, { shard: `room:${crypto.randomUUID()}` });
+  other.subscribe(() => undefined);
+  await until(() => other.getSnapshot().value).toBe(`${user}'s page`);
+  end!();
+  await until(() => x.now().value).toBe(`${user}'s page`);
+  x.c.close();
+});
+
+it("a subscription made while a refused socket waits is refused too, but not by what was said to who was there before", async () => {
+  const user = crypto.randomUUID();
+  const x = client(`room:of-${user}`, jwt("eve"), PATIENT);
+  await refused(x);
+  const late = (n: string) => {
+    const w = x.c.watchQuery(whose, { closed: [n] });
+    w.subscribe(() => undefined);
+    return w;
+  };
+  expect(late("a").getSnapshot()).toMatchObject({ status: "error", error: { code: "shard_refused" } });
+  let answer!: (t: string) => void;
+  x.c.setAuth(() => new Promise<string>((ok) => (answer = ok)));
+  const theirs = late("b");
+  expect(theirs.getSnapshot().status).toBe("loading");
+  await until(() => typeof answer).toBe("function");
+  answer(jwt(user));
+  await until(() => theirs.getSnapshot().value).toBe(`${user}'s page`);
+  x.c.close();
+});
+
+it("what is mounted again after a refusal (an error boundary) asks again, and is let in", async () => {
+  const user = crypto.randomUUID();
+  shutRooms.add(`of-${user}`);
+  // (Slow, as a browser's: a try that nobody waits for any more opens no socket.)
+  const auth = () => new Promise<string>((ok) => setTimeout(ok, 5, jwt(user)));
+  const x = client(`room:of-${user}`, null, { auth });
+  /** Ends at its first answer, as `useQuery` does where it throws the error. */
+  const mounted = () => new Promise<unknown>((ok) => {
+    const w = x.c.watchQuery(whose, { closed: ["again"] });
+    let end: (() => void) | undefined;
+    const look = () => {
+      const s = w.getSnapshot();
+      if (s.status === "loading") return;
+      ok(s.error ? (s.error as { code?: string }).code : s.value);
+      queueMicrotask(() => end?.());
+    };
+    end = w.subscribe(look);
+    look();
+  });
+  x.end();
+  expect(await mounted()).toBe("shard_refused");
+  shutRooms.delete(`of-${user}`);
+  // The first may still be told what was said before; what is asked after is the next try.
+  await until(async () => await mounted()).toBe(`${user}'s page`);
+  x.c.close();
+});
+
+it("the HTTP answer of a subscription made while a refused socket waits is shown", async () => {
+  const user = crypto.randomUUID();
+  shutRooms.add(`of-${user}`);
+  const x = client(`room:of-${user}`, jwt(user), { ...PATIENT, httpFirst: true, fetch: ((url: string, init: RequestInit) => SELF.fetch(url, init)) as never });
+  await refused(x);
+  shutRooms.delete(`of-${user}`);
+  const late = x.c.watchQuery(whose, { closed: ["late"] });
   late.subscribe(() => undefined);
-  expect(late.getSnapshot()).toMatchObject({ status: "error", error: { code: "shard_refused" } });
+  await until(() => late.getSnapshot().value).toBe(`${user}'s page`);
   x.c.close();
 });
 
