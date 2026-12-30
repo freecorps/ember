@@ -322,13 +322,13 @@ describe("a commit that makes a subscription fail answers everyone else (#691)",
   });
 
   /** `method` of the shard about `fn` throws, `times` times after the first `skip`, or until the returned function is called. */
-  const breaks = (shard: string, method: "run" | "check" | "deliverValue" | "bind", fn: string, skip: number, times = Infinity) =>
+  const breaks = (shard: string, method: "run" | "check" | "deliverValue" | "bind" | "fill", fn: string, skip: number, times = Infinity) =>
     runInDurableObject(shardStub(shard), (o) => {
       const inner = o as unknown as Record<string, (...args: unknown[]) => unknown>;
       const real = inner[method]!;
       let [left, passed] = [times, 0];
       inner[method] = function (this: unknown, ...args: unknown[]) {
-        const about = method === "deliverValue" ? (args[2] as { fn: string; error: unknown }) : { fn: args[method === "bind" ? 2 : 0], error: null };
+        const about = method === "deliverValue" ? (args[2] as { fn: string; error: unknown }) : method === "fill" ? { fn: (args[0] as { fn: string }).fn, error: null } : { fn: args[method === "bind" ? 2 : 0], error: null };
         if (left > 0 && about.fn === `app:${fn}` && !about.error && passed++ >= skip) {
           left--;
           throw new Error("a fault");
@@ -351,6 +351,7 @@ describe("a commit that makes a subscription fail answers everyone else (#691)",
     // The run that finds that it is each caller's own; then the caller's, with its subscribers in no entry.
     ["run", "mine", 1],
     ["deliverValue", "mine", 0],
+    ["fill", "mine", 0],
     ["check", "guarded", 0],
   ] as const)("%s throws, in %s (after %i): its subscribers are told, and get their value once it passes", async (method, fn, skip) => {
     const shard = `answers:${method}-${fn}-${skip}`;
@@ -403,6 +404,45 @@ describe("a commit that makes a subscription fail answers everyone else (#691)",
       }
       b.close();
       await vi.waitFor(async () => expect(await kept(shard)).toEqual([0, 0, 0, 0]), SOON);
+    });
+  });
+
+  it("a run that is not stored leaves nothing behind: who subscribes next gets its value, and every change (#804)", async () => {
+    const shard = "answers:fill";
+    await quiet(async () => {
+      const [a, b] = [await connect(shard), await sub(shard, "other")];
+      await hello(a);
+      await breaks(shard, "fill", "count", 0, 1);
+      a.send({ t: "sub", qid: "count", fn: "app:count", args: {} });
+      expect(await a.waitFor(is("err"))).toMatchObject({ qid: "count", code: "internal" });
+      const c = await connect(shard);
+      await hello(c);
+      c.send({ t: "sub", qid: "count", fn: "app:count", args: {} });
+      expect(await c.waitFor(is("snap"))).toMatchObject({ qid: "count", value: 0 });
+      expect(await add(shard)).toMatchObject({ ok: true });
+      await c.waitFor(patched("count", 1));
+      for (const x of [a, b, c]) x.close();
+      await vi.waitFor(async () => expect(await kept(shard)).toEqual([0, 0, 0, 0]), SOON);
+    });
+  });
+
+  it("nor does it take the entry from those who wait in it: they get their value once a run is stored (#804)", async () => {
+    const shard = "answers:fill-door";
+    await quiet(async () => {
+      const [a, b] = [await connect(shard), await connect(shard)];
+      for (const c of [a, b]) await hello(c);
+      const door = (c: typeof a) => c.send({ t: "sub", qid: "door", fn: "app:door", args: {} });
+      shut = true;
+      door(a);
+      expect(await a.waitFor(is("err"))).toMatchObject({ code: "Shut" });
+      shut = false;
+      await breaks(shard, "fill", "door", 0, 1);
+      door(b);
+      expect(await b.waitFor(is("err"))).toMatchObject({ code: "internal" });
+      expect(await add(shard)).toMatchObject({ ok: true });
+      const got = (c: typeof a) => c.frames.flatMap((m) => (m.t === "snap" && "value" in m ? [m.value] : m.t === "patch" ? m.changes.map((x) => (x as { value?: unknown }).value) : [])).at(-1);
+      await vi.waitFor(() => expect([got(a), got(b)]).toEqual([1, 1]), SOON);
+      for (const c of [a, b]) c.close();
     });
   });
 
