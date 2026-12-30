@@ -154,7 +154,8 @@ function applyGroups(ctx: MCtx, groups: readonly IssueGroup[]): { issues: number
     const throttle = (cfg?.throttleMinutes ?? DEFAULT_THROTTLE_MINUTES) * 60_000;
     const existing = ctx.db.query("issues").withIndex("by_fingerprint", (q) => q.eq("project", g.project).eq("fingerprint", g.fingerprint)).first();
     // (A row of before 0.13.1 may say a time that is still to come: no event would be its latest until then.)
-    const seen = existing ? Math.min(existing.lastSeen, now) : 0;
+    // The hour its last event came in, then: this event too came a little before now.
+    const seen = !existing ? 0 : existing.lastSeen > now ? existing.hourlyAt * HOUR : existing.lastSeen;
     const latest = g.lastSeen >= seen;
     const fields = {
       title: g.title,

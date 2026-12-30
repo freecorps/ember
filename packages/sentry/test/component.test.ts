@@ -536,9 +536,10 @@ describe("issueRetentionDays", () => {
     const group = { project: "web", fingerprint: "f", n: 1, firstSeen: now, lastSeen: now + 90 * DAY, title: "Before", culprit: "", level: "error", release: "", environment: "", platform: "", eventId: "e", stack: "" };
     await h.t.mutation(unsafeRef("@sentry/lib:apply"), { groups: [group] });
     // Its next event is its latest all the same.
-    await h.t.advance(1000);
-    await h.t.mutation(unsafeRef("@sentry/lib:apply"), { groups: [{ ...group, lastSeen: h.t.now(), title: "After" }] });
-    expect((await h.issues()).find((i) => i.count === 2)).toMatchObject({ title: "After", lastSeen: h.t.now() });
+    await h.t.advance(5000);
+    const came = h.t.now() - 1000; // applied a second after it came
+    await h.t.mutation(unsafeRef("@sentry/lib:apply"), { groups: [{ ...group, lastSeen: came, title: "After" }] });
+    expect((await h.issues()).find((i) => i.count === 2)).toMatchObject({ title: "After", lastSeen: came });
     // More of them than a batch: all are put right on the first day.
     await h.t.mutation(unsafeRef("@sentry/lib:apply"), { groups: Array.from({ length: 450 }, (_, i) => ({ ...group, fingerprint: `f${i}` })) });
     await h.t.advance(31 * DAY);
