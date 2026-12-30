@@ -4,10 +4,11 @@
 import { readdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import ts from "typescript";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { codegen } from "../src/codegen/index.ts";
 import { loadProject, type Project } from "../src/config.ts";
 import { init } from "../src/init.ts";
+import { main } from "../src/main.ts";
 import { TMP } from "./helpers.ts";
 
 const made: string[] = [];
@@ -39,6 +40,18 @@ function typecheck(project: Project): string[] {
 }
 
 describe("ember init", () => {
+  it("says what to install, and where a coding agent learns Ember", async () => {
+    const dir = join(TMP, `init-output-${process.pid}`);
+    made.push(dir);
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      expect(await main(["init", dir, "--project", "chat", "--force"])).toBe(0);
+      expect(log.mock.calls.join("\n")).toMatch(/\nNext: install @freecorps\/ember-server .*\n.*`npx skills add freecorps\/ember`/);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   it("the sample app passes codegen and tsc (strict) and uses aggregates, defineErrors and generated cron refs", async () => {
     const project = await generated(false);
     expect(typecheck(project)).toEqual([]);

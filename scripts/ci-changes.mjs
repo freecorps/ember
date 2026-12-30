@@ -95,8 +95,8 @@ const FILE_READS = [
 
 /** A package's tests and benchmarks: nobody gets them with the package, so they run its own suite, and those that FILE_READS names. */
 const OWN_TESTS = /^packages\/[^/]+\/(test|bench)\//;
-/** What only the job `types` reads: knip, the lints, the scripts' own tests and what is for a developer's machine. */
-const TYPES_ONLY = [/^knip\.json$/, /^scripts\/(any-allowlist\.json|(check|local-passes)[^/]*\.ts|[^/]+\.test\.ts)$/];
+/** What only the job `types` reads: knip, the lints, the scripts' own tests, the skills (skills.test.ts) and what is for a developer's machine. */
+const TYPES_ONLY = [/^knip\.json$/, /^skills\//, /^scripts\/(any-allowlist\.json|(check|local-passes)[^/]*\.ts|[^/]+\.test\.ts)$/];
 
 /**
  * Vite reads the tsconfig.json of each file that it transforms, and of all the projects that one refers to, those of other
