@@ -1452,9 +1452,10 @@ export class EmberClient {
 
   /**
    * Replace the token source (sign in / out / switch user). Open sockets re-auth (`{t:"auth"}`) in place. For another
-   * user, the values of the one before leave the screen at once, and mutations wait until the shard has taken the new
-   * token. One called before the new source has answered runs as whom it answers for. `undefined` is a sign-out, for offline
-   * storage too: not for a session that is still loading.
+   * user, the values of the one before leave the screen, and mutations wait until the shard has taken the new token. Until the
+   * new source has answered it may be the same user's, so what is subscribed stays, and is kept up to date: an app that knows
+   * that it is another one calls `clearAuth()` first. A mutation called before that answer runs as whom it is for. `undefined`
+   * is a sign-out, for offline storage too: not for a session that is still loading.
    *
    * `samePerson`: the source is another one, and who is signed in is not (another active organization, a session that says
    * something new). What is on the screen stays, and calls wait for the new source's token, as they always do. Only what the
