@@ -10,7 +10,7 @@
     "codegen": "ember codegen",
     "typecheck": "ember codegen && tsgo -b tsconfig.json",
     "test": "ember codegen && tsgo -b tsconfig.json && vitest run",
-    "deploy": "ember deploy --wait"
+    "deploy": "ember deploy --env prod --wait"
   },
   "dependencies": {
     "@freecorps/ember-server": "workspace:*"

@@ -384,6 +384,7 @@ export function workerName(project: string, env: string): string {
   return `ember-${project}-${env}`;
 }
 
+/** The environment a command that only reads acts on: the one named, else `prod`, else the first of ember.json. */
 export function resolveEnv(project: Project, env: string | undefined): { name: string; config: EnvironmentConfig } {
   const envs = project.config.environments;
   const name = env ?? (envs.prod ? "prod" : Object.keys(envs)[0]!);
@@ -393,6 +394,16 @@ export function resolveEnv(project: Project, env: string | undefined): { name: s
     throw new ConfigError(`Unknown environment "${name}". Known: ${Object.keys(envs).join(", ")}${hint}`);
   }
   return { name, config };
+}
+
+/**
+ * The environment of a command that writes, deletes, downloads data or reveals a secret: with more than one in ember.json it has to be named,
+ * so that none does that to production because nothing was said (#1053). `command`: as it was typed, for the message.
+ */
+export function targetEnv(project: Project, env: string | undefined, command: string): { name: string; config: EnvironmentConfig } {
+  const names = Object.keys(project.config.environments);
+  if (env === undefined && names.length > 1) throw new ConfigError(`\`ember ${command}\` needs --env: ember.json has more than one environment (${names.join(", ")}). Say which one: ember ${command} --env <name>`);
+  return resolveEnv(project, env);
 }
 
 /**
