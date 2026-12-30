@@ -1963,7 +1963,8 @@ export const emailFunctions = {
         if (e.status !== "sending") {
           // Given up as unknown, and it was sent after all. A sensitive one is never sent again, so this is its provider id:
           // the events that come still count, and are stored as its events are.
-          if (hidden && !e.messageId && a.messageId) {
+          // (`failed`: an ordinary one with no `to` left is `suppressed`, by a later try.)
+          if (hidden && e.status === "failed" && !e.messageId && a.messageId) {
             ctx.db.patch(a.emailId, { messageId: a.messageId });
             applyEarlyEvents(ctx as unknown as Ctx, a.emailId, a.messageId, true);
           }

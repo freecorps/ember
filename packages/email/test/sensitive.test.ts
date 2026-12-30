@@ -373,6 +373,23 @@ describe("what is left of a sensitive send", () => {
     expect(h.query("@email/lib:eventsByMessage", { messageId: "mid-1" })).toEqual([]);
   });
 
+  test("an ordinary one that a later try suppressed is not taken for one", async () => {
+    const h = harness();
+    fakeTransport();
+    const id = h.mutate("app:signup", { email: "carl@user.test" }).id;
+    h.mutate("@email/lib:claim", { emailId: id });
+    h.advance(11 * 60_000);
+    h.mutate("@email/lib:sweep", {});
+    h.mutate("@email/lib:suppress", { email: "carl@user.test" });
+    h.mutate("@email/lib:retry", { id });
+    h.mutate("@email/lib:claim", { emailId: id });
+    expect(h.get(id)).toMatchObject({ status: "suppressed", to: [] });
+    rebuild(h, true);
+    // The first try's answer comes now.
+    h.mutate("@email/lib:finish", { emailId: id, outcome: "sent", messageId: "mid-1" });
+    expect(h.get(id).messageId).toBeUndefined();
+  });
+
   test("one that ended under a release that does not know it keeps its end", async () => {
     const h = harness();
     fakeTransport();
