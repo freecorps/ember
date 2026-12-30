@@ -782,11 +782,14 @@ describe("another token source of the same person (`setAuth` with `samePerson`, 
     const other = emberQuery(mine, { k: 1 } as never);
     await x.queryClient.fetchQuery(other);
     const removed: unknown[] = [];
-    x.queryClient.getQueryCache().subscribe((e) => void (e.type === "removed" && removed.push(e.query.queryKey[0])));
+    const seen = new Set<unknown>();
+    x.queryClient.getQueryCache().subscribe((e) => void (e.type === "removed" ? removed.push(e.query.queryKey[0]) : e.query.queryKey[2] === "same:mine" && seen.add(e.query.state.data)));
     x.ember.setAuth(() => jwt({ sub: "ana", org: "b" }), { samePerson: true });
     await waitFor(() => expect([x.queryClient.getQueryData(other.queryKey), x.queryClient.getQueryData(emberQuery(named, { k: 1 }).queryKey)]).toEqual(["ana b undefined in org:b", `ana b undefined in ${SHARD}`]));
     // (The list, which is not.)
     expect(removed).toEqual(["ember:paginated"]);
+    // Between the two organizations' values, none.
+    expect([...seen].slice(0, 2)).toEqual([undefined, "ana b undefined in org:b"]);
     x.ember.close();
   });
 
@@ -898,6 +901,147 @@ describe("another token source of the same person (`setAuth` with `samePerson`, 
     answer(jwt({ sub: "ana", org: "b" }));
     const [here, there] = [`ana b undefined in ${SHARD}`, "ana b undefined in org:b"];
     expect(await Promise.all(loads)).toEqual([here, there, [here], [there]]);
+    x.ember.close();
+  });
+
+  const isMine = { predicate: (q: { queryKey: readonly unknown[] }) => q.queryKey[2] === "same:mine" };
+
+  it.each([false, true])("a loader waiting on the shard of before gets the new one's answer (on the screen: %s)", async (observed) => {
+    const x = await screenOf("cached");
+    for (const ws of x.server.sockets) ws.hold();
+    const wanted = emberQuery(mine, { k: 9 } as never);
+    if (observed) new QueryObserver(x.queryClient, wanted).subscribe(() => {});
+    const load = x.queryClient.fetchQuery(wanted).then(String, (e: Error) => e.constructor.name);
+    // Subscribed on org a's shard, which has not answered, when the organization changes.
+    await waitFor(() => expect([...x.server.sockets].some((ws) => ws.sent.some((m) => JSON.stringify(m).includes('"k":9')))).toBe(true));
+    const requests = x.server.httpRequests.filter((r) => JSON.stringify(r).includes('"k":9')).length;
+    x.ember.setAuth(() => jwt({ sub: "ana", org: "b" }), { samePerson: true });
+    expect(await load).toBe("ana b undefined in org:b");
+    // (Its subscription's, and no read of its own.)
+    expect(x.server.httpRequests.filter((r) => JSON.stringify(r).includes('"k":9')).length).toBe(requests);
+    x.ember.close();
+  });
+
+  it("what the shard of before answers just as the claim moves is not written", async () => {
+    const x = await screenOf("cached");
+    for (const ws of x.server.sockets) ws.hold();
+    const wanted = emberQuery(mine, { k: 9 } as never);
+    const seen: unknown[] = [];
+    new QueryObserver(x.queryClient, wanted).subscribe((r) => void seen.push(r.data));
+    await waitFor(() => expect([...x.server.sockets].some((ws) => ws.sent.some((m) => JSON.stringify(m).includes('"k":9')))).toBe(true));
+    // The answer, and the claims' move before TanStack has written it.
+    const eqc = x.eqc as unknown as { push(hash: string, s: unknown): void; claimsChanged(): void };
+    const push = eqc.push.bind(eqc);
+    eqc.push = (hash, s) => {
+      push(hash, s);
+      if (hash !== x.eqc.hashKey(wanted.queryKey) || (s as { value?: string }).value !== "ana a undefined in org:a") return;
+      const c = x.ember as unknown as { token: string; emitClaims(): void };
+      c.token = jwt({ sub: "ana", org: "b" });
+      c.emitClaims();
+    };
+    for (const ws of x.server.sockets) ws.release();
+    await waitFor(() => expect(seen.at(-1)).toContain("in org:b"));
+    expect(seen.filter((v) => String(v).includes("in org:a"))).toEqual([]);
+    x.ember.close();
+  });
+
+  it("what somebody new reads over HTTP as their claim moves is not written", async () => {
+    const x = await screenOf("cached");
+    for (const ws of x.server.sockets) ws.hold();
+    let out = 0;
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    const query = x.ember.query.bind(x.ember) as (...a: unknown[]) => Promise<unknown>;
+    (x.ember as unknown as { query: unknown }).query = async (...a: unknown[]) => {
+      const first = (a[0] as unknown) === mine && ++out === 1;
+      const value = await query(...a);
+      if (first) {
+        out = 10;
+        await held;
+      }
+      return value;
+    };
+    x.ember.setAuth(() => jwt({ sub: "bob", org: "a" }));
+    await waitFor(() => expect(out).toBe(10));
+    x.ember.setAuth(() => jwt({ sub: "bob", org: "b" }), { samePerson: true });
+    await (x.ember as unknown as { fetchToken(): Promise<unknown> }).fetchToken();
+    release();
+    await waitFor(() => expect(x.shown.mine!.at(-1)).toBe("bob b undefined in org:b"));
+    expect(x.shown.mine).toEqual(["pending", "bob b undefined in org:b"]);
+    x.ember.close();
+  });
+
+  it.each(["observed", "cached"] as const)("a read that the app cancels while the new shard is asked does not bring the value of before back (%s)", async (subscribeTo) => {
+    const x = await screenOf(subscribeTo);
+    const key = emberQuery(mine, {}).queryKey;
+    // Org b's shard does not answer.
+    const attach = x.server.attach.bind(x.server);
+    (x.server as unknown as { attach: unknown }).attach = (ws: Parameters<typeof attach>[0]) => (attach(ws), ws.shard === "org:b" && ws.hold());
+    let answer!: (t: string) => void;
+    const said = new Promise<string>((r) => (answer = r));
+    x.ember.setAuth(() => said, { samePerson: true });
+    void x.queryClient.invalidateQueries(isMine);
+    answer(jwt({ sub: "ana", org: "b" }));
+    await waitFor(() => expect(x.queryClient.getQueryState(key)).toMatchObject({ data: undefined, fetchStatus: "fetching" }));
+    await x.queryClient.cancelQueries({ queryKey: key });
+    expect(x.queryClient.getQueryState(key)).toMatchObject({ data: undefined, fetchStatus: "idle" });
+    for (const ws of x.server.sockets) ws.release();
+    await waitFor(() => expect(x.queryClient.getQueryData(key)).toBe("ana b undefined in org:b"));
+    x.ember.close();
+  });
+
+  it("a loader waiting when the new shard's value is here already gets it, and a query that nobody reads has it", async () => {
+    const x = await screenOf("cached");
+    const [waits, rests] = [emberQuery(mine, { k: 9 } as never), emberQuery(mine, { k: 8 } as never)];
+    await x.queryClient.fetchQuery(rests);
+    for (const k of [8, 9]) x.ember.subscribe(mine, { k } as never, { shard: "org:b" }, () => {});
+    await waitFor(() => expect([8, 9].map((k) => x.ember.localQueryResult(mine, { k } as never, { shard: "org:b" }).status)).toEqual(["success", "success"]));
+    for (const ws of x.server.sockets) ws.hold();
+    const load = x.queryClient.fetchQuery(waits).then(String, (e: Error) => e.constructor.name);
+    await waitFor(() => expect([...x.server.sockets].some((ws) => ws.held?.length || ws.sent.some((m) => JSON.stringify(m).includes('"k":9') && JSON.stringify(m).includes("sub")))).toBe(true));
+    x.ember.setAuth(() => jwt({ sub: "ana", org: "b" }), { samePerson: true });
+    expect(await load).toContain("in org:b");
+    expect(x.queryClient.getQueryData(rests.queryKey)).toContain("in org:b");
+    x.ember.close();
+  });
+
+  it.each([["observed", "a"], ["cached", "a"], ["observed", "b"], ["cached", "b"]] as const)("a query read again while the token is on its way ends once it is here, with the value of its claim (%s, org %s)", async (subscribeTo, org) => {
+    const x = await screenOf(subscribeTo);
+    let answer!: (t: string) => void;
+    const said = new Promise<string>((r) => (answer = r));
+    await x.queryClient.fetchQuery(emberQuery(mine, {}));
+    x.ember.setAuth(() => said, { samePerson: true });
+    let ended = 0;
+    const again = x.queryClient.invalidateQueries(isMine).then(() => ended++);
+    const load = x.queryClient.fetchQuery({ ...emberQuery(mine, {}), staleTime: 0 });
+    await Promise.resolve();
+    expect([ended, x.shown.mine]).toEqual([0, []]);
+    // (`iat`: another token, and the same claims for org a.)
+    answer(jwt({ sub: "ana", org, iat: 5 } as Who));
+    expect(await load).toBe(`ana ${org} undefined in org:${org}`);
+    await again;
+    expect(x.shown.mine).toEqual(org === "a" ? [] : ["pending", "ana b undefined in org:b"]);
+    expect(x.queryClient.getQueryState(emberQuery(mine, {}).queryKey)).toMatchObject({ status: "success", fetchStatus: "idle" });
+    x.ember.close();
+  });
+
+  it.each(["observed", "cached"] as const)("a loader is not told what the organization before refused (%s)", async (subscribeTo) => {
+    const x = await screenOf(subscribeTo);
+    const q = emberQuery(mine, { k: 9 } as never);
+    const who = x.server.queries["same:mine"]!;
+    x.server.queries["same:mine"] = (db, args, ctx) => {
+      if (ctx.shard === "org:a") throw new FakeFunctionError("Forbidden", "not in a");
+      return who(db, args, ctx);
+    };
+    if (subscribeTo === "observed") new QueryObserver(x.queryClient, q).subscribe(() => {});
+    await x.queryClient.fetchQuery(q).catch(() => {});
+    expect(x.queryClient.getQueryState(q.queryKey)?.status).toBe("error");
+    let answer!: (t: string) => void;
+    const said = new Promise<string>((r) => (answer = r));
+    x.ember.setAuth(() => said, { samePerson: true });
+    const load = x.queryClient.ensureQueryData(q);
+    answer(jwt({ sub: "ana", org: "b" }));
+    expect(await load).toBe("ana b undefined in org:b");
     x.ember.close();
   });
 
@@ -1364,6 +1508,22 @@ describe('subscribeTo: "cached"', () => {
       x.mount()();
       expect(subscribe).toHaveBeenCalledTimes(1);
       expect([x.server.subscriptionCount("org:a"), x.server.subscriptionCount("org:b")]).toEqual([0, 1]);
+      x.ember.close();
+    });
+
+    it("a renewal does not answer a loader with what the guessed shard said", async () => {
+      const x = hydrated("org:default", false);
+      await waitFor(() => expect(x.state()[0]).toBe("error")); // that shard's refusal
+      const attach = x.server.attach.bind(x.server);
+      (x.server as unknown as { attach: unknown }).attach = (ws: Parameters<typeof attach>[0]) => (attach(ws), ws.hold());
+      const load = x.queryClient.fetchQuery({ ...x.options(), staleTime: 0 }).catch(String);
+      // The same claims, while org a's shard has not answered.
+      await (x.ember as unknown as { reauthAll(): Promise<void> }).reauthAll();
+      x.ember.setAuth(() => jwt("ana", "a"), { samePerson: true });
+      await (x.ember as unknown as { fetchToken(): Promise<unknown> }).fetchToken();
+      await waitFor(() => expect(x.server.sockets.size).toBeGreaterThan(1));
+      for (const ws of x.server.sockets) ws.release();
+      expect(await load).toBe("org:a ana");
       x.ember.close();
     });
 

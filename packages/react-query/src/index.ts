@@ -602,10 +602,16 @@ export class EmberQueryClient {
     const qc = this.queryClient;
     if (!qc) return;
     const moved = new Set<Query>();
-    for (const l of this.live.values()) {
+    const movedLive: Live[] = [];
+    for (const l of [...this.live.values()]) {
       const now = l.route && placeOf(l.route);
-      if (now === undefined || now === l.at) continue;
-      if (l.at !== undefined) moved.add(l.query);
+      if (now === undefined) continue;
+      if (now === l.at) {
+        // Read again while the token was on its way, and the claim leads where it did: the subscription tells of nothing new.
+        if (l.fetching && l.last && l.last.status !== "loading") this.push(l.query.queryHash, l.last);
+        continue;
+      }
+      if (l.at !== undefined) moved.add(l.query), movedLive.push(l);
       l.at = now;
     }
     for (const q of qc.getQueryCache().getAll()) {
@@ -623,8 +629,14 @@ export class EmberQueryClient {
     this.access++;
     // (A first page on its way is asked for again: `asOfNow`.)
     for (const q of moved) if (isList(q) && q.state.fetchStatus !== "idle" && q.state.data === undefined) moved.delete(q);
+    const read = movedLive.filter((l) => l.query.state.fetchStatus !== "idle");
     qc.removeQueries({ predicate: (q) => moved.has(q) && q.getObserversCount() === 0 && !this.live.has(q.queryHash) });
     qc.resetQueries({ predicate: (q) => moved.has(q) }).catch(() => {});
+    // A live one that was being read is read again, on the new shard (its subscription has moved by now): TanStack hands the new read
+    // to whoever waits for the one that the reset cancelled. Without one, a loader would be told of the cancel.
+    for (const { query: q } of read) if (q.state.fetchStatus === "idle" && qc.getQueryCache().get(q.queryHash) === q) q.fetch().catch(() => {});
+    // The new shard's value may be here already (another subscriber's). Nobody reads it again for a query that nobody observes.
+    for (const l of movedLive) if (moved.has(l.query) && l.query.getObserversCount() === 0 && l.last) this.push(l.query.queryHash, l.last);
   }
 
   /** Number of live subscriptions held for the TanStack cache. */
@@ -809,12 +821,17 @@ export class EmberQueryClient {
     const hash = live.query.queryHash;
     const before = live.off;
     live.later = false;
+    live.last = undefined; // of the shard before
     live.route = ref && !opts ? (this.client.claimRoute(ref) ?? undefined) : undefined;
     live.at = live.route && placeOf(live.route);
     const off = this.client.subscribe(ref ?? unsafeRef<"query">(fn), args, opts ?? live.shard, (s) => this.push(hash, s));
     before();
     // (After it: the subscription has moved by the time this one is told.)
-    if (live.route) this.stopClaims ??= live.route.onChange(() => this.claimsChanged());
+    if (live.route) {
+      // (And after those followed before it: of all of them, `last` is where the claim leads now.)
+      this.stopClaims?.();
+      this.stopClaims = live.route.onChange(() => this.claimsChanged());
+    }
     // That value may have made a cache listener remove the query (`unwatch` ran the placeholder): let go at once.
     if (this.live.get(hash) === live) live.off = off;
     else off();
