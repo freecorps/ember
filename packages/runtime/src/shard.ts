@@ -94,6 +94,7 @@ import {
   type E2eeAllow,
 } from "@freecorps/ember-server";
 import type { DueArmAnswer, GidxArmAnswer, ShardPreflight, StorageUpgradeAnswer } from "./admin-api.ts";
+import { AlarmParts, type AlarmPart } from "./alarm-parts.ts";
 import { alarmTime } from "./alarm-time.ts";
 import { runReadOnlySql, type SqlQueryInput, type SqlQueryOutcome } from "./admin-sql.ts";
 import {
@@ -1267,6 +1268,20 @@ function withoutDeliveries(text: string): string | null {
   return kept.length === parsed.length ? text : JSON.stringify(kept);
 }
 
+/** How the arm reads when a part has work: as it is, or with a failure kept to that part (`AlarmParts.read`). */
+type ReadTime = (part: AlarmPart, f: () => void) => void;
+const readNow: ReadTime = (_part, f) => f();
+/** What the parts of an alarm turn that run jobs tell each other (`jobsTurn`, `suspectsTurn`). */
+interface AlarmJobs {
+  /** The platform runs this turn again. */
+  readonly retry: boolean;
+  /** How many ran. */
+  ran: number;
+  /** The rows of a kill's suspects at the turn's start, as JSON. Null: none. */
+  but: string | null;
+  /** The catalog registration failed in this turn (the due turn does not ask again). */
+  gateFailed: boolean;
+}
 /** One pass over due users of the session events (`applySessionUser`). */
 interface SessionPass {
   now: number;
@@ -2080,7 +2095,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (this.spentAlarm()) this.writeAlarm(now);
       return;
     }
-    const candidates = all ? this.alarmCandidates(now) : [...this.due.candidates(now), ...this.indexCandidate(now)];
+    const candidates = all ? this.alarmCandidates(now) : [...this.due.candidates(now).map((at) => this.parts.after("due", at)), ...this.indexCandidate(now)];
     if (!candidates.length) return;
     const target = Math.min(Math.max(Math.min(...candidates), now), now + MAX_ALARM_AHEAD_MS);
     // `lastArmed` stays unknown: the first arm after the boot sets its own target.
@@ -2290,9 +2305,16 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (open) this.markOpen(rec, !this.catalogMoved && this.legacy.status().maxRowid > 0);
   }
 
-  private indexCandidate(now: number): number[] {
-    const opens = this.mustOpen && this.bucketLayout() ? (this.openAgainAt ??= now + OPEN_INDEXES_RETRY_MS) : null;
-    return [opens, this.gidx.nextAt(now), this.proj.nextAt(now), this.pulls.nextAt(now)].filter((at) => at !== null);
+  private indexCandidate(now: number, read = readNow): number[] {
+    const at: number[] = [];
+    if (this.mustOpen && this.bucketLayout()) at.push((this.openAgainAt ??= now + OPEN_INDEXES_RETRY_MS));
+    for (const [part, sender] of [["indexes", this.gidx], ["projections", this.proj], ["projectionPulls", this.pulls]] as const) {
+      read(part, () => {
+        const next = sender.nextAt(now);
+        if (next !== null) at.push(this.parts.after(part, next));
+      });
+    }
+    return at;
   }
 
   /**
@@ -4622,7 +4644,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           },
         });
       } catch (e) {
-        console.error("ember: replicated tables: drain failed", e);
+        this.parts.fail("broadcast", e);
       } finally {
         this.bcastDraining = null;
         this.nextBcastAt = undefined;
@@ -6495,13 +6517,14 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * wrote nothing but `_jobs` (scheduler RPCs), so the outbox and the broadcast log are taken from the cache too when
    * known (other arms read them again, as they may be written without a commit: acks, the catalog). While the pull's next
    * time is unknown the stored alarm may be its own: it is only moved earlier (#482). An alarm turn's own arm is not
-   * held back: the alarm that woke it is spent.
+   * held back: the alarm that woke it is spent. `ofTurn` says that this is that arm: a part whose next time cannot be read
+   * then has one of its own (`AlarmParts.read`), and the others keep theirs. Any other caller gets the error, a commit above all.
    */
-  private armAlarm(notBefore?: number, jobsOnly = false): void {
+  private armAlarm(notBefore?: number, jobsOnly = false, ofTurn = false): void {
     // A shard that only reads (`readOnlyStop`): nothing is read from the newer runtime's tables, no alarm is set or deleted.
     if (this.readOnlyStop) return;
     const now = Date.now();
-    const candidates = this.alarmCandidates(now, jobsOnly);
+    const candidates = this.alarmCandidates(now, jobsOnly, ofTurn);
     // A refused shard runs nothing in its alarm, so every arm keeps the floor its alarm uses: without it, a call in
     // between (a settled action, a file operation) would bring the alarm back to an overdue job for a turn that does nothing.
     const floor = notBefore ?? (this.refused ? now + REFUSED_ALARM_MS : 0);
@@ -6566,92 +6589,150 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return time === null ? this.ctx.storage.deleteAlarm() : this.ctx.storage.setAlarm(time);
   }
 
-  /** `armAlarm`'s candidates: each subsystem's next time, of those that are known (see `armEarlier`). */
-  private alarmCandidates(now: number, jobsOnly = false): number[] {
+  /** `armAlarm`'s candidates: each subsystem's next time, of those that are known (see `armEarlier`). `ofTurn`: as there. */
+  private alarmCandidates(now: number, jobsOnly = false, ofTurn = false): number[] {
     this.maintNew = false;
     this.alarmStats.alarmArms++;
     const candidates: number[] = [];
+    /** `part` has work at `at`. */
+    const want = (part: AlarmPart, at: number) => candidates.push(this.parts.after(part, at));
+    const read: ReadTime = !ofTurn
+      ? readNow
+      : (part, f) => {
+          const again = this.parts.read(part, f);
+          if (again !== null) candidates.push(again);
+        };
     // `running` rows count too: their run_at is when they are given back if the object died mid-run.
-    if (this.nextJobAt === undefined) {
-      const at = Object.values(this.driver.exec(NEXT_JOB_AT_SQL).rows[0]!).filter((x) => x !== null).map(Number);
-      this.nextJobAt = at.length ? Math.min(...at) : null;
-      this.alarmStats.alarmJobReads++;
-    }
-    if (this.nextJobAt !== null) candidates.push(this.nextJobAt);
-    if (this.nextMaintAt === undefined || this.backfillDue === undefined) {
-      const maint = this.getMeta("next_maint");
-      this.nextMaintAt = maint === null ? null : Number(maint);
-      this.backfillDue = this.filling();
-      this.alarmStats.alarmMetaReads++;
-    }
-    if (this.nextMaintAt !== null) candidates.push(this.nextMaintAt);
-    if (this.backfillDue) candidates.push(now);
+    read("jobs", () => {
+      if (this.nextJobAt === undefined) {
+        const at = Object.values(this.driver.exec(NEXT_JOB_AT_SQL).rows[0]!).filter((x) => x !== null).map(Number);
+        this.nextJobAt = at.length ? Math.min(...at) : null;
+        this.alarmStats.alarmJobReads++;
+      }
+      if (this.nextJobAt !== null) this.jobCandidates(this.nextJobAt, want);
+    });
+    read("maintenance", () => {
+      if (this.nextMaintAt === undefined || this.backfillDue === undefined) {
+        const maint = this.getMeta("next_maint");
+        this.nextMaintAt = maint === null ? null : Number(maint);
+        this.backfillDue = this.filling();
+        this.alarmStats.alarmMetaReads++;
+      }
+      if (this.nextMaintAt !== null) want("maintenance", this.nextMaintAt);
+      if (!this.backfillDue) return;
+      if (!this.parts.until("backfill") && !this.parts.until("upgrade")) return void candidates.push(now);
+      // One of the two waits: the other's work does not.
+      if (this.getMeta("backfill") !== null) want("backfill", now);
+      if (this.getMeta(UPGRADE) !== null) want("upgrade", now);
+    });
     // The legacy table's batched deletion after `open` (catalog §9.2): one batch per alarm turn until it is empty.
-    if (this.catalogMoved && this.isReplicatedSource && (this.legacyDeleteDue ??= this.legacy.deletable())) candidates.push(now);
-    const gateAt = this.gateAlarmAt();
-    if (gateAt !== null) candidates.push(Math.max(gateAt, now));
-    const reregAt = this.reregAt();
-    if (reregAt !== null) candidates.push(Math.max(reregAt, now));
-    const reportAt = this.reportAlarmAt();
-    if (reportAt !== null) candidates.push(Math.max(reportAt, now));
-    if (this.nextFilesAt === undefined) {
-      this.nextFilesAt = this.files.nextGcAt(this.importNow());
-      this.alarmStats.alarmFileReads++;
-    }
-    if (this.nextFilesAt !== null) candidates.push(Math.max(this.nextFilesAt, now));
-    for (const at of [...this.blobs.nextAt(now), ...this.cold.nextAt(now)]) candidates.push(Math.max(at, now));
+    read("legacy", () => {
+      if (this.catalogMoved && this.isReplicatedSource && (this.legacyDeleteDue ??= this.legacy.deletable())) want("legacy", now);
+    });
+    read("gate", () => {
+      const at = this.gateAlarmAt();
+      if (at !== null) want("gate", Math.max(at, now));
+    });
+    read("registration", () => {
+      const at = this.reregAt();
+      if (at !== null) want("registration", Math.max(at, now));
+    });
+    read("reports", () => {
+      const at = this.reportAlarmAt();
+      if (at !== null) want("reports", Math.max(at, now));
+    });
+    read("files", () => {
+      if (this.nextFilesAt === undefined) {
+        this.nextFilesAt = this.files.nextGcAt(this.importNow());
+        this.alarmStats.alarmFileReads++;
+      }
+      if (this.nextFilesAt !== null) want("files", Math.max(this.nextFilesAt, now));
+    });
+    read("bodies", () => {
+      for (const at of this.blobs.nextAt(now)) want("bodies", Math.max(at, now));
+    });
+    read("cold", () => {
+      for (const at of this.cold.nextAt(now)) want("cold", Math.max(at, now));
+    });
     // #235: the Auth commands' pairs (nothing is read on a shard that never wrote one).
-    if (this.hasAuthCommands()) {
+    read("authCommands", () => {
+      if (!this.hasAuthCommands()) return;
       if (this.nextCmdAt === undefined) this.nextCmdAt = cmdNextAt(this.driver);
-      if (this.nextCmdAt !== null) candidates.push(Math.max(this.nextCmdAt, now));
-    }
-    // #217 c5c: the auth inbox and its restore audit, by construction on every arm (none at N = 1: nothing is read).
-    if (this.cfg.auth?.appSync) {
-      if (this.nextInboxAt === undefined) this.nextInboxAt = this.inboxAlarmAt();
-      if (this.nextInboxAt !== null) candidates.push(Math.max(this.nextInboxAt, now));
-    }
-    // #235: session events, only where the app subscribes to them (else nothing is read).
-    if (this.cfg.auth?.sessionEvents) {
-      if (this.nextSessionAt === undefined) this.nextSessionAt = this.sessionAlarmAt();
-      if (this.nextSessionAt !== null) candidates.push(Math.max(this.nextSessionAt, now));
-    }
-    if (this.hasExternal && !this.flushing) {
+      if (this.nextCmdAt !== null) want("authCommands", Math.max(this.nextCmdAt, now));
+    });
+    read("authEvents", () => {
+      // #217 c5c: the auth inbox and its restore audit, by construction on every arm (none at N = 1: nothing is read).
+      if (this.cfg.auth?.appSync) {
+        if (this.nextInboxAt === undefined) this.nextInboxAt = this.inboxAlarmAt();
+        if (this.nextInboxAt !== null) want("authEvents", Math.max(this.nextInboxAt, now));
+      }
+      // #235: session events, only where the app subscribes to them (else nothing is read).
+      if (this.cfg.auth?.sessionEvents) {
+        if (this.nextSessionAt === undefined) this.nextSessionAt = this.sessionAlarmAt();
+        if (this.nextSessionAt !== null) want("authEvents", Math.max(this.nextSessionAt, now));
+      }
+    });
+    read("outbox", () => {
+      if (!this.hasExternal || this.flushing) return;
       if (!jobsOnly || this.nextOutboxAt === undefined) {
         // At 0, "rows pending" reads as 0 (now, below): the cached value does not depend on when it was read.
         this.nextOutboxAt = outboxNextAt(this.driver, 0, this.outboxResendMs());
         this.alarmStats.alarmOutboxReads++;
       }
-      if (this.nextOutboxAt !== null) candidates.push(Math.max(this.nextOutboxAt, now));
-    }
-    const pub = this.replicated.size && this.isReplicatedSource ? this.publisher : null;
-    if (pub) {
-      this.bcastNew = false;
-      const at = pub.nextAt();
-      if (at !== null) candidates.push(Math.max(at, now));
-      if (pub.committed && (this.pushRowsLeft ??= this.driver.exec("SELECT 1 FROM _ember_bcast_targets LIMIT 1").rows.length > 0)) candidates.push(now);
-    }
-    // Push: no publisher, or one whose layout is not committed yet, once it booted (it fenced R2 first, §5.1).
-    if (this.pushArms()) {
-      this.bcastNew = false;
-      this.readyBroadcast();
-      if (!jobsOnly || this.nextBcastAt === undefined) {
-        this.nextBcastAt = nextBroadcastAt(this.driver);
-        this.alarmStats.alarmBcastReads++;
+      if (this.nextOutboxAt !== null) want("outbox", Math.max(this.nextOutboxAt, now));
+    });
+    read("broadcast", () => {
+      const pub = this.replicated.size && this.isReplicatedSource ? this.publisher : null;
+      if (pub) {
+        this.bcastNew = false;
+        const at = pub.nextAt();
+        if (at !== null) want("broadcast", Math.max(at, now));
+        if (pub.committed && (this.pushRowsLeft ??= this.driver.exec("SELECT 1 FROM _ember_bcast_targets LIMIT 1").rows.length > 0)) want("broadcast", now);
       }
-      if (this.nextBcastAt !== null) candidates.push(Math.max(this.nextBcastAt, now));
-    }
-    const pl = this.pullerMemo;
-    if (pl) {
-      const at = pl.alarmAt(this.pullLive(pl));
-      if (at !== null) candidates.push(Math.max(at, now));
-    }
+      // Push: no publisher, or one whose layout is not committed yet, once it booted (it fenced R2 first, §5.1).
+      if (this.pushArms()) {
+        this.bcastNew = false;
+        this.readyBroadcast();
+        if (!jobsOnly || this.nextBcastAt === undefined) {
+          this.nextBcastAt = nextBroadcastAt(this.driver);
+          this.alarmStats.alarmBcastReads++;
+        }
+        if (this.nextBcastAt !== null) want("broadcast", Math.max(this.nextBcastAt, now));
+      }
+    });
+    read("pull", () => {
+      const pl = this.pullerMemo;
+      const at = pl?.alarmAt(this.pullLive(pl)) ?? null;
+      if (at !== null) want("pull", Math.max(at, now));
+    });
     // Due indexes (due-indexes.md §3.4). On a refused migration they are not read (its tables may lack a binding's index),
     // but the shard keeps an alarm for them (§6.2): the deploy that fixes the schema wakes no shard whose bindings it
     // leaves as they were, so without one a row would wait for the next request.
-    if (!this.refused) for (const at of this.due.candidates(now)) candidates.push(Math.max(at, now));
-    else if (this.due.active || this.gidx.active || this.proj.active || this.pulls.active) candidates.push(now + REFUSED_ALARM_MS);
-    if (!this.refused) candidates.push(...this.indexCandidate(now));
+    if (this.refused) {
+      if (this.due.active || this.gidx.active || this.proj.active || this.pulls.active) candidates.push(now + REFUSED_ALARM_MS);
+      return candidates;
+    }
+    read("due", () => {
+      for (const at of this.due.candidates(now)) want("due", Math.max(at, now));
+    });
+    candidates.push(...this.indexCandidate(now, read));
     return candidates;
+  }
+
+  /**
+   * The jobs' times for the alarm, the first of which is `next`. While the jobs a turn lost, or the suspects of a kill, wait after a failure of
+   * their part, `next` may be one of theirs: then each kind has its own time.
+   */
+  private jobCandidates(next: number, want: (part: AlarmPart, at: number) => void): void {
+    const lost = this.parts.until("lost") > 0;
+    const held = this.parts.until("suspects") > 0;
+    if (!lost && !held) return want("jobs", next);
+    const running = this.driver.exec("SELECT run_at FROM _jobs WHERE state = 'running' ORDER BY run_at LIMIT 1").rows[0];
+    if (running) want("lost", running.run_at as number);
+    const suspects = held ? (this.jobKills.read()?.suspects ?? []) : [];
+    if (suspects.length) want("suspects", next);
+    const other = this.driver.exec(NEXT_DUE_JOB_SIZES_BUT_SQL, Number.MAX_SAFE_INTEGER, 1, JSON.stringify(suspects.map(([row]) => row))).rows[0];
+    if (other) want("jobs", other.run_at as number);
   }
 
   /** Whether the push layout's broadcast log asks the alarm for a turn. */
@@ -7085,7 +7166,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         console.warn(`ember: stuckAuthCommands: the commands to Auth shard ${s.target === CMD_KEYS_PAIR ? "? (their directory shard cannot be computed)" : s.target} have been failing since ${new Date(s.since).toISOString()} (head ${s.head}; retried, never parked): ${s.error ?? "?"}`);
       }
     } catch (e) {
-      console.error("ember: the Auth commands turn failed", e);
+      this.parts.fail("authCommands", e);
     } finally {
       this.nextCmdAt = undefined;
     }
@@ -7264,7 +7345,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         await this.applyInboxUser(userId, () => inboxReconciled(this.driver, row, answer, Date.now()));
       }
     } catch (e) {
-      console.error(`ember: auth inbox turn failed (retried by the next alarm): ${errInfo(e, "internal").message}`);
+      this.parts.fail("authEvents", e);
     } finally {
       this.nextInboxAt = undefined;
     }
@@ -7409,7 +7490,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       }
       await this.askAll(pass);
     } catch (e) {
-      console.error(`ember: auth inboxes' last turn failed (retried by the next alarm): ${errInfo(e, "internal").message}`);
+      this.parts.fail("authEvents", e);
     }
     this.nextInboxAt = undefined;
     this.nextSessionAt = undefined;
@@ -7607,7 +7688,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       }
       await this.askAll(pass);
     } catch (e) {
-      console.error(`ember: session events turn failed (retried by the next alarm): ${errInfo(e, "internal").message}`);
+      this.parts.fail("authEvents", e);
     } finally {
       this.nextSessionAt = undefined;
     }
@@ -8022,6 +8103,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return new ActionRunner(this.cfg, this.env, raw, { ...(this.shardName ? { local: this.shardName, misnamed: !isShardId(this.env, this.ctx.id, this.shardName) } : {}), ...(this.alarmBudget ? { budget: this.alarmBudget } : {}) });
   }
 
+  /** The parts of the alarm's turn: each fails by itself. */
+  private readonly parts = new AlarmParts(() => this.shardName ?? "?", () => this.readOnlyStop !== null);
+
   override async alarm(info?: AlarmInvocationInfo): Promise<void> {
     // Never throw: retries are counted per job, not by the platform's 6 alarm retries.
     const started = Date.now();
@@ -8034,10 +8118,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.unarmed = false;
     this.resetAlarmCache();
     this.alarmBudget = invocationBudget();
-    let ran = 0;
-    /** The catalog registration failed in this turn (the due turn does not ask again). */
-    let gateFailed = false;
-    let commands: Promise<void> | undefined;
+    const { parts } = this;
+    parts.beginTurn();
+    let commands: Promise<unknown> | undefined;
     /** What this turn does about jobs whose turn was killed (`jobTurn`). */
     let kind: JobTurn | undefined;
     turn: try {
@@ -8061,40 +8144,110 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         // The jobs go on all the same.
         console.error("ember: the delivery to the index buckets could not begin", e);
       }
-      kind = await this.jobTurn(retry);
-      // A turn after a kill, a job's or a subscriber's, runs neither: the platform drops an alarm that fails 7 times in a row.
-      if (await this.recordSubscriberKill()) kind = "record";
+      // Without this record nothing of the app runs (alarm-parts.ts): a turn that records, no more.
+      kind = (await parts.run("kills", async () => {
+        const jobs = await this.jobTurn(retry);
+        // A turn after a kill, a job's or a subscriber's, runs neither: the platform drops an alarm that fails 7 times in a row.
+        return (await this.recordSubscriberKill()) ? "record" : jobs;
+      })) ?? "record";
       if (JOB_TEST_FLAG) jobKillTest.onTurn?.(this.shardName ?? "", kind, retry);
       // An app alarm is a request (§6.1): a due pull check runs first (up to `waitMs`). The live-subscription alarm's own
       // check is this one too (D-55).
-      const pulling = this.pullGate();
-      if (pulling) await pulling;
+      await parts.run("pull", () => this.pullGate() ?? undefined);
       if (kind === "suspect") {
-        this.suspectNext = false;
-        const job = this.nextSuspect(true);
-        if (job) await this.runMarkedJobs([job], true);
-        break turn;
+        if (parts.waits("suspects")) kind = "normal";
+        else {
+          this.suspectNext = false;
+          await parts.run("suspects", async () => {
+            const job = this.nextSuspect(true);
+            if (job) await this.runMarkedJobs([job], true);
+          });
+          break turn;
+        }
       }
       // A crash mid-dispatch can leave action jobs 'running'; give them back to the queue.
       // (`run_at` of a running job is its start + RUNNING_RECOVERY_MS: an index range, not a scan of `updated_at`.)
-      this.giveBackLostActions();
-      if (this.getMeta("backfill") !== null) this.backfillTurn();
-      if (this.getMeta(UPGRADE) !== null) this.upgradeTurn();
-      // The shard's action route (partition), once per turn: it depends only on the env and the shard name.
-      let actionRoute: QueueRoute | undefined;
-      const routeActions = () => (actionRoute ??= routeQueue(this.env, "actions", this.shardName ?? ""));
-      /** Mutation jobs committed in this turn of the event loop. */
-      let mutated = false;
-      /** A turn before was killed: mutation jobs run under a marker. The suspects are left for the end. */
-      const suspects = this.jobKills.read()?.suspects;
-      const but = suspects?.length ? JSON.stringify(suspects.map(([row]) => row)) : null;
-      /** A job ran after a sign of a kill. Its row or marker is durable, its outcome only at the next `sync()`: so each job after it waits for one too, or a kill there is charged to it. */
-      let marked = false;
-      /** The one rule of when a job, mutation or action, gets its trace first (§11.1). */
-      const careful = (job: Record<string, unknown>, now: number) =>
-        // Late, by its time or by the last write of its row (`runAt` may name a time long past).
-        retry || but !== null || marked || wasKilled(job) || now - Math.max(job.run_at as number, job.updated_at as number) > LATE_JOB_MS;
-      while (kind === "normal" && ran < MAX_JOBS_PER_ALARM) {
+      await parts.run("lost", () => this.giveBackLostActions());
+      await parts.run("backfill", () => {
+        if (this.getMeta("backfill") !== null) this.backfillTurn();
+      });
+      await parts.run("upgrade", () => {
+        if (this.getMeta(UPGRADE) !== null) this.upgradeTurn();
+      });
+      const jobs: AlarmJobs = { retry, ran: 0, but: null, gateFailed: false };
+      if (kind === "normal") await parts.run("jobs", () => this.jobsTurn(jobs));
+      if (JOB_TEST_FLAG && jobKillTest.afterJobs?.(this.shardName ?? "", kind)) this.ctx.abort("test: the isolate died in a task");
+      await parts.run("due", () => (this.due.active ? this.dueTurn(jobs.gateFailed) : undefined));
+      if (kind === "normal") await parts.run("authEvents", () => this.authEventsTurn(retry, started));
+      // #235: started here, awaited once the turn's own work is done: an Auth DO that does not answer (10 s) delays
+      // neither maintenance nor the outbox nor publishing. It records in its own transactions.
+      commands = parts.run("authCommands", () => (this.hasAuthCommands() ? this.authCommandsTurn() : undefined));
+      // It is awaited after the others: until then nobody else hears of a stop.
+      commands.catch(() => undefined);
+      await parts.run("maintenance", () => {
+        const maint = this.getMeta("next_maint");
+        return maint !== null && Number(maint) <= Date.now() ? this.maintenance() : undefined;
+      });
+      await parts.run("files", () => this.filesGc());
+      await parts.run("bodies", () => this.blobs.collect());
+      await parts.run("cold", () => this.cold.turn(Date.now()));
+      await parts.run("outbox", () => (this.hasExternal ? this.flushOutbox() : undefined));
+      await parts.run("broadcast", () => (this.replicated.size && this.isReplicatedSource ? this.broadcastTurn() : undefined));
+      await parts.run("gate", () => this.gateAlarm());
+      await parts.run("reports", () => this.dirReportsAlarm());
+      // A registered shard's re-registration at its `dir_rereg_at` (catalog §4.3), even while idle.
+      await parts.run("registration", () => (this.shardName && !this.isReplicatedSource && this.reregAt() !== null && this.reregDue() ? this.registerInCatalog(false) : undefined));
+      await parts.run("legacy", () => {
+        if (this.catalogMoved && this.isReplicatedSource) this.legacyDeleteDue = this.legacy.deleteBatch();
+      });
+      // The suspects no kill was charged to, one after the other, last: a kill takes back nothing of the above.
+      if (kind === "normal") await parts.run("suspects", () => this.suspectsTurn(jobs, started));
+    } catch (e) {
+      console.error("ember: alarm failed", e);
+    }
+    try {
+      // Whatever that turn did, the suspects it left get the next one.
+      if (kind === "normal") this.suspectNext = this.jobKills.read() !== null;
+      // Before the alarm is armed: what the send recorded (a backoff, an `onComplete` job) is what it is armed from.
+      await commands;
+      this.alarmBudget = null;
+      // The rows of projections that are due, for a second at most: the platform runs this turn again if `map` kills it.
+      await parts.run("projections", () => this.proj.turn(retry));
+      await parts.run("projectionPulls", () => this.pulls.turn());
+      // Not awaited: the platform runs no alarm while this one goes on, and a resend is long. The arm below stands behind it.
+      await parts.run("indexes", () => this.gidx.endTurn());
+      if (this.openAgainAt !== null && this.openAgainAt <= Date.now() && this.mustOpen) this.ctx.waitUntil(this.openIndexes(GATE_ATTEMPT_MS));
+    } catch (e) {
+      console.error("ember: the end of the alarm failed", e);
+    }
+    this.alarmBudget = null;
+    // The turn's own arm replaces whatever it, or a call meanwhile, armed.
+    this.lastArmed = undefined;
+    this.storedAlarm = null;
+    this.resetAlarmCache();
+    // The shard keeps an alarm whatever fails.
+    const again = parts.read("the next alarm", () => this.armAlarm(undefined, false, true));
+    if (again !== null && !this.readOnlyStop) this.writeAlarm(again);
+  }
+
+  /** The due jobs of an alarm turn, but for the suspects of a kill (`turn.but`), which are left for the end. */
+  private async jobsTurn(turn: AlarmJobs): Promise<void> {
+    // The shard's action route (partition), once per turn: it depends only on the env and the shard name.
+    let actionRoute: QueueRoute | undefined;
+    const routeActions = () => (actionRoute ??= routeQueue(this.env, "actions", this.shardName ?? ""));
+    /** Mutation jobs committed in this turn of the event loop. */
+    let mutated = false;
+    /** A turn before was killed: mutation jobs run under a marker. */
+    const suspects = this.jobKills.read()?.suspects;
+    const but = (turn.but = suspects?.length ? JSON.stringify(suspects.map(([row]) => row)) : null);
+    /** A job ran after a sign of a kill. Its row or marker is durable, its outcome only at the next `sync()`: so each job after it waits for one too, or a kill there is charged to it. */
+    let marked = false;
+    /** The one rule of when a job, mutation or action, gets its trace first (§11.1). */
+    const careful = (job: Record<string, unknown>, now: number) =>
+      // Late, by its time or by the last write of its row (`runAt` may name a time long past).
+      turn.retry || but !== null || marked || wasKilled(job) || now - Math.max(job.run_at as number, job.updated_at as number) > LATE_JOB_MS;
+    try {
+      while (turn.ran < MAX_JOBS_PER_ALARM) {
         const now = Date.now();
         const job = this.dueJobs(now, 1, but)[0];
         if (!job) break;
@@ -8105,12 +8258,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           await new Promise((next) => setTimeout(next, 0));
           continue;
         }
-        const room = MAX_JOBS_PER_ALARM - ran;
+        const room = MAX_JOBS_PER_ALARM - turn.ran;
         if (job.kind === "action") {
           const route = this.cfg.dispatchAction ? undefined : routeActions();
           const batchable = typeof (route?.producer as ActionQueue | undefined)?.sendBatch === "function";
           const batch = room > 1 && batchable && this.queuesAction(job) ? this.dueRun(now, Math.min(ACTION_JOB_GROUP, room), (j) => j.kind === "action" && this.queuesAction(j), but) : [job];
-          ran += batch.length;
+          turn.ran += batch.length;
           if (batch.length > 1) await this.dispatchActionJobs(batch, route!);
           else {
             const traced = careful(job, now);
@@ -8123,7 +8276,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           // mutations, gated on their own). Re-select after awaiting so a job canceled during registration never runs.
           if (this.gatedOnCatalog()) {
             if (!(await this.catalogReadyForJobs())) {
-              gateFailed = true;
+              turn.gateFailed = true;
               this.deferMutationJobs(Date.now());
             }
             continue;
@@ -8132,70 +8285,45 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           const mutation = (j: Record<string, unknown>) => j.kind !== "action";
           if (careful(job, now)) {
             marked = true;
-            ran += await this.runMarkedJobs(this.dueHead(now, limit, mutation, but), false);
+            turn.ran += await this.runMarkedJobs(this.dueHead(now, limit, mutation, but), false);
             continue;
           }
           const batch = room > 1 ? this.dueRun(now, limit, mutation, but) : [job];
-          ran += this.runFirstJobs(batch, batch.length);
+          turn.ran += this.runFirstJobs(batch, batch.length);
           mutated = true;
         }
       }
+    } finally {
       // A kill in a later task must not bring the last marker back.
       if (marked) await this.ctx.storage.sync();
-      if (JOB_TEST_FLAG && jobKillTest.afterJobs?.(this.shardName ?? "", kind)) this.ctx.abort("test: the isolate died in a task");
-      if (this.due.active) await this.dueTurn(gateFailed);
-      if (kind === "normal") await this.authEventsTurn(retry, started);
-      // #235: started here, awaited once the turn's own work is done: an Auth DO that does not answer (10 s) delays
-      // neither maintenance nor the outbox nor publishing. It never rejects, and records in its own transactions.
-      if (this.hasAuthCommands()) commands = this.authCommandsTurn();
-      const maint = this.getMeta("next_maint");
-      if (maint !== null && Number(maint) <= Date.now()) await this.maintenance();
-      await this.filesGc();
-      await this.blobs.collect();
-      this.cold.turn(Date.now());
-      if (this.hasExternal) await this.flushOutbox();
-      if (this.replicated.size && this.isReplicatedSource) {
-        const pub = this.publisher;
-        const at = pub?.nextAt();
-        if (pub && at !== null && at !== undefined && at <= Date.now()) await pub.turn();
-        if (!pub || (!pub.committed && pub.isBooted)) await this.drainReplicated();
-        if (pub?.committed) this.dropPushRows();
-      }
-      await this.gateAlarm();
-      await this.dirReportsAlarm();
-      // A registered shard's re-registration at its `dir_rereg_at` (catalog §4.3), even while idle.
-      if (this.shardName && !this.isReplicatedSource && this.reregAt() !== null && this.reregDue()) await this.registerInCatalog(false);
-      if (this.catalogMoved && this.isReplicatedSource) this.legacyDeleteDue = this.legacy.deleteBatch();
-      // The suspects no kill was charged to, one after the other, last: a kill takes back nothing of the above.
-      if (kind === "normal" && but !== null && this.gatedOnCatalog() && this.nextSuspect(true) && (gateFailed || !(await this.catalogReadyForJobs()))) this.deferMutationJobs(Date.now());
-      let tried = false;
-      while (kind === "normal" && but !== null && ran < MAX_JOBS_PER_ALARM && Date.now() - started < SUSPECTS_TURN_MS) {
+    }
+  }
+
+  /** The suspects of a kill that none was charged to yet, one after the other. */
+  private async suspectsTurn(turn: AlarmJobs, started: number): Promise<void> {
+    if (turn.but === null) return;
+    if (this.gatedOnCatalog() && this.nextSuspect(true) && (turn.gateFailed || !(await this.catalogReadyForJobs()))) this.deferMutationJobs(Date.now());
+    let tried = false;
+    try {
+      while (turn.ran < MAX_JOBS_PER_ALARM && Date.now() - started < SUSPECTS_TURN_MS) {
         const job = this.nextSuspect(false);
         if (!job) break;
-        ran += await this.runMarkedJobs([job], false);
         tried = true;
+        turn.ran += await this.runMarkedJobs([job], false);
       }
+    } finally {
       // The Auth commands and the alarm are still to come.
       if (tried) await this.ctx.storage.sync();
-    } catch (e) {
-      console.error("ember: alarm failed", e);
     }
-    // Whatever that turn did, the suspects it left get the next one.
-    if (kind === "normal") this.suspectNext = this.jobKills.read() !== null;
-    // Before the alarm is armed: what the send recorded (a backoff, an `onComplete` job) is what it is armed from.
-    if (commands) await commands;
-    this.alarmBudget = null;
-    // The rows of projections that are due, for a second at most: the platform runs this turn again if `map` kills it.
-    await this.proj.turn(retry);
-    this.pulls.turn();
-    // Not awaited: the platform runs no alarm while this one goes on, and a resend is long. The arm below stands behind it.
-    this.gidx.endTurn();
-    if (this.openAgainAt !== null && this.openAgainAt <= Date.now() && this.mustOpen) this.ctx.waitUntil(this.openIndexes(GATE_ATTEMPT_MS));
-    // The turn's own arm replaces whatever it, or a call meanwhile, armed.
-    this.lastArmed = undefined;
-    this.storedAlarm = null;
-    this.resetAlarmCache();
-    this.armAlarm();
+  }
+
+  /** `global:main`'s part of an alarm turn: the replicated tables' next publish, or the push layout's log. */
+  private async broadcastTurn(): Promise<void> {
+    const pub = this.publisher;
+    const at = pub?.nextAt();
+    if (pub && at !== null && at !== undefined && at <= Date.now()) await pub.turn();
+    if (!pub || (!pub.committed && pub.isBooted)) await this.drainReplicated();
+    if (pub?.committed) this.dropPushRows();
   }
 
   /**
@@ -8481,7 +8609,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       // A query that failed with IndexNotReady may work now.
       if (p.indexReady) this.publish(this.version, [], undefined, true);
     } catch (e) {
-      console.error("ember: backfill step failed", e);
+      this.parts.fail("backfill", e);
     }
   }
 
@@ -8626,7 +8754,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       } while (this.flushAgain);
     };
     this.flushing = run()
-      .catch((e) => console.error("ember: outbox flush failed", e))
+      .catch((e) => this.parts.fail("outbox", e))
       .finally(() => {
         this.flushing = null;
         this.lastArmed = undefined;

@@ -602,6 +602,10 @@ Suspects go last in a normal turn, so other jobs, due indexes, maintenance and f
 durable before it starts. If a retry finds suspects and no marker, something else killed the last turn, and one suspect goes first that time: a
 task that always dies must not hold them back.
 
+**A part that throws** is no kill: it is logged and waits, and the others go on (#927, `packages/runtime/src/alarm-parts.ts`). Only what needs it is left
+out with it: no job, session event or suspect runs while a kill cannot be put on record, and no suspect after a job that failed outside its own handling,
+whose marker the next turn has to find.
+
 **The boot of the next turn** must leave the platform's retry alone, or neither the pace of the kills nor the signs of 11.1 hold (§2).
 
 **Due rows** had the fault of 11.1 too: a task that died right after a due batch brought its marker back, and the rows were charged. The due turn

@@ -54,7 +54,10 @@ function wiring(src: string): string[] {
   const from = methods.get("alarmCandidates");
   if (!from) return [...problems, "no Shard.alarmCandidates"];
   if (!assigns(from, "this.inboxAlarmAt()")) problems.push("alarmCandidates does not read the inbox's next time");
-  if (!calls(from, "candidates.push").some((c) => text(c).includes("this.nextInboxAt"))) problems.push("alarmCandidates does not push the inbox's time as a candidate");
+  // `want(part, at)` puts a part's time among the candidates (#927: never before the wait of a part that failed).
+  const want = all(from, (x) => ts.isVariableDeclaration(x) && text(x.name) === "want")[0];
+  if (!calls(want, "candidates.push").some((c) => text(c).includes("this.parts.after(part,at)"))) problems.push("alarmCandidates' `want` does not push a candidate");
+  if (!calls(from, "want").some((c) => text(c) === 'want("authEvents",Math.max(this.nextInboxAt,now))')) problems.push("alarmCandidates does not push the inbox's time as a candidate");
   if (!all(from, (x) => ts.isReturnStatement(x) && !!x.expression && text(x.expression) === "candidates").length) problems.push("alarmCandidates does not return its candidates");
   for (const [name, o] of Object.entries(RESETS)) {
     const body = methods.get(name);
@@ -113,11 +116,15 @@ describe("the auth inbox's alarm wiring in Shard (review A m6)", () => {
   };
 
   it("seeded: the candidate removed (the manual seed of round 1)", () => {
-    expect(wiring(seeded("if (this.nextInboxAt !== null) candidates.push(Math.max(this.nextInboxAt, now));", ""))).toEqual(["alarmCandidates does not push the inbox's time as a candidate"]);
+    expect(wiring(seeded('if (this.nextInboxAt !== null) want("authEvents", Math.max(this.nextInboxAt, now));', ""))).toEqual(["alarmCandidates does not push the inbox's time as a candidate"]);
+  });
+
+  it("seeded: what the parts want is not a candidate", () => {
+    expect(wiring(seeded("=> candidates.push(this.parts.after(part, at));", "=> void this.parts.after(part, at);"))).toEqual(["alarmCandidates' `want` does not push a candidate"]);
   });
 
   it("seeded: armAlarm does not take the candidates", () => {
-    expect(wiring(seeded("const candidates = this.alarmCandidates(now, jobsOnly);", "const candidates: number[] = [];"))).toEqual(["armAlarm does not arm from alarmCandidates"]);
+    expect(wiring(seeded("const candidates = this.alarmCandidates(now, jobsOnly, ofTurn);", "const candidates: number[] = [];"))).toEqual(["armAlarm does not arm from alarmCandidates"]);
   });
 
   it("seeded: a delivery keeps the cached time", () => {
