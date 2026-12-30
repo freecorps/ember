@@ -108,6 +108,10 @@ describe("symbolicate", () => {
     await symbolicate(a, async () => ({ map, key: "k" }));
     await symbolicate(b, async () => ({ map, key: "k" }));
     expect(await fingerprintOf(a)).toBe(await fingerprintOf(b));
+    // By the error alone, as without a stack, wherever it was thrown.
+    const byError = (e: SentryEvent) => fingerprintOf({ ...e, fingerprint: ["{{ error.type }}", "{{ error.value }}", "x"] });
+    const bare = { exception: { values: a.exception!.values!.map(({ stacktrace: _, ...v }) => v) }, fingerprint: ["{{ default }}", "x"] } as SentryEvent;
+    expect([await byError(a), await byError(build("https://cdn.example.com/assets/other.js", 21))]).toEqual(Array(2).fill(await fingerprintOf(bare)));
   });
 
   it("artifact names: URL path, app:/// bundles, absolute and relative paths", () => {

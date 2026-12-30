@@ -131,7 +131,8 @@ describe("sentry in workerd", () => {
     const call = (kind: string, fn: string, args: object = {}) => SELF.fetch(`http://ember/api/${kind}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ fn, args, shard: "global:main" }) });
     // The caller's answer is what it was without the hook.
     const m = await call("mutation", "boom:mutation");
-    expect(((await m.json()) as { ok: boolean; error: { code: string } }).error.code).toBe("Error");
+    const said = ((await m.json()) as { error: { code: string; message: string } }).error;
+    expect(said).toEqual({ code: "Error", message: expect.stringContaining("null") });
     // Bodies read to the end (the report does not depend on it: shards report after answering, through waitUntil).
     await (await call("query", "boom:query")).text();
     const a = (await (await call("action", "boom:action")).json()) as { ok: boolean };
@@ -141,11 +142,13 @@ describe("sentry in workerd", () => {
     await vi.waitFor(() => expect(probes.reports.map((r) => `${r.kind} ${r.fn}`).sort()).toEqual(["action boom:action", "mutation boom:mutation", "query boom:query"]), { timeout: 5000 });
     const action = probes.reports.find((r) => r.kind === "action")!;
     expect(action.stack).toContain("TypeError");
-    expect(probes.reports.find((r) => r.kind === "mutation")).toMatchObject({ shard: "global:main", code: "Error", message: expect.stringContaining("null") });
+    // A shard's as an action's: what was thrown, and where.
+    expect(probes.reports.find((r) => r.kind === "mutation")).toMatchObject({ shard: "global:main", code: "Error", name: "TypeError", message: expect.stringContaining("null"), stack: expect.stringMatching(/^TypeError: .*\n +at /) });
+    expect(probes.reports.find((r) => r.kind === "query")).toMatchObject({ name: "SyntaxError", stack: expect.stringMatching(/^SyntaxError: .*\n +at /) });
     // One event per report, on the sentry queue: grouped by the function and tagged.
     await vi.waitFor(() => expect(probes.sent).toHaveLength(3));
     const ev = probes.sent.find((q) => (q.event?.tags as Record<string, string> | undefined)?.["ember.function"] === "boom:mutation")!;
-    expect(ev.event).toMatchObject({ release: "api@1", fingerprint: ["{{ default }}", "boom:mutation"], transaction: "boom:mutation", tags: { "ember.kind": "mutation", "ember.shard": "global:main" } });
+    expect(ev.event).toMatchObject({ release: "api@1", exception: { values: [{ type: "TypeError" }] }, fingerprint: ["{{ error.type }}", "{{ error.value }}", "boom:mutation"], transaction: "boom:mutation", tags: { "ember.kind": "mutation", "ember.shard": "global:main" } });
     // The consumer groups them into three issues.
     await deliver(probes.sent.splice(0));
     const n = await runInDurableObject(stub(), async (_o, state) => state.storage.sql.exec(`SELECT COUNT(*) AS n FROM "sentry$issues" WHERE "release" = 'api@1'`).one().n);

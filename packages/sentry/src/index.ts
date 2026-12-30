@@ -71,6 +71,7 @@ export interface FunctionErrorReport {
   shard: string;
   code: string;
   message: string;
+  name?: string;
   stack?: string;
   at: number;
 }
@@ -85,12 +86,13 @@ export function sentryErrorReporter(o: { project: string; install?: string; rele
   return async (r, env) => {
     const q = env[binding] as QueueLike | undefined;
     if (!q || typeof q.send !== "function") return;
-    const err = Object.assign(new Error(r.message), { name: r.code });
+    const err = Object.assign(new Error(r.message), { name: r.code === "Error" && r.name ? r.name : r.code });
     if (r.stack) err.stack = r.stack;
     else delete (err as { stack?: string }).stack;
     const event = eventFromError(err, { platform: "node", now: r.at, handled: false, tags: { "ember.function": r.fn, "ember.kind": r.kind, "ember.shard": r.shard }, ...(o.release ? { release: o.release } : {}), ...(o.environment ? { environment: o.environment } : {}) });
-    // Grouped by function and error, wherever the stack is (the runtime may not have one).
-    event.fingerprint = ["{{ default }}", r.fn];
+    // Grouped by function and error. A shard's by its text and not by its frames, whose names change with each deploy of
+    // an app that uploads no source maps.
+    event.fingerprint = r.kind === "action" || r.kind === "http" ? ["{{ default }}", r.fn] : ["{{ error.type }}", "{{ error.value }}", r.fn];
     event.transaction = r.fn;
     const msg: QueuedEvent = { v: 1, project: o.project, id: event.event_id ?? eventId(), receivedAt: r.at, event };
     await q.send(msg, { contentType: "json" });

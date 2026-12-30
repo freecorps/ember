@@ -10,7 +10,7 @@ import { CLASSIC_STORAGE, dbIndexesOf, docKey, indexFields, indexKey, readSetFie
 import { failUpgrade, planUpgrade, queueUpgrade, upgradeStates, upgradeStep, type UpgradeEstimate, type UpgradeOptions, type UpgradeProgress, type UpgradeState } from "./upgrade.ts";
 import { stopUpgrade, upgradeTables } from "./upgrade-state.ts";
 import { rowidAt, rowidOf, rowidOfId, slotOf, storageWith, STORAGE_FORMAT_CONVERTED, storageConverted, storageAhead, storageTooNew, timeOf } from "./storage.ts";
-import { AppError, EmberError, errorInfo, type WireError } from "./errors.ts";
+import { AppError, EmberError, errorInfo, type UnavailableData, type WireError } from "./errors.ts";
 import { BlobBodies, type BlobReader, type MutationBlobs } from "./blob-bodies.ts";
 import { blobPlan, BLOBS_KEPT, BlobStore, newBlobTx, noteBodies, shapeHasRefs, type BlobBacklog, type BlobPlan, type BlobTx } from "./blobs.ts";
 import { collectFiles, FILES_DDL, FILES_TABLE, FileStore, shapeHasFiles, type FileStoreOptions, type StorageReader, type StorageWriter } from "./files.ts";
@@ -2631,7 +2631,7 @@ class EngineImpl implements Engine {
     if (me === undefined || me === null || me === REPLICATED_SOURCE || (kind !== undefined && shardKindOf(me) !== kind)) {
       throw new EmberError("WrongShard", `ctx.auth.user() reads the copy of Better Auth's users that an organization's shard has, and ${me ?? "this shard"} has none: run the function there (shard: { ${kind ?? "org"}: fromAuth("org") }), or use ctx.auth.getUserIdentity()`);
     }
-    throw new EmberError("Unavailable", `ctx.auth.user(): the copy of Better Auth's users has not reached ${me} yet (only an organization's shard gets one): try again`);
+    throw new EmberError("Unavailable", `ctx.auth.user(): the copy of Better Auth's users has not reached ${me} yet (only an organization's shard gets one): try again`, { reason: "copying" } satisfies UnavailableData);
   }
 
   // ------------------------------------------------------------------------------------------ functions

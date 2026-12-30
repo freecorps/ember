@@ -426,6 +426,8 @@ describe("ctx.auth.user()", () => {
     expect(code(() => seeded("global:main").runQuery("t:me", {}, as("u1")))).toBe("WrongShard");
     expect(code(() => seeded("org:acme").runQuery("t:me", {}, as("u1")))).toBe("Unavailable");
     expect(code(() => seeded("org:acme").runQuery("t:gated", {}, as("u1")))).toBe("Unavailable");
+    // The reason that keeps a state which ends by itself from the app's `onError`.
+    expect(() => seeded("org:acme").runQuery("t:me", {}, as("u1"))).toThrow(expect.objectContaining({ data: { reason: "copying" } }));
     // While the first copy arrives, a row that is here answers; a missing one may still come.
     const half = seeded("org:acme");
     deliver(half, {});

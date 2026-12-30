@@ -206,11 +206,21 @@ export function groupingComponents(e: SentryEvent, maxFrames = 5): string[] {
   return [`message:${normalizeMessage(messageOf(e))}`];
 }
 
-/** `event.fingerprint` (with `{{ default }}` expanded) or the default grouping, hashed (32 hex). */
+/**
+ * `event.fingerprint` (with Sentry's `{{ default }}`, `{{ error.type }}` and `{{ error.value }}` expanded) or the default
+ * grouping, hashed (32 hex). The two of the error are the parts that the default has for one without a stack.
+ */
 export async function fingerprintOf(e: SentryEvent): Promise<string> {
   const def = groupingComponents(e);
   const custom = Array.isArray(e.fingerprint) && e.fingerprint.length ? e.fingerprint.map(String) : null;
-  const parts = custom ? custom.flatMap((p) => (/^\{\{\s*default\s*\}\}$/.test(p) ? def : [`custom:${p}`])) : def;
+  const x = e.exception?.values?.at(-1);
+  const expand = (p: string): string[] => {
+    const name = /^\{\{\s*(default|error\.type|error\.value)\s*\}\}$/.exec(p)?.[1];
+    if (name === "default") return def;
+    if (name && x) return [name === "error.type" ? `type:${x.type ?? "Error"}` : `value:${normalizeMessage(x.value ?? "")}`];
+    return [`custom:${p}`];
+  };
+  const parts = custom ? custom.flatMap(expand) : def;
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(parts.join("\n")));
   return [...new Uint8Array(digest).slice(0, 16)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
