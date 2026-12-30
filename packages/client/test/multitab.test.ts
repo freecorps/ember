@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeClient, messagesServer, SHARD, until as untilRealTime } from "./helpers.ts";
 import { elapse, hubLoadTracker, settled, until, useRealTime, useSimulatedTime } from "./sim-time.ts";
 import { FakeBrowser, FakeFunctionError, type FakeTab } from "../src/testing.ts";
-import { multiTabSupported, unsafeRef, type EmberClientOptions, type QueryReference, type QuerySnapshot } from "../src/index.ts";
+import { multiTabSupported, unsafeRef, watchAuth, type EmberClientOptions, type QueryReference, type QuerySnapshot } from "../src/index.ts";
 import { createMultiTab, multiTab, socketIdentityKey, type LockManagerLike, type MultiTabOptions } from "../src/multitab.ts";
 import { encodeJson } from "@freecorps/ember-values";
 import { MemoryPendingStorage } from "../src/storage.ts";
@@ -899,6 +899,31 @@ describe("multiTab: identity, expiry and routing guarantees", () => {
     expect(sentOf(refused[0]!, "auth")).toHaveLength(0);
   });
 
+  it("a hello the shard refused is said to the tabs that have its token: another tab of the same user goes on with its own", async () => {
+    const browser = new FakeBrowser();
+    const exp = Math.floor(Date.now() / 1000) + 1000;
+    const server = messagesServer({ verify: (t) => (payloadOf(t) as { jti?: string }).jti === "bad" ? null : verifyJwt(t) });
+    const bad = jwt({ sub: "alice", jti: "bad", exp });
+    const tabs = { name: "refused-other" };
+    const o = { refreshAuthBeforeExpiryMs: false as const, tabs };
+    const a = tabClient(browser, server, { ...o, auth: () => bad, holdNew: true });
+    await until(() => a.client.tabRole === "leader");
+    const same = tabClient(browser, server, { ...o, auth: () => bad });
+    const good = tabClient(browser, server, { ...o, auth: () => jwt({ sub: "alice", jti: "good", exp }) });
+    const auth = watchAuth(good.client);
+    const states: string[] = [];
+    auth.subscribe(() => void states.push(auth.getSnapshot().status));
+    const sent = toLeader(browser, tabs.name);
+    const [wa, ws, wg] = [a, same, good].map((t) => watch(t.client, me)) as [ReturnType<typeof watch>, ReturnType<typeof watch>, ReturnType<typeof watch>];
+    await until(() => a.sockets.length === 1 && sentOf(a.sockets[0]!, "hello").length === 1 && sent("hello") === 2);
+    a.sockets[0]!.release();
+    await until(() => wa.ok() && ws.ok() && wg.value() === "alice");
+    expect([wa.value(), ws.value(), states.includes("refused")]).toEqual([null, null, false]);
+    expect(wg.seen.every((x) => x.value === undefined || x.value === "alice")).toBe(true);
+    // The two whose token it was stay together: one socket for them, one for the other.
+    expect(shardSockets(server)).toHaveLength(2);
+  });
+
   it("an observer that closes the client when it becomes leader frees the lock: the next tab leads", async () => {
     const browser = new FakeBrowser();
     const server = messagesServer();
@@ -1215,6 +1240,50 @@ describe("multiTab: the leader's frames to the shard", () => {
       }
     } finally {
       raw.close();
+    }
+  });
+
+  it("a refusal of the token in the upgrade is said to the tabs that offered it, whatever token their `hello` had", async () => {
+    const tab = new FakeBrowser().tab();
+    const shared: FakeShared[] = [];
+    class FakeShared {
+      readyState = 0;
+      onopen: ((e: unknown) => void) | null = null;
+      onmessage: ((e: { data: unknown }) => void) | null = null;
+      onclose: ((e: unknown) => void) | null = null;
+      constructor(readonly url: string, readonly protocols: string[]) {
+        shared.push(this);
+      }
+      send(): void {}
+      close(): void {}
+    }
+    const hub = createMultiTab({ name: "offered", locks: tab.locks, BroadcastChannel: tab.BroadcastChannel, lifecycle: false, openTimeoutMs: 60_000, WebSocket: FakeShared as unknown as WebSocketConstructor, heartbeat: false })!;
+    try {
+      await until(() => hub.role === "leader");
+      const WS = hub.socketConstructor();
+      const token = (jti: string) => jwt({ sub: "alice", jti, exp: 9e9 });
+      const member = async (offers: string, says: string) => {
+        const ws = new WS("wss://x/ws", ["ember", offers]);
+        const got: unknown[] = [];
+        ws.onmessage = (e) => void got.push(JSON.parse(String(e.data)));
+        ws.onclose = (e) => void got.push((e as { code: number }).code);
+        await until(() => ws.readyState === 1);
+        ws.send(JSON.stringify({ t: "hello", clientId: "c", token: says }));
+        return got;
+      };
+      // The first one's token was renewed while its socket was on its way; the second offered the new one from the start.
+      const [first, second] = [await member(token("old"), token("new")), await member(token("new"), token("new"))];
+      expect(shared.map((x) => x.protocols)).toEqual([["ember", token("old")]]);
+      const refusal = { t: "err", code: "unauthenticated", message: "no longer good", offered: true };
+      shared[0]!.onmessage!({ data: JSON.stringify(refusal) });
+      await until(() => first.length > 0 && second.length > 0);
+      expect([first, second]).toEqual([[refusal], [4101]]);
+      // The refused offer comes again first: the other tab does not join it.
+      await member(token("old"), token("new"));
+      await member(token("new"), token("new"));
+      expect(shared.slice(1).map((x) => x.protocols[1])).toEqual([token("old"), token("new")]);
+    } finally {
+      hub.close();
     }
   });
 
