@@ -19,9 +19,12 @@ import { readFileSync, readdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { sso } from "@better-auth/sso";
+import { betterAuth, type BetterAuthOptions } from "better-auth";
+import { memoryAdapter } from "better-auth/adapters/memory";
 import { describe, expect, it, vi } from "vitest";
 import { IDP } from "../plugins/fakes.ts";
-import { DEFERRED } from "../../src/shards/sends.ts";
+import { DEFERRED, deferSends } from "../../src/shards/sends.ts";
+import { todo } from "../../src/todo.ts";
 import { cluster, ORIGIN, pluginsConfig, type RouterOptions } from "./directory-harness.ts";
 
 const HERE = dirname(new URL(import.meta.url).pathname);
@@ -278,5 +281,28 @@ describe("RC17: the app's send callbacks run once, from the committing run", () 
     expect(res.status).toBe(302);
     expect(sent.length).toBe(2);
     expect(sent.every((s) => s.inTx)).toBe(true);
+  });
+});
+
+describe("a sender that fails (#1037)", () => {
+  /** What a user who asks for a new password is answered. */
+  async function asks(sendResetPassword: () => Promise<void>): Promise<number> {
+    const options: BetterAuthOptions = {
+      baseURL: ORIGIN,
+      secret: "s".repeat(32),
+      database: memoryAdapter({ user: [], session: [], account: [], verification: [] }),
+      emailAndPassword: { enabled: true, sendResetPassword, password: { hash: async (p) => p, verify: async ({ hash, password }) => hash === password } },
+      logger: { disabled: true },
+    };
+    deferSends(options);
+    const auth = betterAuth(options);
+    const post = (path: string, body: unknown) => auth.handler(new Request(`${ORIGIN}/api/auth/${path}`, { method: "POST", headers: { origin: ORIGIN, "content-type": "application/json" }, body: JSON.stringify(body) }));
+    expect((await post("sign-up/email", { name: "Ana", email: "ana@send.test", password: "correct horse" })).status).toBe(200);
+    return (await post("request-password-reset", { email: "ana@send.test" })).status;
+  }
+
+  it("a promise that rejects is only logged; what it throws as it is called is an error, which is how the codemod leaves its todo()", async () => {
+    expect(await asks(async () => todo("the email"))).toBe(200);
+    expect(await asks(() => todo("the email"))).toBe(500);
   });
 });

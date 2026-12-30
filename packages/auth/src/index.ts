@@ -51,6 +51,8 @@ export {
   USER_JOURNAL_TABLE,
 } from "./ddl.ts";
 export type { ColumnSpec, MigrateOptions, SqlLike, TableSpec } from "./ddl.ts";
+export { onShard } from "./on-shard.ts";
+export type { AppShard } from "./on-shard.ts";
 export { authStaticSettings } from "./settings.ts";
 export { placeKeyFingerprint } from "./routing.ts";
 export type { AuthRefreshStaticSettings, AuthStaticSettings } from "./settings.ts";

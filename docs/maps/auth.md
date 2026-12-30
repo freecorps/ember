@@ -48,6 +48,8 @@ The walks over every order of a protocol's steps (`test/node/shard-refs-*orders.
 | `command-teams.ts`, `command-members.ts` | A team's memberships and count; one `member` per user and one open `invitation` per address (#585) |
 | server `auth-admin.ts`, runtime `auth-admin.ts` | `ctx.authAdmin`: the checks and ids, and the calls (2 s). `runActionAs` is for a component whose attempts are jobs of their own |
 
+The other way, from a callback of `auth.config.ts` to the app's functions: `on-shard.ts` (`onShard`, #1046), over the runtime's `outside.ts`; tests in `examples/files-auth-jobs/test/auth-callbacks.test.ts` (the real login) and `test/node/convex-test-ctx.test.ts` ("a hook that calls the app").
+
 Tests: `auth-commands.test.ts` and `auth-admin.test.ts` in server and runtime (over a stand-in Auth); `test/plugins/commands.test.ts` (crash boundaries, hooks, a restore), `commands-shards.test.ts` (4 real Auth shards), `commands-tenant.test.ts` (every model and operation, applied and refused, at N = 1 and 4), `auth-admin.test.ts` and `auth-aliases.test.ts` there, over `tenant-world.ts`; `test/node/command-authority.test.ts` holds the lists of contracts.md.
 
 ## In a browser and on a render server

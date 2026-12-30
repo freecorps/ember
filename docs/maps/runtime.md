@@ -59,7 +59,7 @@ a comment that says more.
 - **Pre-warm** (#243): `mintedFor` in `worker.ts` wakes a tenant's shard when its token is minted, never `global` (`test/prewarm.test.ts`).
 - **The operators' address** (`"workersDev": "admin"`, #1044) in `admin-host.ts`, asked before all else of `fetch` (`test/admin-host.test.ts`; the deploy's side: cli `test/workers-dev.test.ts`).
 - **CORS** of the functions' HTTP routes in `origins.ts` (#729, `test/origins.test.ts`). **The secrets of `ctx.tokens`** in `tokens.ts`.
-- **Auth commands'** sender and `ctx.authAdmin`: [auth.md](auth.md).
+- **Auth commands'** sender and `ctx.authAdmin`: [auth.md](auth.md). **`onShard`**, a callback of Better Auth that calls the app: `outside.ts` publishes it, `ActionRunner.callFromOutside` in `actions.ts` runs it (#1046).
 
 ## Files, bodies and due indexes
 

@@ -1,8 +1,9 @@
 // Test-only Worker: this app on workerd (Miniflare), wired the way the entry that `ember dev` / `ember deploy`
 // generates is: functions + crons + the Better Auth Durable Object.
+import { env } from "cloudflare:workers";
 import { authOutbox, createEmberWorker, type EmberWorker } from "@freecorps/ember-runtime";
 import { fromInternet } from "@freecorps/ember-example-testing/edge";
-import { authReplicaSpec, defineAuth } from "@freecorps/ember-auth";
+import { authReplicaSpec, defineAuth, onShard } from "@freecorps/ember-auth";
 import { emberAuth } from "@freecorps/ember-auth/worker";
 import { emberAuthLazy } from "@freecorps/ember-auth/lazy";
 import { withTestShards } from "../../../packages/auth/src/shards/flag.ts";
@@ -18,6 +19,7 @@ import * as orgs from "../ember/orgs.ts";
 import * as rates from "../ember/rates.ts";
 import * as users from "../ember/users.ts";
 import * as testing from "./testing.ts";
+import { testingRef } from "./refs.ts";
 
 export { Shard, System } from "@freecorps/ember-runtime";
 
@@ -35,7 +37,14 @@ const outbox = authOutbox({
  * request asks the Auth object (#651), measured there on `AUTH`.
  */
 const { claims: _claims, ...withoutClaims } = authConfig.ember!;
-const withRefresh = (feedMaxAge: string, ember: typeof withoutClaims) => defineAuth({ ...authConfig, ember: { ...ember, refresh: { mode: "worker", feedMaxAge } } });
+/** A callback of Better Auth that writes in the app (auth-callbacks.test.ts): its key is the link's token. */
+const emailAndPassword = {
+  enabled: true,
+  sendResetPassword: async ({ user, token }: { user: { email: string }; token: string }) => {
+    await onShard(env as unknown as Record<string, unknown>, "org:mails").runMutation(testingRef.queueReset, { org: "mails", to: user.email, token }, { key: token });
+  },
+};
+const withRefresh = (feedMaxAge: string, ember: typeof withoutClaims) => defineAuth({ ...authConfig, emailAndPassword, ember: { ...ember, refresh: { mode: "worker", feedMaxAge } } });
 export const refreshConfig = withRefresh("2s", authConfig.ember!);
 export const lazyRefreshConfig = withRefresh("60s", withoutClaims);
 export const auth = emberAuth(refreshConfig, { project: "files-auth-jobs", onUserChange: outbox.onUserChange });
