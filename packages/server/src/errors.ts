@@ -379,5 +379,14 @@ export const REFUSAL_CODES: ReadonlySet<string> = new Set([
 
 /** Whether `onError` hears about this failure: not an application error, not a refusal, nor a copy that is on its way. */
 export function isReportableError(e: { code: string; kind?: string; data?: unknown }): boolean {
-  return e.kind !== "app" && !REFUSAL_CODES.has(e.code) && !(e.code === "Unavailable" && (e.data as { reason?: unknown } | null | undefined)?.reason === ("copying" satisfies UnavailableReason));
+  return e.kind !== "app" && !REFUSAL_CODES.has(e.code) && !(e.code === "Unavailable" && isCopying(e.data));
+}
+
+/** Never throws: `data` is what the function threw, and a shard asks after it committed the others of the batch. */
+function isCopying(data: unknown): boolean {
+  try {
+    return (data as { reason?: unknown } | null | undefined)?.reason === ("copying" satisfies UnavailableReason);
+  } catch {
+    return false;
+  }
 }

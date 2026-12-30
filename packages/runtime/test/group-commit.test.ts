@@ -1,5 +1,5 @@
 import { evictDurableObject, runInDurableObject } from "cloudflare:test";
-import { defineSchema, defineTable, MAX_ANSWER_BYTES, mutation, query, v } from "@freecorps/ember-server";
+import { defineApp, defineSchema, defineTable, EmberError, MAX_ANSWER_BYTES, mutation, query, v } from "@freecorps/ember-server";
 import { afterAll, describe, expect, it } from "vitest";
 import { setEmberConfig, type EmberConfig } from "../src/config.ts";
 import type { ServerMessage } from "../src/protocol.ts";
@@ -232,6 +232,24 @@ describe("group commit", () => {
       expect(Object.keys(answers)).toEqual(Object.keys(lateCalls));
       expect(Object.entries(answers).filter(([, x]) => x !== "accepted")).toEqual([]);
     });
+  });
+
+  it("an error whose reason cannot be read is told to onError, and its neighbours of the group are answered (#1100)", async () => {
+    const told: string[] = [];
+    const app = Object.assign(Object.create(Object.getPrototypeOf(appWithoutScreens)), appWithoutScreens, { onError: defineApp({ onError: (r) => void told.push(`${r.fn} ${r.code}`) }).onError });
+    const unreadable = mutation({ handler: () => { throw new EmberError("Unavailable", "odd", { get reason(): never { throw new Error("no reason"); } }); } });
+    setEmberConfig({ ...lateConfig, app, functions: { late: { seed: mutation({ handler: (ctx: any) => insert(ctx, "seed") }), unreadable } } });
+    try {
+      const shard = "chat:gc-reason";
+      const stub = shardStub(shard) as unknown as DurableObjectStub<Shard>;
+      await stub.warm(shard);
+      const out = await runInDurableObject(stub, (i: Shard) => Promise.all(["late:seed", "late:unreadable", "late:seed"].map((fn) => i.mutation(shard, fn, {}, null))));
+      expect(out).toMatchObject([{ ok: true }, { ok: false, error: { code: "Unavailable" } }, { ok: true }]);
+      expect((await stub.inspect()).stats.batchSizes).toEqual([3]);
+      expect(told).toEqual(["late:unreadable Unavailable"]);
+    } finally {
+      setEmberConfig(config);
+    }
   });
 
   describe("an answer that cannot be encoded is that mutation's own failure (#520)", () => {
