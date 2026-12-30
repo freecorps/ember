@@ -85,6 +85,7 @@ export class TableDefinition<
   /** @internal */ withinRef: WithinRef | undefined;
   /** @internal */ retainRef: RetainOptions | null | undefined;
   /** @internal */ replicatedRef: { to?: string[] } | undefined;
+  /** @internal */ isUnlogged = false;
   /** @internal */ e2eeConfig: unknown;
   /** @internal */ readonly pendingDue: PendingDue[] = [];
   /** @internal */ readonly globalIndexes: string[] = [];
@@ -168,6 +169,18 @@ export class TableDefinition<
       throw new Error(".replicated({ to }): to is a non-empty list of shard kinds");
     }
     this.replicatedRef = to ? { to: [...new Set(to)].sort() } : {};
+    return this;
+  }
+
+  /**
+   * What a commit that writes this table changed is not kept in the shard's change log (`_ember_changes`), which holds
+   * the documents of the last 256 commits, as they were before and after. For a table whose contents must be gone from
+   * the shard once they are deleted. A client that comes back across such a commit gets its results whole. A
+   * point-in-time restore still brings the rows back, as those of any table, and a search index may keep words of a
+   * deleted document until SQLite merges it: give such a table none.
+   */
+  unlogged(): TableDefinition<V, Indexes, Ext> {
+    this.isUnlogged = true;
     return this;
   }
 
@@ -500,6 +513,8 @@ export type TableManifest = {
    * kind), read-only there.
    */
   replicated?: { to?: string[] };
+  /** `.unlogged()`: no commit that writes it keeps its changes in the change log. Absent without it (so those schemas hash as before). */
+  unlogged?: true;
   /**
    * `.e2ee()` (e2ee.ts, docs/design/e2ee.md §4): encrypted fields, mode, scope, accepted key-wrapping modes (`wkms`,
    * what the client imposes on open) and blind indexes. `document` stays the plaintext document; what the server stores
@@ -644,13 +659,14 @@ export class SchemaDefinition<Tables extends GenericTables = GenericTables, Shar
       }
       let replicated: TableManifest["replicated"];
       if (def.replicatedRef) {
+        if (def.isUnlogged) throw new Error(`Table ${name}: a .replicated() table cannot be .unlogged() (its writes are kept in a log of their own, for its copies)`);
         if (shard) throw new Error(`Table ${name}: a .replicated() table lives in global:main (no .shard())`);
         for (const k of def.replicatedRef.to ?? []) {
           if (!shardManifests[k]) throw new Error(`Table ${name}: .replicated({ to }) names unknown shard kind ${JSON.stringify(k)}`);
         }
         replicated = def.replicatedRef.to ? { to: [...def.replicatedRef.to] } : {};
       }
-      tableManifests[name] = { idPrefix, document, ...(variants ? { variants } : {}), ...(shard ? { shard } : {}), indexes, ...(replicated ? { replicated } : {}), ...(e2ee ? { e2ee } : {}) };
+      tableManifests[name] = { idPrefix, document, ...(variants ? { variants } : {}), ...(shard ? { shard } : {}), indexes, ...(replicated ? { replicated } : {}), ...(def.isUnlogged ? { unlogged: true as const } : {}), ...(e2ee ? { e2ee } : {}) };
       const due = resolveDue(name, def.pendingDue, indexes, document, e2ee, !!def.replicatedRef);
       if (due.length) tableManifests[name]!.due = due;
       const global = resolveGlobal(name, def.globalIndexes, indexes, e2ee, !!def.replicatedRef);

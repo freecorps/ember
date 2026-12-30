@@ -1459,6 +1459,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private readonly externalTables: ReadonlySet<string>;
   /** `.replicated()` tables (replicated.ts): in `global:main`, commits that change them feed the broadcast log. */
   private readonly replicated: ReadonlySet<string>;
+  /** The `.unlogged()` tables: a commit that writes one leaves no change in the log. */
+  private readonly unlogged: ReadonlySet<string>;
   /** A commit appended to the broadcast log since the alarm was last armed. */
   private bcastNew = false;
   /** The broadcast tables exist (created once per object instance). */
@@ -1555,6 +1557,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.externalTables = new Set(externalIndexes(this.cfg.schema.manifest, this.cfg.schema.indexKinds).map((x) => x.table));
     this.hasExternal = this.externalTables.size > 0;
     this.replicated = replicatedSet(this.cfg.schema.manifest);
+    this.unlogged = new Set(Object.entries(this.cfg.schema.manifest.tables).flatMap(([name, t]) => (t.unlogged ? [name] : [])));
     const blobBacklog: BlobBacklog = { bytes: undefined };
     const [filesGrace, blobGrace] = [filesGraceOf(this.cfg, env), blobGraceOf(this.cfg, env)];
     this.storageOpts = {
@@ -6005,11 +6008,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       const ring = this.ringColumns(v, outcomes, now);
       // Changes over `changeLogEntryMaxBytes` (a huge document) are not written: the row only marks the version, and
       // a client resuming across it gets a full snapshot (the subscription's value, read once, instead of the commit).
-      let text = stringify(changes);
-      if (overCap(text, entryCap(this.cfg))) {
+      // Nor are those of a commit that wrote an `.unlogged()` table, whose documents may not stay behind in the log.
+      const unlogged = this.unlogged.size > 0 && changes.some((c) => this.unlogged.has(c.table));
+      let text = unlogged ? OVERSIZED_CHANGES : stringify(changes);
+      if (unlogged || overCap(text, entryCap(this.cfg))) {
         text = OVERSIZED_CHANGES;
         this.ringPending!.oversized = v;
-        this.stats.changeLogOversized++;
+        if (!unlogged) this.stats.changeLogOversized++;
         // The row that makes a runtime before the ceiling see the gap (`OVERSIZED_CHANGES`).
         this.driver.exec("INSERT OR REPLACE INTO _ember_changes(slot, version, at, changes) VALUES (?, ?, ?, ?)", oversizedSlot(v), v, now, OVERSIZED_CHANGES);
         this.oversizedRows.push(v);

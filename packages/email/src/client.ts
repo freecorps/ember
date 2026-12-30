@@ -23,7 +23,8 @@ type PageOpts = { numItems: number; cursor: string | null };
 /** A file already in the shard's storage, sent with an inbox reply or composed email (`link: true` = no MIME part). */
 export type InboxAttachment = { filename: string; contentType: string; file: FileId; link?: boolean };
 
-export type EmailRecord = SendInput & {
+/** Of a `sensitive` send, `to` is empty, `subject` is `""` and nothing else of its content is there. */
+export type EmailRecord = Omit<SendInput, "sensitive"> & {
   _id: string;
   _creationTime: number;
   project: string;

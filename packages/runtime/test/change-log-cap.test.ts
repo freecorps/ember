@@ -25,6 +25,33 @@ const ringText = (shard: string, version: number) =>
   runInDurableObject(shardStub(shard), (_i, state) => state.storage.sql.exec<{ n: number }>("SELECT length(changes) AS n FROM _ember_changes WHERE version = ? AND slot >= 0", version).one().n);
 const written = async (shard: string) => (await shardStub(shard).inspect()).rows.written;
 
+describe("a table that is `.unlogged()`", () => {
+  it("leaves no trace of its documents once they are deleted, and a client that comes back gets the right value", async () => {
+    const shard = "chat:unlogged";
+    const read = async (from?: QueryOk): Promise<QueryOk> => (await api("query", { fn: "secrets:list", args: { channel: "c" }, shard, ...(from ? { resume: { version: from.version, epoch: from.epoch, ik: from.ik } } : {}) })).body as QueryOk;
+    /** The tables of the shard with `word` in some column of a row. */
+    const holding = (word: string) =>
+      runInDurableObject(shardStub(shard), (_i, { storage: { sql } }) =>
+        sql.exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '\\_cf%' ESCAPE '\\'").toArray().map((t) => t.name)
+          .filter((t) => sql.exec(`SELECT * FROM "${t}"`).toArray().some((r) => Object.values(r).some((x) => String(x).includes(word)))));
+    const run = async (fn: string, args: Record<string, unknown>) => expect((await api("mutation", { fn, args, shard })).body.ok).toBe(true);
+    await run("secrets:put", { channel: "c", body: "s3cr3t-word" });
+    const held = await read();
+    expect(held.value!.map((s) => s.body)).toEqual(["s3cr3t-word"]);
+    expect(await holding("s3cr3t-word")).toEqual(["secrets"]);
+    await run("secrets:clear", { channel: "c" });
+    expect(await holding("s3cr3t-word")).toEqual([]);
+    const back = await read(held);
+    expect(back.unchanged).toBeUndefined();
+    expect(back.value).toEqual([]);
+    // A document of another table is in the log as before (what `holding` looks for is there to be found).
+    await send(shard, "elsewhere", "plain-word");
+    expect(await holding("plain-word")).toContain("_ember_changes");
+    expect(await read(back)).toMatchObject({ unchanged: true });
+    expect((await shardStub(shard).inspect()).stats.changeLogOversized).toBe(0);
+  });
+});
+
 describe("change-log entry ceiling", () => {
   it("a commit over the ceiling is not written whole: a resume across it gets a full, correct snapshot; small ones stay incremental", async ({ annotate }) => {
     const shard = "chat:changecap";

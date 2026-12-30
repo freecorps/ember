@@ -185,4 +185,12 @@ describe("types", () => {
     // @ts-expect-error bare async handler too
     mutationGeneric(async () => 1);
   });
+
+  test("unlogged() is in the manifest of its table alone, and is refused with replicated()", () => {
+    const t = () => defineTable({ body: v.string() });
+    const { manifest } = defineSchema({ tables: { plain: t(), secrets: t().unlogged() } });
+    expect(manifest.tables.secrets!.unlogged).toBe(true);
+    expect(manifest.tables.plain).not.toHaveProperty("unlogged");
+    expect(() => defineSchema({ tables: { secrets: t().replicated().unlogged() } })).toThrow(/cannot be \.unlogged\(\)/);
+  });
 });

@@ -59,6 +59,8 @@ const tables = {
     .index("by_channel", ["channel"])
     .searchIndex("search_body", { searchField: "body", filterFields: ["channel"] }),
   runs: defineTable({ label: v.string(), at: v.number() }),
+  /** Its documents never enter the change log. */
+  secrets: defineTable({ channel: v.string(), body: v.string() }).index("by_channel", ["channel"]).unlogged(),
   /** Files (PLAN §7): refcounted `v.file()` fields. */
   photos: defineTable({ title: v.string(), file: v.file(), thumbs: v.optional(v.array(v.file())) }),
   /** Rows-written bench (rows-written.test.ts): three secondary indexes. */
@@ -192,6 +194,12 @@ const messages = {
       (ctx.db as any).sql(v.object({ channel: v.string(), n: v.number() }))`
         SELECT channel, count(*) AS n FROM messages GROUP BY channel HAVING count(*) >= ${min} ORDER BY channel`,
   }),
+};
+
+const secrets = {
+  list: query({ args: { channel: v.string() }, handler: (ctx: Q, a: { channel: string }) => ctx.db.query("secrets").withIndex("by_channel", (q) => q.eq("channel", a.channel)).collect() }),
+  put: mutation({ args: { channel: v.string(), body: v.string() }, handler: (ctx: M, a: { channel: string; body: string }) => ctx.db.insert("secrets", a) }),
+  clear: mutation({ args: { channel: v.string() }, handler: (ctx: M, a: { channel: string }) => void ctx.db.query("secrets").withIndex("by_channel", (q) => q.eq("channel", a.channel)).collect().forEach((d) => ctx.db.delete(d._id)) }),
 };
 
 const runs = {
@@ -798,7 +806,7 @@ const claimed = {
   sess: query({ shard: { sess: fromAuth("sid") }, handler: () => "sess" }),
 };
 
-export const functionsV1 = { messages, runs, jobs, auth, misc, actions, users, files, wide, typed, shared, tallies, tenant, cached, claimed };
+export const functionsV1 = { messages, runs, secrets, jobs, auth, misc, actions, users, files, wide, typed, shared, tallies, tenant, cached, claimed };
 
 export const functionsV2 = {
   ...functionsV1,

@@ -25,6 +25,8 @@
 // `addColumn paused`, and every other field and both indexes are as they were (`packages/migrations/test/rollback.test.ts`).
 // #637 re-recorded `components/agent` (hash and DDL) on purpose: the table `toolSteps` (no index) is new, one `createTable`,
 // and `messages` is as it was in 0.11.2, so that a shard opens there again (`component-rollback.test.ts`).
+// #1079 re-recorded `email` (hash and DDL) on purpose: the table `sensitive` and its three indexes are new, one `createTable`,
+// and every other table is as it was, so that a shard opens in a release before it (`component-rollback.test.ts`).
 import { readFileSync, writeFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { fingerprint, schemas, type Fingerprint } from "./schema-fingerprints.ts";

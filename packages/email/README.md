@@ -52,6 +52,35 @@ export const signup = mutation({
   job), and the indexes on optional fields (idempotency key, provider message id, thread, snooze) are sparse: a send
   without key or thread writes 3 index rows instead of 6. Right after the upgrade those indexes backfill; until then
   the component reads the same answers through other indexes (the snoozed list waits for the backfill).
+- **Sensitive sends** (`sensitive: true`), for an email whose content must not stay: a password reset, a sign-in code.
+
+  ```ts
+  email.send(ctx, { from, to, template: { name: "reset", data: { link } }, sensitive: true });
+  email.send(ctx, { from, to, subject, html, sensitive: { deliverWithinMs: 15 * 60_000, keepMs: 7 * 86_400_000 } });
+  ```
+
+  - The recipients, subject, body, headers, attachments and template data are never in `get`, `list` or the dashboard's
+    Outbox and Preview. They are deleted as soon as the send ends: sent, failed for good, suppressed or canceled.
+  - One that is still waiting `deliverWithinMs` after its `sendAt` (default 1 hour, at most 7 days) fails with
+    `E_EXPIRED`. `retry` does nothing with a sensitive email that failed: send it again.
+  - What is left (status, times, attempts, the error's code, `from`, `tags`, `idempotencyKey`, the template's name) is
+    deleted with the delivery events `keepMs` after the end (default 24 hours, at most 1 year, 0 for at once; one that
+    failed with `E_DELIVERY_UNKNOWN` stays at least an hour). `stats` stops counting it, and its `idempotencyKey` is free
+    again.
+  - Bounces and complaints still suppress the address, also after that: the provider's message id is kept for 30 days
+    for them. The events are stored without the recipient, the server's text and the payload. An address that is
+    suppressed is in the suppressions, as any. `hooks.onEvent` is called for as long as the email's row is there.
+  - An event may name an email that the shard does not know: the Worker stopped before it could write down that the send
+    went out, or more than 30 days have passed. Such an event suppresses nobody, and is deleted after a day (only in a
+    shard with a sensitive send of the last 30 days; without one it is kept, as ever).
+  - **What it does not cover.** Do not put anything secret in `tags`, `idempotencyKey` or `from`. `hooks.onEvent` is
+    given the recipient, and what it stores is yours. While the send waits, an operator who reads the shard's tables
+    (the Data Browser, an export) can see it. If you call `send` from a job of your own, its arguments stay with that job
+    (7 days, or its `retainMs`): put the secret together in the job. When the send ends nothing here refers to a file you
+    attached any more, so it is collected unless you keep a reference. A point-in-time restore, possible
+    for 30 days, brings the shard back as it was, the content of a send that was waiting then too; what was due is
+    failed and deleted again once the shard runs. And the provider has its own logs.
+  - It is for `send` and `sendBatch`: not for an email of a thread (`reply`, `compose`), which the thread keeps.
 - **Templates** are stored in the shard and use a small Mustache-like engine (`{{var}}`, `{{{raw}}}`, `#if`/`#each`)
   with a responsive layout (`emailLayout`: a card on a grey page). React Email works too: render it in an action and
   pass `html`.
