@@ -110,7 +110,7 @@ interface Calls<DM extends GenericDataModel> {
   /**
    * The same backend, calling as this identity. `session` (Ember's own): what the session store says of the caller now, which a
    * `sensitive` mutation or action asks at every call. `null`: the session ended, and they are refused (`unauthenticated`).
-   * An identity: they run with it, and every other function with the first. Its `subject` and `issuer` are the first's, unless given.
+   * An identity: what differs now from the first. They run with it, and every other function with the first alone.
    */
   withIdentity(identity: TestIdentity, now?: { session?: TestIdentity | null | undefined }): Calls<DM>;
   /** The app's HTTP routes (`http` module's default export): `t.fetch("/webhook", { method: "POST", body })`. */
@@ -671,7 +671,7 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
       },
       withIdentity: (i, { session: said } = {}) => {
         const id = toIdentity(i);
-        return make(id, said && toIdentity({ subject: id.subject, issuer: id.issuer!, ...said }));
+        return make(id, said && toIdentity({ ...i, subject: id.subject, issuer: id.issuer!, ...said }));
       },
       fetch: told(async (path: string, init?: RequestInit) => (await as("t.fetch")).fetch(path, init)) as never,
       finishInProgressScheduledFunctions: async () => {

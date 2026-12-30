@@ -16,6 +16,7 @@ const m = {
   plainAction: action({ handler: (ctx) => whoCalls(ctx) }),
   erase: mutation({ sensitive: true, handler: (ctx) => (ctx.db.insert("log", { what: "erased" }), who(ctx)) }),
   eraseAction: action({ sensitive: true, handler: async (ctx): Promise<unknown> => [await whoCalls(ctx), await ctx.runMutation(unsafeRef<"mutation">("m:erase"), {})] }),
+  claims: mutation({ sensitive: true, handler: (ctx) => ctx.auth.getUserIdentity()?.claims }),
   /** No client's call: the function inside is not asked about. */
   nested: action({ handler: (ctx): Promise<unknown> => ctx.runMutation(unsafeRef<"mutation">("m:erase"), {}) }),
   inOrg: mutation({ sensitive: true, shard: { org: fromAuth("org") }, handler: (ctx) => ctx.shard }),
@@ -46,6 +47,9 @@ describe("withIdentity(identity, { session })", () => {
     // which its session no longer names.
     expect(await ana.action(api.inOrgAction)).toBe("org:b");
     await expect(ana.mutation(api.inOrg)).rejects.toMatchObject({ code: "WrongShard" });
+    // What the session does not say is the token's, but for a claim that is gone.
+    const token = { subject: "ana", claims: { role: "owner", org: "a", plan: "pro" } };
+    expect(await t.withIdentity(token, { session: { claims: { role: "member", plan: undefined } } }).mutation(api.claims)).toEqual({ role: "member", org: "a" });
     // Somebody else's session is none of the caller's.
     await expect(t.withIdentity({ subject: "ana" }, { session: { subject: "bia" } }).mutation(api.erase)).rejects.toMatchObject(ended);
   });
@@ -57,7 +61,7 @@ describe("withIdentity(identity, { session })", () => {
     expect(await t.withIdentity({ subject: "ana", claims: { role: "owner" } }, {}).action(api.eraseAction)).toEqual(["ana owner", "ana owner"]);
   });
 
-  it("convexTest: the same, and a session with no subject or issuer has the caller's", async () => {
+  it("convexTest: the same, and what a session does not say is the caller's", async () => {
     using t = convexTest(schema, { "ember/m.ts": m });
     const sarah = { name: "Sarah", role: "owner" };
     const subject = String(await t.withIdentity(sarah).query(api.read)).split(" ")[0];
@@ -68,6 +72,7 @@ describe("withIdentity(identity, { session })", () => {
     const demoted = t.withIdentity(sarah, { session: { role: "member" } });
     expect(await demoted.mutation(api.erase)).toBe(`${subject} member`);
     expect(await demoted.query(api.read)).toBe(`${subject} owner`);
+    expect(await t.withIdentity({ ...sarah, tokenIdentifier: "its|own" }, { session: { role: "member" } }).mutation(api.claims)).toEqual({ name: "Sarah", role: "member", tokenIdentifier: "its|own" });
     expect(await t.withIdentity({ ...sarah, issuer: "https://id.example" }, { session: {} }).mutation(api.issuer)).toBe("https://id.example");
   });
 });

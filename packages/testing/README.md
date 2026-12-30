@@ -57,9 +57,10 @@ await expect(signedOut.mutation(api.team.remove, { id })).rejects.toMatchObject(
 const demoted = t.withIdentity(token, { session: { claims: { role: "member" } } });   // `remove` runs with this role
 ```
 
-Only the function that the test calls is checked, as in production: not those it runs with `ctx.runMutation`. One that is
-not `sensitive` goes on with the token's identity, so a test of this kind shows which functions lack the flag. Without
-`session`, it is the identity. `convexTest`'s `withIdentity` takes it too, in Convex's form (`{ session: { role: "member" } }`).
+`session` says what differs from the token: a claim that it leaves out is the token's, and one that is `undefined` is gone.
+Only the function that the test calls is checked, as in production: not those it runs with `ctx.runMutation`. One that is not
+`sensitive` goes on with the token's identity, so a test of this kind shows which functions lack the flag. `convexTest`'s
+`withIdentity` takes it too, in Convex's form (`{ session: { role: "member" } }`).
 
 ## Due indexes: `.due()`
 

@@ -188,9 +188,9 @@ export type AppErrorOf<S> = S extends ErrorSpec<infer C, infer D> ? Error & { re
 
 /**
  * What the session store answers about a caller, for the `sensitive` mutations and actions, which ask it at every call.
- * `null`: the session ended (they are refused, `unauthenticated`). An identity: what it says now, such as a role that
- * changed since the token was made (they run with it; its `subject` is the caller's, unless given). Every other function
- * goes on with what the token says.
+ * `null`: the session ended (they are refused, `unauthenticated`). An identity: what differs now from the token, such as a
+ * role that changed (they run with it; a claim that is not there is the token's, one that is `undefined` is gone). Every
+ * other function goes on with what the token says.
  */
 export type SessionNow = Partial<Identity> | null;
 
@@ -1305,7 +1305,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
           return toCaller(ref, () => runAction(getFunctionName(ref), args, shard));
         }),
       _action: (name, args, shard, run) => runAction(name, args, shard, false, run),
-      withIdentity: (id, { session: said } = {}) => make(outsideIdentity({ ...id } as Identity), false, said && outsideIdentity({ subject: id.subject, ...said })),
+      withIdentity: (id, { session: said } = {}) => make(outsideIdentity({ ...id } as Identity), false, said && outsideIdentity({ ...id, ...said, claims: { ...id.claims, ...said.claims } })),
       run: (fn, opts) => tracked(() => runInline(fn, opts)),
       [RUN_HELD]: (kind, fn, args, opts) => tracked(() => runHeld(kind, fn, args, opts)),
       [RUN_ACTION]: (fn, args, opts) => tracked(() => runGivenAction(fn, args, opts)),
