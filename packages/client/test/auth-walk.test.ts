@@ -128,8 +128,12 @@ async function walk(seed: number): Promise<string[]> {
 
   /** What the sources answer now, by generation. */
   let speak = (): void => {};
-  const signIn = (u: string, kind: keyof typeof kinds, how: "at once" | "slow" | "fails first" | "never") => {
-    leave();
+  const signIn = (u: string, kind: keyof typeof kinds, how: "at once" | "slow" | "fails first" | "never", samePerson = false) => {
+    // With `samePerson`, and somebody signed in whom a token names, it is the same source to the client: the era goes on.
+    const { renewing, tokenKnown, token: now, tokenBefore, refused } = c as unknown as Record<"renewing" | "tokenKnown", boolean> & Record<"token" | "tokenBefore" | "refused", string | null>;
+    const used = tokenKnown ? now : renewing ? tokenBefore : null;
+    if (!samePerson || !used || used.startsWith("sess-") || used === refused) leave();
+    else heard();
     const own = era;
     let token: string | null = u === NOBODY ? null : kinds[kind]({ sub: u, n: ++n });
     let failures = how === "fails first" ? 1 + int(2) : 0;
@@ -151,7 +155,7 @@ async function walk(seed: number): Promise<string[]> {
       log.push(`the same source answers for ${who}`);
       void (c as unknown as { reauthAll(): Promise<void> }).reauthAll();
     };
-    c.setAuth(source);
+    c.setAuth(source, { samePerson });
   };
 
   const calls: Call[] = [];
@@ -189,6 +193,15 @@ async function walk(seed: number): Promise<string[]> {
         const [u, kind, how] = [pick([...USERS, NOBODY]), pick(["jwt", "jwt", "opaque"] as const), pick(["at once", "at once", "slow", "slow", "fails first", "never"] as const)];
         log.push(`setAuth: ${u}, ${kind}, ${how}`);
         signIn(u, kind, how);
+      },
+    ],
+    samePerson: [
+      4,
+      () => {
+        // (Now and then it is not.)
+        const [u, how] = [rnd() < 0.7 ? (user ?? before) : pick([...USERS, NOBODY]), pick(["at once", "at once", "slow", "slow", "fails first", "never"] as const)];
+        log.push(`setAuth, said to be the same person: ${u}, ${how}`);
+        signIn(u, "jwt", how, true);
       },
     ],
     signOut: [

@@ -1,4 +1,4 @@
-import { QueryClient, QueryClientProvider, QueryObserver, dehydrate, hydrate, useMutation, useQuery, useSuspenseQuery, type UseSuspenseQueryOptions } from "@tanstack/react-query";
+import { InfiniteQueryObserver, QueryClient, QueryClientProvider, QueryObserver, dehydrate, hydrate, useMutation, useQuery, useSuspenseQuery, type UseSuspenseQueryOptions } from "@tanstack/react-query";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { Suspense, useSyncExternalStore } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -6,7 +6,7 @@ import { EmberClient, FUNCTION_SHARD, anyApi, makeFunctionReference, memorySnaps
 import { FakeEmberServer, FakeFunctionError } from "@freecorps/ember-client/testing";
 import { MemoryBackend, memoryStorage } from "@freecorps/ember-offline";
 import { defineSchema, defineTable, v } from "@freecorps/ember-server";
-import { EmberQueryClient, emberHydrationKey, emberMutation, emberMutationFn, emberQuery, emberQueryKeyHashFn, prefetchEmberQuery, type EmberQueryClientOptions, type EmberQueryKey } from "../src/index.ts";
+import { EmberQueryClient, emberHydrationKey, emberMutation, emberMutationFn, emberPaginatedQuery, emberQuery, emberQueryKeyHashFn, prefetchEmberQuery, type EmberQueryClientOptions, type EmberQueryKey } from "../src/index.ts";
 
 const SHARD = "org:acme";
 const api = anyApi as unknown as {
@@ -696,6 +696,138 @@ describe("functions routed by their own shard spec", () => {
     off();
     e2.disconnect();
     ember.close();
+  });
+});
+
+describe("another token source of the same person (`setAuth` with `samePerson`, #1056)", () => {
+  type Who = { sub: string; org: string; role?: string };
+  const jwt = (c: Who) => `x.${Buffer.from(JSON.stringify(c)).toString("base64url")}.y`;
+  const read = (t: string) => JSON.parse(Buffer.from(t.split(".")[1]!, "base64url").toString()) as Who;
+  type PageArgs = { paginationOpts: { numItems: number; cursor: string | null } };
+  type Page = { page: string[]; isDone: boolean; continueCursor: string };
+  const claimed = <F,>(name: string): F => Object.assign(makeFunctionReference(name), { [FUNCTION_SHARD]: { kind: "org", fromClaim: "org" } }) as F;
+  const mine = claimed<FunctionReference<"query", "public", {}, string>>("same:mine");
+  const mineList = claimed<FunctionReference<"query", "public", PageArgs, Page>>("same:mineList");
+  const named = unsafeRef<"query">("same:named");
+  const namedList = unsafeRef<"query">("same:namedList") as unknown as FunctionReference<"query", "public", PageArgs, Page>;
+
+  /** Four queries on the screen of ana in org a, what each showed since, and two that nobody observes. */
+  async function screenOf(subscribeTo: "observed" | "cached" = "observed") {
+    const who = (ctx: { shard: string; identity: { subject: string; claims?: Record<string, unknown> } | null }) => `${ctx.identity?.subject} ${String(ctx.identity?.claims?.org)} ${String(ctx.identity?.claims?.role)} in ${ctx.shard}`;
+    const page = (_db: unknown, _args: unknown, ctx: Parameters<typeof who>[0]) => ({ page: [who(ctx)], isDone: true, continueCursor: "" });
+    const server = new FakeEmberServer({
+      ident: true,
+      verify: (t) => ({ subject: read(t).sub, claims: { org: read(t).org, role: read(t).role } }),
+      queries: { "same:mine": (_db, _args, ctx) => who(ctx), "same:named": (_db, _args, ctx) => who(ctx), "same:mineList": page, "same:namedList": page },
+    });
+    const ember = new EmberClient({ url: "https://ember.test", WebSocket: server.WebSocket, fetch: server.fetch, connectivity: null, heartbeat: false, defaultShard: SHARD, auth: () => jwt({ sub: "ana", org: "a" }) });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const eqc = new EmberQueryClient(ember, { ssr: false, unsubscribeGraceMs: 0, subscribeTo }).connect(queryClient);
+    const shown: Record<string, string[]> = {};
+    const observe = (name: string, observer: QueryObserver<any, any, any, any, any>, of: (data: any) => string) => {
+      const all: string[] = (shown[name] = []);
+      let last: string | undefined;
+      return observer.subscribe((r) => {
+        const now = r.data === undefined ? r.status : of(r.data);
+        if (last !== now) all.push((last = now));
+      });
+    };
+    const first = (d: { pages: Page[] }) => d.pages[0]!.page[0]!;
+    const lists = { mineList: emberPaginatedQuery(mineList, {}, { numItems: 1 }), namedList: emberPaginatedQuery(namedList, {}, { numItems: 1 }) };
+    observe("mine", new QueryObserver(queryClient, emberQuery(mine, {})), String);
+    observe("named", new QueryObserver(queryClient, emberQuery(named, {})), String);
+    observe("mineList", new InfiniteQueryObserver(queryClient, lists.mineList) as never, first);
+    observe("namedList", new InfiniteQueryObserver(queryClient, lists.namedList) as never, first);
+    // Left by a screen that is gone.
+    const gone = [emberQuery(named, { k: 1 }), emberPaginatedQuery(namedList, {}, { numItems: 2 })].map((q) => q.queryKey);
+    await queryClient.fetchQuery(emberQuery(named, { k: 1 }));
+    await queryClient.fetchInfiniteQuery(emberPaginatedQuery(namedList, {}, { numItems: 2 }));
+    await waitFor(() => expect(Object.values(shown).map((v) => v.at(-1)?.split(" ")[0])).toEqual(["ana", "ana", "ana", "ana"]));
+    for (const v of Object.values(shown)) v.length = 0;
+    return { server, ember, queryClient, eqc, shown, held: () => gone.map((k) => queryClient.getQueryState(k) !== undefined) };
+  }
+
+  it("another org: what the claim routes starts over, the rest stays until its new value is here, and what nobody shows goes", async () => {
+    const x = await screenOf();
+    let answer!: (t: string) => void;
+    const said = new Promise<string>((r) => (answer = r));
+    x.ember.setAuth(() => said, { samePerson: true });
+    await new Promise((r) => setTimeout(r, 5));
+    expect([x.shown, x.held()]).toEqual([{ mine: [], named: [], mineList: [], namedList: [] }, [true, true]]);
+    answer(jwt({ sub: "ana", org: "b" }));
+    const [there, here] = ["ana b undefined in org:b", `ana b undefined in ${SHARD}`];
+    await waitFor(() => expect(x.shown).toEqual({ mine: ["pending", there], named: [here], mineList: ["pending", there], namedList: [here] }));
+    expect(x.held()).toEqual([false, false]);
+    x.ember.close();
+  });
+
+  it("another role in the same org: nothing leaves the screen, and everything on it is read again", async () => {
+    const x = await screenOf();
+    x.ember.setAuth(() => jwt({ sub: "ana", org: "a", role: "admin" }), { samePerson: true });
+    const [there, here] = ["ana a admin in org:a", `ana a admin in ${SHARD}`];
+    await waitFor(() => expect(x.shown).toEqual({ mine: [there], named: [here], mineList: [there], namedList: [here] }));
+    expect(x.held()).toEqual([false, false]);
+    x.ember.close();
+  });
+
+  it("no org any more: what the claim routed is an error, with nothing of the org before beside it", async () => {
+    const x = await screenOf();
+    x.ember.setAuth(() => jwt({ sub: "ana" } as Who), { samePerson: true });
+    await waitFor(() => expect([x.shown.mine!.at(-1), x.shown.mineList!.at(-1)]).toEqual(["error", "error"]));
+    x.ember.close();
+  });
+
+  it("with `subscribeTo: \"cached\"` what nobody shows is live, and stays so", async () => {
+    const x = await screenOf("cached");
+    const other = emberQuery(mine, { k: 1 } as never);
+    await x.queryClient.fetchQuery(other);
+    const removed: unknown[] = [];
+    x.queryClient.getQueryCache().subscribe((e) => void (e.type === "removed" && removed.push(e.query.queryKey[0])));
+    x.ember.setAuth(() => jwt({ sub: "ana", org: "b" }), { samePerson: true });
+    await waitFor(() => expect([x.queryClient.getQueryData(other.queryKey), x.queryClient.getQueryData(emberQuery(named, { k: 1 }).queryKey)]).toEqual(["ana b undefined in org:b", `ana b undefined in ${SHARD}`]));
+    // (The list, which is not.)
+    expect(removed).toEqual(["ember:paginated"]);
+    x.ember.close();
+  });
+
+  it("a value of the server's render stays while the first token is on its way", async () => {
+    const server = new FakeEmberServer({ ident: true, verify: (t) => ({ subject: read(t).sub, claims: { org: read(t).org } }), queries: { "same:mine": () => "of the shard" } });
+    let answer!: (t: string) => void;
+    const said = new Promise<string>((r) => (answer = r));
+    const ember = new EmberClient({ url: "https://ember.test", WebSocket: server.WebSocket, fetch: server.fetch, connectivity: null, heartbeat: false, auth: () => said });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    new EmberQueryClient(ember, { ssr: false }).connect(queryClient);
+    queryClient.setQueryData(emberQuery(mine, {}).queryKey, "of the page");
+    const seen: unknown[] = ["of the page"];
+    new QueryObserver(queryClient, emberQuery(mine, {})).subscribe((r) => void (seen.at(-1) !== r.data && seen.push(r.data)));
+    answer(jwt({ sub: "ana", org: "a" }));
+    await waitFor(() => expect(seen.at(-1)).toBe("of the shard"));
+    expect(seen).not.toContain(undefined);
+    ember.close();
+  });
+
+  it("a token that grants the same: nothing is read again, and what nobody shows stays", async () => {
+    const x = await screenOf();
+    const requests = x.server.httpRequests.length;
+    x.ember.setAuth(() => jwt({ sub: "ana", org: "a", iat: 5 } as Who), { samePerson: true });
+    expect(await x.ember.query(named, { k: 2 }, { transport: "http" })).toBe(`ana a undefined in ${SHARD}`);
+    await new Promise((r) => setTimeout(r, 5));
+    expect([x.shown, x.held(), x.server.httpRequests.length]).toEqual([{ mine: [], named: [], mineList: [], namedList: [] }, [true, true], requests + 1]);
+    x.ember.close();
+  });
+
+  it("it was somebody else: nothing of ana's is shown once the source says so, nor after `disconnect` anything done", async () => {
+    const x = await screenOf();
+    x.ember.setAuth(() => jwt({ sub: "bob", org: "a" }), { samePerson: true });
+    await waitFor(() => expect(Object.values(x.shown).map((v) => v.at(-1)?.split(" ")[0])).toEqual(["bob", "bob", "bob", "bob"]));
+    expect([Object.values(x.shown).flat().filter((v) => v.startsWith("ana")), x.held()]).toEqual([[], [false, false]]);
+    x.eqc.disconnect();
+    expect((x.ember as unknown as { accessListeners: Set<unknown> }).accessListeners.size).toBe(0);
+    const before = x.queryClient.getQueryCache().getAll().length;
+    x.ember.setAuth(() => jwt({ sub: "bob", org: "c" }), { samePerson: true });
+    await x.ember.query(named, { k: 3 }, { transport: "http" });
+    expect(x.queryClient.getQueryCache().getAll()).toHaveLength(before);
+    x.ember.close();
   });
 });
 

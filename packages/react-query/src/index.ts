@@ -317,7 +317,18 @@ interface Live {
   stale?: QuerySnapshot | undefined;
   /** Not subscribed yet (`watch`). */
   later?: boolean;
+  /** Of a `fromAuth` function: where the token's claim leads, and the shard its value is from (`NOWHERE`: none). */
+  route?: ClaimRoute | undefined;
+  at?: string | undefined;
 }
+
+/** A token with no such claim, or none at all. */
+const NOWHERE = "";
+/** The shard a `fromAuth` function runs in now; undefined while that is not known. */
+const placeOf = (route: ClaimRoute): string | undefined => {
+  const now = route.current();
+  return typeof now === "object" ? NOWHERE : now;
+};
 
 /** Where a `fromAuth` paginated query's pages were read: the shard of the token's claim then. */
 interface PageRoute {
@@ -335,7 +346,8 @@ export class EmberQueryClient {
   private queryClient: QueryClient | null = null;
   private stopCache: (() => void) | null = null;
   private stopIdentity: (() => void) | null = null;
-  /** Following the token's claims (`fromAuth` paginated queries): started by the first such query read. */
+  private stopAccess: (() => void) | null = null;
+  /** Following the token's claims (`fromAuth` queries): started by the first such query. */
   private stopClaims: (() => void) | null = null;
   /** By the query's key array (what its `queryFn` gets): the shard its pages were read from. */
   private readonly pageRoutes = new WeakMap<QueryKey, PageRoute>();
@@ -385,6 +397,7 @@ export class EmberQueryClient {
     queryClient.setDefaultOptions({ ...defaults, queries: { ...defaults.queries, queryKeyHashFn: this.hashKey } });
     this.stopCache = queryClient.getQueryCache().subscribe((e) => this.onCacheEvent(e));
     this.stopIdentity = this.client.onIdentityChange(() => this.identityChanged());
+    this.stopAccess = this.client.onAccessChange(() => this.accessChanged());
     for (const q of queryClient.getQueryCache().getAll()) if (this.cached || q.getObserversCount() > 0) this.watch(q);
     return this;
   }
@@ -394,6 +407,8 @@ export class EmberQueryClient {
     this.stopCache = null;
     this.stopIdentity?.();
     this.stopIdentity = null;
+    this.stopAccess?.();
+    this.stopAccess = null;
     this.stopClaims?.();
     this.stopClaims = null;
     for (const t of this.idle.values()) clearTimeout(t);
@@ -502,11 +517,30 @@ export class EmberQueryClient {
     );
   }
 
-  /** The token changed: paginated `fromAuth` queries whose claim now points to another shard start over. */
+  /**
+   * The same person, whose token now grants something else (`setAuth` with `samePerson`: another organization, a role). The
+   * shard sends what is subscribed again by itself, and what is on the screen stays until then. Lists that are not live are
+   * read again, and what nobody shows nor subscribes to goes: nothing would say that it is of before.
+   */
+  private accessChanged(): void {
+    const qc = this.queryClient;
+    if (!qc) return;
+    const list = (q: Query) => q.queryKey[0] === "ember:paginated";
+    qc.removeQueries({ predicate: (q) => q.getObserversCount() === 0 && !this.live.has(q.queryHash) && (list(q) || q.queryKey[0] === "ember:hydration" || this.keyOf(q.queryKey) !== undefined) });
+    qc.invalidateQueries({ predicate: list }).catch(() => {});
+  }
+
+  /** The token changed: `fromAuth` queries whose claim now points to another shard start over. */
   private claimsChanged(): void {
     const qc = this.queryClient;
     if (!qc) return;
     const moved = new Set<Query>();
+    for (const l of this.live.values()) {
+      const now = l.route && placeOf(l.route);
+      if (now === undefined || now === l.at) continue;
+      if (l.at !== undefined) moved.add(l.query);
+      l.at = now;
+    }
     for (const q of qc.getQueryCache().getAll()) {
       if (q.queryKey[0] !== "ember:paginated") continue;
       const r = this.pageRoutes.get(q.queryKey);
@@ -518,7 +552,7 @@ export class EmberQueryClient {
       moved.add(q);
     }
     if (!moved.size) return;
-    qc.removeQueries({ predicate: (q) => moved.has(q) && q.getObserversCount() === 0 });
+    qc.removeQueries({ predicate: (q) => moved.has(q) && q.getObserversCount() === 0 && !this.live.has(q.queryHash) });
     qc.resetQueries({ predicate: (q) => moved.has(q) }).catch(() => {});
   }
 
@@ -696,8 +730,12 @@ export class EmberQueryClient {
     const hash = live.query.queryHash;
     const before = live.off;
     live.later = false;
+    live.route = ref && !opts ? (this.client.claimRoute(ref) ?? undefined) : undefined;
+    live.at = live.route && placeOf(live.route);
     const off = this.client.subscribe(ref ?? unsafeRef<"query">(fn), args, opts ?? live.shard, (s) => this.push(hash, s));
     before();
+    // (After it: the subscription has moved by the time this one is told.)
+    if (live.route) this.stopClaims ??= live.route.onChange(() => this.claimsChanged());
     // That value may have made a cache listener remove the query (`unwatch` ran the placeholder): let go at once.
     if (this.live.get(hash) === live) live.off = off;
     else off();

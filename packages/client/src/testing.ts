@@ -675,7 +675,7 @@ export class FakeEmberServer {
         this.evaluate(shard, ws, sub);
         const sameIdentity = ws.ident
           ? msg.resume?.ik === identTag(ws.identity)
-          : shard.subIdentity.get(`${ws.clientId}\n${k}`) === identityKey(ws.identity);
+          : shard.subIdentity.get(`${ws.clientId}\n${k}`) === identTag(ws.identity);
         if (!sub.error && msg.resume && sub.reads && sameIdentity && this.resumeUnchanged(shard, msg.resume, sub.reads)) {
           return this.send(ws, { t: "snap", qid: msg.qid, version: shard.version, unchanged: true });
         }
@@ -786,7 +786,7 @@ export class FakeEmberServer {
   private sendSnap(shard: ShardState, ws: FakeSocket, sub: SubState): void {
     if (sub.error) return this.send(ws, { t: "err", ...sub.error, qid: sub.qid });
     if (ws.ident) return this.send(ws, { t: "snap", qid: sub.qid, version: shard.version, value: sub.value, ik: identTag(ws.identity) });
-    shard.subIdentity.set(`${ws.clientId}\n${JSON.stringify(sub.qid)}`, identityKey(ws.identity));
+    shard.subIdentity.set(`${ws.clientId}\n${JSON.stringify(sub.qid)}`, identTag(ws.identity));
     this.send(ws, { t: "snap", qid: sub.qid, version: shard.version, value: sub.value });
   }
 
@@ -918,12 +918,12 @@ function touch(writes: Set<string>, t: string, row: Record<string, unknown> | un
   if (row) for (const [f, v] of Object.entries(row)) writes.add(`${t}#${f}=${stableStringify(v)}`);
 }
 
-/** The same caller with the same claims, apart from what every new token has of its own (the runtime's `sameIdentityClaims`). */
-function sameClaims(a: FakeIdentity | null, b: FakeIdentity | null): boolean {
-  const lasting = (o: object | undefined) => Object.entries(o ?? {}).filter(([k, v]) => v !== undefined && !["exp", "iat", "nbf", "jti"].includes(k));
-  const text = (id: FakeIdentity | null) => id && stableStringify([lasting({ ...id, claims: undefined }), lasting(id.claims)].map((x) => Object.fromEntries(x)));
-  return text(a) === text(b);
+/** The caller and the claims, apart from what every new token has of its own (the runtime's `callerId`). */
+function callerKey(id: FakeIdentity | null): string | null {
+  const lasting = (o: object | undefined) => Object.fromEntries(Object.entries(o ?? {}).filter(([k, v]) => v !== undefined && !["exp", "iat", "nbf", "jti"].includes(k)));
+  return id && stableStringify([lasting({ ...id, claims: undefined }), lasting(id.claims)]);
 }
+const sameClaims = (a: FakeIdentity | null, b: FakeIdentity | null): boolean => callerKey(a) === callerKey(b);
 
 const identityKey = (identity: FakeIdentity | null): string => (identity ? `user:${identity.subject}` : "anon");
 
@@ -936,10 +936,10 @@ function errInfo(e: unknown, fallback: string): { code: string; message: string;
 
 /** Identity tag (feature "ident"): any stable short string per identity works for the fake. */
 function identTag(identity: FakeIdentity | null): string {
-  // As every shard's.
+  // As every shard's. (And as there, other claims of the same user are another tag.)
   if (!identity) return "950fm1zb10";
   let h = 5381;
-  for (const ch of identityKey(identity)) h = ((h * 33) ^ ch.charCodeAt(0)) >>> 0;
+  for (const ch of callerKey(identity)!) h = ((h * 33) ^ ch.charCodeAt(0)) >>> 0;
   return h.toString(36);
 }
 
