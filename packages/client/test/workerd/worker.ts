@@ -16,6 +16,9 @@ export const auth = {
 
 /** Rooms that `admitShard` keeps from everyone. */
 export const shutRooms = new Set<string>();
+/** Organizations that the stand-in for the Auth object has, and whether `organizationExists` may ask it. */
+export const orgsThere = new Set<string>();
+export const orgLimit = { open: true };
 
 /** What `lists:page` reads by: a deploy that changes the code of a paginated query (cursors.workerd.test.ts). */
 export const lists = { by: "by_a" as "by_a" | "by_b", order: "asc" as "asc" | "desc" };
@@ -53,6 +56,7 @@ export default createEmberWorker({
     },
   },
   auth: {
+    commands: { apply: async () => [], read: async (_env, _target, _source, q) => ({ ok: true, value: orgsThere.has(String(q.where[0]!.value)) ? { id: q.where[0]!.value } : null }) },
     renews: () => true,
     verify: async (token) => {
       auth.asked++;
@@ -78,8 +82,9 @@ export default createEmberWorker({
   groupCommit: { windowMs: 5, maxBatch: 100 },
   // Ephemeral channels (channels.workerd.test.ts): signed-in rooms, and one only alice may join.
   app: defineApp({
-    // admit-shard.workerd.test.ts: a room `of-<user>` is that user's alone.
-    admitShard: (identity, { key }) => !shutRooms.has(key) && (!key.startsWith("of-") || key === `of-${identity?.subject}`),
+    // admit-shard.workerd.test.ts: a room `of-<user>` is that user's alone, and a `shop-…` its owner's, and everyone's once it is known.
+    admitShard: async (identity, { key, organizationExists }) =>
+      !shutRooms.has(key) && (!key.startsWith("of-") || key === `of-${identity?.subject}`) && (!key.startsWith("shop-") || key === identity?.subject || (await organizationExists(key, { limit: () => orgLimit.open }))),
     channels: {
       "room:*": { authorize: (identity) => identity !== null },
       vip: { authorize: (identity) => identity?.subject === "alice" },

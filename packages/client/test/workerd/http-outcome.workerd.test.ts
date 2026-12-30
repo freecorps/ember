@@ -4,7 +4,7 @@
 import { env, runInDurableObject, SELF } from "cloudflare:test";
 import { afterEach, expect, it, vi } from "vitest";
 import { httpOutcome } from "../../src/http-mutation.ts";
-import { auth } from "./worker.ts";
+import { auth, orgLimit } from "./worker.ts";
 
 const shard = `org:outcome-${crypto.randomUUID()}`;
 const post = async (body: unknown, token?: string) => {
@@ -51,6 +51,9 @@ it("refused before or instead of a commit: rejected, and nothing is written", as
     [400, "Quota", { fn: "typed:quota", args: { channel: "c" }, shard }],
   ];
   for (const [status, code, body, token] of cases) expect(await post(body, token)).toEqual({ ok: false, code, status, outcome: "rejected" });
+  orgLimit.open = false;
+  undo.push(() => (orgLimit.open = true));
+  expect(await post({ ...send({ channel: "c", body: "x" }), shard: "room:shop-1" })).toEqual({ ok: false, code: "shard_rate_limited", status: 429, outcome: "rejected" });
   vi.spyOn(console, "error").mockImplementation(() => {});
   auth.down = true;
   expect(await post(send({ channel: "c", body: "x" }), "good:ana")).toEqual({ ok: false, code: "auth_unavailable", status: 503, outcome: "rejected" });

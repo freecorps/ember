@@ -1935,8 +1935,8 @@ class Leader {
             }
             continue;
           }
-          // (No `ready` comes from a shard that the app keeps them from: they all wait for it still.)
-          if (msg.code === "shard_refused") for (const m of g.members) to(m, msg);
+          // (No `ready` comes from a shard that the Worker keeps them from: they all wait for it still.)
+          if (msg.code === "shard_refused" || msg.code === "shard_rate_limited") for (const m of g.members) to(m, msg);
           else all(msg);
           continue;
         }

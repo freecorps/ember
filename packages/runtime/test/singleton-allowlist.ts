@@ -49,7 +49,7 @@ export const ALLOWED = {
   authAdmin: {
     expect: { counts: { global: 0, system: 0, auth: 1 }, calls: ["auth.readRows"] },
     reason:
-      "an action that calls ctx.authAdmin: one call per read, and one per write (`auth.applyCommands`, `auth.applyTenantCommands` from any shard but `global:main`), plus one per `retry` or redirect it follows within its 2 s. Only the action's own calls: an action that makes none adds none. The real Auth DO's are counted in examples/files-auth-jobs/test/singletons.test.ts",
+      "an action that calls ctx.authAdmin: one call per read, and one per write (`auth.applyCommands`, `auth.applyTenantCommands` from any shard but `global:main`), plus one per `retry` or redirect it follows within its 2 s. Only the action's own calls: an action that makes none adds none. `organizationExists` of `admitShard` is one such read for each organization and location a day, and one per question about an id that is no organization's, under the app's own limit (test/admit-shard.test.ts). The real Auth DO's are counted in examples/files-auth-jobs/test/singletons.test.ts",
     removedBy: "by design (#235, docs/design/auth-commands.md §11, decision 13); one Auth DO at N = 1, the row's own Auth shard at N > 1",
   },
   routedToGlobal: {
