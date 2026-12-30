@@ -7,7 +7,7 @@ import { parseArgs } from "node:util";
 import { limitWarnings, queryFunctionStats } from "@freecorps/ember-dashboard/metrics-sql";
 import { refuseAuthTodos } from "./auth-todo.ts";
 import { codegen } from "./codegen/index.ts";
-import { envConfig, findProjectRoot, loadProject, previewEnvName, resolveDirectory, resolveEnv, workerName, type Project } from "./config.ts";
+import { authSettings, envConfig, findProjectRoot, loadProject, previewEnvName, resolveDirectory, resolveEnv, workerName, workersDevAdminOnly, type Project } from "./config.ts";
 import { migrateCommand, readMigrateRecord } from "./directory-migrate.ts";
 import { replicasMigrateCommand } from "./replicas-migrate.ts";
 import { dueArmCommand, dueArmOne, dueLs, dueLsLines, dueParked, dueParkedLines, dueRetry, dueTime, type DueOne, environmentShards } from "./due.ts";
@@ -162,6 +162,8 @@ Commands:
                                           and saves the answer ("dashboard" in ember.json); CI never asks.
                                           ember.json "limits": { "cpuMs" } and "placement": "smart" are in every
                                           version; a deploy that changes them goes live at 100%
+                                          ember.json "workersDev": "admin": the workers.dev address answers only
+                                          the operators' API (/api/_ember/*); clients need another address
                                           Refuses while a shard catalog directory operation holds its lock. A
                                           bucketed catalog's environment gets its directory secrets re-sent from
                                           the registry and checked after; it refuses a runtime without bucket
@@ -2112,6 +2114,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         client: accountClient(project, undefined, env.name),
         worker,
         url: tokensOnly ? "" : resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), env: env.name }),
+        ...(workersDevAdminOnly(project, env.name) && authSettings(project, env.name).url ? { publicUrl: authSettings(project, env.name).url! } : {}),
         adminToken,
         kinds,
         ...(values.yes ? { yes: true } : {}),

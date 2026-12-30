@@ -10,13 +10,13 @@ import { join } from "node:path";
 import { refuseAuthTodos } from "../auth-todo.ts";
 import { deployOrigins, originsOf } from "../origins.ts";
 import { embeddedJwks, embeddedJwksNote } from "../auth-jwks.ts";
-import { buildWorker, dueRuntimeProblem, globalRuntimeProblem, projectionRuntimeProblem, projectionsOf, retainRuntimeProblem, runtimeVersion, type WorkerBuild, type WorkerModule } from "../build.ts";
+import { buildWorker, dueRuntimeProblem, globalRuntimeProblem, projectionRuntimeProblem, projectionsOf, retainRuntimeProblem, runtimeAdminHost, runtimeVersion, type WorkerBuild, type WorkerModule } from "../build.ts";
 import { codegen, storesBlobs } from "../codegen/index.ts";
-import { authSettings, queuePartitions, resolveDirectory, resolveEnv, SESSION_LOOKUP_SECRET_DEFAULT, workerName, workerSettings, type Project } from "../config.ts";
+import { authSettings, queuePartitions, resolveDirectory, resolveEnv, SESSION_LOOKUP_SECRET_DEFAULT, workerName, workersDevAdminOnly, workerSettings, type Project } from "../config.ts";
 import { CfClient, CloudflareApiError, listed, resolveToken, UnlistedError } from "./cf.ts";
 import { createR2Credentials, ensureFilesResources, filesBucketName, filesQueueName, wireFilesQueue, type FilesState } from "./files.ts";
 import { componentQueues, deleteComponentQueues, ensureComponentQueues, loadComponentQueueState, queueBindings, saveComponentQueueState, wireComponentQueues } from "./queues.ts";
-import { buildMetadata, componentBindings, LOCAL_DEV_EFFECT, LOCAL_DEV_VAR, workerObservability, DEFAULT_METRICS_DATASET, NEW_VERSION, planDeploy, type MetadataInput, placementName, redactMetadata, type CurrentState, type DeployPlan, type FullObservability, type UploadLimits, type WorkerMetadata } from "./plan.ts";
+import { ADMIN_HOST_VAR, buildMetadata, componentBindings, LOCAL_DEV_EFFECT, LOCAL_DEV_VAR, workerObservability, DEFAULT_METRICS_DATASET, NEW_VERSION, planDeploy, type MetadataInput, placementName, redactMetadata, type CurrentState, type DeployPlan, type FullObservability, type UploadLimits, type WorkerMetadata } from "./plan.ts";
 import { badTokenNames, isTokenSecretName, newTokenSecret, notTokenNames, TOKEN_SECRET, tokenGenerations } from "../token-keys.ts";
 import { MigrationRefusedError, waitForShards } from "./wait.ts";
 import { interactive } from "../prompt.ts";
@@ -416,6 +416,8 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
   const tables = prepared.schema as { tables?: Record<string, unknown> } | undefined;
   const unsupported = dueRuntimeProblem(tables, build.dueIndexes) ?? globalRuntimeProblem(tables, build.globalIndexes) ?? projectionRuntimeProblem(prepared.projections ?? [], build.projections) ?? retainRuntimeProblem(tables, build.coldRows) ?? rebuildProblem((tables as SchemaManifest | undefined) ?? null, opts.rebuildIndexes ?? [], prepared.projections);
   if (unsupported) throw new Error(unsupported);
+  const adminOnly = workersDevAdminOnly(project, env.name);
+  if (adminOnly && !runtimeAdminHost(project.dir)) throw new Error(`ember.json "workersDev": "admin" needs a newer @freecorps/ember-runtime (its package.json has no "ember": { "adminHost" }): on this one the workers.dev address would answer everything; nothing was uploaded`);
   // A `--prebuilt` deploy runs no codegen: the build's own copy of its auth refresh warnings (#358).
   if (opts.prebuilt) for (const w of build.authRefreshNotes ?? []) log(`warning: ${w}`);
   // External indexes: resources derived from the schema; prune when this env had (or has) some.
@@ -463,6 +465,9 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
   const schemaHasE2ee = Object.values(((prepared.schema as { tables?: Record<string, { e2ee?: unknown }> } | undefined)?.tables ?? {})).some((t) => !!t.e2ee);
   const localAuth = build.auth?.kind === "local";
   const authCfg = authSettings(project, env.name);
+  // Clients sign in at `auth.url`, the issuer of their tokens, so it has to be an address that answers them.
+  const authElsewhere = `ember.json "workersDev": "admin" leaves nobody to sign in at the workers.dev address: set auth.url to the address clients use (or environments.${env.name}.workersDev to "public")`;
+  if (adminOnly && localAuth && !authCfg.url) throw new Error(authElsewhere);
   const accountId = opts.accountId ?? env.config.account ?? c.account ?? process.env.CLOUDFLARE_ACCOUNT_ID;
   const filesOn = !!c.resources?.files;
   if (!filesOn && storesBlobs(prepared.schema as { tables?: Record<string, unknown> } | undefined)) {
@@ -575,6 +580,8 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
   const withTokens = <T extends { secrets?: Record<string, string> }>(input: T, current: CurrentState): T =>
     (current.secrets ?? []).some(isTokenSecretName) ? input : { ...input, secrets: { ...(input.secrets ?? {}), [TOKEN_SECRET]: newTokenSecret() } };
 
+  const adminHost = <T extends { vars?: Record<string, string> }>(input: T, host: string): T => (adminOnly ? { ...input, vars: { ...input.vars, [ADMIN_HOST_VAR]: host } } : input);
+
   /**
    * Schema rollback check (schema-history.ts). No registry history: nothing to check (as before the check existed).
    * No Worker: a first deploy (or one after `ember destroy`, which deletes the shards), so no shard can roll back.
@@ -631,7 +638,7 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
     // No API calls: the plan assumes the Worker does not exist yet (the real run fetches the current state).
     const none: CurrentState = { exists: false, provisionedClasses: [], activeVersions: [], secrets: [] };
     const { input: authed } = withAuth(metaInput, none, authCfg.url ?? `https://${worker}.<subdomain>.workers.dev`);
-    const { input } = await withFiles(withTokens(authed, none), none, `https://${worker}.<subdomain>.workers.dev`, null);
+    const { input } = await withFiles(withTokens(adminHost(authed, `${worker}.<subdomain>.workers.dev`), none), none, adminOnly ? null : `https://${worker}.<subdomain>.workers.dev`, null);
     const { metadata, createdClasses } = buildMetadata({ ...input, provisionedClasses: [] });
     const plan = planDeploy({ worker, current: none, metadata, createdClasses, hasCrons, ...(prepared.crons ? { crons: prepared.crons } : {}), authJwks: localAuth, ...(filesNames ? { files: filesNames } : {}), ...(hasAi ? { ai } : {}), aiPrune, ...queuePlan, ...partPlan, ...(opts.gradual !== undefined ? { gradual: opts.gradual } : {}) });
     printPlan(plan, build, log, true);
@@ -719,6 +726,18 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
     const sub = await client.request<{ subdomain?: string }>("GET", "/workers/subdomain");
     return sub.success && sub.result?.subdomain ? `https://${worker}.${sub.result.subdomain}.workers.dev` : null;
   };
+  /**
+   * Where the deploy asks the Worker in service. With `workersDev: "admin"` that is the workers.dev address, which is there for it, rather
+   * than `auth.url`, where the app's own server may stand and pass on only what clients call; unless the address is still off.
+   */
+  const inService = async (): Promise<string | null> => opts.e2eeGuardUrl ?? wait?.url ?? (adminOnly && workersDevOn ? workersDev : null) ?? authCfg.url ?? (workersDev ??= await subdomain());
+  let workersDevOn = current.subdomain?.enabled !== false;
+  if (adminOnly) {
+    workersDev = await subdomain();
+    // Never deployed as if the setting were not there: the address would answer everything.
+    if (!workersDev) throw new Error(`"workersDev": "admin": the account's workers.dev subdomain could not be read, or it has none; nothing was uploaded`);
+    if (localAuth && new URL(authCfg.url!).hostname === new URL(workersDev).hostname) throw new Error(authElsewhere);
+  }
   // Auth shards (#217 c6d, deploy/auth-shards.ts): N sticky, the place key generated once; refused here, before any write.
   const authShards = localAuth
     ? await decideAuthShards({
@@ -733,7 +752,7 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
         ...(adminToken
           ? {
               records: async () => {
-                const url = opts.e2eeGuardUrl ?? wait?.url ?? authCfg.url ?? (workersDev ??= await subdomain());
+                const url = await inService();
                 if (!url) throw new Error("auth: no deployment URL to read the Auth shards' boot records: pass --url; nothing was uploaded");
                 return authShardsStatus({ url, adminToken, headers: { "x-ember-env": env.name }, ...(opts.fetch ? { fetch: opts.fetch } : {}) });
               },
@@ -766,7 +785,7 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
       if (relaxing.length) throw new E2eeCoverageError(relaxing, [{ shard: "*", error: why }], env.name);
       log(`  warning: e2ee deploy guard not checked (${why}); without --allow-e2ee-* a shard still refuses an .e2ee() change over its documents when it wakes (MigrationRefused), and \`ember deploy --preflight\` asks them`);
     };
-    const base = opts.e2eeGuardUrl ?? wait?.url ?? authCfg.url ?? (workersDev ??= await subdomain());
+    const base = await inService();
     if (!adminToken) notChecked("no EMBER_ADMIN_TOKEN");
     else if (!base) notChecked("no deployment URL: pass --url");
     else {
@@ -833,7 +852,7 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
           : "the build carries no refresh options: rebuild it with this CLI's buildWorker";
     log(`  warning: auth claimsVersion not checked (${why})`);
   } else if (refreshOpts && current.exists) {
-    const base = opts.e2eeGuardUrl ?? wait?.url ?? authCfg.url ?? (workersDev ??= await subdomain());
+    const base = await inService();
     if (!adminToken || !base) log(`  warning: auth claimsVersion not checked (${!adminToken ? "no EMBER_ADMIN_TOKEN" : "no deployment URL: pass --url"})`);
     else for (const w of await claimsVersionWarnings({ url: base, adminToken, refresh: refreshOpts, env: env.name, ...(opts.fetch ? { fetch: opts.fetch } : {}) })) log(`  ${w}`);
   }
@@ -875,7 +894,7 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
   const draining = partState?.removed.length ? { queueDraining: drainingValue(c.project, env.name, partState.removed) } : {};
   let authUrl: string | null = null;
   if (localAuth) {
-    authUrl = authCfg.url ?? (workersDev = await subdomain());
+    authUrl = authCfg.url ?? (workersDev ??= await subdomain());
     if (!authUrl) throw new Error(`auth: no public URL for ${worker} (no workers.dev subdomain): set "auth": { "url": ... } in ember.json`);
     authUrl = authUrl.replace(/\/+$/, "");
   }
@@ -897,7 +916,7 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
       // left unfinished) or that no deploy had replicated tables: it reports a commit the registry missed (the floor)
       // and tells an older CLI's deploys.
       const readStatus = current.exists && (unfinished !== null || (registryLayout !== "pull" && (previous !== false || !rexec)));
-      const statusUrl = (readStatus || migration !== null) && adminToken ? (opts.e2eeGuardUrl ?? wait?.url ?? authCfg.url ?? (workersDev ??= await subdomain())) : null;
+      const statusUrl = (readStatus || migration !== null) && adminToken ? await inService() : null;
       const status = readStatus && statusUrl && adminToken ? await readReplicasStatus({ url: statusUrl, adminToken, env: env.name, ...(opts.fetch ? { fetch: opts.fetch } : {}) }) : null;
       if (unfinished) {
         if (status?.layout !== "pull") throw new ReplicasFloorError(`${env.name}: ember replicas migrate did not finish (step ${unfinished}) and global:main ${status ? `reports the ${status.layout ?? "push"} layout` : "could not be read"}: finish it with \`ember replicas migrate --env ${env.name} --yes\` or undo it with \`--abort --yes\` before deploying; nothing was uploaded`);
@@ -938,7 +957,8 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
   }
   const { input: authed, generated } = withAuth(metaInput, current, authUrl ?? "", authShards);
   if (filesOn && !workersDev) workersDev = await subdomain();
-  const { input, credentials: filesCreds } = await withFiles(withTokens(authed, current), current, workersDev, client);
+  // Without EMBER_PUBLIC_URL the proxy's URLs are relative: the client joins them to the address it uses.
+  const { input, credentials: filesCreds } = await withFiles(withTokens(adminHost(authed, workersDev ? new URL(workersDev).hostname : ""), current), current, adminOnly ? null : workersDev, client);
   const badTokens = tokenGenerations(current.secrets ?? []).bad;
   if (badTokens.length) log(`  warning: ${badTokenNames(badTokens, worker)}`);
   const authJwks = localAuth && !(current.secrets ?? []).includes("EMBER_AUTH_JWKS");
@@ -1014,7 +1034,7 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
           .exec("SELECT url FROM environments WHERE project = ? AND env = ?", c.project, env.name)
           .then((r) => (typeof r[0]?.url === "string" && r[0].url ? r[0].url : null))
           .catch(() => null));
-      const dirUrl = async () => opts.e2eeGuardUrl ?? wait?.url ?? authCfg.url ?? (await registryUrl()) ?? (workersDev ??= await subdomain());
+      const dirUrl = async () => (adminOnly ? inService() : opts.e2eeGuardUrl ?? wait?.url ?? authCfg.url ?? (await registryUrl()) ?? (workersDev ??= await subdomain()));
       dir = await openDirectoryDeploy({
         exec: (sql, ...p) => reg.exec(sql, ...p),
         client,
@@ -1053,7 +1073,7 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
       client, project: c.project, env: env.name, worker, exec: dueExec, schema: (prepared.schema as unknown as SchemaManifest | undefined) ?? null, projections: prepared.projections ?? [],
       exists: current.exists, secrets: current.secrets ?? [], bucketed: dir?.secrets.EMBER_DIR_LAYOUT !== undefined,
       admin: async () => {
-        const base = opts.e2eeGuardUrl ?? wait?.url ?? authCfg.url ?? (workersDev ??= await subdomain());
+        const base = await inService();
         return adminToken && base ? { url: base, adminToken, headers: { "x-ember-env": env.name }, ...(opts.fetch ? { fetch: opts.fetch } : {}) } : null;
       },
       gradual: opts.gradual !== undefined, migration: locked !== undefined, allowStale: !!opts.allowStaleLookups, ...(opts.rebuildIndexes ? { rebuild: opts.rebuildIndexes } : {}), ...(opts.sleep ? { sleep: opts.sleep } : {}), log,
@@ -1140,7 +1160,9 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
           // A redeploy whose workers.dev route already is what this step sets skips the POST.
           const same = current.subdomain?.enabled === step.body.enabled && current.subdomain.previews_enabled === step.body.previews_enabled;
           if (!same) await client.call(step.method, step.path, step.body);
+          workersDevOn = true;
           url = workersDev ?? (await subdomain());
+          if (adminOnly) log(`  workers.dev: ${url} answers only /api/_ember/* ("workersDev": "admin" in ember.json)`);
           break;
         }
         case "auth-jwks": {

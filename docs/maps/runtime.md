@@ -56,6 +56,7 @@ a comment that says more.
 - **Checks of open sockets' tokens** (#670) in `token-checks.ts`: 16 at once per Auth object, 64 in all (`test/socket-renewal.test.ts`). What may wait behind a check, of a renewal, a `hello` or an `auth`, for a socket and for the whole object: `webSocketMessage` in `shard.ts` (the same tests).
 - **A revocation while a token is checked, and how long one is remembered**: `Shard.verifyToken` and `revokeMsOf` in `shard.ts` (`test/revoke-meanwhile.test.ts`).
 - **Pre-warm** (#243): `mintedFor` in `worker.ts` wakes a tenant's shard when its token is minted, never `global` (`test/prewarm.test.ts`).
+- **The operators' address** (`"workersDev": "admin"`, #1044) in `admin-host.ts`, asked before all else of `fetch` (`test/admin-host.test.ts`; the deploy's side: cli `test/workers-dev.test.ts`).
 - **CORS** of the functions' HTTP routes in `origins.ts` (#729, `test/origins.test.ts`). **The secrets of `ctx.tokens`** in `tokens.ts`.
 - **Auth commands'** sender and `ctx.authAdmin`: [auth.md](auth.md).
 

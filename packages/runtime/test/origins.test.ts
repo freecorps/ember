@@ -33,10 +33,10 @@ async function call(worker: EmberWorker, path: string, init: RequestInit = {}, b
 const post = (body: unknown, headers: Record<string, string> = {}): RequestInit => ({ method: "POST", headers: { "content-type": "application/json", ...headers }, body: typeof body === "string" ? body : JSON.stringify(body) });
 const READ = [`access-control-allow-origin: ${PAGE}`, "access-control-expose-headers: retry-after"];
 const ask: RequestInit = { method: "OPTIONS", headers: { origin: PAGE, "access-control-request-method": "POST", "access-control-request-headers": "authorization,content-type" } };
-/** An env in which any binding or secret asked for throws (but the switches of the metrics, which are read first). */
+/** An env in which any binding or secret asked for throws (but the switches of the metrics and the operators' host, which are read first). */
 const nothing = new Proxy({}, {
   get(_, k) {
-    if (k === "EMBER_TRACE" || k === "EMBER_METRICS") return undefined;
+    if (k === "EMBER_TRACE" || k === "EMBER_METRICS" || k === "EMBER_ADMIN_HOST") return undefined;
     throw new Error(`asked for ${String(k)}`);
   },
 });

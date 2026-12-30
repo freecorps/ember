@@ -1,0 +1,21 @@
+// `ember.json` `"workersDev": "admin"` (#1044): on the Worker's own workers.dev address only the operators' API answers.
+
+/**
+ * The binding with that address' host name, exact: `ember deploy` sends it. Never `*.workers.dev`: a render server in front of the backend
+ * is often on that domain itself, and its calls through a service binding carry its own host.
+ */
+export const ADMIN_HOST_VAR = "EMBER_ADMIN_HOST";
+
+/** The admin endpoints, but for the one without a token: the browsers' latency batches (rum.ts). */
+const isAdminPath = (path: string) => path.startsWith("/api/_ember/") && path !== "/api/_ember/rum";
+
+/**
+ * Whether `request` came to the operators' address for something else, which gets a 404 before a token is read or an object woken. `pathOf`: its
+ * path without the mount. The final dot of a fully qualified name names the same host, and a port is not compared: Cloudflare serves several.
+ */
+export function notForAdminHost(request: Request, env: object, pathOf: (url: URL) => string): boolean {
+  const host = (env as Record<string, unknown>)[ADMIN_HOST_VAR];
+  if (typeof host !== "string" || !host) return false;
+  const url = new URL(request.url);
+  return url.hostname.replace(/\.$/, "") === host.toLowerCase() && !isAdminPath(pathOf(url));
+}
