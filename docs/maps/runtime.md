@@ -59,7 +59,7 @@ a comment that says more.
 - **A revocation while a token is checked, and how long one is remembered**: `Shard.verifyToken` and `revokeMsOf` in `shard.ts` (`test/revoke-meanwhile.test.ts`).
 - **Pre-warm** (#243): `mintedFor` in `worker.ts` wakes a tenant's shard when its token is minted, never `global` (`test/prewarm.test.ts`).
 - **The operators' address** (`"workersDev": "admin"`, #1044) in `admin-host.ts`, asked before all else of `fetch`; the HTTP routes with `adminHost: true` answer there too (#1098) (`test/admin-host.test.ts`; the deploy's side: cli `test/workers-dev.test.ts`).
-- **Admitting a shard** (`defineApp({ admitShard })`, #1043): `keptOut` in `worker.ts`, before every stub that a client names; the socket's offer of a token in `upgrade.ts` (`test/admit-shard.test.ts`; with the real client: client `test/workerd/admit-shard.workerd.test.ts`). A new route that takes a shard's name from a client asks it too.
+- **Admitting a shard** (`defineApp({ admitShard })`, #1043): `keptOut` in `worker.ts`, before every stub that a client names; the socket's offer of a token in `upgrade.ts`; `organizationExists` and what it keeps in `organizations.ts` (#1113) (`test/admit-shard.test.ts`; with the real client: client `test/workerd/admit-shard.workerd.test.ts`). A new route that takes a shard's name from a client asks it too.
 - **CORS** of the functions' HTTP routes in `origins.ts` (#729, `test/origins.test.ts`). **The secrets of `ctx.tokens`** in `tokens.ts`.
 - **Auth commands'** sender and `ctx.authAdmin`: [auth.md](auth.md). **`onShard`**, a callback of Better Auth that calls the app: `outside.ts` publishes it, `ActionRunner.callFromOutside` in `actions.ts` runs it (#1046).
 

@@ -9,7 +9,7 @@ import { FakeBrowser } from "../../src/testing.ts";
 import { upgradeProtocols } from "../../src/upgrade.ts";
 import { upgradeOffer } from "../../../runtime/src/upgrade.ts";
 import { SelfWebSocket } from "./socket.ts";
-import { shutRooms } from "./worker.ts";
+import { orgLimit, orgsThere, shutRooms } from "./worker.ts";
 
 const ns = (env as unknown as { SHARD: DurableObjectNamespace }).SHARD;
 const exists = async (shard: string) => {
@@ -393,4 +393,20 @@ it("the offer that a client makes is the one that the Worker reads: a JWT, and n
   expect(read(upgradeProtocols("a.b-c_d.e"))).toEqual({ token: "a.b-c_d.e" });
   for (const t of [null, "session.x+/y==%3D", "sess1on", "a.b.c, ember.token.d", "a.b.não"]) expect(upgradeProtocols(t)).toEqual(["ember"]);
   expect([read(["ember"]), read(["graphql-ws"]), read(null), read(["ember", "ember.token."])]).toEqual([{ token: null }, null, null, { token: null }]);
+});
+
+it("a visitor over the limit of organizationExists waits, with no error on the screen, and gets in by itself", async () => {
+  const org = `shop-${crypto.randomUUID()}`;
+  orgsThere.add(org);
+  orgLimit.open = false;
+  try {
+    const x = client(`room:${org}`, null);
+    await until(() => x.errors.length).toBeGreaterThan(1);
+    expect([x.now().status, new Set(x.errors), await exists(`room:${org}`)]).toEqual(["loading", new Set(["rate_limited"]), false]);
+    orgLimit.open = true;
+    await until(() => x.now().value).toBe("nobody's page");
+    x.c.close();
+  } finally {
+    orgLimit.open = true;
+  }
 });

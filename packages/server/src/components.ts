@@ -547,7 +547,8 @@ export function defineApp<const Env extends PropertyValidators = {}>(
     origins?: OriginsInput<Env>;
     /**
      * Which shards a client may reach. The Worker asks before it touches the shard, so a name that somebody invents makes no
-     * Durable Object: `(identity, { kind, key }) => kind !== "org" || identity?.claims?.org === key`. Asked for each call over HTTP
+     * Durable Object: `(identity, { kind, key }) => kind !== "org" || identity?.claims?.org === key`. For callers who are anonymous,
+     * `organizationExists(key)`. Asked for each call over HTTP
      * and each socket of a client (`request.via`); an upload needs a ticket that the shard signed. What the app itself calls (`ctx.runMutation`, jobs, HTTP actions, Better Auth's
      * copies) is not asked about. It adds to the functions' own checks and replaces none. For sockets, give the clients `tokenInUpgrade: true`.
      * contracts.md "Admitting a shard".

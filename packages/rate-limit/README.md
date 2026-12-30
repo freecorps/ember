@@ -62,7 +62,7 @@ await limiter.limit(ctx, "signUp");
   known to its calls: its rows go when they were full under the config of their last write.
 - `edgeLimit(ctx, binding, key)`: checks a Cloudflare Rate Limiting binding requested with
   `defineApp().use(rateLimit, { config: { binding: { name, limit, period: 10 | 60 } } })`, or several with
-  `bindings: { RL_LOGIN: { limit: 5, period: 60 }, RL_API: { limit: 100, period: 10 } }`, from actions or HTTP.
+  `bindings: { RL_LOGIN: { limit: 5, period: 60 }, RL_API: { limit: 100, period: 10 } }`, from actions, HTTP or `admitShard`. `ember dev` has them too.
 
 ## Coming from Convex
 

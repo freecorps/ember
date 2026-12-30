@@ -18,7 +18,7 @@ export interface LocalOptions {
   vars?: Record<string, string>;
   /** The replicated tables' pull layout (#220): a local `EMBER_REPLICAS` bucket and `EMBER_REPLICAS_LAYOUT=pull`, as a new environment's deploy binds them. */
   replicas?: boolean;
-  /** `manifest.components` of the composed app: component queues, `send_email` and `analytics_engine` bindings run locally too. */
+  /** `manifest.components` of the composed app: component queues, `send_email`, `analytics_engine` and `ratelimit` bindings run locally too. */
   components?: Record<string, { queues?: Array<{ queue: string; binding: string }>; bindings?: Array<{ type: string; name: string } & Record<string, unknown>> }>;
   /** `ember dev --remote`: bindings proxied to real Cloudflare resources (remote.ts). */
   remote?: RemoteBindings;
@@ -34,12 +34,13 @@ export interface LocalOptions {
 /** The local D1 of `ember dev --dashboard` (binding → database id). */
 export const DEV_REGISTRY_D1 = { EMBER_REGISTRY: "ember-dev-registry" };
 
-/** Local queues, send_email and Analytics Engine bindings that installed components declared (hooks, PLAN §12). */
+/** Local queues, send_email, Analytics Engine and Rate Limiting bindings that installed components declared (hooks, PLAN §12). */
 function componentLocal(project: string, components: LocalOptions["components"]) {
   const producers: Record<string, string> = {};
   const consumers: string[] = [];
   const sendEmail: Array<{ name: string } & Record<string, unknown>> = [];
   const analytics: Record<string, { dataset: string }> = {};
+  const ratelimits: Record<string, { namespace_id: string; simple: { limit: number; period: 10 | 60 } }> = {};
   for (const c of Object.values(components ?? {})) {
     for (const q of c.queues ?? []) {
       const name = `ember-${project}-local-${q.queue}`;
@@ -51,6 +52,8 @@ function componentLocal(project: string, components: LocalOptions["components"])
       if (b.type === "send_email") sendEmail.push({ ...(Object.fromEntries(Object.entries(b).filter(([k]) => k !== "type"))), name: b.name });
       // Analytics Engine datasets (the analytics component): Miniflare accepts the writes and keeps nothing.
       if (b.type === "analytics_engine" && typeof b.dataset === "string") analytics[b.name] = { dataset: b.dataset };
+      // The rateLimit component's binding (`edgeLimit`): Miniflare counts in memory.
+      if (b.type === "ratelimit") ratelimits[b.name] = { namespace_id: b.name, simple: { limit: b.limit as number, period: b.period as 10 | 60 } };
     }
   }
   return {
@@ -58,6 +61,7 @@ function componentLocal(project: string, components: LocalOptions["components"])
     // The shapes come from the component's own `bindings` (validated by componentBindings at deploy).
     ...(sendEmail.length ? { email: { send_email: sendEmail as never } } : {}),
     ...(Object.keys(analytics).length ? { analyticsEngineDatasets: analytics } : {}),
+    ...(Object.keys(ratelimits).length ? { ratelimits } : {}),
   };
 }
 

@@ -189,3 +189,113 @@ describe("admitShard", () => {
     ws.close();
   });
 });
+
+describe("organizationExists", () => {
+  type Read = NonNullable<NonNullable<EmberAuthHook["commands"]>["read"]>;
+  /** An app whose shops are open to anybody, over a stand-in for the Auth object: its organizations, and what it was asked. */
+  const shops = (o: { limit?: () => boolean | Promise<boolean>; read?: () => ReturnType<Read> } = {}) => {
+    const there = new Set<string>();
+    const reads: string[] = [];
+    const ips: Array<string | null> = [];
+    const auth: EmberAuthHook = { verify: () => null, fetch: () => null, commands: { apply: async () => [], read: async (_env, target, source, q) => {
+      const id = String(q.where[0]!.value);
+      expect({ target, source, q }).toEqual({ target: 0, source: "global:main", q: { model: "organization", op: "findOne", where: [expect.objectContaining({ field: "id", value: id })], select: ["id"] } });
+      reads.push(id);
+      return o.read ? o.read() : { ok: true, value: there.has(id) ? { id } : null };
+    } } };
+    /** Another isolate of the same app and location is another worker: nothing in memory. */
+    const isolate = () => withApp(async (_i, { kind, key, ip, organizationExists }) => (ips.push(ip), kind !== "org" || (await organizationExists(key, o.limit && { limit: o.limit }))), auth);
+    return { there, reads, ips, isolate, worker: isolate() };
+  };
+  const visit = (worker: EmberWorker, org: string, ip?: string) => call(worker, "/api/query", { ...post({ ...list, shard: `org:${org}` }), headers: { "content-type": "application/json", ...(ip ? { "cf-connecting-ip": ip } : {}) } });
+
+  it("a yes is asked of the Auth object once, in this isolate and in the next one; a no each time, and makes no object", async () => {
+    const [x, org] = [shops(), crypto.randomUUID()];
+    for (let i = 0; i < 2; i++) expect((await visit(x.worker, org, "192.0.2.7")).body?.error?.code).toBe("shard_refused");
+    expect([x.reads, x.ips, await exists(`org:${org}`)]).toEqual([[org, org], ["192.0.2.7", "192.0.2.7"], false]);
+    // It is made: whoever comes next gets in.
+    x.there.add(org);
+    for (const w of [x.worker, x.worker, x.isolate()]) expect((await visit(w, org)).status).toBe(200);
+    expect([x.reads.length, x.ips.at(-1)]).toEqual([3, null]);
+  });
+
+  it("what is asked at once is one question, and a no of it is everybody's", async () => {
+    let answer!: (v: Awaited<ReturnType<Read>>) => void;
+    const [x, org] = [shops({ read: () => new Promise((ok) => (answer = ok)) }), crypto.randomUUID()];
+    const all = Promise.all([1, 2, 3].map(() => visit(x.worker, org)));
+    await vi.waitUntil(() => x.ips.length === 3 && answer);
+    answer({ ok: true, value: null });
+    expect((await all).map((r) => r.status)).toEqual([403, 403, 403]);
+    expect(x.reads).toEqual([org]);
+  });
+
+  it("the limit counts what is asked of the Auth object, not visits; over it 429, which onError is not told", async () => {
+    let left = 1;
+    const [x, org, other] = [shops({ limit: async () => left-- > 0 }), crypto.randomUUID(), crypto.randomUUID()];
+    x.there.add(org).add(other);
+    for (const w of [x.worker, x.worker, x.isolate()]) expect((await visit(w, org)).status).toBe(200);
+    expect(left).toBe(0);
+    const no = await visit(x.worker, other);
+    expect([no.status, no.body?.error?.code, no.res.headers.get("retry-after")]).toEqual([429, "rate_limited", "10"]);
+    expect([x.reads, told, await exists(`org:${other}`)]).toEqual([[org], [], false]);
+    // Only `true` lets a question through, and one that was known goes on.
+    expect((await visit(shops({ limit: () => 1 as never }).worker, other)).status).toBe(429);
+    expect((await visit(x.worker, org)).status).toBe(200);
+  });
+
+  it("a socket over the limit is told so, and closes with 1013: its client waits and tries again", async () => {
+    const [x, org] = [shops({ limit: () => false }), crypto.randomUUID()];
+    const { res } = await call(x.worker, `/ws?shard=org:${org}`, { headers: { upgrade: "websocket" } });
+    const got = new Promise((ok) => res.webSocket!.addEventListener("message", (e) => ok(JSON.parse(e.data as string))));
+    const end = new Promise((ok) => res.webSocket!.addEventListener("close", (e) => ok(e.code)));
+    res.webSocket!.accept();
+    expect([await got, await end, told, await exists(`org:${org}`)]).toEqual([{ t: "err", code: "rate_limited", message: expect.stringContaining("retry in 10 s") }, 1013, [], false]);
+  });
+
+  it("a stale copy whose refresh is over the limit stays", async () => {
+    let known = true;
+    const org = crypto.randomUUID();
+    // (An isolate that knows the organization asks nothing: the one that refreshes is another.)
+    const x = shops({ limit: () => known });
+    x.there.add(org);
+    const t0 = Date.now();
+    const get = async (w: EmberWorker) => (await call(w, `/api/query/cached:swr?args=%7B%22channel%22%3A%22c%22%7D&shard=org:${org}`)).res.headers.get("x-ember-cache");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(t0);
+      expect(await get(x.worker)).toBe("MISS");
+      await caches.default.delete(`https://ember.test/__ember/organization/${org}`);
+      known = false;
+      vi.setSystemTime(t0 + 1500);
+      const next = x.isolate();
+      expect([await get(next), await get(next), told]).toEqual(["STALE", "STALE", []]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("the Auth object does not answer, refuses, or there is none: 503, told to onError; the next question is asked anew", async () => {
+    let down: () => ReturnType<Read> = () => Promise.reject(new Error("overloaded"));
+    const [x, org] = [shops({ read: () => down() }), crypto.randomUUID()];
+    expect((await visit(x.worker, org)).status).toBe(503);
+    down = async () => ({ ok: false, error: { code: "ValidationError", message: "no model organization" } });
+    expect((await visit(x.worker, org)).status).toBe(503);
+    expect(told).toEqual(["messages:list unavailable", "messages:list unavailable"]);
+    down = async () => ({ ok: true, value: { id: org } });
+    expect((await visit(x.worker, org)).status).toBe(200);
+    const none = withApp((_i, { key, organizationExists }) => organizationExists(key), { verify: () => null, fetch: () => null });
+    expect((await visit(none, crypto.randomUUID())).status).toBe(503);
+  });
+
+  it("an id that no organization has is not asked about, and one spelled otherwise is another", async () => {
+    const answers: boolean[] = [];
+    const x = shops({ read: async () => ({ ok: true, value: { id: "5" } }) });
+    const auth: EmberAuthHook = { verify: () => null, fetch: () => null, commands: { apply: async () => [], read: async (_e, _t, _s, q) => (x.reads.push(String(q.where[0]!.value)), { ok: true, value: { id: "5" } }) } };
+    const worker = withApp(async (_i, { organizationExists }) => {
+      for (const id of ["", "x".repeat(256), null as never, "05"]) answers.push(await organizationExists(id));
+      return false;
+    }, auth);
+    await visit(worker, "x");
+    expect([answers, x.reads]).toEqual([[false, false, false, false], ["05"]]);
+  });
+});

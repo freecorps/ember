@@ -73,7 +73,8 @@ export const send = mutation({
 - **Which shards a client may reach**: a shard is made by its first contact, so an invented name costs storage. With
   `defineApp({ admitShard: (identity, { kind, key }) => kind !== "org" || identity?.claims?.org === key })` the Worker
   asks before it reaches the shard: only `true` admits. It adds to the functions' own checks and replaces none. Give the
-  clients `tokenInUpgrade: true`, or a socket is anonymous there. An upload is not asked about: it needs the ticket that
+  clients `tokenInUpgrade: true`, or a socket is anonymous there. For visitors who are not signed in, `organizationExists(key, { limit })`
+  asks whether Better Auth has the organization (a yes is kept, and `limit` counts only what has to be looked up). An upload is not asked about: it needs the ticket that
   the shard signed.
 - **Errors**: `defineErrors({ Code: { data?, message?, status? } })`; thrown errors reach clients typed.
 - **Scheduling and triggers**: `ctx.scheduler.runAfter` / `runAt` in mutations and actions, `cronJobs()` in

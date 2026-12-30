@@ -14,6 +14,7 @@ import { labelOf, messageOf, reportFunctionError } from "./on-error.ts";
 import { notForAdminHost } from "./admin-host.ts";
 import { fitsInvocation, INVOCATION_MS } from "./killed-jobs.ts";
 import { withOrigins } from "./origins.ts";
+import { AdmissionLimited, organizations } from "./organizations.ts";
 import { metricsEnabled, recordCall, recordPrewarmEvent } from "./metrics.ts";
 import type { RestoreRpc } from "./restore.ts";
 import { MAX_LEASE_BATCH, MAX_QUERY_BATCH, revokeMatchError, type ActionJobClaim, type ActionJobOutcome, type MutationOutcome, type QueryBatchItem, type RevokeMatch, type SettleAnswer, type ShardStatus } from "./shard.ts";
@@ -176,6 +177,9 @@ function retryLater(code: string, message: string, status = 503, afterS = PLATFO
   res.headers.set("cache-control", "no-store");
   return res;
 }
+
+/** When a caller over `admitShard`'s limit may try again (a Rate Limiting binding counts by 10 or 60 seconds). */
+const ADMISSION_RETRY_S = 10;
 
 /** The address that a request comes from: Cloudflare's to write, on every request over the internet. */
 const addressOf = (request: Request): string | null => request.headers.get("cf-connecting-ip");
@@ -565,21 +569,26 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
   };
 
   const admit = config.app?.admitShard;
+  const organizationsOf = organizations(config.auth?.commands);
   /** Whether the app keeps this caller from the shard (`defineApp({ admitShard })`): asked before the shard is reached, which makes it. */
-  const keptOut = async (env: EmberEnv, identity: Identity | null | undefined, shard: string, via: ShardAdmission["via"], call: PlatformCall): Promise<string | null> => {
+  const keptOut = async (by: { request: Request; env: EmberEnv; ctx: ExecutionContext }, identity: Identity | null | undefined, shard: string, via: ShardAdmission["via"], call: PlatformCall): Promise<{ code: "shard_refused" | "rate_limited"; message: string } | null> => {
     if (!admit) return null;
+    const { request, env, ctx } = by;
     try {
-      if (await admitsShard(admit, identity ?? null, { shard, via, env: appEnv(env) as ShardAdmission["env"] })) return null;
+      const organizationExists = organizationsOf({ env, ctx, origin: new URL(request.url).origin });
+      if (await admitsShard(admit, identity ?? null, { shard, via, env: appEnv(env) as ShardAdmission["env"], ip: addressOf(request), organizationExists })) return null;
     } catch (e) {
+      if (e instanceof AdmissionLimited) return { code: "rate_limited", message: `too many shards that are not known here were asked for: retry in ${ADMISSION_RETRY_S} s` };
       // (Of a socket's upgrade too, which is `silent` otherwise: it is the app's function that failed.)
       const { silent: _, ...told } = call;
       throw new PlatformFailure("unavailable", told, e);
     }
-    return `the app does not let this caller reach ${shard} (defineApp({ admitShard }))`;
+    return { code: "shard_refused", message: `the app does not let this caller reach ${shard} (defineApp({ admitShard }))` };
   };
   const refusal = async (...a: Parameters<typeof keptOut>): Promise<Response | null> => {
-    const message = await keptOut(...a);
-    return message === null ? null : error(403, "shard_refused", message);
+    const no = await keptOut(...a);
+    if (no?.code === "rate_limited") return retryLater(no.code, no.message, 429, ADMISSION_RETRY_S);
+    return no && error(403, no.code, no.message);
   };
 
   /**
@@ -695,7 +704,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     // Queries are never `sensitive` (as in `POST /api/query`).
     const identity = await verify(addressOf(request), tok, false, ctx, call);
     if (identity === null) return error(401, "unauthenticated", "invalid token");
-    const no = await refusal(env, identity, shard, "http", call);
+    const no = await refusal({ request, env, ctx }, identity, shard, "http", call);
     if (no) return no;
     reached(shard);
     const t0 = performance.now();
@@ -789,7 +798,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
       prewarm(env, ctx, shard, tok, false);
       const identity = await verify(addressOf(request), tok, false, ctx, call);
       if (identity === null) return new Response(stringify({ ok: false, error: { code: "unauthenticated", message: "invalid token" } }), { status: 401, headers: { "content-type": "application/json", "cache-control": "private, no-store" } });
-      const no = await refusal(env, identity, shard, "http", call);
+      const no = await refusal({ request, env, ctx }, identity, shard, "http", call);
       if (no) return no;
       const r = await run(identity ?? null);
       return send(r.body, r.ok, { "cache-control": "private, no-store" });
@@ -821,10 +830,11 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
             // goes on failure too (a later stale hit retries).
             ctx.waitUntil(
               // (Or, the shard admitted no more, no copy: the next one that asks is refused.)
-              keptOut(env, null, shard, "http", call)
+              keptOut({ request, env, ctx }, null, shard, "http", call)
                 .then(
                   async (no) => {
-                    if (no !== null) return void (await edge.delete(key));
+                    // (Too many asked: the copy stays for the next one to refresh.)
+                    if (no) return void (no.code === "shard_refused" && (await edge.delete(key)));
                     const r = await run(null);
                     if (r.ok) await store(r.body);
                   },
@@ -840,7 +850,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
       }
     }
     // (A copy that the cache has is of a shard that was admitted: asked again when it is refreshed.)
-    const no = await refusal(env, null, shard, "http", call);
+    const no = await refusal({ request, env, ctx }, null, shard, "http", call);
     if (no) return no;
     const r = await run(null);
     if (!r.ok) return send(r.body, false, { "cache-control": "no-store" });
@@ -902,9 +912,10 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
         const offer = upgradeOffer(request.headers);
         if (admit) {
           const who = identity ?? (await verify(addressOf(request), offer?.token ?? null, false, ctx, upgrade));
-          const no = await keptOut(env, who, shard, "socket", upgrade);
+          const no = await keptOut({ request, env, ctx }, who, shard, "socket", upgrade);
           // A token that is no longer good is said to be, as `hello` would: the client may have a newer one.
-          if (no !== null) return takeOffer(refusedSocket([...(who === null ? [{ code: "unauthenticated", message: "invalid token", offered: true as const }] : []), { code: "shard_refused", message: who || offer?.token ? no : `${no}: a socket is anonymous there unless its client has tokenInUpgrade: true, and a JWT` }]), offer);
+          if (no?.code === "rate_limited") return takeOffer(refusedSocket([no], 1013), offer);
+          if (no) return takeOffer(refusedSocket([...(who === null ? [{ code: "unauthenticated", message: "invalid token", offered: true as const }] : []), { code: "shard_refused", message: who || offer?.token ? no.message : `${no.message}: a socket is anonymous there unless its client has tokenInUpgrade: true, and a JWT` }]), offer);
         }
         const headers = new Headers(request.headers);
         withoutOffer(headers);
@@ -1153,7 +1164,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
             const out = await runner.run(fnName, args, shard, identity ?? null, { asJson: true });
             return out.ok ? json({ ok: true, value: out.value }) : json(out, 400);
           }
-          const no = await refusal(env, identity, shard, "http", call);
+          const no = await refusal({ request, env, ctx }, identity, shard, "http", call);
           if (no) return no;
           // The shard may hold this identity as revoked (`revokeSockets`): the action never starts with it.
           if (identity) {
@@ -1171,7 +1182,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
         if (!verified) prewarm(env, ctx, shard, tok, sensitive);
         const identity = verified ? verified.identity : await verify(addressOf(request), tok, sensitive, ctx, call);
         if (identity === null) return error(401, "unauthenticated", "invalid token");
-        const no = await refusal(env, identity, shard, "http", call);
+        const no = await refusal({ request, env, ctx }, identity, shard, "http", call);
         if (no) return no;
         reached(shard);
         // Wall time around the RPC (the DO's own clock does not advance during synchronous SQLite work): metrics.ts.
