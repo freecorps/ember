@@ -37,6 +37,8 @@ export const probes = {
   flaky: new Map<string, number>(),
   /** Runs of `actions:count` / `actions:countLeased` by label (queue partitions: each job runs exactly once). */
   ran: new Map<string, number>(),
+  /** What `actions:once` does by label while it runs, before anything else. */
+  during: new Map<string, () => void>(),
   /** `users:sync` fails while > 0 (decremented per call): exercises outbox retries. */
   syncFailures: 0,
   syncCalls: 0,
@@ -457,6 +459,16 @@ const actions = {
     args: { label: v.string() },
     leaseMs: 1000,
     handler: async (ctx: ActionCtx, { label }: { label: string }) => ctx.runMutation("jobs:record" as any, { label } as any),
+  }),
+  /** At most once, as in Convex: counts its runs in `probes.ran`, and throws after its effect when `fails`. */
+  once: internalAction({
+    args: { label: v.string(), fails: v.optional(v.boolean()) },
+    atMostOnce: true,
+    handler: async (_ctx: ActionCtx, { label, fails }: { label: string; fails?: boolean }) => {
+      probes.ran.set(label, (probes.ran.get(label) ?? 0) + 1);
+      probes.during.get(label)?.();
+      if (fails) throw new Error("failed after its effect");
+    },
   }),
   /** Counts its runs in `probes.ran` (no write: thousands of jobs stay cheap). */
   count: internalAction({

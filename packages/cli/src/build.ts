@@ -223,7 +223,7 @@ export function runtimeHasLazyActions(projectDir: string, cliRoot: string = CLI_
  * with the module). An action with any other field stays static: whatever the engine reads from it must not be lost
  * in the stand-in.
  */
-const LAZY_ACTION_FIELDS = new Set(["type", "visibility", "args", "returns", "shard", "dispatch", "leaseMs", "sensitive", "declaresErrors", "errors", "handler"]);
+const LAZY_ACTION_FIELDS = new Set(["type", "visibility", "args", "returns", "shard", "dispatch", "leaseMs", "atMostOnce", "sensitive", "declaresErrors", "errors", "handler"]);
 
 /** What `lazyActions` gets for one action of a lazy module (plain JSON; see `LazyActionMeta` in the server). */
 export type LazyActionMeta = Record<string, unknown>;
@@ -257,7 +257,7 @@ export function lazyActionModules(modules: LoadedProject["modules"]): Map<string
         if (x.type !== "action") continue next;
         if (Object.keys(x).some((k) => !LAZY_ACTION_FIELDS.has(k))) continue next;
         const m: LazyActionMeta = { type: "action", visibility: x.visibility, args: x.args };
-        for (const k of ["returns", "shard", "dispatch", "leaseMs", "sensitive", "declaresErrors"] as const) if (x[k] !== undefined) m[k] = x[k];
+        for (const k of ["returns", "shard", "dispatch", "leaseMs", "atMostOnce", "sensitive", "declaresErrors"] as const) if (x[k] !== undefined) m[k] = x[k];
         const errors = Array.isArray(x.errors) ? (x.errors as Array<{ code?: unknown }>).map((e) => String(e?.code ?? "")).filter(Boolean) : [];
         if (errors.length) m.errorCodes = errors;
         let same = false;

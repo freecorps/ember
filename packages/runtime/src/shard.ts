@@ -190,7 +190,7 @@ import { REPLICA_APPLY_FN } from "./replication.ts";
 import { forgetLineage, GROUP_MAX_BYTES, GROUP_MAX_ROWS, layoutCommitted, layoutOf, PAUSE_RETRY_MS, Publisher, readPause, readVerified, REPLICAS_TEST_FLAG, replicasTest, replicatedTableSizes, sameTl, writePause, writeVerified, type RepPause } from "./replicated-publish.ts";
 import { cacheApiLayer, headSourceFor, Puller, type HeadCacheLayer, type PullApplyOutcome } from "./replicated-pull.ts";
 import { DUE_TEST_FLAG, dueFallbackMs, DueIndexes, dueTest, type DueInspection, type DueItem, type DueListed, type DueParkedPage } from "./due.ts";
-import { JOB_KILLED, JOB_TEST_FLAG, JobKills, jobKey, jobKillTest, KILLED_NO_ROOM, KILLED_SQL, LATE_JOB_MS, SUBSCRIBER_KILLED, SubscriberKills, subscriberKilled, SUSPECTS_TURN_MS, wasKilled, type JobKey, type JobTurn, type SubscriberMark } from "./killed-jobs.ts";
+import { BEGAN_ONCE, beganOnce, fitsInvocation, JOB_KILLED, JOB_LOST, JOB_TEST_FLAG, JobKills, jobKey, jobKillTest, KILLED_NO_ROOM, KILLED_SQL, LATE_JOB_MS, SUBSCRIBER_KILLED, SubscriberKills, subscriberKilled, SUSPECTS_TURN_MS, wasKilled, type JobKey, type JobTurn, type SubscriberMark } from "./killed-jobs.ts";
 import { ADMIN_EDITS } from "./admin-data.ts";
 import { messageOf, reportFunctionError } from "./on-error.ts";
 import { isLocalDev } from "./local-dev.ts";
@@ -1032,7 +1032,7 @@ export const MAX_LEASE_BATCH = 100;
  */
 export type ActionJobOutcome = ({ jobId: string; error: { code: string; message: string } | null } | { jobId: string; released: true }) & { leaseUntil?: number };
 /** What `Shard.claimActionJobs` answers per job. `checked`: this shard takes an outcome only under the claim it names. */
-export type ActionJobClaim = { run: boolean; leaseMs?: number; leaseUntil?: number; checked?: true };
+export type ActionJobClaim = { run: boolean; leaseMs?: number; leaseUntil?: number; checked?: true; /** Whether `beginActionJob` comes before the handler (absent: the shard has none, or was not asked). */ begin?: boolean };
 /** What `Shard.settleActionJobs` answers. `final`: the shard refused that outcome (`EmberError`): sending it again is no use. */
 export type SettleAnswer = { stale: string[]; failed?: Array<{ jobId: string; message: string; final?: true }> };
 
@@ -6375,7 +6375,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         : state === "claimed" || state === "running" ? { kind: "inProgress" }
         : { kind: "pending" },
       attempts: r.attempts as number,
-      ...(terminal || r.last_error === null ? {} : { lastError: r.last_error as string }),
+      ...(terminal || r.last_error === null || beganOnce(r) ? {} : { lastError: r.last_error as string }),
     };
   }
 
@@ -6762,12 +6762,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * that dispatch (`dispatched`, `updated_at` unchanged): cancelled, claimed or finished meanwhile, it is left alone.
    * `forGood` false: it keeps at least one attempt.
    */
-  private failJob(job: Record<string, unknown>, error: { code: string; message: string }, dispatchedAt?: number, forGood = true): void {
+  private failJob(job: Record<string, unknown>, error: { code: string; message: string }, dispatchedAt?: number, forGood: boolean | "ends" = true): void {
     this.warmAll();
     const attempts = forGood ? (job.attempts as number) + 1 : Math.min((job.attempts as number) + 1, (job.max_attempts as number) - 1);
     const now = Date.now();
     // (One of the runtime's own functions is refused at every try.)
-    const final = attempts >= (job.max_attempts as number) || isRuntimeFunction(job.fn as string);
+    const final = forGood === "ends" || attempts >= (job.max_attempts as number) || isRuntimeFunction(job.fn as string);
     const text = `${error.code}: ${error.message}`.slice(0, JOB_ERROR_MAX);
     const values = (lastError: string | null) => [attempts, final ? "failed" : "pending", final ? now : now + this.backoff(attempts), lastError, now, job.id as number] as const;
     const write = (args: ReturnType<typeof values>) =>
@@ -6945,10 +6945,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.reportKill(charged, keys.length, now);
   }
 
-  private reportKill(charged: Record<string, unknown> | null, jobs: number, at: number): void {
+  private reportKill(charged: Record<string, unknown> | null, jobs: number, at: number, error: { code: string; message: string } = JOB_KILLED): void {
     if (charged) {
-      console.warn(`ember: ${this.shardName ?? "?"}: job ${String(charged.job_id)} (${String(charged.fn)}): ${JOB_KILLED.message}; attempt counted`);
-      this.emitAfterCommit("job", [{ fn: charged.fn as string, at, error: JOB_KILLED, rowsRead: 0, rowsWritten: 0 }]);
+      console.warn(`ember: ${this.shardName ?? "?"}: job ${String(charged.job_id)} (${String(charged.fn)}): ${error.message}; attempt counted`);
+      this.emitAfterCommit("job", [{ fn: charged.fn as string, at, error, rowsRead: 0, rowsWritten: 0 }]);
     } else console.warn(`ember: ${this.shardName ?? "?"}: the shard stopped while ${jobs} job(s) ran (its CPU or memory limit, or a restart); none charged, each runs alone now`);
   }
 
@@ -7769,6 +7769,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return Math.max(MIN_ACTION_LEASE_MS, Number.isFinite(lease) ? lease : ACTION_LEASE_MS);
   }
 
+  /** `action({ atMostOnce: true })`: a run that began never begins again (`beganOnce`). */
+  private atMostOnce(fn: string): boolean {
+    return actionDispatch(this.cfg, fn).atMostOnce === true;
+  }
+
   /**
    * Action jobs go to the `EMBER_ACTIONS` queue (or `config.dispatchAction`) and run in the Worker's queue consumer,
    * under a lease: the row stays (`dispatched`, then `claimed` by the consumer) until the consumer reports the outcome
@@ -7897,6 +7902,23 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
     if (leaseOver) console.warn(`ember: action job ${msg.jobId} (${fn}) not finished by the queue within its lease; running it in the shard`);
     this.runningHere.add(job.id as number);
+    const once = this.atMostOnce(fn);
+    let began = false;
+    let refused = false;
+    /** The handler is next: from here on an `atMostOnce` run never begins again, and that is saved before it runs. */
+    const begin = async (): Promise<boolean> => {
+      if (once) {
+        const here = "WHERE id = ? AND job_id IS ? AND state = 'running'";
+        const of = [job.id as number, job.job_id as string | null] as const;
+        // (Given back or deleted while its module loaded.)
+        this.driver.exec(`UPDATE _jobs SET run_at = ?, last_error = ? ${here}`, Date.now() + RUNNING_RECOVERY_MS, BEGAN_ONCE, ...of);
+        this.jobChanged(job.job_id as string | null);
+        this.armAlarm();
+        await this.syncBeforeJobs();
+        refused = !this.driver.exec(`SELECT 1 AS x FROM _jobs ${here}`, ...of).rows.length;
+      }
+      return (began = !refused);
+    };
     try {
       // Mark running first so a concurrent alarm retry (or a late claim from the queue) cannot run it twice, with the
       // moment it is given back if this object dies mid-run (the alarm stays armed for it).
@@ -7912,11 +7934,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         if (!this.driver.exec("SELECT 1 AS x FROM _jobs WHERE id = ? AND job_id IS ? AND state = 'running'", job.id as number, job.job_id as string | null).rows.length) return true;
       }
       if (JOB_TEST_FLAG && jobKillTest.kill?.(fn, job.args as string)) this.ctx.abort("test: the isolate died in an action");
-      const out = await this.actionRunner().run(fn, msg.args, msg.shard, null, { internal: true, system: true, ...(job.job_id === null ? {} : { job: msg.jobId }) });
+      const out = await this.actionRunner().run(fn, msg.args, msg.shard, null, { internal: true, system: true, begin, ...(job.job_id === null ? {} : { job: msg.jobId }) });
+      if (refused) return true;
       if (!out.ok) throw Object.assign(new Error(out.error.message), { code: out.error.code });
       this.succeedJob(job);
     } catch (e) {
-      this.driver.transaction(() => this.failJob(job, errInfo(e, "action_failed")));
+      this.driver.transaction(() => this.failJob(job, errInfo(e, "action_failed"), undefined, once && began ? "ends" : true));
     } finally {
       this.runningHere.delete(job.id as number);
     }
@@ -7928,18 +7951,26 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /**
    * An action job still `running` past its time. One this instance runs is given back uncounted, as it always was. Any
    * other was lost with its instance (a limit, a restart): that counts an attempt, and only the second loss in a row
-   * may be its last (#505).
+   * may be its last (#505). An `atMostOnce` one is waited for while this instance runs it, and a loss ends it, here or in
+   * the Queue's consumer (whose run is `running` too, until its lease ends: `beginActionJob`).
    */
   private giveBackLostActions(): void {
     const now = Date.now();
     for (const job of this.driver.exec("SELECT * FROM _jobs WHERE state = 'running' AND run_at <= ?", now).rows) {
+      const once = beganOnce(job);
       if (this.runningHere.has(job.id as number)) {
+        // (Also one whose module still loads: given back, it would run beside itself.)
+        if (once || this.atMostOnce(job.fn as string)) {
+          this.driver.exec("UPDATE _jobs SET run_at = ? WHERE id = ?", now + RUNNING_RECOVERY_MS, job.id as number);
+          this.jobChanged(job.job_id as string | null);
+          continue;
+        }
         this.driver.exec("UPDATE _jobs SET state = 'pending', run_at = ? WHERE id = ?", now, job.id as number);
         this.jobChanged(job.job_id as string | null);
         continue;
       }
-      this.driver.transaction(() => this.failJob(job, JOB_KILLED, undefined, wasKilled(job)));
-      this.reportKill(job, 1, now);
+      this.driver.transaction(() => (once ? this.failJob(job, JOB_LOST, undefined, "ends") : this.failJob(job, JOB_KILLED, undefined, wasKilled(job))));
+      this.reportKill(job, 1, now, once ? JOB_LOST : JOB_KILLED);
     }
   }
 
@@ -7959,8 +7990,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * them, each claimed or refused on its own, in order. `leaseMs`: the lease each claim got, `leaseUntil` when it ends
    * (this DO's clock, ms): the consumer leaves a job it could not start in time to the shard (see `settleActionJobs`)
    * and reports the outcomes before the lease ends. `leaseUntil` also names the claim (`settleActionJobs`).
+   * `begins`: the consumer calls `beginActionJob` where the claim says `begin` (an `atMostOnce` action). For one of the
+   * runtime before it, the run of such a job begins with its claim.
    */
-  async claimActionJobs(shard: string, jobIds: string[]): Promise<ActionJobClaim[]> {
+  async claimActionJobs(shard: string, jobIds: string[], begins = false): Promise<ActionJobClaim[]> {
     this.setShardName(shard);
     if (!Array.isArray(jobIds) || jobIds.length > MAX_LEASE_BATCH || !jobIds.every((j) => typeof j === "string")) {
       throw new EmberError("InvalidArgument", `claimActionJobs: at most ${MAX_LEASE_BATCH} job ids`);
@@ -7983,12 +8016,14 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       const now = Date.now();
       const leaseMs = this.actionLease(row.fn as string);
       const lease = now + leaseMs;
-      this.driver.exec("UPDATE _jobs SET state = 'claimed', run_at = ?, updated_at = ? WHERE job_id = ? AND state = 'dispatched'", lease, now, jobId);
+      const once = this.atMostOnce(row.fn as string);
+      if (once && !begins) this.driver.exec("UPDATE _jobs SET state = 'running', run_at = ?, updated_at = ?, last_error = ? WHERE job_id = ? AND state = 'dispatched'", lease, now, BEGAN_ONCE, jobId);
+      else this.driver.exec("UPDATE _jobs SET state = 'claimed', run_at = ?, updated_at = ? WHERE job_id = ? AND state = 'dispatched'", lease, now, jobId);
       this.jobChanged(jobId);
       // A lease shorter than the dispatched one (a deploy shortened `leaseMs` in between): the alarm must come sooner.
       if (lease < (row.run_at as number)) sooner = true;
       earliestOld = Math.min(earliestOld, row.run_at as number);
-      return { run: true, leaseMs, leaseUntil: lease, checked: true };
+      return { run: true, leaseMs, leaseUntil: lease, checked: true, ...(begins ? { begin: once } : {}) };
     });
     if (sooner) this.armAlarm(undefined, true);
     // No arm: a claim moves its row's time later (its fresh lease). The alarm armed for the dispatched leases (or
@@ -7997,6 +8032,28 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // refused ones included, and a refused row's time did not move: it is never sooner than `known`).
     else if (known !== undefined && known !== null && known < earliestOld) this.nextJobAt = known;
     return out;
+  }
+
+  /**
+   * The consumer is about to run the handler of an `atMostOnce` job that it claimed until `leaseUntil`: from here on the
+   * job never runs again. False: the claim is over (its lease ran out and the job is the shard's), and it must not run.
+   * The lease starts anew, for the run alone, and names the claim from now on. The answer leaves once the row is saved.
+   */
+  async beginActionJob(shard: string, jobId: string, leaseUntil: number): Promise<ActionJobClaim> {
+    this.setShardName(shard);
+    if (this.refused) return { run: false };
+    const row = this.driver.exec("SELECT id, fn FROM _jobs WHERE job_id = ? AND state = 'claimed' AND run_at = ?", jobId, leaseUntil).rows[0];
+    if (!row) return { run: false };
+    this.warmAll();
+    const known = this.nextJobAt;
+    const now = Date.now();
+    const leaseMs = this.actionLease(row.fn as string);
+    // Later than the claim's, so that a report of the claim is never one of the run; no alarm has to come sooner.
+    const lease = Math.max(now + leaseMs, leaseUntil + 1);
+    this.driver.exec("UPDATE _jobs SET state = 'running', run_at = ?, updated_at = ?, last_error = ? WHERE id = ?", lease, now, BEGAN_ONCE, row.id as number);
+    this.jobChanged(jobId);
+    if (known !== undefined && known !== null && known < leaseUntil) this.nextJobAt = known;
+    return { run: true, leaseMs, leaseUntil: lease, checked: true };
   }
 
   /**
@@ -8016,7 +8073,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    *
    * An outcome that names its claim (`leaseUntil`) is taken only while that claim is the job's current one, so a report
    * sent again after its answer was lost never settles a later claim (#566). The claim is the row's `run_at`: while a job
-   * is `claimed`, only the claim and `released` write it. A later claim's lease ends at another time: after the earlier
+   * is `claimed`, only the claim and `released` write it (and `beginActionJob`, which makes it `running`, with the lease
+   * that names it from then on). A later claim's lease ends at another time: after the earlier
    * lease, or, when that claim was `released`, maybe before it (a deploy shortened `leaseMs`). `stale`: the jobs whose
    * outcome named a claim that is over. `failed`: those whose outcome could not be written, which does not hold
    * back the others; a consumer that names no claim is told by a throw, at the end.
@@ -8034,7 +8092,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const failed: NonNullable<SettleAnswer["failed"]> = [];
     let thrown: unknown;
     const settle = (o: ActionJobOutcome) => {
-      const job = this.driver.exec("SELECT * FROM _jobs WHERE job_id = ? AND state = 'claimed'", o.jobId).rows[0];
+      const found = this.driver.exec("SELECT * FROM _jobs WHERE job_id = ? AND state IN ('claimed', 'running')", o.jobId).rows[0];
+      // (`running`: an `atMostOnce` one that began in a consumer; any other runs in the shard.)
+      const job = found && (found.state === "claimed" || (beganOnce(found) && !this.runningHere.has(found.id as number))) ? found : undefined;
       if (typeof o.leaseUntil === "number" && job?.run_at !== o.leaseUntil) {
         stale.push(o.jobId);
         return;
@@ -8044,8 +8104,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if ("released" in o && o.released === true) {
         this.warmAll();
         const now = Date.now();
-        // Its lease ends now: this alarm runs it in the shard, as a lease that ran out (no attempt counted).
-        this.driver.exec("UPDATE _jobs SET run_at = ?, updated_at = ? WHERE id = ? AND state = 'claimed'", now, now, job.id as number);
+        // Its lease ends now: this alarm runs it in the shard, as a lease that ran out (no attempt counted). (`running`: a
+        // consumer of the runtime before `beginActionJob`, which did not begin it either.)
+        this.driver.exec("UPDATE _jobs SET state = 'claimed', run_at = ?, updated_at = ?, last_error = CASE WHEN state = 'running' THEN NULL ELSE last_error END WHERE id = ?", now, now, job.id as number);
         this.jobChanged(o.jobId);
         arm = true;
         return;
@@ -8056,7 +8117,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         // The row leaves the queue: when another job comes sooner than its lease, the next time is unchanged (no arm).
         if (!cached || !(known! < (job.run_at as number))) arm = true;
       } else {
-        this.driver.transaction(() => this.failJob(job, error));
+        this.driver.transaction(() => this.failJob(job, error, undefined, beganOnce(job) ? "ends" : true));
         arm = true;
       }
     };
@@ -8176,7 +8237,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         if (this.getMeta(UPGRADE) !== null) this.upgradeTurn();
       });
       const jobs: AlarmJobs = { retry, ran: 0, but: null, gateFailed: false };
-      if (kind === "normal") await parts.run("jobs", () => this.jobsTurn(jobs));
+      if (kind === "normal") await parts.run("jobs", () => this.jobsTurn(jobs, started));
       if (JOB_TEST_FLAG && jobKillTest.afterJobs?.(this.shardName ?? "", kind)) this.ctx.abort("test: the isolate died in a task");
       await parts.run("due", () => (this.due.active ? this.dueTurn(jobs.gateFailed) : undefined));
       if (kind === "normal") await parts.run("authEvents", () => this.authEventsTurn(retry, started));
@@ -8231,8 +8292,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (again !== null && !this.readOnlyStop) this.writeAlarm(again);
   }
 
-  /** The due jobs of an alarm turn, but for the suspects of a kill (`turn.but`), which are left for the end. */
-  private async jobsTurn(turn: AlarmJobs): Promise<void> {
+  /** The due jobs of an alarm turn that `started` then, but for the suspects of a kill (`turn.but`), which are left for the end. */
+  private async jobsTurn(turn: AlarmJobs, started: number): Promise<void> {
     // The shard's action route (partition), once per turn: it depends only on the env and the shard name.
     let actionRoute: QueueRoute | undefined;
     const routeActions = () => (actionRoute ??= routeQueue(this.env, "actions", this.shardName ?? ""));
@@ -8261,6 +8322,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         }
         const room = MAX_JOBS_PER_ALARM - turn.ran;
         if (job.kind === "action") {
+          // One that would run here, and may not end before the alarm does, is the first of the next alarm.
+          if (turn.ran && this.atMostOnce(job.fn as string) && !this.queuesAction(job) && !fitsInvocation(started, this.actionLease(job.fn as string))) break;
           const route = this.cfg.dispatchAction ? undefined : routeActions();
           const batchable = typeof (route?.producer as ActionQueue | undefined)?.sendBatch === "function";
           const batch = room > 1 && batchable && this.queuesAction(job) ? this.dueRun(now, Math.min(ACTION_JOB_GROUP, room), (j) => j.kind === "action" && this.queuesAction(j), but) : [job];
@@ -10303,7 +10366,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       gates: this.gates.size,
       dormant: this.dormant.size,
       // Jobs still to run, and failed ones (finished ones stay for `ctx.scheduler.get`: counted in `finishedJobs`).
-      jobs: ahead ? [] : (this.driver.exec("SELECT id, job_id, run_at, fn, kind, state, attempts, max_attempts, last_error, dedup_key FROM _jobs WHERE state NOT IN ('success', 'canceled') ORDER BY run_at, id").rows as unknown as JobRow[]),
+      jobs: ahead ? [] : (this.driver.exec("SELECT id, job_id, run_at, fn, kind, state, attempts, max_attempts, last_error, dedup_key FROM _jobs WHERE state NOT IN ('success', 'canceled') ORDER BY run_at, id").rows as unknown as JobRow[]).map((r) => (beganOnce({ ...r }) ? { ...r, last_error: null } : r)),
       finishedJobs: ahead ? 0 : Number(this.driver.exec("SELECT COUNT(*) AS n FROM _jobs WHERE state IN ('success', 'canceled')").rows[0]?.n ?? 0),
       bookmarks: ahead ? 0 : ((this.driver.exec("SELECT COUNT(*) AS n FROM _ember_bookmarks").rows[0]?.n as number) ?? 0),
       alarm: await this.ctx.storage.getAlarm(),
@@ -11472,6 +11535,7 @@ export const SHARD_ENTRY_POINTS = [
   "listScheduled",
   "claimActionJob",
   "claimActionJobs",
+  "beginActionJob",
   "settleActionJob",
   "settleActionJobs",
   "alarm",

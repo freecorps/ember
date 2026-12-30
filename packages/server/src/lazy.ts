@@ -20,6 +20,7 @@ export interface LazyActionMeta {
   shard?: ShardSpec;
   dispatch?: "shard";
   leaseMs?: number;
+  atMostOnce?: true;
   sensitive?: true;
   declaresErrors?: true;
   /** Codes of its declared errors (listings; the factories come with the module). */

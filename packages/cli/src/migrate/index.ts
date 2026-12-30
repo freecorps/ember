@@ -24,6 +24,7 @@ import { bufferItems } from "./buffers.ts";
 import { usesOf } from "./builders.ts";
 import { dbUsesItem } from "./db-uses.ts";
 import { idPatterns } from "./id-patterns.ts";
+import { runOnceItem } from "./run-once.ts";
 import { checkRead, errorText, FileError, inFile, isLeftOut, leftOutFile, NO_PARSE } from "./left-out.ts";
 import { declares, effectsOf, loadedFrom, mayLoadLater, packagesOf, usersOf } from "./module-effects.ts";
 import { outsideModules, rebased } from "./outside.ts";
@@ -484,6 +485,7 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
     bufferItems(a);
     const isId = (e: ts.Expression) => !!a.checker.getPropertyOfType(a.checker.getTypeAtLocation(e), "__tableName");
     a.eachFile((sf) => idPatterns(sf, { isId, usesOf: (name) => usesOf(a, name) }).forEach((x) => a.find(x.node, "review", "id-pattern", x.message)));
+    runOnceItem(a);
     if (st.triggers.length) order = new Loads(a).inOrder(new Set(a.triggerRegistrations.map((r) => r.call.getSourceFile()))).map((sf) => rel(sf.fileName).replace(CODE, ""));
   });
   const generated = (f: string, text: string, changes: Record<string, number> = {}) => {
