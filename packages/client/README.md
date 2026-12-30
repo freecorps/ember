@@ -57,6 +57,11 @@ The optimistic update itself (`store.getAllQueries` / `store.setQuery`) is in
   plain `setAuth` empties the screen at once, since the new source may answer for someone else. The client checks it: when
   the source answers for somebody else, everything of the one before goes then. (Until then it is on the screen, so say it
   only when you know it.)
+- `setAuth(source, { otherPerson: true })`: the token source of somebody else than whoever is signed in. That one's values
+  leave the screen and the client now. A plain `setAuth` does not know whose the new source is: until it answers, what
+  is subscribed is kept up to date for the one before, and a component that subscribes meanwhile is given it. Nothing is
+  signed out in between (as `clearAuth()` before `setAuth` would do, which leaves `fromAuth` queries with an error until the
+  source answers): what is asked meanwhile waits for the new token. What the device has stored stays there, as with a plain `setAuth`.
 - `watchAuth(client)`: whether the client is signed in, as a store (`subscribe`, `getSnapshot`) of
   `{ status: "loading" | "authenticated" | "unauthenticated" | "refused", refreshing }`. It opens no connection, so
   `"authenticated"` means "there is a token and every request carries it"; one that the server then refuses, with

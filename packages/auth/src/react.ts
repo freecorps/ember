@@ -262,7 +262,7 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
 
 /** What is used of an `EmberClient`. */
 interface TokenClient {
-  setAuth(fetcher: (options?: { fresh?: boolean }) => Promise<string | null>, options?: { samePerson?: boolean }): void;
+  setAuth(fetcher: (options?: { fresh?: boolean }) => Promise<string | null>, options?: { samePerson?: boolean; otherPerson?: boolean }): void;
   clearAuth(): void;
 }
 type Source = BetterAuthToken["fetchToken"];
@@ -351,11 +351,11 @@ function Token({ client, source, wait, fetchToken, sessionId, userId }: TokenPro
     // The same source goes on: with another one the client would take what was called meanwhile for somebody else's.
     if (before?.answer) return before.answer(source);
     if ((before?.source ?? null) === source) return;
-    // Somebody else (a sign-in in another tab, say): the one before is signed out first. Until the new source answers, the client
-    // would else keep that one's values up to date, and hand them to whoever asks (#1122).
-    if (source && before?.source && userId !== undefined && before.userId !== undefined && before.userId !== userId) client.clearAuth();
+    // Somebody else (a sign-in in another tab, say): until the new source answers, the client would else keep the values of the
+    // one before up to date, and hand them to whoever asks (#1122).
+    if (source && before?.source && userId !== undefined && before.userId !== undefined && before.userId !== userId) client.setAuth(source, { otherPerson: true });
     // The session says something new (another active organization): the screen stays, but for what its next token changes.
-    if (source && before?.source && sessionId !== undefined && before.sessionId === sessionId && !doubted.has(source)) client.setAuth(source, { samePerson: true });
+    else if (source && before?.source && sessionId !== undefined && before.sessionId === sessionId && !doubted.has(source)) client.setAuth(source, { samePerson: true });
     else if (source) client.setAuth(source);
     else client.clearAuth();
   }, [client, source, wait, me, sessionId, userId]);

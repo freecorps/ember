@@ -1285,7 +1285,7 @@ describe("identity change (CWE-524): observed queries keep nothing of the previo
     ember.close();
   });
 
-  it.each(["bob", "ana"])("signed out before another source is set (`EmberAuthProvider`, #1122): no write brings the previous identity back while that source is asked (it answers %s)", async (next) => {
+  it.each(["bob", "ana"])("another source, said to be another person's (`EmberAuthProvider`, #1122): no write brings the previous identity back while that source is asked (it answers %s)", async (next) => {
     let n = 1;
     const server = new FakeEmberServer({
       verify: (token) => ({ subject: (JSON.parse(Buffer.from(token.split(".")[1]!, "base64url").toString()) as { sub: string }).sub }),
@@ -1308,8 +1308,7 @@ describe("identity change (CWE-524): observed queries keep nothing of the previo
     await waitFor(() => expect(seen).toEqual(["ana #1"]));
     let answer!: (t: string) => void;
     const said = new Promise<string>((r) => (answer = r));
-    ember.clearAuth();
-    ember.setAuth(() => said);
+    ember.setAuth(() => said, { otherPerson: true });
     const bump = unsafeRef<"mutation">("me:bump");
     // (One more after it: the frame of the last but one is here before the last is answered.)
     await other.mutation(bump, {});

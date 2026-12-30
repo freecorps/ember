@@ -1,6 +1,7 @@
 // `setAuth(source, { samePerson: true })` (#1056): another token source of whoever is signed in. What is on the screen stays,
 // calls wait for the new token, and what the app said is checked: an answer for somebody else empties everything, as ever.
-// (auth-walk.test.ts walks it at random, among everything else that changes who is signed in.)
+// And `otherPerson` (#1122): nothing of the one before stays, and nobody is signed out for it.
+// (auth-walk.test.ts walks both at random, among everything else that changes who is signed in.)
 import { describe, expect, it, vi } from "vitest";
 import { FUNCTION_SHARD, makeFunctionReference, mutateOverHttp, unsafeRef, watchAuth, watchClaim, type EmberClientOptions, type EmberError, type FunctionReference, type OnShardLike } from "../src/index.ts";
 import { holdOpening, makeClient, messagesServer, SHARD, tick, until } from "./helpers.ts";
@@ -53,6 +54,71 @@ async function ana(opts: Partial<EmberClientOptions> = {}) {
   for (const l of Object.values(shown)) l.length = 0;
   return { s, c, auth, org, shown, told, same: (source: () => string | null | Promise<string | null>) => c.setAuth(source, { samePerson: true }) };
 }
+
+describe("another person (`otherPerson`, #1122)", () => {
+  const other = (x: Awaited<ReturnType<typeof ana>>, source: () => Promise<string | null>) => x.c.setAuth(source, { otherPerson: true });
+  /** Writes of somebody else, which ana's subscriptions are told of. */
+  const writes = async (x: Awaited<ReturnType<typeof ana>>) => {
+    for (const shard of [SHARD, "org:a"]) for (let i = 0; i < 2; i++) x.s.mutateDirect(shard, shard === SHARD ? "messages:send" : "notes:add", { as: "eva", body: "eva" });
+    await tick(5);
+  };
+
+  it.each(["bob", "ana"])("nothing of ana's stays, and nothing is signed out in between; the source then answers for %s", async (who) => {
+    const x = await ana();
+    const next = later();
+    // An app's own listener, which reads at once.
+    const read: unknown[] = [];
+    x.c.onIdentityChange(() => void x.c.query(mine, {}).then((v) => read.push(v)));
+    other(x, next.source);
+    // A `fromAuth` subscription waits for the claim: "not signed in" would be thrown at the screen.
+    expect([x.shown.mine, x.shown.list, x.shown.auth]).toEqual([["loading"], ["loading"], ["loading"]]);
+    await writes(x);
+    const late: unknown[] = [];
+    x.c.subscribe(mine, {}, {}, (v) => void late.push(v.value ?? v.status));
+    x.c.subscribe(list, {}, {}, (v) => void late.push(v.value ?? v.status));
+    await writes(x);
+    expect([x.c.localQueryResult(mine, {})?.value, x.c.localQueryResult(list, {})?.value, late.filter((v) => v !== "loading"), read]).toEqual([undefined, undefined, [], []]);
+    next.answer(jwt({ sub: who, org: "a", iat: 1 }));
+    await until(() => x.shown.mine.at(-1) === `${who}@a` && x.shown.list.at(-1) === `org:a ${who}@a` && read.length);
+    expect([x.shown, read]).toEqual([{ mine: ["loading", `${who}@a`], list: ["loading", `org:a ${who}@a`], org: [undefined, "a"], auth: ["loading"] }, [`${who}@a`]]);
+    expect(x.s.httpRequests.filter((r) => !r.authorization)).toEqual([]);
+    x.c.close();
+  });
+
+  it("what else the device has stays: the stored user is not signed out, nor is a plugin told so", async () => {
+    const [signedOut, cleared] = [[] as string[], [] as string[]];
+    const snapshots = { get: () => undefined, set: () => {}, clear: () => void cleared.push("snapshots") };
+    const x = await ana({ snapshotCache: snapshots as never, plugins: [{ name: "p", session: (e: string) => void signedOut.push(e) }] as never });
+    signedOut.length = 0;
+    other(x, never);
+    expect([signedOut, cleared]).toEqual([["identityChanged"], []]);
+    x.c.close();
+  });
+
+  it("her mutations that wait show nothing more, and go out as hers or not at all", async () => {
+    const x = await ana();
+    x.s.holdMutations(SHARD);
+    const hers = ended(x.c.mutation(send, { as: "ana" }, { optimisticUpdate: (store) => store.setQuery(mine, {}, "ana optimistic") }));
+    expect(x.shown.mine).toEqual(["ana optimistic"]);
+    const next = later();
+    other(x, next.source);
+    await writes(x);
+    expect([x.shown.mine, x.c.localQueryResult(mine, {})?.value]).toEqual([["ana optimistic", "loading"], undefined]);
+    next.answer(jwt({ sub: "bob", org: "a" }));
+    await until(() => x.shown.mine.at(-1) === "bob@a");
+    x.s.releaseMutations(SHARD);
+    await hers;
+    expect(x.s.rows(SHARD, "messages").filter((m) => m.as === "ana" && m.by !== "ana@a")).toEqual([]);
+    x.c.close();
+  });
+
+  it("said with `samePerson`, it is another person", async () => {
+    const x = await ana();
+    x.c.setAuth(never, { samePerson: true, otherPerson: true });
+    expect([x.shown.mine, x.shown.list]).toEqual([["loading"], ["loading"]]);
+    x.c.close();
+  });
+});
 
 describe("the same person", () => {
   it("another organization: the screen stays until the shard answers, what the claim routes moves, and a call made meanwhile goes to the new one", async () => {

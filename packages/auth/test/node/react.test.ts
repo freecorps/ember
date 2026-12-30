@@ -483,40 +483,40 @@ describe("EmberAuthProvider", () => {
     expect(client.clearAuth).toHaveBeenCalledTimes(1);
   });
 
-  it("another user, with no sign-out in between (a sign-in in another tab): the one before is signed out first (#1122)", () => {
+  it("another user, with no sign-out in between (a sign-in in another tab): the client is told so, and nobody is signed out (#1122)", () => {
     const auth = fake();
     const client = target();
     render(createElement(EmberAuthProvider, { client, authClient: auth.client }));
     const as = (sid: string, user: string, more = {}) => auth.set(session(sid, { session: { userId: user, ...more }, user: { id: user } }));
-    const said = () => log.splice(0);
+    const how = () => (client.setAuth.mock.calls.splice(0) as unknown[][]).map((c) => c[1]);
     as("s1", "ana");
-    said();
     as("s2", "bob");
-    expect(said()).toEqual(["clearAuth", "setAuth"]);
+    expect(how()).toEqual([undefined, { otherPerson: true }]);
     // The same user: another session, or something new in this one. What is on the screen is theirs.
     as("s3", "bob");
     as("s3", "bob", { activeOrganizationId: "b" });
-    expect(said()).toEqual(["setAuth", "setAuth"]);
-    // From nobody: there is no one to sign out.
+    expect(how()).toEqual([undefined, { samePerson: true }]);
+    expect(client.clearAuth).not.toHaveBeenCalled();
+    // From nobody: there is no one before.
     auth.set(NONE);
     as("s4", "ana");
-    expect(said()).toEqual(["clearAuth", "setAuth"]);
-    expect((client.setAuth.mock.calls as unknown[][]).map((c) => c[1])).toEqual([undefined, undefined, undefined, { samePerson: true }, undefined]);
+    expect([client.clearAuth.mock.calls.length, how()]).toEqual([1, [undefined]]);
   });
 
   it("nor does the user of the page's token stay, when the session that comes is another user's (#1122)", () => {
     const token = (sid: string, sub?: string) => `h.${btoa(JSON.stringify({ sid, sub, exp: Math.floor(Date.now() / 1000) + 300 })).replace(/=/g, "")}.s`;
     const first = (sid: string, sub?: string) => {
-      const auth = fake();
-      render(createElement(EmberAuthProvider, { client: target(), authClient: auth.client, initialToken: token("s1", sub) }));
-      log.length = 0;
+      const [auth, client] = [fake(), target()];
+      render(createElement(EmberAuthProvider, { client, authClient: auth.client, initialToken: token("s1", sub) }));
+      client.setAuth.mockClear();
       auth.set(session(sid, { session: { userId: "bob" }, user: { id: "bob" } }));
       cleanup();
-      return log.splice(0);
+      expect(client.clearAuth).not.toHaveBeenCalled();
+      return (client.setAuth.mock.calls as unknown[][]).map((c) => c[1]);
     };
-    expect([first("s2", "ana"), first("s2", "bob")]).toEqual([["clearAuth", "setAuth"], ["setAuth"]]);
+    expect([first("s2", "ana"), first("s2", "bob")]).toEqual([[{ otherPerson: true }], [undefined]]);
     // Not known whose the token was: nothing says that it is another user.
-    expect(first("s2")).toEqual(["setAuth"]);
+    expect(first("s2")).toEqual([undefined]);
     // The session of that very token, under another name in it (`jwt.getSubject`): nothing new.
     expect(first("s1", "bob@acme.test")).toEqual([]);
   });

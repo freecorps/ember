@@ -68,8 +68,9 @@ function Messages({ roomId }: { roomId: Id<"rooms"> }) {
 - Sign-out or account switch on the same `QueryClient` (`setAuth` replacing a source in use, `clearAuth`, or the token
   source answering for someone else): `ember:paginated` queries are reset (observed ones load page 1 again as the new
   identity) and Ember queries nobody observes are removed, so nothing read for the previous identity is shown.
-  For another user, call `clearAuth()` before `setAuth(source)`, as `EmberAuthProvider` of `@freecorps/ember-auth` does: with
-  `setAuth` alone, a write that comes before the new source has answered brings the previous user's value back until it does.
+  Where you know that the new source is another user's, say so: `setAuth(source, { otherPerson: true })`, as
+  `EmberAuthProvider` of `@freecorps/ember-auth` does. With `setAuth` alone, a write that comes before the new source has
+  answered brings the previous user's value back until it does.
 - The same person with other claims (`setAuth(source, { samePerson: true })`, which `EmberAuthProvider` of
   `@freecorps/ember-auth` uses for a change of organization): what is on the screen stays until its new value is here,
   `fromAuth` queries whose shard moved start over, and what is neither observed nor subscribed is removed.
