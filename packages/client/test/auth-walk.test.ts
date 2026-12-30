@@ -119,8 +119,11 @@ async function walk(seed: number): Promise<string[]> {
     user = era.said[at];
     if (before === NOBODY) for (const k of subs.keys()) fromNobody.add(k);
   };
+  /** The source that is asked now was said to be another person's. */
+  let dropped = false;
   const leave = () => {
     heard();
+    dropped = false;
     if (user !== undefined) snapshot();
     user = undefined;
     era = { said: [], heard: -1 };
@@ -156,7 +159,8 @@ async function walk(seed: number): Promise<string[]> {
       void (c as unknown as { reauthAll(): Promise<void> }).reauthAll();
     };
     // With `otherPerson` what was shown until then is not shown any more, but for what was nobody's.
-    if (said === "otherPerson") for (const [k, v] of shownBefore) if (v !== NOBODY) shownBefore.delete(k);
+    dropped = said === "otherPerson";
+    if (dropped) for (const [k, v] of shownBefore) if (v !== NOBODY) shownBefore.delete(k);
     c.setAuth(source, said && { [said]: true });
   };
 
@@ -177,7 +181,7 @@ async function walk(seed: number): Promise<string[]> {
       const of = listOf(ch);
       if (of === undefined) listed.delete(ch);
       else if (user === undefined) {
-        if (of !== (listed.get(ch) ?? of) || ch.status() === "joined") bad(`room ${i} is ${ch.status()} with ${of}'s list while the new source is asked`);
+        if ((dropped && of !== NOBODY) || of !== (listed.get(ch) ?? of) || ch.status() === "joined") bad(`room ${i} is ${ch.status()} with ${of}'s list while the new source is asked`);
       } else if (of !== user && !(refused && of === NOBODY)) bad(`room ${i} (${ch.status()}) shows ${user} the list of ${of}`);
       else listed.set(ch, of);
     }

@@ -1473,7 +1473,7 @@ export class EmberClient {
     // A source replacing one in use may answer for someone else: until its token says who, the stored identity is not
     // who local queries run as. (The first source of a client built without one keeps the last session's, as `auth`.)
     const inUse = this.authFetcher !== undefined || this.tokenSeen;
-    const replaced = !!fetcher && inUse;
+    const replaced = !!fetcher && (inUse || other);
     // An anonymous session that already sent requests (no source yet) and now signs in also changes identity.
     const announce = inUse || this.answeredAs !== undefined;
     // From then on no serialized (server-rendered) entry is anyone's: not the anonymous session's either, while the
@@ -1489,7 +1489,7 @@ export class EmberClient {
     this.identityChanged(true);
     if (this.tokenKnown) this.tokenBefore = this.token;
     this.token = null;
-    const emptied = fetcher ? undefined : this.chans.known();
+    const emptied = fetcher && !other ? undefined : this.chans.known();
     this.tokenKnown = false;
     this.tokenError = null;
     this.tokenInFlight = null;
@@ -1534,6 +1534,8 @@ export class EmberClient {
     }
     // Local values read for the previous identity leave the screen; read again once the new one is known.
     if (replaced) this.rereadLocal();
+    // Nor do the optimistic values of that one's calls stay, also where nothing else was on the screen.
+    if (other) this.recomputeLayers();
     tellChannels();
     emptied?.();
     void this.reauthAll();

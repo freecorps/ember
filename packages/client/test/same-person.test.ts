@@ -3,7 +3,7 @@
 // And `otherPerson` (#1122): nothing of the one before stays, and nobody is signed out for it.
 // (auth-walk.test.ts walks both at random, among everything else that changes who is signed in.)
 import { describe, expect, it, vi } from "vitest";
-import { FUNCTION_SHARD, makeFunctionReference, mutateOverHttp, unsafeRef, watchAuth, watchClaim, type EmberClientOptions, type EmberError, type FunctionReference, type OnShardLike } from "../src/index.ts";
+import { FUNCTION_SHARD, makeFunctionReference, MemoryPendingStorage, mutateOverHttp, unsafeRef, watchAuth, watchClaim, type EmberClientOptions, type EmberError, type FunctionReference, type OnShardLike } from "../src/index.ts";
 import { holdOpening, makeClient, messagesServer, SHARD, tick, until } from "./helpers.ts";
 
 type Claims = { sub: string; org?: string; iat?: number };
@@ -110,6 +110,40 @@ describe("another person (`otherPerson`, #1122)", () => {
     await hers;
     expect(x.s.rows(SHARD, "messages").filter((m) => m.as === "ana" && m.by !== "ana@a")).toEqual([]);
     x.c.close();
+  });
+
+  it("nor does an optimistic value of hers stay in a query that still loads, or a list of who is in a room", async () => {
+    const s = server();
+    const [c, eva] = ["ana", "eva"].map((sub) => makeClient(s, { auth: () => jwt({ sub, org: "a" }), onError: () => {} })) as [ReturnType<typeof makeClient>, ReturnType<typeof makeClient>];
+    eva.channel("r");
+    const room = c.channel("r");
+    await until(() => room.members().length === 2);
+    const seen: unknown[] = [];
+    const see = (v: { value?: unknown; status: string }) => void seen.push(v.value ?? v.status);
+    // (Nothing else is on the screen: what is dropped with it would take the optimistic value along.)
+    c.subscribe(mine, {}, {}, see);
+    void ended(c.mutation(send, { as: "ana" }, { optimisticUpdate: (store) => store.setQuery(mine, {}, "ana's draft") }));
+    expect(seen).toEqual(["ana's draft"]);
+    let told = 0;
+    room.onChange(() => void told++);
+    c.setAuth(never, { otherPerson: true });
+    c.subscribe(mine, {}, {}, see);
+    await tick(5);
+    expect([seen, c.localQueryResult(mine, {})?.value]).toEqual([["ana's draft", "loading"], undefined]);
+    expect([room.members(), c.channel("r").members(), told > 0]).toEqual([[], [], true]);
+    for (const x of [c, eva]) x.close();
+  });
+
+  it("a client that has no source yet: what the device stored of the last user leaves the screen", async () => {
+    const storage = { load: async () => ({ identity: { subject: "ana" } }), persistPending: new MemoryPendingStorage(), applyPatch: () => {}, setIdentity: () => {}, runQueryLocally: async (r: { identity?: { subject: string } | null }) => (r.identity ? { value: `${r.identity.subject}'s`, source: "cache" as const } : undefined) };
+    const c = makeClient(server(), { storage: storage as never, connectivity: { isOnline: () => false, subscribe: () => () => {} } });
+    const seen: unknown[] = [];
+    c.subscribe(mine, {}, {}, (v) => void seen.push(v.value ?? v.status));
+    await until(() => seen.at(-1) === "ana's");
+    c.setAuth(never, { otherPerson: true });
+    await tick(5);
+    expect(seen).toEqual(["ana's", "loading"]);
+    c.close();
   });
 
   it("said with `samePerson`, it is another person", async () => {
