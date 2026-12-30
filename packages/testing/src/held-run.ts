@@ -9,6 +9,7 @@ import type { SystemReader } from "./system-tables.ts";
 /** The methods of `emberTest`'s harness that `convexTest` calls: not part of `EmberTest`'s API. */
 export const RUN_HELD: unique symbol = Symbol("ember.testing.runHeld");
 export const RUN_ACTION: unique symbol = Symbol("ember.testing.runAction");
+export const CALL_APP: unique symbol = Symbol("ember.testing.callApp");
 export const HELD_WAIT: unique symbol = Symbol("ember.testing.heldWait");
 export const APPLY_ROWS: unique symbol = Symbol("ember.testing.applyRows");
 export const ALONE: unique symbol = Symbol("ember.testing.alone");
@@ -73,6 +74,8 @@ export interface HeldEnd {
 export interface HeldRunner {
   [RUN_HELD](kind: HeldKind, fn: (ctx: never, args: never) => unknown, args: unknown, opts?: { shard?: string; end?: HeldEnd }): Promise<unknown>;
   [RUN_ACTION](fn: (ctx: never, args: never) => unknown, args: unknown, opts?: { shard?: string }): Promise<unknown>;
+  /** A function of the app, called by the app itself from outside its functions (`onShard`): internal ones too, with no identity and no claim to check. */
+  [CALL_APP](kind: "query" | "mutation", ref: unknown, args: unknown, shard: string): Promise<unknown>;
   /** Waits until no run is open (an error inside one: `HeldRuns.wait`). */
   [HELD_WAIT](what: string): Promise<void>;
   /** Runs `fn` alone, as a run is. */

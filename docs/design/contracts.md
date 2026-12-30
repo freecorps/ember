@@ -1557,7 +1557,7 @@ A callback or a hook of Better Auth runs in the Auth DO, with no `ctx`. `onShard
 - **Once per key**: `key` is 1 to 512 characters. The shard stores the outcome of a mutation that succeeded under its function and the key, in the same transaction (the dedup of client mutations, kept 7 days at least), and answers a later call with it. One that threw stored nothing and runs again. Without a key each call runs. The arguments are not compared: one key is one intention.
 - **Not in Better Auth's transaction**: the app's shard commits by itself. A run of a transaction that Better Auth or Ember rolls back and runs again (auth-sharding.md) has called already, which is what the key is for.
 - **How it is reached**: `ember-auth` does not depend on the runtime, which publishes the call at `Symbol.for("ember.outsideCall")` of `globalThis` (`outside.ts`; not writable). A `convexTest` puts its own in the `env` it gives the config, which comes first, so that two tests never meet. Where neither is, it throws.
-- **A sender's failure**: Better Auth (`runInBackgroundOrAwait`) logs what a sender's promise rejects with and answers success, `sendResetPassword` included (#1037). What it throws as it is called comes out as a 500, so `ember migrate convex` leaves the `todo()` of a callback in a function that is not `async`.
+- **A sender's failure**: Better Auth (`runInBackgroundOrAwait`) logs what most senders' promises reject with and answers success, `sendResetPassword` included (#1037); a few, such as the magic link's, it awaits itself. What it throws as it is called comes out as a 500, so `ember migrate convex` leaves the `todo()` of a callback in a function that is not `async`.
 
 ### Better Auth plugins: tested flows (L3)
 

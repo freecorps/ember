@@ -329,8 +329,8 @@ export default defineAuth((env) => ({
   internal: nobody checked who asks.
 - The shard is a full name, `global:main` or `` `org:${id}` ``. There is no `runAction`: a mutation schedules one, with
   `ctx.scheduler.runAfter(0, …)`.
-- **Better Auth answers success even when an email could not go out.** It only logs what a sender like
-  `sendResetPassword` or `sendVerificationEmail` rejects with. That is one more reason to queue the email in a mutation:
+- **Better Auth may answer success when an email could not go out.** It only logs what `sendResetPassword`, and the
+  verification email of a sign-up or a sign-in, reject with. That is one more reason to queue the email in a mutation:
   the job that sends it can try again, and the app can see that it failed.
 - In a `convexTest` it calls the test's own app, with the same rules.
 

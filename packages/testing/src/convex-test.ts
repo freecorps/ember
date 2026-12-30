@@ -36,7 +36,7 @@ import type { ArgsAndOptions, ErrorSpec, FunctionReference, ShardSpec, Visibilit
 import { anyComponents, DEFAULT_LIMITS, EmberError, getFunctionName, isAppDefinition, isAppError, MAX_LIMITS } from "@freecorps/ember-server";
 import { exported } from "./exported.ts";
 import { lenientBeforeHarness, openHarnessEnv } from "./harness-env.ts";
-import { AUTH_HOST, type AuthHost, CTX_CALLS, CtxCalls, ENV_OPEN, FILE_RULES, type FileRules, type FileRulesDefault, type HeldKind, type HeldMutationCtx, type HeldQueryCtx, type HeldRunCtx, type HeldRunner, HELD_WAIT, RUN_ACTION, RUN_HELD, SHARD } from "./held-run.ts";
+import { AUTH_HOST, type AuthHost, CALL_APP, CTX_CALLS, CtxCalls, ENV_OPEN, FILE_RULES, type FileRules, type FileRulesDefault, type HeldKind, type HeldMutationCtx, type HeldQueryCtx, type HeldRunCtx, type HeldRunner, HELD_WAIT, RUN_ACTION, RUN_HELD, SHARD } from "./held-run.ts";
 import { emberTest, type EmberTest } from "./index.ts";
 import { authOpener, checkRegistration, type RegisteredComponent, withRegistered } from "./register-component.ts";
 import { convexSigner } from "./storage.ts";
@@ -70,6 +70,8 @@ type InlineFn = (ctx: never, args: never) => unknown;
 type AnySchema = SchemaDefinition<GenericTables, GenericShards>;
 /** Where `onShard` of `@freecorps/ember-auth` looks for how a call is made (its on-shard.ts). */
 const OUTSIDE_CALL: unique symbol = Symbol.for("ember.outsideCall") as never;
+/** As the runtime's `isValidShardName`. */
+const SHARD_NAME = /^[A-Za-z][A-Za-z0-9_]{0,63}:[^\s]{1,190}$/;
 /** The tables that Ember adds: Better Auth's (what `options.replicas` brings), and those of the app's projections. */
 type Added = `auth:${string}` | `projection:${string}`;
 /**
@@ -467,10 +469,11 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
   };
   /** `onShard` of `@freecorps/ember-auth`, in a callback of the app's Better Auth: as the runtime's outside.ts. */
   const outcomes = new Map<string, Promise<unknown>>();
-  const outsideCall = async (c: { shard: string; kind: "query" | "mutation"; ref: Ref<"query"> & Ref<"mutation">; args: unknown; key?: string }): Promise<unknown> => {
+  const outsideCall = async (c: { shard: string; kind: "query" | "mutation"; ref: Ref<"query" | "mutation">; args: unknown; key?: string }): Promise<unknown> => {
     const { key } = c;
+    if (typeof c.shard !== "string" || !SHARD_NAME.test(c.shard)) throw new EmberError("bad_shard", `Invalid shard ${JSON.stringify(c.shard)} (expected <kind>:<key>)`);
     if (key !== undefined && (c.kind !== "mutation" || typeof key !== "string" || !key || key.length > 512)) throw new EmberError("ValidationError", "key: only a mutation takes one, a string of 1 to 512 characters");
-    const run = () => (base![c.kind] as (...a: unknown[]) => Promise<unknown>)(c.ref, c.args, { shard: c.shard });
+    const run = () => (base as EmberTest & HeldRunner)[CALL_APP](c.kind, c.ref, c.args, c.shard);
     if (key === undefined) return run();
     const of = JSON.stringify([c.shard, getFunctionName(c.ref), key]);
     let answer = outcomes.get(of);
@@ -534,7 +537,9 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
     let replicas = opts.replicas ?? [];
     if (all.auth) {
       if (!authConfig) throw new Error(`t.registerComponent(${JSON.stringify(all.auth.name)}): Better Auth has the tables and the plugins of the app's ember/auth.config.ts, which is not among convexTest's modules`);
-      const opened = await all.auth.open({ config, env: { ...opts.env, [OUTSIDE_CALL]: outsideCall }, now: wallClock, shards: opts.authShards });
+      // The test's own object, seen as it is at each read.
+      const callable = new Proxy(opts.env ?? {}, { get: (env, k) => (k === OUTSIDE_CALL ? outsideCall : Reflect.get(env, k)) });
+      const opened = await all.auth.open({ config, env: callable, now: wallClock, shards: opts.authShards });
       const profileSync = !!exported(loaded.users, "sync");
       auth = new AuthOfTest(all.auth.name, opened, () => base as EmberTest & HeldRunner, track, () => ({ triggers, profileSync }));
       replicas = [...replicas, ...opened.replicas.filter((r) => !replicas.some((x) => x.name === r.name))];
