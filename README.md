@@ -40,7 +40,7 @@ npx @freecorps/ember-cli init          # creates ember.json + sample app in embe
 npm install @freecorps/ember-server @freecorps/ember-runtime @freecorps/ember-client
 npm install -D @freecorps/ember-cli
 npx ember dev                          # local workerd (Miniflare) + live codegen on file change
-npx ember deploy                       # deploy to your Cloudflare account (wrangler login or CLOUDFLARE_API_TOKEN)
+npx ember deploy --env prod            # deploy to your Cloudflare account (wrangler login or CLOUDFLARE_API_TOKEN)
 ```
 
 Add a frontend adapter as needed: `@freecorps/ember-react`, `@freecorps/ember-react-query` (TanStack Query), or `@freecorps/ember-react-native` (Expo / React Native).
@@ -307,7 +307,7 @@ Manage Worker secrets and plain vars with `ember env` (names starting with `EMBE
 
 ```sh
 ember env set STRIPE_KEY --env prod                     # hidden prompt (or pipe via stdin)
-ember env set STRIPE_KEY --from-env STRIPE_KEY          # CI: read from environment variable
+ember env set STRIPE_KEY --from-env STRIPE_KEY --env prod   # CI: read from environment variable
 ember env list --env prod                               # list names only
 ember env get STRIPE_KEY --env prod                     # check status (--reveal prints value with EMBER_ADMIN_TOKEN)
 ember env rm STRIPE_KEY --env prod

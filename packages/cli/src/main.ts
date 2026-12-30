@@ -7,7 +7,7 @@ import { parseArgs } from "node:util";
 import { limitWarnings, queryFunctionStats } from "@freecorps/ember-dashboard/metrics-sql";
 import { refuseAuthTodos } from "./auth-todo.ts";
 import { codegen } from "./codegen/index.ts";
-import { envConfig, findProjectRoot, loadProject, previewEnvName, resolveDirectory, resolveEnv, workerName, type Project } from "./config.ts";
+import { envConfig, findProjectRoot, loadProject, previewEnvName, resolveDirectory, resolveEnv, targetEnv, workerName, type Project } from "./config.ts";
 import { migrateCommand, readMigrateRecord } from "./directory-migrate.ts";
 import { replicasMigrateCommand } from "./replicas-migrate.ts";
 import { dueArmCommand, dueArmOne, dueLs, dueLsLines, dueParked, dueParkedLines, dueRetry, dueTime, type DueOne, environmentShards } from "./due.ts";
@@ -482,6 +482,11 @@ Commands:
 Shared: --registry <name> (or EMBER_REGISTRY_NAME) overrides the registry D1 database (default ember-registry);
 --account <id> where no ember.json is at hand.
 
+--env may be left out where ember.json has one environment. With more, a command that writes, deletes, downloads data or
+reveals a secret (deploy, destroy, domains add, restore, env set|rm, env get --reveal, keys rotate, export --all) refuses to
+run without it; one that only reads takes prod, else the first. Commands that also take --url act on the running
+\`ember dev\` without either.
+
 Environment: CLOUDFLARE_API_TOKEN (else \`npx wrangler auth token\`), CLOUDFLARE_ACCOUNT_ID,
 EMBER_ADMIN_TOKEN (uploaded as a Worker secret by deploy; enables GET /api/_ember/status|data|crons and --wait),
 EMBER_METRICS_DATASET (default ember_metrics), EMBER_ANALYTICS_TOKEN / EMBER_TAIL_TOKEN / EMBER_DASHBOARD_TOKEN (dashboard deploy).
@@ -908,7 +913,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
         if (!adminToken) throw new Error("--preflight needs the project's admin token: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
         // --url alone (e.g. `ember dev`) has no registry catalog: global:main and --shard only.
-        const env = values.url && !values.env ? null : resolveEnv(project, values.env);
+        const env = values.url && !values.env ? null : targetEnv(project, values.env, "deploy --preflight");
         const url = resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(env ? { env: env.name } : {}) });
         // One registry for the catalog and the deploy history, opened on first use.
         let reg: Promise<D1Registry> | undefined;
@@ -952,21 +957,22 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       }
       if (!values.wait && (values.shard?.length || timeoutMs !== undefined)) throw new Error("--shard and --wait-timeout need --wait (or --preflight for --shard)");
       const project = loadProject();
+      const env = targetEnv(project, values.env, "deploy");
       const dryRun = !!values["dry-run"];
       // The Ember Dashboard (dashboard-link.ts): decided before the upload, which carries this project's token for it.
       const io = cliIo();
       // A derived preview (by --preview or --env preview-<slug>) is not linked unless asked for (deployWithDashboard).
       const result = await deployWithDashboard(project, {
         flag: values.dashboard ? true : values["no-dashboard"] ? false : undefined,
-        env: resolveEnv(project, values.env).name,
+        env: env.name,
         dryRun,
         io,
-        client: () => accountClient(project, undefined, resolveEnv(project, values.env).name),
+        client: () => accountClient(project, undefined, env.name),
         registry: (client) => D1Registry.open(client, registryName(values.registry), { log: io.log }),
         deploy: (dashboardAdminToken, finish) => deploy(project, {
           beforeDueArm: finish,
           ...(dashboardAdminToken ? { dashboardAdminToken } : {}),
-          ...(values.env ? { env: values.env } : {}),
+          env: env.name,
           ...(gradual !== undefined ? { gradual } : {}),
           ...(values["no-due-arm"] ? { dueArm: false as const } : dueArmRate !== undefined ? { dueArm: { rate: dueArmRate } } : {}),
           ...(values["place-key-out"] !== undefined ? { placeKeyOut: values["place-key-out"] } : {}),
@@ -1027,11 +1033,11 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       const { values } = parseArgs({ args: rest, options: { env: { type: "string" }, yes: { type: "boolean" }, registry: { type: "string" }, preview: { type: "string" } } });
       if (values.preview !== undefined && values.env) throw new Error("--preview <branch> names the environment itself: drop --env");
       const project = loadProject();
-      const env = values.preview !== undefined ? previewOf(project, values.preview) : values.env;
+      const env = values.preview !== undefined ? previewOf(project, values.preview) : targetEnv(project, values.env, "destroy").name;
       // As `ember deploy --preview <branch> --destroy`: naming the branch is the confirmation (a preview's data is
       // disposable). A declared environment still needs --yes.
       const yes = !!values.yes || values.preview !== undefined;
-      const r = await destroy(project, { ...(env ? { env } : {}), ...(yes ? { yes: true } : {}), ...(values.registry ? { registryName: values.registry } : {}) });
+      const r = await destroy(project, { env, ...(yes ? { yes: true } : {}), ...(values.registry ? { registryName: values.registry } : {}) });
       return r.warnings.length ? 1 : 0;
     }
     case "logs": {
@@ -1387,7 +1393,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         return 0;
       }
       if (sub !== "add" || !host) throw new Error("usage: ember domains add <host> [--env name] [--dry-run] | ember domains ls");
-      const env = resolveEnv(project, values.env);
+      const env = targetEnv(project, values.env, "domains add");
       const client2 = accountClient(project, undefined, env.name);
       const reg = await D1Registry.open(client2, registryName(values.registry));
       await addDomain(client2, reg, host, { project: project.config.project, env: env.name, worker: workerName(project.config.project, env.name) }, { dryRun: !!values["dry-run"], log: (l) => console.log(l) });
@@ -1446,7 +1452,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         },
       });
       const project = loadProject();
-      const env = resolveEnv(project, values.env);
+      const env = values.list ? resolveEnv(project, values.env) : targetEnv(project, values.env, "restore");
       const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
       if (!adminToken) throw new Error("restore needs the project's admin token: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
       const url = resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), env: env.name });
@@ -1958,10 +1964,11 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       const project = loadProject();
       const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
       if (!adminToken) throw new Error("ember export needs the project's admin token: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
-      const url = resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(values.env ? { env: values.env } : {}) });
+      // `--all` asks the registry which shards there are, so it is of a deployed environment. Without it: the local `ember dev`.
+      const env = values.all ? targetEnv(project, values.env, "export --all") : values.env ? resolveEnv(project, values.env) : null;
+      const url = resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(env ? { env: env.name } : {}) });
       let shards = values.shard ?? [];
-      if (values.all) {
-        const env = resolveEnv(project, values.env);
+      if (values.all && env) {
         const reg = await D1Registry.open(accountClient(project, undefined, env.name), registryName(values.registry), { create: false });
         shards = await wholeCatalog({ exec: (sql, ...p) => reg.exec(sql, ...p), project: project.config.project, env: env.name, target: { url, adminToken } });
       }
@@ -1996,7 +2003,8 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         else for (const n of names) console.log(n);
         return 0;
       }
-      const env = resolveEnv(project, values.env);
+      const reads = sub === "list" || (sub === "get" && !values.reveal);
+      const env = reads ? resolveEnv(project, values.env) : targetEnv(project, values.env, `env ${sub}${values.reveal ? " --reveal" : ""}`);
       const t: EnvTarget = { client: accountClient(project, undefined, env.name), project, env: env.name, worker: workerName(project.config.project, env.name) };
       switch (sub) {
         case "list": {
@@ -2080,7 +2088,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         if (rotateOnly.length) throw new Error(`keys status takes no ${rotateOnly.map((k) => `--${k}`).join(", ")} (those are \`keys rotate\` flags)`);
       }
       const project = loadProject();
-      const env = resolveEnv(project, values.env);
+      const env = positionals[0] === "status" ? resolveEnv(project, values.env) : targetEnv(project, values.env, "keys rotate");
       // `--tokens` alone only writes Worker secrets: it asks the deployment nothing.
       const tokensOnly = positionals[0] === "rotate" && values.tokens === true && !values.jwt && !values.files && !values["auth-secret"];
       const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN ?? "";

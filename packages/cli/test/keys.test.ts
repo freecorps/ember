@@ -1676,7 +1676,7 @@ describe("ember keys rotate (the process)", () => {
       writeFileSync(fake, FAKE);
       const env = { ...process.env, CLOUDFLARE_ACCOUNT_ID: "acct", CLOUDFLARE_API_TOKEN: "token", EMBER_ADMIN_TOKEN: "admin" };
       const bin = fileURLToPath(new URL("../bin/ember.js", import.meta.url));
-      const r = spawnSync(process.execPath, ["--import", pathToFileURL(fake).href, bin, "keys", "rotate", "--auth-secret", "--yes", "--url", "https://w.example"], { cwd: project.root, env, encoding: "utf8" });
+      const r = spawnSync(process.execPath, ["--import", pathToFileURL(fake).href, bin, "keys", "rotate", "--auth-secret", "--yes", "--env", "prod", "--url", "https://w.example"], { cwd: project.root, env, encoding: "utf8" });
       expect(r.status).toBe(1);
       expect(r.stderr).toMatch(/^ember: keys rotate: the rotation did not answer \(internal: boom\) after 20 attempts with one rotation id; it may have committed.*EMBER_AUTH_SECRET_R1 is bound and signs/m);
     } finally {

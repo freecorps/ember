@@ -12,7 +12,7 @@
     "codegen": "ember codegen",
     "typecheck": "ember codegen && tsgo -b tsconfig.json && tsgo -p web/tsconfig.json",
     "test": "ember codegen && tsgo -b tsconfig.json && tsgo -p web/tsconfig.json && vitest run && vitest run --config vitest.browser.config.ts",
-    "deploy": "ember deploy --wait"
+    "deploy": "ember deploy --env prod --wait"
   },
   "dependencies": {
     "@freecorps/ember-auth": "workspace:*",
