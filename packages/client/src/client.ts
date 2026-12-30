@@ -1452,24 +1452,31 @@ export class EmberClient {
 
   /**
    * Replace the token source (sign in / out / switch user). Open sockets re-auth (`{t:"auth"}`) in place. For another
-   * user, the values of the one before leave the screen at once, and mutations wait until the shard has taken the new
-   * token. One called before the new source has answered runs as whom it answers for. `undefined` is a sign-out, for offline
+   * user, the values of the one before leave the screen, and mutations wait until the shard has taken the new token. Until the
+   * new source has answered it may be the same user's, so what is subscribed stays, and is kept up to date (but with
+   * `otherPerson`). A mutation called before that answer runs as whom it is for. `undefined` is a sign-out, for offline
    * storage too: not for a session that is still loading.
+   *
+   * `otherPerson`: the source is of somebody else than the one before. That one's values leave the screen now, and nobody
+   * is given them while the new source is asked. Nothing is signed out: what is asked meanwhile waits for the new token.
+   * If it turns out to be the same person after all, the values are read again. It goes before `samePerson`.
    *
    * `samePerson`: the source is another one, and who is signed in is not (another active organization, a session that says
    * something new). What is on the screen stays, and calls wait for the new source's token, as they always do. Only what the
    * new claims change starts over. It is checked: when the source answers for somebody else, or for nobody, everything of
    * the one before goes then. It counts for nothing where nothing can be checked (no token yet, one that does not say whose it is, a refused one).
    */
-  setAuth(fetcher: AuthTokenFetcher | undefined, options?: { samePerson?: boolean }): void {
-    if (fetcher && options?.samePerson && this.renewsWith(fetcher)) return;
+  setAuth(fetcher: AuthTokenFetcher | undefined, options?: { samePerson?: boolean; otherPerson?: boolean }): void {
+    const other = !!fetcher && options?.otherPerson === true;
+    if (fetcher && options?.samePerson && !other && this.renewsWith(fetcher)) return;
     this.renewing = false;
     // A source replacing one in use may answer for someone else: until its token says who, the stored identity is not
     // who local queries run as. (The first source of a client built without one keeps the last session's, as `auth`.)
     const inUse = this.authFetcher !== undefined || this.tokenSeen;
-    const replaced = !!fetcher && inUse;
-    // An anonymous session that already sent requests (no source yet) and now signs in also changes identity.
-    const announce = inUse || this.answeredAs !== undefined;
+    const replaced = !!fetcher && (inUse || other);
+    // An anonymous session that already sent requests (no source yet) and now signs in also changes identity. So does
+    // somebody else than the one whom offline storage remembers: what caches the client's results shows that one's.
+    const announce = inUse || other || this.answeredAs !== undefined;
     // From then on no serialized (server-rendered) entry is anyone's: not the anonymous session's either, while the
     // new token is on its way. Only a client that never established a session keeps them unbound.
     if (announce) this.serializedOwner = null;
@@ -1483,7 +1490,7 @@ export class EmberClient {
     this.identityChanged(true);
     if (this.tokenKnown) this.tokenBefore = this.token;
     this.token = null;
-    const emptied = fetcher ? undefined : this.chans.known();
+    const emptied = fetcher && !other ? undefined : this.chans.known();
     this.tokenKnown = false;
     this.tokenError = null;
     this.tokenInFlight = null;
@@ -1492,6 +1499,11 @@ export class EmberClient {
     this.refused = null;
     // Hydrated values belong to the request that rendered them: not to whoever signs in now.
     this.hydrated.clear();
+    if (other) {
+      // As at a sign-out, but that nobody is told of one: what is asked, a `fromAuth` shard too, waits for the new source.
+      this.tokenBefore = null;
+      this.dropOthers(null);
+    }
     if (!fetcher) {
       this.sourceAnswered(null);
       this.tokenBefore = null;
@@ -1523,6 +1535,8 @@ export class EmberClient {
     }
     // Local values read for the previous identity leave the screen; read again once the new one is known.
     if (replaced) this.rereadLocal();
+    // Nor do the optimistic values of that one's calls stay, also where nothing else was on the screen.
+    if (other) this.recomputeLayers();
     tellChannels();
     emptied?.();
     void this.reauthAll();

@@ -483,6 +483,44 @@ describe("EmberAuthProvider", () => {
     expect(client.clearAuth).toHaveBeenCalledTimes(1);
   });
 
+  it("another user, with no sign-out in between (a sign-in in another tab): the client is told so, and nobody is signed out (#1122)", () => {
+    const auth = fake();
+    const client = target();
+    render(createElement(EmberAuthProvider, { client, authClient: auth.client }));
+    const as = (sid: string, user: string, more = {}) => auth.set(session(sid, { session: { userId: user, ...more }, user: { id: user } }));
+    const how = () => (client.setAuth.mock.calls.splice(0) as unknown[][]).map((c) => c[1]);
+    as("s1", "ana");
+    as("s2", "bob");
+    expect(how()).toEqual([undefined, { otherPerson: true }]);
+    // The same user: another session, or something new in this one. What is on the screen is theirs.
+    as("s3", "bob");
+    as("s3", "bob", { activeOrganizationId: "b" });
+    expect(how()).toEqual([undefined, { samePerson: true }]);
+    expect(client.clearAuth).not.toHaveBeenCalled();
+    // From nobody: there is no one before.
+    auth.set(NONE);
+    as("s4", "ana");
+    expect([client.clearAuth.mock.calls.length, how()]).toEqual([1, [undefined]]);
+  });
+
+  it("nor does the user of the page's token stay, when the session that comes is another user's (#1122)", () => {
+    const token = (sid: string, sub?: string) => `h.${btoa(JSON.stringify({ sid, sub, exp: Math.floor(Date.now() / 1000) + 300 })).replace(/=/g, "")}.s`;
+    const first = (sid: string, sub?: string) => {
+      const [auth, client] = [fake(), target()];
+      render(createElement(EmberAuthProvider, { client, authClient: auth.client, initialToken: token("s1", sub) }));
+      client.setAuth.mockClear();
+      auth.set(session(sid, { session: { userId: "bob" }, user: { id: "bob" } }));
+      cleanup();
+      expect(client.clearAuth).not.toHaveBeenCalled();
+      return (client.setAuth.mock.calls as unknown[][]).map((c) => c[1]);
+    };
+    expect([first("s2", "ana"), first("s2", "bob")]).toEqual([[{ otherPerson: true }], [undefined]]);
+    // Not known whose the token was: nothing says that it is another user.
+    expect(first("s2")).toEqual([undefined]);
+    // The session of that very token, under another name in it (`jwt.getSubject`): nothing new.
+    expect(first("s1", "bob@acme.test")).toEqual([]);
+  });
+
   it("a session that does not say which it is gives another person's each time", () => {
     const auth = fake({ data: { session: { userId: "u" }, user: { id: "u" } }, isPending: false });
     const client = target();

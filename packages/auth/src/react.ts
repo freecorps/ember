@@ -20,6 +20,8 @@ export interface BetterAuthToken {
   isAuthenticated: boolean;
   /** Whose the token is: the same while the session is, also when `fetchToken` changes. */
   sessionId: string | undefined;
+  /** Better Auth's id of who is signed in. Of a page's token, until the session is here: its `sub`. */
+  userId: string | undefined;
   /**
    * The session's token; null when the session has ended. Rejects when the server could not say (no network, a 5xx).
    * Another function for each session, and when what the token says changes (another active organization).
@@ -30,7 +32,7 @@ export interface BetterAuthToken {
 /** A token this close to its end is not given any more. */
 const MARGIN_MS = 30_000;
 
-function claimsOf(token: string): { sid?: unknown; exp?: unknown; iat?: unknown } {
+function claimsOf(token: string): { sid?: unknown; sub?: unknown; exp?: unknown; iat?: unknown } {
   try {
     return JSON.parse(atob(token.split(".")[1]!.replace(/-/g, "+").replace(/_/g, "/"))) as object;
   } catch {
@@ -89,10 +91,10 @@ const MAX_COOKIE = 3800;
 export function useBetterAuthToken(authClient: BetterAuthReactClient, initialToken?: string | null): BetterAuthToken {
   const answer = authClient.useSession();
   const { data, isPending, isRefetching, error, refetch } = answer;
-  const [first, setFirst] = useState(() => (initialToken && !started.has(authClient) ? { held: ofPage(initialToken), sid: claimsOf(initialToken).sid } : undefined));
+  const [first, setFirst] = useState(() => (initialToken && !started.has(authClient) ? { held: ofPage(initialToken), sid: claimsOf(initialToken).sid, sub: claimsOf(initialToken).sub } : undefined));
   useEffect(() => void started.add(authClient), [authClient]);
 
-  const session = data?.session as { id?: unknown } | null | undefined;
+  const session = data?.session as { id?: unknown; userId?: unknown } | null | undefined;
   // The page's token stands for the session until it is known who is signed in, and never again: after a sign-out, Better
   // Auth is as pending as at the start whenever it asks (the window has the focus again). A 5xx or no network says nothing.
   const known = !!session || (!isPending && (!error || statusOf(error) === 401));
@@ -150,6 +152,7 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
   }, [authClient]);
   const isAuthenticated = !!session || (first !== undefined && !known);
   const sid = session ? session.id : isAuthenticated ? first!.sid : undefined;
+  const uid = session ? ((data!.user as { id?: unknown } | null | undefined)?.id ?? session.userId) : isAuthenticated ? first!.sub : undefined;
   const made = session ? madeOf(data!) : undefined;
   const [now, setNow] = useState<{ sid: unknown; made: string | undefined; turn: number; doubted?: boolean }>({ sid, made, turn: 0 });
   if (made !== undefined && now.made !== made) {
@@ -254,12 +257,12 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
   );
   if (now.doubted) doubted.add(fetchToken);
   // (`now.sid`, not `sid`: in the pass that React drops for `setNow`, `fetchToken` is still the last session's.)
-  return { isLoading: (isPending || unknown) && !isAuthenticated, isAuthenticated, sessionId: isAuthenticated && typeof now.sid === "string" ? now.sid : undefined, fetchToken };
+  return { isLoading: (isPending || unknown) && !isAuthenticated, isAuthenticated, sessionId: isAuthenticated && typeof now.sid === "string" ? now.sid : undefined, userId: typeof uid === "string" ? uid : undefined, fetchToken };
 }
 
 /** What is used of an `EmberClient`. */
 interface TokenClient {
-  setAuth(fetcher: (options?: { fresh?: boolean }) => Promise<string | null>, options?: { samePerson?: boolean }): void;
+  setAuth(fetcher: (options?: { fresh?: boolean }) => Promise<string | null>, options?: { samePerson?: boolean; otherPerson?: boolean }): void;
   clearAuth(): void;
 }
 type Source = BetterAuthToken["fetchToken"];
@@ -292,6 +295,8 @@ interface Given {
   by: object;
   /** Whose it is: the next one of the same session is the same person's. */
   sessionId?: string | undefined;
+  /** Whom that session is of: undefined when it does not say. */
+  userId?: string | undefined;
 }
 /** The token source each client has from a provider. One given twice is another user to the client (but for `samePerson`), and empties it. */
 const given = new WeakMap<object, Given>();
@@ -311,9 +316,9 @@ export interface EmberAuthProviderProps {
 
 /** Below `EmberProvider`, around the app: `client` calls Ember as whoever is signed in to `authClient`. */
 export function EmberAuthProvider({ client, authClient, initialToken, children }: EmberAuthProviderProps): ReactNode {
-  const { isLoading, isAuthenticated, sessionId, fetchToken } = useBetterAuthToken(authClient, initialToken);
+  const { isLoading, isAuthenticated, sessionId, userId, fetchToken } = useBetterAuthToken(authClient, initialToken);
   // Effects run in order: the client has the token before the children subscribe.
-  return createElement(Fragment, null, createElement(Token, { client, source: isLoading ? undefined : isAuthenticated ? fetchToken : null, wait: initialToken !== null, fetchToken, sessionId }), children);
+  return createElement(Fragment, null, createElement(Token, { client, source: isLoading ? undefined : isAuthenticated ? fetchToken : null, wait: initialToken !== null, fetchToken, sessionId, userId }), children);
 }
 
 interface TokenProps {
@@ -324,8 +329,9 @@ interface TokenProps {
   wait: boolean;
   fetchToken: Source;
   sessionId: string | undefined;
+  userId: string | undefined;
 }
-function Token({ client, source, wait, fetchToken, sessionId }: TokenProps) {
+function Token({ client, source, wait, fetchToken, sessionId, userId }: TokenProps) {
   const [me] = useState(() => ({ knew: false }));
   useEffect(() => {
     const before = given.get(client);
@@ -341,15 +347,18 @@ function Token({ client, source, wait, fetchToken, sessionId }: TokenProps) {
     me.knew = source !== null;
     // Another provider on the page gave its own, and gives the next one too.
     if (source && before?.source && !before.answer && before.by !== me && mounted.get(client)?.has(before.by)) return;
-    given.set(client, { source, by: me, sessionId });
+    given.set(client, { source, by: me, sessionId, userId });
     // The same source goes on: with another one the client would take what was called meanwhile for somebody else's.
     if (before?.answer) return before.answer(source);
     if ((before?.source ?? null) === source) return;
+    // Somebody else (a sign-in in another tab, say): until the new source answers, the client would else keep the values of the
+    // one before up to date, and hand them to whoever asks (#1122).
+    if (source && before?.source && userId !== undefined && before.userId !== undefined && before.userId !== userId) client.setAuth(source, { otherPerson: true });
     // The session says something new (another active organization): the screen stays, but for what its next token changes.
-    if (source && before?.source && sessionId !== undefined && before.sessionId === sessionId && !doubted.has(source)) client.setAuth(source, { samePerson: true });
+    else if (source && before?.source && sessionId !== undefined && before.sessionId === sessionId && !doubted.has(source)) client.setAuth(source, { samePerson: true });
     else if (source) client.setAuth(source);
     else client.clearAuth();
-  }, [client, source, wait, me, sessionId]);
+  }, [client, source, wait, me, sessionId, userId]);
 
   useEffect(() => {
     const all = mounted.get(client) ?? new Set();

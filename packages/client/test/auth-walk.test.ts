@@ -119,8 +119,11 @@ async function walk(seed: number): Promise<string[]> {
     user = era.said[at];
     if (before === NOBODY) for (const k of subs.keys()) fromNobody.add(k);
   };
+  /** The source that is asked now was said to be another person's. */
+  let dropped = false;
   const leave = () => {
     heard();
+    dropped = false;
     if (user !== undefined) snapshot();
     user = undefined;
     era = { said: [], heard: -1 };
@@ -128,11 +131,11 @@ async function walk(seed: number): Promise<string[]> {
 
   /** What the sources answer now, by generation. */
   let speak = (): void => {};
-  const signIn = (u: string, kind: keyof typeof kinds, how: "at once" | "slow" | "fails first" | "never", samePerson = false) => {
+  const signIn = (u: string, kind: keyof typeof kinds, how: "at once" | "slow" | "fails first" | "never", said?: "samePerson" | "otherPerson") => {
     // With `samePerson`, and somebody signed in whom a token names, it is the same source to the client: the era goes on.
     const { renewing, tokenKnown, token: now, tokenBefore, refused } = c as unknown as Record<"renewing" | "tokenKnown", boolean> & Record<"token" | "tokenBefore" | "refused", string | null>;
     const used = tokenKnown ? now : renewing ? tokenBefore : null;
-    if (!samePerson || !used || used.startsWith("sess-") || used === refused) leave();
+    if (said !== "samePerson" || !used || used.startsWith("sess-") || used === refused) leave();
     else heard();
     const own = era;
     let token: string | null = u === NOBODY ? null : kinds[kind]({ sub: u, n: ++n });
@@ -155,7 +158,10 @@ async function walk(seed: number): Promise<string[]> {
       log.push(`the same source answers for ${who}`);
       void (c as unknown as { reauthAll(): Promise<void> }).reauthAll();
     };
-    c.setAuth(source, { samePerson });
+    // With `otherPerson` what was shown until then is not shown any more, but for what was nobody's.
+    dropped = said === "otherPerson";
+    if (dropped) for (const [k, v] of shownBefore) if (v !== NOBODY) shownBefore.delete(k);
+    c.setAuth(source, said && { [said]: true });
   };
 
   const calls: Call[] = [];
@@ -175,7 +181,7 @@ async function walk(seed: number): Promise<string[]> {
       const of = listOf(ch);
       if (of === undefined) listed.delete(ch);
       else if (user === undefined) {
-        if (of !== (listed.get(ch) ?? of) || ch.status() === "joined") bad(`room ${i} is ${ch.status()} with ${of}'s list while the new source is asked`);
+        if ((dropped && of !== NOBODY) || of !== (listed.get(ch) ?? of) || ch.status() === "joined") bad(`room ${i} is ${ch.status()} with ${of}'s list while the new source is asked`);
       } else if (of !== user && !(refused && of === NOBODY)) bad(`room ${i} (${ch.status()}) shows ${user} the list of ${of}`);
       else listed.set(ch, of);
     }
@@ -201,7 +207,16 @@ async function walk(seed: number): Promise<string[]> {
         // (Now and then it is not.)
         const [u, how] = [rnd() < 0.7 ? (user ?? before) : pick([...USERS, NOBODY]), pick(["at once", "at once", "slow", "slow", "fails first", "never"] as const)];
         log.push(`setAuth, said to be the same person: ${u}, ${how}`);
-        signIn(u, "jwt", how, true);
+        signIn(u, "jwt", how, "samePerson");
+      },
+    ],
+    otherPerson: [
+      3,
+      () => {
+        // (Now and then it is the same one after all.)
+        const [u, kind, how] = [rnd() < 0.3 ? (user ?? before) : pick([...USERS, NOBODY]), pick(["jwt", "jwt", "opaque"] as const), pick(["at once", "slow", "slow", "fails first", "never"] as const)];
+        log.push(`setAuth, said to be another person: ${u}, ${kind}, ${how}`);
+        signIn(u, kind, how, "otherPerson");
       },
     ],
     signOut: [
