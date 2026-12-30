@@ -74,11 +74,15 @@ export const emailSchema = defineSchema({
 
     /**
      * One row per `sensitive` send, whose recipients, subject and body are here until it ends, and never in `emails` (`to`
-     * is empty there, and that row has no new field: a release before this one opens the shard). `.unlogged()` so that nothing of it stays in the shard's change log. `at` is the next
-     * time `lib:sweepSensitive` looks at it, and what is left says what for:
+     * is empty there, and that row has no new field: a release before this one opens the shard). `.unlogged()` so that
+     * nothing of it stays in the shard's change log. `at` is the next time `lib:sweepSensitive` looks at it, and what is
+     * left says what for:
      * - with `content`, the send has not ended: `at` is its deadline (or the end of the claim that is sending it);
      * - with `emailId` alone, it ended: at `at` the email and its events are deleted;
-     * - with `messageId`, the email is gone: the provider's late events are recognized until `at`, and not stored.
+     * - with `messageId`, the email is gone: the provider's late events are recognized until `at`, and not stored. With
+     *   none of these, it is gone too, and nobody knows whether it was sent;
+     * - with `event`, a delivery event of no known email, which may be of a send like that last one: deleted at `at`,
+     *   unless its email was found. Kept only while there are other rows here.
      */
     sensitive: defineTable({
       at: v.number(),
@@ -102,6 +106,7 @@ export const emailSchema = defineSchema({
         }),
       ),
       messageId: v.optional(v.string()),
+      event: v.optional(v.id("events")),
     })
       .index("by_at", ["at"])
       .index("by_email", ["emailId"], { sparse: true })

@@ -176,7 +176,8 @@ export class TableDefinition<
    * What a commit that writes this table changed is not kept in the shard's change log (`_ember_changes`), which holds
    * the documents of the last 256 commits, as they were before and after. For a table whose contents must be gone from
    * the shard once they are deleted. A client that comes back across such a commit gets its results whole. A
-   * point-in-time restore still brings the rows back, as those of any table.
+   * point-in-time restore still brings the rows back, as those of any table, and a search index may keep words of a
+   * deleted document until SQLite merges it: give such a table none.
    */
   unlogged(): TableDefinition<V, Indexes, Ext> {
     this.isUnlogged = true;
