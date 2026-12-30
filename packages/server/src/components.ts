@@ -38,6 +38,7 @@ import { checkGlobalIndexes, rewriteComponentGlobal } from "./global-index.ts";
 import type { ActionCtx } from "./functions.ts";
 import type { DeleteInUse, FileIds, KnownUploads, UnreferencedFiles } from "./files.ts";
 import { checkChannels, type ChannelsConfig } from "./channels.ts";
+import type { AdmitShard } from "./admit-shard.ts";
 import { appOrigins, type AppOrigins, type OriginsInput } from "./origins.ts";
 import { checkProjections, type ProjectionDefinition } from "./projection.ts";
 import { checkDashboardShape, mountDashboard, prefixDashboard, resolveDashboard, type DashboardManifest, type DashboardSpec, type DashboardSpecInput } from "./dashboard.ts";
@@ -423,6 +424,8 @@ export interface AppDefinition<Components extends Record<string, AnyComponentDef
   readonly onError: FunctionErrorHandler | undefined;
   /** `defineApp({ origins })`: whose pages may read the functions' HTTP answers (absent when not given). */
   readonly origins?: AppOrigins;
+  /** `defineApp({ admitShard })`: which shards a client may reach (absent when not given: any of a declared kind). */
+  readonly admitShard?: AdmitShard;
   use<C extends AnyComponentDefinition, const N extends string = C["name"]>(
     component: C,
     opts?: InstallOptions<ConfigOf<C>> & { name?: N },
@@ -503,6 +506,7 @@ function checkStorage(storage: unknown): Readonly<AppStorage> {
  * `onError`: called with each unhandled function error (`FunctionErrorReport`; not application errors, not refusals),
  * after the caller got its failure: an error tracker's hook (`sentryErrorReporter` of `@freecorps/ember-sentry`).
  * `origins`: the other origins whose pages may call the functions over HTTP (actions, one-shot calls).
+ * `admitShard`: which shards a client may reach, asked before the shard is.
  */
 export function defineApp<const Env extends PropertyValidators = {}>(
   opts: {
@@ -541,6 +545,14 @@ export function defineApp<const Env extends PropertyValidators = {}>(
      * need none of it. contracts.md "Origins".
      */
     origins?: OriginsInput<Env>;
+    /**
+     * Which shards a client may reach. The Worker asks before it touches the shard, so a name that somebody invents makes no
+     * Durable Object: `(identity, { kind, key }) => kind !== "org" || identity?.claims?.org === key`. Asked for each call over HTTP,
+     * socket and upload of a client (`request.via`); what the app itself calls (`ctx.runMutation`, jobs, HTTP actions, Better Auth's
+     * copies) is not asked about. It adds to the functions' own checks and replaces none. For sockets, give the clients `tokenInUpgrade: true`.
+     * contracts.md "Admitting a shard".
+     */
+    admitShard?: AdmitShard<Env>;
   } = {},
 ): AppDefinition<{}, Env> {
   const env = (opts.env ?? {}) as Env;
@@ -555,6 +567,8 @@ export function defineApp<const Env extends PropertyValidators = {}>(
   if (opts.onError !== undefined && typeof opts.onError !== "function") throw new Error("defineApp: onError must be a function ((report, env) => void | Promise<void>)");
   const onError = opts.onError;
   const origins = appOrigins(opts.origins);
+  if (opts.admitShard !== undefined && typeof opts.admitShard !== "function") throw new Error("defineApp: admitShard must be a function ((identity, { shard, kind, key, via, env }) => boolean | Promise<boolean>)");
+  const admitShard = opts.admitShard as AdmitShard | undefined;
   const publicEnv = checkPublicEnv(opts.publicEnv, env);
   for (const [k, val] of Object.entries(env)) {
     if (!ENV_NAME.test(k)) throw new Error(`defineApp: env ${JSON.stringify(k)} must be UPPER_SNAKE_CASE`);
@@ -575,6 +589,7 @@ export function defineApp<const Env extends PropertyValidators = {}>(
       dashboard,
       onError,
       ...(origins ? { origins } : {}),
+      ...(admitShard ? { admitShard } : {}),
       use(c: AnyComponentDefinition, opts: InstallOptions<unknown> = {}) {
         return make([...components, install(c, opts, components)]);
       },

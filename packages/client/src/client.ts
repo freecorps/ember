@@ -27,6 +27,7 @@ import {
   type StorageAdapter,
 } from "./storage.ts";
 import { hashToken } from "./token-hash.ts";
+import { upgradeProtocols } from "./upgrade.ts";
 import { copyArgs, parse, stableStringify, stringify } from "./wire.ts";
 import type { PageHost } from "./paginate.ts";
 import { RoutedStore, type ClaimRoute } from "./route.ts";
@@ -49,7 +50,7 @@ export interface WebSocketLike {
   onclose: ((ev: any) => void) | null;
   onerror: ((ev: any) => void) | null;
 }
-export type WebSocketConstructor = new (url: string) => WebSocketLike;
+export type WebSocketConstructor = new (url: string, protocols?: string[]) => WebSocketLike;
 
 /**
  * The token source. `fresh` (#217 b4, docs/design/auth-refresh.md §5.1): the shard refused the last token as revoked
@@ -125,6 +126,14 @@ export interface EmberClientOptions {
    * token first, then socket, then subscriptions after `ready`.
    */
   pipelineConnect?: boolean;
+  /**
+   * Send the token with the request that opens a socket too, for an app that says which shards a caller may reach
+   * (`defineApp({ admitShard })`): the Worker is asked before the shard is, and by then only that request is there. The socket then
+   * waits for the token before it opens (as with `pipelineConnect: false`, but the subscriptions still go right after `hello`). The token goes as a
+   * WebSocket subprotocol, never in the URL. Needs a runtime of 0.13.1 or later: a browser closes a socket whose server does not
+   * know what it was offered. Default false.
+   */
+  tokenInUpgrade?: boolean;
   /**
    * While a shard's socket is still opening, fetch the first value of a new subscription over HTTP (one round trip
    * to the shard instead of the upgrade plus `sub`) and subscribe with `resume`, so the socket answers `unchanged`.
@@ -4027,7 +4036,8 @@ export class EmberClient {
     const known = conn.tokenNext === true && this.tokenKnown;
     conn.tokenNext = false;
     const ask = (fresh: boolean) => (known && !fresh && this.tokenKnown ? Promise.resolve(this.token) : this.fetchToken(fresh));
-    if (pipeline) {
+    const upgrade = this.options.tokenInUpgrade === true;
+    if (pipeline && !upgrade) {
       // Pipelined: the socket opens (DNS, TLS, upgrade) while the client still loads its storage (offline adapter,
       // clientId, pending queue); `hello` waits for both the load (it carries the clientId) and the token.
       const fresh = conn.freshNext === true;
@@ -4060,7 +4070,8 @@ export class EmberClient {
     let ws: WebSocketLike;
     try {
       conn.rumOpenAt = this.rumMark();
-      ws = new this.WS(`${this.wsBase}/ws?shard=${encodeURIComponent(conn.shard)}`);
+      const at = `${this.wsBase}/ws?shard=${encodeURIComponent(conn.shard)}`;
+      ws = upgrade ? new this.WS(at, upgradeProtocols(this.token)) : new this.WS(at);
     } catch (e) {
       this.report(new EmberError("connect_failed", (e as Error).message), { shard: conn.shard });
       this.scheduleRetry(conn);
@@ -5017,6 +5028,14 @@ export class EmberClient {
           conn.as = null;
           if (refused) this.uncache(refused);
           for (const sub of this.shardSubs(conn.shard)) if (!sub.confirmed && sub.local?.source === "cache") this.forgetCached(sub);
+        }
+        if (m.code === "shard_refused") {
+          // The app does not let this caller reach the shard: said in place of a value, a cached one too. The socket ends, and is tried again later.
+          for (const sub of this.shardSubs(conn.shard)) {
+            if (!sub.confirmed && sub.local) this.forgetCached(sub);
+            sub.error = err;
+            this.recompute([sub]);
+          }
         }
         if (m.code === "bad_frame" && conn.ikRefusals) {
           conn.ikRefusals--; // a pipelined `resume.ik` refused by a server without "ident"; already resent

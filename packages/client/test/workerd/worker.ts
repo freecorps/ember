@@ -75,6 +75,8 @@ export default createEmberWorker({
   groupCommit: { windowMs: 5, maxBatch: 100 },
   // Ephemeral channels (channels.workerd.test.ts): signed-in rooms, and one only alice may join.
   app: defineApp({
+    // admit-shard.workerd.test.ts: a room `of-<user>` is that user's alone.
+    admitShard: (identity, { key }) => !key.startsWith("of-") || key === `of-${identity?.subject}`,
     channels: {
       "room:*": { authorize: (identity) => identity !== null },
       vip: { authorize: (identity) => identity?.subject === "alice" },

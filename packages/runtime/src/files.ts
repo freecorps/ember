@@ -431,6 +431,8 @@ export interface StorageDeps {
   basePath?: string;
   rpc: (shard: string) => FileRpc;
   checkShard: (shard: unknown) => string | null;
+  /** The answer to an upload's request for a shard that the app does not admit (`defineApp({ admitShard })`), or null. */
+  refusal: (shard: string) => Promise<Response | null>;
 }
 
 /** Largest body of the storage JSON calls (`multipart`, `confirm`): the WebSocket frame limit (1 MiB), as the Worker's API calls. */
@@ -526,6 +528,8 @@ export async function handleStorageRequest(request: Request, url: URL, deps: Sto
     const id = url.searchParams.get("id") ?? "";
     const token = url.searchParams.get("token") ?? "";
     if (!shard || !id || !token) return fail(400, "bad_request", "expected ?shard, id and token");
+    const no = await deps.refusal(shard);
+    if (no) return no;
     const t = await deps.rpc(shard).fileUploadTarget(shard, id, token);
     if (!t.ok) return fail(404, t.code, t.message);
     const row = t.value;
@@ -566,6 +570,8 @@ export async function handleStorageRequest(request: Request, url: URL, deps: Sto
     const id = typeof body.storageId === "string" ? body.storageId : "";
     const token = typeof body.token === "string" ? body.token : "";
     if (!shard || !id || !token) return fail(400, "bad_request", "expected {shard, storageId, token}");
+    const no = await deps.refusal(shard);
+    if (no) return no;
     const rpc = deps.rpc(shard);
     if (route === "confirm") {
       const r = await confirmUpload(bucket, rpc, shard, id, token);

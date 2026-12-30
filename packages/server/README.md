@@ -70,6 +70,11 @@ export const send = mutation({
   also adds them to Better Auth's `trustedOrigins`, which is more than CORS: read
   ["Origins"](https://github.com/freecorps/ember/tree/main/packages/auth#origins) before you list one. Pages served from
   Ember's own origin, the WebSocket, servers and React Native do not need it.
+- **Which shards a client may reach**: a shard is made by its first contact, so an invented name costs storage. With
+  `defineApp({ admitShard: (identity, { kind, key }) => kind !== "org" || identity?.claims?.org === key })` the Worker
+  asks before it reaches the shard: only `true` admits. It adds to the functions' own checks and replaces none. Give the
+  clients `tokenInUpgrade: true`, or a socket is anonymous there. An upload's requests (`via: "upload"`) carry no
+  identity: `via === "upload" || …` lets them through.
 - **Errors**: `defineErrors({ Code: { data?, message?, status? } })`; thrown errors reach clients typed.
 - **Scheduling and triggers**: `ctx.scheduler.runAfter` / `runAt` in mutations and actions, `cronJobs()` in
   `ember/crons.ts`, `defineTriggers` in `ember/triggers.ts` (run in the writing transaction).

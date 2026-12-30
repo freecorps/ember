@@ -162,7 +162,7 @@ export function multiTab(options: MultiTabOptions = {}): MultiTabPlugin {
 const E = "ember-ws/1";
 
 type Ctl = { e: typeof E; k: "leader"; lid: string } | { e: typeof E; k: "cid?"; from: string } | { e: typeof E; k: "cid"; to: string; id: string };
-type ToLeader = { e: typeof E; k: "open"; from: string; vid: string; url: string } | { e: typeof E; k: "send"; from: string; vid: string; data: string } | { e: typeof E; k: "close"; from: string; vid: string };
+type ToLeader = { e: typeof E; k: "open"; from: string; vid: string; url: string; protocols?: string[] } | { e: typeof E; k: "send"; from: string; vid: string; data: string } | { e: typeof E; k: "close"; from: string; vid: string };
 /** Every leader → tab message carries the leader's `lid`: a tab only takes them from the leader its socket is with. */
 type ToTab = { e: typeof E; k: "opened"; vid: string; lid: string } | { e: typeof E; k: "msg"; vid: string; lid: string; data: string } | { e: typeof E; k: "closed"; vid: string; lid: string; code: number; reason: string };
 
@@ -512,8 +512,8 @@ export class MultiTab {
     // eslint-disable-next-line @typescript-eslint/no-this-alias
     const hub = this;
     return class extends VirtualSocket {
-      constructor(url: string) {
-        super(hub, url);
+      constructor(url: string, protocols?: string[]) {
+        super(hub, url, protocols);
       }
     } as unknown as WebSocketConstructor;
   }
@@ -602,6 +602,7 @@ class VirtualSocket implements WebSocketLike {
   constructor(
     private readonly hub: MultiTab,
     private readonly url: string,
+    private readonly protocols?: string[],
   ) {
     this.vid = hub.register(this);
     if (hub.closedHub) {
@@ -617,7 +618,7 @@ class VirtualSocket implements WebSocketLike {
   }
 
   private postOpen(): void {
-    this.hub.postToLeader({ e: E, k: "open", from: this.hub.id, vid: this.vid, url: this.url });
+    this.hub.postToLeader({ e: E, k: "open", from: this.hub.id, vid: this.vid, url: this.url, ...(this.protocols ? { protocols: this.protocols } : {}) });
   }
 
   /** @internal Its pings are answered by the leader tab (not a round trip to the shard): RUM does not measure them. */
@@ -714,7 +715,7 @@ class VirtualSocket implements WebSocketLike {
     this.mode = "direct";
     let ws: WebSocketLike;
     try {
-      ws = new this.hub.config.WebSocket(this.url);
+      ws = this.protocols ? new this.hub.config.WebSocket(this.url, this.protocols) : new this.hub.config.WebSocket(this.url);
     } catch {
       this.mode = "closed";
       this.state = 3;
@@ -748,6 +749,8 @@ interface Member {
   tab: string;
   vid: string;
   url: string;
+  /** The subprotocols that it offers (`tokenInUpgrade`): those of the shared socket, when it is the one that opens it. */
+  protocols?: string[];
   /** Its own token: its hello's, then its last unexpired renewal's. */
   token: string | null;
   /**
@@ -1056,7 +1059,7 @@ class Leader {
     const member = this.members.get(id);
     if (m.k === "open" && typeof m.url === "string") {
       if (!member) {
-        this.members.set(id, { tab: m.from, vid: m.vid, url: m.url, token: null, end: null, expiredTold: false, auths: 0, barred: -1, before: new Set(), later: [], group: null, waiting: null, subs: new Set(), keyed: new Map(), chans: new Set(), stale: new Set() });
+        this.members.set(id, { tab: m.from, vid: m.vid, url: m.url, ...(Array.isArray(m.protocols) ? { protocols: m.protocols } : {}), token: null, end: null, expiredTold: false, auths: 0, barred: -1, before: new Set(), later: [], group: null, waiting: null, subs: new Set(), keyed: new Map(), chans: new Set(), stale: new Set() });
         this.watchTab(m.from);
       }
       this.toTab(m.from, { e: E, k: "opened", vid: m.vid, lid: this.lid });
@@ -1259,7 +1262,7 @@ class Leader {
     const features = Array.isArray(hello.features) ? hello.features.map(String).join(",") : "";
     const key = [m.url, hello.clientId, String(hello.protocol), features, identity].join("\n");
     let g = this.groups.get(key);
-    if (!g || g.closed) g = this.open(key, m.url, hello, identity, token);
+    if (!g || g.closed) g = this.open(key, m.url, hello, identity, token, m.protocols);
     if (g.closed) return this.drop(m, { code: 1006, reason: "shared socket closed" }, false);
     m.token = token;
     m.end = this.endOf(g, token);
@@ -1315,7 +1318,7 @@ class Leader {
     return true;
   }
 
-  private open(key: string, url: string, hello: Record<string, unknown>, identity: string, token: string | null): Group {
+  private open(key: string, url: string, hello: Record<string, unknown>, identity: string, token: string | null, protocols?: string[]): Group {
     let ws: WebSocketLike;
     const g: Group = {
       key,
@@ -1352,7 +1355,7 @@ class Leader {
     };
     this.groups.set(key, g);
     try {
-      ws = new this.hub.config.WebSocket(url);
+      ws = protocols ? new this.hub.config.WebSocket(url, protocols) : new this.hub.config.WebSocket(url);
     } catch {
       g.closed = true;
       this.groups.delete(key);

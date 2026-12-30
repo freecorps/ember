@@ -45,7 +45,7 @@ The optimistic update itself (`store.getAllQueries` / `store.setQuery`) is in
 
 - `EmberClient` options: `url`, `auth`, `defaultShard`, `storage` (a `PendingStorage` or an offline
   `StorageAdapter`), `optimisticUpdates`, `connectivity`, `snapshotCache`, `onError`, `WebSocket` / `fetch` (to
-  inject), `backoff`, `heartbeat`, `idleTimeoutMs`, `multiTab`, `files`, `zframe`, `plugins`.
+  inject), `backoff`, `heartbeat`, `idleTimeoutMs`, `multiTab`, `files`, `zframe`, `tokenInUpgrade`, `plugins`.
 - Methods: `query` (one shot), `subscribe` / `watchQuery` (live), `mutation`, `action`, `setAuth` / `clearAuth`,
   `connectionState` / `onConnectionStateChange`, `discardPending`, `fetchForHydration` / `hydrate` / `dehydrate` (SSR; `WebSocket: null` on the server),
   `files.upload` / `files.url`, `close`.
@@ -88,6 +88,9 @@ The optimistic update itself (`store.getAllQueries` / `store.setQuery`) is in
   decoded with the platform's `DecompressionStream`; a large `snap` is typically 5–10× smaller on the wire. It costs
   the shard CPU (billed) to save bytes that are not billed: worth it on slow or metered links. Announced only where
   the platform can decode it (not React Native); a runtime without the feature keeps sending text.
+- **`tokenInUpgrade: true`**, for an app with `defineApp({ admitShard })`: the token also goes with the request that opens
+  a socket (as a WebSocket subprotocol, never in the URL), so the Worker knows who asks before it reaches the shard. The
+  socket then waits for the token before it opens. Deploy a runtime of 0.13.1 or later first.
 - **`@freecorps/ember-client/files`**: `files()` (option `files`), `ClientFiles`, `uploadFile`. Multipart parts that
   fail with 5xx, 429 or a network error are sent again (`partAttempts`, default 3, honouring `Retry-After`, else
   exponential backoff from `retryDelayMs`) before the upload is aborted; `signal` cancels the waits too.
