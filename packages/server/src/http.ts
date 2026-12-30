@@ -43,7 +43,8 @@ export interface HttpRoute {
   shard?: string | ((request: Request) => string);
   /**
    * For operators: with `"workersDev": "admin"` in `ember.json`, the Worker's workers.dev address answers this route too,
-   * beside `/api/_ember/*`. Nothing checks the caller but the handler: it must ask for a token of its own.
+   * beside `/api/_ember/*`. Nothing checks the caller but the handler: it must ask for a token of its own. That
+   * token is no user's, so `ctx.auth` is signed out in it, at any address.
    */
   adminHost?: boolean;
   /** Path segments when the path has `:params` (typed routes). */

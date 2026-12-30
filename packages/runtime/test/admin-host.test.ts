@@ -86,6 +86,10 @@ it("a route for operators answers there, with its own method and path alone; no 
   expect(await to("POST", "/ops/maps")).toEqual({ status: 200, body: "maps: Bearer narrow" });
   expect(await to("PUT", "/ops/blobs/abc")).toEqual({ status: 200, body: "blob: Bearer narrow" });
   expect((await to("PATCH", "/anything")).status).toBe(200);
+  // Nobody asks whose session that token is: this one's lookup fails, which any other route answers with a 503.
+  const down = (host: string, path: string) => call(`https://${host}${path}`, { method: "POST", headers: { authorization: "Bearer down:x" } }, bindings, worker);
+  for (const host of [HOST, "api.example.com"]) expect((await down(host, "/ops/maps")).status, host).toBe(200);
+  expect((await down("api.example.com", "/ops/off")).status).toBe(503);
   const refused = [["GET", "/ops/maps"], ["OPTIONS", "/ops/maps"], ["POST", "/ops/maps/"], ["PUT", "/ops/blobs/private"], ["POST", "/ops/off"], ["POST", "/hooks/stripe"]];
   // The Worker's own paths, which it would serve before the route of every path.
   for (const own of ["/api/query", "/api/query/batch", "/api/mutation", "/api/action", "/api/storage/confirm", "/api/auth/sign-in/email", "/api/_ember/rum", "/ws", "/health"]) refused.push(["PATCH", own]);
