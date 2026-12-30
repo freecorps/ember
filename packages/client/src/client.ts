@@ -565,6 +565,8 @@ interface Conn {
    * `STEADY_MS` (`steadyTimer`), so consecutive 1013 closes back off instead of reconnecting every ≈ 250 ms.
    */
   slowed?: boolean;
+  /** The Worker refuses the holder of this token another socket for so long (`err` with `retryAfterMs`): the next retry waits it out, before its backoff. */
+  hold?: { ms: number; token: string | null } | undefined;
   steadyTimer?: ReturnType<typeof setTimeout> | null;
   epoch: string | null;
   /** Subscriptions registered on the current socket, by qid. */
@@ -726,6 +728,8 @@ const LOCAL_WAIT_MS = 250;
 const UNSUBSCRIBE_GRACE_MAX = 64;
 /** Reconnects after `online`/`foreground` are spread over up to this long (no thundering herd). */
 const RECONNECT_SPREAD_MS = 250;
+/** The longest wait that a server may ask of the next socket (`retryAfterMs`). */
+const MAX_HOLD_MS = 60_000;
 /** After a 1013 close, a socket that stays open this long ends the kept backoff (catalog §5, slice 4c). */
 const STEADY_MS = 60_000;
 /** Longest wait between refreshes that keep getting the same token back. */
@@ -2024,10 +2028,11 @@ export class EmberClient {
     }
   }
 
-  /** Whether the token of now may reach a shard that refused the one before. */
-  private reopens({ shut }: Conn): boolean {
-    if (!shut || (this.authFetcher && !this.tokenKnown)) return false;
-    return shut.ended ? this.token !== shut.token : accessKey(this.token) !== accessKey(shut.token);
+  /** Whether the token of now may reach a shard that refused the one before (or had it wait). */
+  private reopens({ shut, hold }: Conn): boolean {
+    const no = shut ?? hold;
+    if (!no || (this.authFetcher && !this.tokenKnown)) return false;
+    return shut?.ended ? this.token !== shut.token : accessKey(this.token) !== accessKey(no.token);
   }
 
   /** The source was replaced, and the socket has not got the new one's token yet: what it gets and says is not theirs. */
@@ -4114,7 +4119,7 @@ export class EmberClient {
       conn.offered = upgrade ? this.token : undefined;
       conn.offerEnded = false;
       ws = upgrade ? new this.WS(at, upgradeProtocols(this.token)) : new this.WS(at);
-      conn.shut = undefined;
+      conn.shut = conn.hold = undefined;
     } catch (e) {
       this.report(new EmberError("connect_failed", (e as Error).message), { shard: conn.shard });
       this.scheduleRetry(conn);
@@ -4220,6 +4225,8 @@ export class EmberClient {
       delay = Math.round(cap / 2 + (this.random() * cap) / 2);
       conn.attempt++;
     }
+    // (Before the backoff, whose jitter spreads those who were refused together.)
+    delay += conn.hold?.ms ?? 0;
     conn.state = "waiting";
     this.clearTimer(conn, "retryTimer");
     conn.retryTimer = setTimeout(() => {
@@ -5088,6 +5095,7 @@ export class EmberClient {
           // over: `giveToken` goes on once it has.)
           if (shut.gen === this.authGen) this.keptOut(conn, shut);
         }
+        if (typeof m.retryAfterMs === "number") conn.hold = { ms: Math.min(Math.max(0, m.retryAfterMs), MAX_HOLD_MS), token: (conn.offered === undefined ? conn.lastToken : conn.offered) ?? null };
         if (m.code === "bad_frame" && conn.ikRefusals) {
           conn.ikRefusals--; // a pipelined `resume.ik` refused by a server without "ident"; already resent
           return;

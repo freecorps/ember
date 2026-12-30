@@ -64,12 +64,12 @@ export function organizations(hook: EmberAuthHook["commands"]): (by: Asker) => S
     if (isKnown(id)) return true;
     const other = asking.get(id);
     if (!other) {
-      // (Refused only here: of many who come at once, one may ask and all have the answer.)
+      // (Refused only here: while it was counted, somebody else's question may have begun, whose answer is this caller's too.)
       if (!allowed) throw new AdmissionLimited("too many organizations were asked about");
       return await ask(by, id, edge, copy);
     }
     // Another request's question. Should that request be gone with its timers, this one does not wait for ever, nor do the next ones.
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    let timer!: ReturnType<typeof setTimeout>;
     const lost = new Promise<never>((_, no) => {
       timer = setTimeout(() => {
         if (asking.get(id) === other) asking.delete(id);

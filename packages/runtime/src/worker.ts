@@ -571,14 +571,14 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
   const admit = config.app?.admitShard;
   const organizationsOf = organizations(config.auth?.commands);
   /** Whether the app keeps this caller from the shard (`defineApp({ admitShard })`): asked before the shard is reached, which makes it. */
-  const keptOut = async (by: { request: Request; env: EmberEnv; ctx: ExecutionContext }, identity: Identity | null | undefined, shard: string, via: ShardAdmission["via"], call: PlatformCall): Promise<{ code: "shard_refused" | "rate_limited"; message: string } | null> => {
+  const keptOut = async (by: { request: Request; env: EmberEnv; ctx: ExecutionContext }, identity: Identity | null | undefined, shard: string, via: ShardAdmission["via"], call: PlatformCall): Promise<{ code: "shard_refused" | "shard_rate_limited"; message: string } | null> => {
     if (!admit) return null;
     const { request, env, ctx } = by;
     try {
       const organizationExists = organizationsOf({ env, ctx, origin: new URL(request.url).origin });
       if (await admitsShard(admit, identity ?? null, { shard, via, env: appEnv(env) as ShardAdmission["env"], ip: addressOf(request), ipKey: addressKey(addressOf(request)), organizationExists })) return null;
     } catch (e) {
-      if (e instanceof AdmissionLimited) return { code: "rate_limited", message: `too many shards that are not known here were asked for: retry in ${ADMISSION_RETRY_S} s` };
+      if (e instanceof AdmissionLimited) return { code: "shard_rate_limited", message: `too many shards that are not known here were asked for: retry in ${ADMISSION_RETRY_S} s` };
       // (Of a socket's upgrade too, which is `silent` otherwise: it is the app's function that failed.)
       const { silent: _, ...told } = call;
       throw new PlatformFailure("unavailable", told, e);
@@ -587,7 +587,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
   };
   const refusal = async (...a: Parameters<typeof keptOut>): Promise<Response | null> => {
     const no = await keptOut(...a);
-    if (no?.code === "rate_limited") return retryLater(no.code, no.message, 429, ADMISSION_RETRY_S);
+    if (no?.code === "shard_rate_limited") return retryLater(no.code, no.message, 429, ADMISSION_RETRY_S);
     return no && error(403, no.code, no.message);
   };
 
@@ -914,7 +914,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
           const who = identity ?? (await verify(addressOf(request), offer?.token ?? null, false, ctx, upgrade));
           const no = await keptOut({ request, env, ctx }, who, shard, "socket", upgrade);
           // A token that is no longer good is said to be, as `hello` would: the client may have a newer one.
-          if (no?.code === "rate_limited") return takeOffer(refusedSocket([no], 1013), offer);
+          if (no?.code === "shard_rate_limited") return takeOffer(refusedSocket([{ ...no, retryAfterMs: ADMISSION_RETRY_S * 1000 }], 1013), offer);
           if (no) return takeOffer(refusedSocket([...(who === null ? [{ code: "unauthenticated", message: "invalid token", offered: true as const }] : []), { code: "shard_refused", message: who || offer?.token ? no.message : `${no.message}: a socket is anonymous there unless its client has tokenInUpgrade: true, and a JWT` }]), offer);
         }
         const headers = new Headers(request.headers);

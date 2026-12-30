@@ -71,6 +71,23 @@ describe("reconnection after a 1013 close (catalog slice 4c)", () => {
     expect(server.rows(SHARD, "messages")).toHaveLength(1);
   });
 
+  it("a Worker that says when to come back: the next socket waits it out and its backoff, once, and a minute at most", async () => {
+    const s = setup(server);
+    client = s.client;
+    const told = async (frame: Record<string, unknown>) => {
+      const n = s.opens.length;
+      await until(() => server.open(SHARD).length === 1);
+      const [ws] = server.open(SHARD);
+      ws!.deliver(JSON.stringify({ t: "err", code: "shard_rate_limited", message: "later", ...frame }));
+      await until(() => true);
+      ws!.drop(1013, "shard_rate_limited");
+      const at = Date.now();
+      await until(() => s.opens.length > n, 200_000);
+      return s.opens[n]! - at;
+    };
+    expect([await told({ retryAfterMs: 10_000 }), await told({}), await told({ retryAfterMs: 1e9 }), await told({ retryAfterMs: -5 })]).toEqual([10_100, 200, 60_400, 800]);
+  });
+
   it("a final `mres` of the shard ends the kept backoff", async () => {
     const s = setup(server);
     client = s.client;

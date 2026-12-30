@@ -31,7 +31,7 @@ export interface ShardAdmission<Env extends PropertyValidators = PropertyValidat
   /**
    * Whether Better Auth has an organization of this id: for callers who are not signed in to it, such as a shop's visitors. Asks
    * the Auth object, and keeps a yes: in this isolate, and for a day in Cloudflare's cache of the location. A no is asked again each time.
-   * `limit` is asked first, only when the Auth object has to be: anything but `true` answers the caller 429 `rate_limited`, to try again
+   * `limit` is asked first, only when the Auth object has to be: anything but `true` answers the caller 429 `shard_rate_limited`, to try again
    * later. Without one, whoever invents ids has the Auth object look each of them up.
    *
    * `organizationExists(key, { limit: async () => (await edgeLimit({ env }, "LOOKUPS", ipKey)).ok })`
@@ -53,7 +53,7 @@ export async function admitsShard(admit: AdmitShard, identity: Identity | null, 
   return (await admit(identity && ownIdentity(identity), { ...r, kind: r.shard.slice(0, at), key: r.shard.slice(at + 1) })) === true;
 }
 
-/** `ShardAdmission.ipKey` of an address. */
+/** @internal `ShardAdmission.ipKey` of an address. */
 export function addressKey(ip: string | null): string {
   if (!ip) return "unknown";
   if (!ip.includes(":")) return ip;

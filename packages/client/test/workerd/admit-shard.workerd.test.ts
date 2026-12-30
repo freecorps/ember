@@ -395,14 +395,39 @@ it("the offer that a client makes is the one that the Worker reads: a JWT, and n
   expect([read(["ember"]), read(["graphql-ws"]), read(null), read(["ember", "ember.token."])]).toEqual([{ token: null }, null, null, { token: null }]);
 });
 
+it("a visitor who is told to wait gets in at once when they sign in", async () => {
+  const user = `shop-${crypto.randomUUID()}`;
+  orgLimit.open = false;
+  try {
+    // (The Worker asks for 10 s, which is longer than the test waits.)
+    const x = client(`room:${user}`, null);
+    await until(() => x.errors).toEqual(["shard_rate_limited"]);
+    x.c.setAuth(async () => jwt(user));
+    await until(() => x.now().value).toBe(`${user}'s page`);
+    expect(x.errors).toEqual(["shard_rate_limited"]);
+    x.c.close();
+  } finally {
+    orgLimit.open = true;
+  }
+});
+
+/** Told to wait 10 s, it waits 1 ms. */
+class Hurried extends SelfWebSocket {
+  constructor(url: string, protocols?: string[]) {
+    super(url, protocols);
+    let told: SelfWebSocket["onmessage"] = null;
+    Object.defineProperty(this, "onmessage", { get: () => told, set: (f: NonNullable<typeof told>) => (told = (ev) => f({ data: String(ev.data).replace('"retryAfterMs":10000', '"retryAfterMs":1') })) });
+  }
+}
+
 it.each(["alone", "in shared tabs"])("a visitor over the limit of organizationExists, %s, waits with no error on the screen, and gets in by itself", async (how) => {
   const org = `shop-${crypto.randomUUID()}`;
   orgsThere.add(org);
   orgLimit.open = false;
   try {
-    const x = client(`room:${org}`, null, how === "alone" ? {} : { multiTab: shares(new FakeBrowser()) });
+    const x = client(`room:${org}`, null, { WebSocket: Hurried, ...(how === "alone" ? {} : { multiTab: shares(new FakeBrowser()) }) });
     await until(() => x.errors.length).toBeGreaterThan(1);
-    expect([x.now().status, new Set(x.errors), await exists(`room:${org}`)]).toEqual(["loading", new Set(["rate_limited"]), false]);
+    expect([x.now().status, new Set(x.errors), await exists(`room:${org}`)]).toEqual(["loading", new Set(["shard_rate_limited"]), false]);
     orgLimit.open = true;
     await until(() => x.now().value).toBe("nobody's page");
     x.c.close();

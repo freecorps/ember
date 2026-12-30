@@ -41,7 +41,7 @@ export const NOTHING_WRITTEN: Readonly<Record<number, string>> = {
   401: "unauthenticated",
   403: "shard_refused",
   413: "too_large",
-  429: "auth_unavailable rate_limited",
+  429: "auth_unavailable shard_rate_limited",
   503: "auth_unavailable Unavailable",
 };
 

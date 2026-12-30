@@ -82,9 +82,9 @@ export default createEmberWorker({
   groupCommit: { windowMs: 5, maxBatch: 100 },
   // Ephemeral channels (channels.workerd.test.ts): signed-in rooms, and one only alice may join.
   app: defineApp({
-    // admit-shard.workerd.test.ts: a room `of-<user>` is that user's alone.
+    // admit-shard.workerd.test.ts: a room `of-<user>` is that user's alone, and a `shop-…` its owner's, and everyone's once it is known.
     admitShard: async (identity, { key, organizationExists }) =>
-      !shutRooms.has(key) && (!key.startsWith("of-") || key === `of-${identity?.subject}`) && (!key.startsWith("shop-") || (await organizationExists(key, { limit: () => orgLimit.open }))),
+      !shutRooms.has(key) && (!key.startsWith("of-") || key === `of-${identity?.subject}`) && (!key.startsWith("shop-") || key === identity?.subject || (await organizationExists(key, { limit: () => orgLimit.open }))),
     channels: {
       "room:*": { authorize: (identity) => identity !== null },
       vip: { authorize: (identity) => identity?.subject === "alice" },

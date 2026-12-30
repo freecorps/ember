@@ -279,7 +279,7 @@ describe("organizationExists", () => {
     for (const w of [x.worker, x.worker, x.isolate()]) expect((await visit(w, org)).status).toBe(200);
     expect(left).toBe(0);
     const no = await visit(x.worker, other);
-    expect([no.status, no.body?.error?.code, no.res.headers.get("retry-after")]).toEqual([429, "rate_limited", "10"]);
+    expect([no.status, no.body?.error?.code, no.res.headers.get("retry-after")]).toEqual([429, "shard_rate_limited", "10"]);
     expect([x.reads, told, await exists(`org:${other}`)]).toEqual([[org], [], false]);
     // Only `true` lets a question through, and one that was known goes on.
     expect((await visit(shops({ limit: () => 1 as never }).worker, other)).status).toBe(429);
@@ -324,7 +324,7 @@ describe("organizationExists", () => {
     const got = new Promise((ok) => res.webSocket!.addEventListener("message", (e) => ok(JSON.parse(e.data as string))));
     const end = new Promise((ok) => res.webSocket!.addEventListener("close", (e) => ok(e.code)));
     res.webSocket!.accept();
-    expect([await got, await end, told, await exists(`org:${org}`)]).toEqual([{ t: "err", code: "rate_limited", message: expect.stringContaining("retry in 10 s") }, 1013, [], false]);
+    expect([await got, await end, told, await exists(`org:${org}`)]).toEqual([{ t: "err", code: "shard_rate_limited", message: expect.stringContaining("retry in 10 s"), retryAfterMs: 10_000 }, 1013, [], false]);
   });
 
   it("a stale copy whose refresh is over the limit stays", async () => {
