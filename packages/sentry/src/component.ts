@@ -153,7 +153,9 @@ function applyGroups(ctx: MCtx, groups: readonly IssueGroup[]): { issues: number
     const cfg = alertsFor(config, g.project);
     const throttle = (cfg?.throttleMinutes ?? DEFAULT_THROTTLE_MINUTES) * 60_000;
     const existing = ctx.db.query("issues").withIndex("by_fingerprint", (q) => q.eq("project", g.project).eq("fingerprint", g.fingerprint)).first();
-    const latest = (x: Issue | null) => !x || g.lastSeen >= x.lastSeen;
+    // (A row of before 0.13.1 may say a time that is still to come: no event would be its latest until then.)
+    const seen = existing ? Math.min(existing.lastSeen, now) : 0;
+    const latest = g.lastSeen >= seen;
     const fields = {
       title: g.title,
       culprit: g.culprit,
@@ -173,9 +175,9 @@ function applyGroups(ctx: MCtx, groups: readonly IssueGroup[]): { issues: number
       if (cfg && cfg.newIssue !== false) kind = "new";
     } else {
       const { _id, _creationTime, ...rest } = existing;
-      doc = { ...rest, ...(latest(existing) ? fields : {}), count: existing.count + g.n, firstSeen: Math.min(existing.firstSeen, g.firstSeen), lastSeen: Math.max(existing.lastSeen, g.lastSeen), hourly: bumpHourly(existing.hourly, existing.hourlyAt, hour, g.n), hourlyAt: Math.max(hour, existing.hourlyAt) };
+      doc = { ...rest, ...(latest ? fields : {}), count: existing.count + g.n, firstSeen: Math.min(existing.firstSeen, g.firstSeen), lastSeen: Math.max(seen, g.lastSeen), hourly: bumpHourly(existing.hourly, existing.hourlyAt, hour, g.n), hourlyAt: Math.max(hour, existing.hourlyAt) };
       // The latest event's pointer comes with its id: a newer event stored nowhere (no bucket) leaves none.
-      if (latest(existing) && !g.pointer) delete doc.lastEvent;
+      if (latest && !g.pointer) delete doc.lastEvent;
       // A regression: an event received after the issue was resolved. One the Queue delivers late (received before
       // the resolve) is counted and leaves it resolved.
       const after = g.receivedAt === undefined || existing.resolvedAt === undefined || g.receivedAt >= existing.resolvedAt;
@@ -431,10 +433,18 @@ const lib = {
     handler: (ctx, a) => {
       const days = ctx.component.config.issueRetentionDays;
       if (days === undefined) return { deleted: 0, more: false };
-      const before = a.before ?? ctx.now - days * HOURS * HOUR;
+      // (The option may have been raised since the first batch.)
+      const before = Math.min(a.before ?? Infinity, ctx.now - days * HOURS * HOUR);
       const cameBy = (i: Issue) => (i.hourlyAt + 1) * HOUR;
       // Rows of before 0.13.1 may say a time that is still to come, which the range below would not reach.
-      if (a.cursor === undefined) for (const i of ctx.db.query("issues").withIndex("by_seen", (q) => q.gt("lastSeen", ctx.now)).take(EXPIRE_BATCH)) ctx.db.patch(i._id, { lastSeen: Math.min(ctx.now, cameBy(i)) });
+      if (a.cursor === undefined) {
+        const ahead = ctx.db.query("issues").withIndex("by_seen", (q) => q.gt("lastSeen", ctx.now)).take(EXPIRE_BATCH);
+        for (const i of ahead) ctx.db.patch(i._id, { lastSeen: Math.min(ctx.now, cameBy(i)) });
+        if (ahead.length === EXPIRE_BATCH) {
+          ctx.scheduler.runAfter(0, ref.expireIssues, {});
+          return { deleted: 0, more: true };
+        }
+      }
       const page = ctx.db.query("issues").withIndex("by_seen", (q) => q.lt("lastSeen", before)).paginate({ numItems: EXPIRE_BATCH, cursor: a.cursor ?? null });
       const old = page.page.filter((i) => cameBy(i) <= before);
       for (const i of old) ctx.db.delete(i._id);

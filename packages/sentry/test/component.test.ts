@@ -535,9 +535,24 @@ describe("issueRetentionDays", () => {
     // A row of the version before, which kept the time that the event said.
     const group = { project: "web", fingerprint: "f", n: 1, firstSeen: now, lastSeen: now + 90 * DAY, title: "Before", culprit: "", level: "error", release: "", environment: "", platform: "", eventId: "e", stack: "" };
     await h.t.mutation(unsafeRef("@sentry/lib:apply"), { groups: [group] });
+    // Its next event is its latest all the same.
+    await h.t.advance(1000);
+    await h.t.mutation(unsafeRef("@sentry/lib:apply"), { groups: [{ ...group, lastSeen: h.t.now(), title: "After" }] });
+    expect((await h.issues()).find((i) => i.count === 2)).toMatchObject({ title: "After", lastSeen: h.t.now() });
+    // More of them than a batch: all are put right on the first day.
+    await h.t.mutation(unsafeRef("@sentry/lib:apply"), { groups: Array.from({ length: 450 }, (_, i) => ({ ...group, fingerprint: `f${i}` })) });
     await h.t.advance(31 * DAY);
     await h.t.mutation(unsafeRef(expire), {});
+    await h.t.finishScheduled();
     expect(await titles(h)).toEqual([]);
+  });
+
+  it("a batch that was scheduled before the option was raised goes by the new one", async () => {
+    const h = harness({ issueRetentionDays: 90 });
+    await h.consume([errorEvent()]);
+    await h.t.advance(40 * DAY);
+    expect(await h.t.mutation(unsafeRef(expire), { before: h.t.now() - 30 * DAY })).toEqual({ deleted: 0, more: false });
+    expect(await h.issues()).toHaveLength(1);
   });
 
   it("goes on in batches until none is left, past the ones it keeps", async () => {
