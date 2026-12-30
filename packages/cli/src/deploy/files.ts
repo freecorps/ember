@@ -145,6 +145,16 @@ async function findQueue(client: CfClient, name: string): Promise<string | null>
   return (list ?? []).find((q) => q.queue_name === name)?.queue_id ?? null;
 }
 
+interface NotificationRule {
+  ruleId?: string;
+  prefix?: string;
+  suffix?: string;
+  actions?: string[];
+}
+
+/** Whether the rule tells of every upload under its prefix, and of nothing else. */
+const isUploadRule = (r: NotificationRule) => !r.suffix && [...(r.actions ?? [])].sort().join() === [...EVENT_ACTIONS].sort().join();
+
 /** After the Worker exists: consumer + event notification rules. */
 export async function wireFilesQueue(client: CfClient, worker: string, state: FilesState, log: (l: string) => void): Promise<{ consumer: boolean; notification: boolean }> {
   const consumers = await client.call<Array<{ script?: string; script_name?: string; service?: string }>>("GET", `/queues/${state.queueId}/consumers`);
@@ -158,21 +168,20 @@ export async function wireFilesQueue(client: CfClient, worker: string, state: Fi
     consumer = true;
   }
 
-  const cfg = await client.request<{ queues?: Array<{ queueId: string; rules?: Array<{ prefix?: string; actions?: string[] }> }> }>(
-    "GET",
-    `/event_notifications/r2/${state.bucket}/configuration`,
-  );
+  const cfg = await client.request<{ queues?: Array<{ queueId: string; rules?: NotificationRule[] }> }>("GET", `/event_notifications/r2/${state.bucket}/configuration`);
   // The notification API reports queue ids as UUIDs with dashes; the Queues API without (seen in production).
   const sameId = (a: string, b: string) => a.replace(/-/g, "").toLowerCase() === b.replace(/-/g, "").toLowerCase();
   const mine = cfg.success ? (cfg.result?.queues ?? []).find((q) => sameId(q.queueId, state.queueId)) : undefined;
-  const have = new Set((mine?.rules ?? []).map((r) => `${r.prefix ?? ""}|${[...(r.actions ?? [])].sort().join(",")}`));
-  const want = EVENT_PREFIXES.map((p) => `${p}|${[...EVENT_ACTIONS].sort().join(",")}`);
-  let notification = false;
-  if (!want.every((w) => have.has(w))) {
-    await client.call("PUT", `/event_notifications/r2/${state.bucket}/configuration/queues/${state.queueId}`, {
-      rules: EVENT_PREFIXES.map((prefix) => ({ prefix, actions: [...EVENT_ACTIONS], description: "ember: confirm uploads" })),
-    });
-    notification = true;
+  const rules = mine?.rules ?? [];
+  const missing = EVENT_PREFIXES.filter((prefix) => !rules.some((r) => r.prefix === prefix && isUploadRule(r)));
+  const notification = missing.length > 0;
+  if (notification) {
+    const path = `/event_notifications/r2/${state.bucket}/configuration/queues/${state.queueId}`;
+    // R2 adds the rules of a PUT to those it has and refuses one that overlaps them (#280): one of the same prefix that
+    // is not ours as it should be (other actions, a suffix) goes first, by its id. (A DELETE without ids takes all.)
+    const ruleIds = rules.filter((r) => missing.some((p) => p === r.prefix)).flatMap((r) => r.ruleId ?? []);
+    if (ruleIds.length) await client.call("DELETE", path, { ruleIds });
+    await client.call("PUT", path, { rules: missing.map((prefix) => ({ prefix, actions: [...EVENT_ACTIONS], description: "ember: confirm uploads" })) });
   }
   log(`  files: consumer ${consumer ? "added" : "ok"}, event notifications ${notification ? "configured" : "ok"}`);
   return { consumer, notification };

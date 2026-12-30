@@ -65,7 +65,10 @@ export async function migrateCommand(argv: string[]): Promise<number> {
     for (const w of v.codegenWarnings) console.warn(`codegen: ${w}`);
     for (const d of v.diagnostics.slice(0, 200)) console.error(`tsc: ${d}`);
     if (v.diagnostics.length > 200) console.error(`tsc: … ${v.diagnostics.length - 200} more`);
-    console.log(`verify: ${v.codegenError ? "codegen failed" : "codegen ok"}, ${v.diagnostics.length} type error(s)${v.diagnostics.length ? " (typescript-eslint await-thenable finds leftover awaits)" : ""}`);
+    for (const c of v.crashes) console.error(`TypeScript crashed on ${c.file}: ${c.stack}`);
+    const errors = v.diagnostics.length - v.crashes.length;
+    const whole = v.unchecked ? `; the check is not whole: TypeScript itself crashed, and ${v.unchecked} file(s) are not checked` : "";
+    console.log(`verify: ${v.codegenError ? "codegen failed" : "codegen ok"}, ${errors} type error(s)${errors ? " (typescript-eslint await-thenable finds leftover awaits)" : ""}${whole}`);
     if (v.codegenError || v.diagnostics.length) code = 1;
   }
   return code;
