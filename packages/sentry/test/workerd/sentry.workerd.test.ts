@@ -125,6 +125,19 @@ describe("sentry in workerd", () => {
     expect(JSON.stringify(issue)).toContain("at greet (src/app.ts:2:9)");
   });
 
+  it("on the operators' address (\"workersDev\": \"admin\") the uploads answer, with their own token, and the events do not", async () => {
+    const ops = "ember-app.acme.workers.dev";
+    const to = (path: string, init: RequestInit) => worker.fetch(new Request(`https://${ops}/sentry${path}`, init), { ...env, EMBER_ADMIN_HOST: ops } as never, {} as ExecutionContext);
+    const bytes = new TextEncoder().encode(JSON.stringify({ version: 3, sources: [], names: [], mappings: "AAAA" }));
+    const sha = await sha256Hex(bytes);
+    const auth = { authorization: "Bearer upload-token-for-tests" };
+    const manifest = { method: "POST", body: JSON.stringify({ project: "web", release: "3.0.0", files: [{ name: "~/ops.js", sha256: sha, size: bytes.length }] }) };
+    for (const headers of [{}, { authorization: "Bearer another" }]) expect((await to("/admin/sourcemaps", { ...manifest, headers })).status).toBe(401);
+    expect(await (await to(`/admin/sourcemaps/blobs/${sha}`, { method: "PUT", headers: auth, body: bytes })).json()).toMatchObject({ ok: true, stored: true });
+    expect(await (await to("/admin/sourcemaps", { ...manifest, headers: auth })).json()).toEqual({ ok: true, added: 1, files: 1 });
+    expect((await to(`/api/web/envelope/?sentry_key=${KEY}`, { method: "POST", body: "{}\n" })).status).toBe(404);
+  });
+
   it("defineApp({ onError }): Ember's unhandled errors (mutation, query, action) become events; app errors and refusals do not", async () => {
     probes.sent.length = 0;
     probes.reports.length = 0;

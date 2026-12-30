@@ -628,11 +628,12 @@ const ingest = httpAction(async (ctx, request) =>
 /** Where uploads and the envelope endpoint are, relative to the install's HTTP prefix. */
 export const ROUTES = { envelope: "/api/", manifest: "/admin/sourcemaps", blobs: "/admin/sourcemaps/blobs/", eventPage: EVENT_PAGE_ROUTE };
 
+// (`adminHost`: the uploads, which check a token themselves, answer on the operators' address too. The events do not.)
 const http = httpRouter()
   .route({ pathPrefix: ROUTES.envelope, method: "POST", handler: ingest })
   .route({ pathPrefix: ROUTES.envelope, method: "OPTIONS", handler: ingest })
-  .route({ path: ROUTES.manifest, method: "POST", handler: postManifest })
-  .route({ pathPrefix: ROUTES.blobs, method: "PUT", handler: putBlob })
+  .route({ path: ROUTES.manifest, method: "POST", handler: postManifest, adminHost: true })
+  .route({ pathPrefix: ROUTES.blobs, method: "PUT", handler: putBlob, adminHost: true })
   .route({ path: ROUTES.eventPage, method: "GET", handler: httpAction(async () => new Response(EVENT_PAGE, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache", "x-content-type-options": "nosniff", "content-security-policy": EMBED_PAGE_POLICY } })) });
 
 export const functions = { lib, dashboard };

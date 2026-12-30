@@ -41,6 +41,12 @@ export interface HttpRoute {
   handler: RegisteredHttpAction;
   /** Shard the ActionCtx targets: a name, or a function of the request (default "global:main"). */
   shard?: string | ((request: Request) => string);
+  /**
+   * For operators: with `"workersDev": "admin"` in `ember.json`, the Worker's workers.dev address answers this route too,
+   * beside `/api/_ember/*`. Nothing checks the caller but the handler: it must ask for a token of its own. That
+   * token is no user's, so `ctx.auth` is signed out in it, at any address.
+   */
+  adminHost?: boolean;
   /** Path segments when the path has `:params` (typed routes). */
   pattern?: readonly string[];
   /** Set on typed routes. */
@@ -78,14 +84,15 @@ export interface TypedRoute<P extends PropertyValidators, Q extends PropertyVali
 /** Paths the Worker owns: routes may not shadow them. */
 export const RESERVED_HTTP_PATHS = ["/ws", "/health", "/api/query", "/api/mutation", "/api/action", "/api/storage/", "/api/_ember/", "/api/auth/"];
 
+/** Whether a path is one of the Worker's own, which it serves before any route. */
+export const isReservedPath = (p: string): boolean => RESERVED_HTTP_PATHS.some((x) => (x.endsWith("/") ? p.startsWith(x) || p === x.slice(0, -1) : p === x || p.startsWith(x + "/")));
+
 /**
  * Throws when a route path (or prefix) lies inside one of the Worker's own endpoints (it could never be reached:
  * the Worker serves those first). A broader prefix such as "/" is fine: it only gets what the Worker does not own.
  */
 export function assertNotReserved(p: string): void {
-  if (RESERVED_HTTP_PATHS.some((x) => (x.endsWith("/") ? p.startsWith(x) || p === x.slice(0, -1) : p === x || p.startsWith(x + "/")))) {
-    throw new Error(`http route ${p} is reserved by Ember`);
-  }
+  if (isReservedPath(p)) throw new Error(`http route ${p} is reserved by Ember`);
 }
 
 const PARAM = /^:([A-Za-z_][A-Za-z0-9_]*)$/;
@@ -104,6 +111,7 @@ export class HttpRouter {
     if (typeof p !== "string" || !p.startsWith("/")) throw new Error(`http.route(): path must start with "/" (got ${JSON.stringify(p)})`);
     if (r.pathPrefix !== undefined && !r.pathPrefix.endsWith("/")) throw new Error(`http.route(): pathPrefix must end with "/" (got ${r.pathPrefix})`);
     if (!HTTP_METHODS.includes(r.method)) throw new Error(`http.route(): unknown method ${r.method}`);
+    if (r.adminHost !== undefined && typeof r.adminHost !== "boolean") throw new Error("http.route(): adminHost must be a boolean");
     if (r.handler?.type !== "httpAction") throw new Error("http.route(): handler must be an httpAction(...)");
     assertNotReserved(p);
     if (r.path?.includes("/:") && !r.typed) throw new Error(`http.route(): ${r.path}: :params need a typed route (handler: (ctx, { params }) => ...)`);

@@ -1169,7 +1169,7 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
           if (!same) await client.call(step.method, step.path, step.body);
           workersDevOn = true;
           url = workersDev ?? (await subdomain());
-          if (adminOnly) log(`  workers.dev: ${url} answers only /api/_ember/* ("workersDev": "admin" in ember.json)${splitDeploy() ? "; the version before this one, which still takes traffic, answers as it was deployed" : ""}`);
+          if (adminOnly) log(`  workers.dev: ${url} answers only /api/_ember/* and the routes with adminHost: true ("workersDev": "admin" in ember.json)${splitDeploy() ? "; the version before this one, which still takes traffic, answers as it was deployed" : ""}`);
           break;
         }
         case "auth-jwks": {

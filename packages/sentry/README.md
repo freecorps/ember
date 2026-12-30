@@ -110,7 +110,8 @@ Each map is named after the script that references it (`//# sourceMappingURL=`),
 `debugId`). Maps are stored once per content (SHA-256); uploading the same build for another release only sends the
 manifest. The CLI uses two admin routes you can call yourself: `POST /sentry/admin/sourcemaps` and
 `PUT /sentry/admin/sourcemaps/blobs/<sha256>` (`Authorization: Bearer $EMBER_SENTRY_UPLOAD_TOKEN`, or
-`EMBER_ADMIN_TOKEN`).
+`EMBER_ADMIN_TOKEN`). With `"workersDev": "admin"` in `ember.json` both also answer on the Worker's `workers.dev`
+address, where the events do not: pass it as `--url` if your own domain does not serve them.
 
 The consumer symbolicates frames before grouping, so a new build does not split an issue.
 

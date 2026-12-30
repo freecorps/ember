@@ -1140,3 +1140,13 @@ it("an action that names one of the runtime's own functions is refused as the ru
     await expect(t.action(fn)).rejects.toMatchObject({ code: "Forbidden", message: "_ember:replicaApply is one of Ember's own functions: app and component code cannot call it" });
   }
 });
+
+it("a route for operators is signed out in the harness too, whoever calls it (#1098)", async () => {
+  const who = httpAction(async (ctx, request) => new Response(`${(await ctx.auth.getUserIdentity())?.subject ?? "nobody"}: ${await request.text()}`));
+  const http = httpRouter().route({ path: "/ops", method: "POST", handler: who, adminHost: true }).route({ path: "/open", method: "POST", handler: who });
+  using t = emberTest({ schema: defineSchema({ tables: {} }), modules: {}, http });
+  const body = { method: "POST", body: "b" };
+  const ana = t.withIdentity({ subject: "ana" });
+  expect(await (await ana.fetch("/ops", body)).text()).toBe("nobody: b");
+  expect(await (await ana.fetch("/open", body)).text()).toBe("ana: b");
+});

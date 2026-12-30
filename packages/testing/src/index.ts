@@ -1258,6 +1258,11 @@ export function emberTest(options: EmberTestOptions): EmberTest {
     const fetchRoute = async (path: string, init?: RequestInit): Promise<Response> => {
       for (let w; (w = runs.wait("t.fetch")); ) await w;
       const url = new URL(path, STORAGE_ORIGIN);
+      if (identity) {
+        // A route for operators is signed out, whoever calls it: as the Worker does.
+        const ops = matchRoute(routesNow(), init?.method ?? "GET", url.pathname);
+        if (ops && "route" in ops && ops.route.adminHost === true) return make(null).fetch(path, init);
+      }
       const request = new Request(url, init);
       // The URLs `ctx.storage` hands out (downloads, proxy uploads) are the test deployment's: served here.
       const stored = await serveStorage(request, url, { bucket, byHash: signer === convexSigner, driverOf: (s) => drivers.get(s) ?? null, now, collect });

@@ -1202,7 +1202,9 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
           // that cannot be checked (#424) is a 503: never run anonymous for a caller who may be signed in. No address: the bearer
           // of a webhook is often a secret of its sender's, which no auth hook knows, and many of them are no reason to refuse the next (#674).
           const label = `http:${hit.route.method} ${hit.route.path ?? hit.route.pathPrefix + "*"}`;
-          const identity = (await verify(null, bearer(request, url), false, ctx, { fn: label, kind: "http", shard: null })) ?? null;
+          // Of a route for operators the bearer is a token of its own, never a user's session: asking whose it is would let
+          // anybody wake the Auth object at an address that is closed but for them.
+          const identity = hit.route.adminHost === true ? null : ((await verify(null, bearer(request, url), false, ctx, { fn: label, kind: "http", shard: null })) ?? null);
           const res = await actions(env).runHttp(hit.route, request, identity, (p) => ctx.waitUntil(p));
           return isEmbedPage(config.dashboards, hit.route, url.pathname) ? withEmbedPolicy(res) : res;
         }
@@ -1478,7 +1480,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
   const { origins } = config.app ?? {};
   const unmountedPath = (url: URL) => (mounted(url.pathname) ? (basePath ? unmount(url, basePath) : url).pathname : "");
   const answer: EmberWorker["fetch"] = (request, env, ctx) => {
-    if (notForAdminHost(request, env, unmountedPath)) return Promise.resolve(error(404, "not_found", 'this address answers only the operators\' API ("workersDev": "admin" in ember.json)'));
+    if (notForAdminHost(request, env, unmountedPath, config.routes)) return Promise.resolve(error(404, "not_found", 'this address answers only the operators\' API ("workersDev": "admin" in ember.json)'));
     return origins ? withOrigins(origins, request, env, unmountedPath(new URL(request.url)), () => onFetch(request, env, ctx)) : onFetch(request, env, ctx);
   };
   worker.fetch = (request, env, ctx) => (metricsEnabled(env) ? scoped(() => answer(request, env, ctx)) : answer(request, env, ctx));
