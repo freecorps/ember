@@ -320,6 +320,8 @@ interface Live {
   /** Of a `fromAuth` function: where the token's claim leads, and the shard its value is from (`NOWHERE`: none). */
   route?: ClaimRoute | undefined;
   at?: string | undefined;
+  /** What it held when the token came to grant something else (`accessChanged`): not left beside an error. */
+  granted?: unknown;
 }
 
 /** A token with no such claim, or none at all. */
@@ -520,15 +522,29 @@ export class EmberQueryClient {
   /**
    * The same person, whose token now grants something else (`setAuth` with `samePerson`: another organization, a role). The
    * shard sends what is subscribed again by itself, and what is on the screen stays until then. Lists that are not live are
-   * read again, and what nobody shows nor subscribes to goes: nothing would say that it is of before.
+   * read again, and what nobody shows nor subscribes to goes: nothing would say that it is of before. When the new token may
+   * not read it, the value of before does not stay beside the error.
    */
   private accessChanged(): void {
     const qc = this.queryClient;
     if (!qc) return;
     const list = (q: Query) => q.queryKey[0] === "ember:paginated";
     qc.removeQueries({ predicate: (q) => q.getObserversCount() === 0 && !this.live.has(q.queryHash) && (list(q) || q.queryKey[0] === "ember:hydration" || this.keyOf(q.queryKey) !== undefined) });
-    qc.invalidateQueries({ predicate: list }).catch(() => {});
+    for (const l of this.live.values()) l.granted = l.query.state.data;
+    for (const q of qc.getQueryCache().getAll()) {
+      // (Those whose claim moved have started over: `claimsChanged` runs first.)
+      if (!list(q) || this.restarted?.has(q)) continue;
+      const it = { predicate: (x: Query) => x === q };
+      const { data } = q.state;
+      // A first page on its way was asked for with the token before, and an invalidation would join it. A disabled list is
+      // not read again, so nothing would say that it is old.
+      if (data === undefined || !q.isActive()) void qc.resetQueries(it).catch(() => {});
+      else void qc.invalidateQueries(it).then(() => void (q.state.status === "error" && q.state.data === data && q.setState({ data: undefined })), () => {});
+    }
   }
+
+  /** What the last `claimsChanged` started over. */
+  private restarted: Set<Query> | undefined;
 
   /** The token changed: `fromAuth` queries whose claim now points to another shard start over. */
   private claimsChanged(): void {
@@ -551,6 +567,7 @@ export class EmberQueryClient {
       this.pageRoutes.delete(q.queryKey);
       moved.add(q);
     }
+    this.restarted = moved;
     if (!moved.size) return;
     qc.removeQueries({ predicate: (q) => moved.has(q) && q.getObserversCount() === 0 && !this.live.has(q.queryHash) });
     qc.resetQueries({ predicate: (q) => moved.has(q) }).catch(() => {});
@@ -817,6 +834,7 @@ export class EmberQueryClient {
         errorUpdatedAt: Date.now(),
         fetchFailureCount: st.fetchFailureCount + 1,
         fetchFailureReason: s.error,
+        ...(st.data !== undefined && st.data === l.granted ? { data: undefined } : {}),
       });
     }
   }

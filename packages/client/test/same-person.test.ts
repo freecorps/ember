@@ -245,6 +245,52 @@ describe("it was not the same person", () => {
     });
 });
 
+describe("it was not the same person: a call whose shard waits for the claim", () => {
+  const bob = jwt({ sub: "bob", org: "z" });
+  it.each([["somebody else", bob], ["a token that does not say whose it is", "sess-bob"], ["nobody", null]])("does not go to the shard of %s", async (_, token) => {
+    const x = await ana();
+    const b = later();
+    x.same(b.source);
+    const calls = [x.c.mutation(add, { body: "socket" }), mutateOverHttp(x.c, add, { body: "http" }), x.c.query(list, {}), x.c.fetchForHydration(list, {})].map(ended);
+    const plain = ended(x.c.query(mine, {}, { transport: "http" }));
+    await tick(5);
+    b.answer(token);
+    const said = await Promise.all(calls);
+    expect(said).toEqual(token ? Array(4).fill("identity_changed") : Array(4).fill(said[0]));
+    expect(await plain).toBe("identity_changed");
+    expect([said.includes("ran"), ["org:a", "org:z"].flatMap((o) => x.s.rows(o, "notes"))]).toEqual([false, []]);
+    x.c.close();
+  });
+
+  it("nor when a second source of hers answers for them", async () => {
+    const x = await ana();
+    x.same(never);
+    const call = ended(x.c.mutation(add, { body: "1" }));
+    await tick(5);
+    x.same(() => bob);
+    expect([await call, x.s.rows("org:z", "notes")]).toEqual(["identity_changed", []]);
+    x.c.close();
+  });
+});
+
+describe("a source whose answer no longer says who is signed in", () => {
+  it.each([["the same source", false], ["another one of the same person", true]])("%s: what was kept outside the client is told of it, once, and again when somebody is named", async (_, another) => {
+    let token = jwt({ sub: "ana", org: "a" });
+    const x = await ana({ auth: () => token });
+    const told: number[] = [];
+    for (const next of ["sess-bob", "sess-bob2", jwt({ sub: "ana", org: "a", iat: 3 })]) {
+      token = next;
+      if (another) x.same(() => token);
+      else x.s.expireAuth(SHARD);
+      await until(() => x.s.open(SHARD).at(-1)?.sent.some((m) => m !== "ping" && m.t === "auth" && m.token === next));
+      told.push(x.told.length);
+    }
+    // (From a token that does not say, `samePerson` counts for nothing: each `setAuth` tells.)
+    expect(told).toEqual(another ? [1, 2, 3] : [1, 1, 2]);
+    x.c.close();
+  });
+});
+
 describe("where nothing says who is signed in, it counts for nothing: everything goes at once", () => {
   const next = () => jwt({ sub: "ana", org: "a", iat: 2 });
   it("a token that does not say whose it is", async () => {
@@ -287,10 +333,13 @@ describe("where nothing says who is signed in, it counts for nothing: everything
     expect(x.auth.getSnapshot().status).toBe("loading");
     b.answer(next());
     await until(() => x.shown.mine.at(-1) === "ana@a");
-    // A replacement that is not one ends it.
+    // A replacement that is not one ends it, also of the same function.
+    const org = watchClaim(x.c, "org");
     x.same(never);
+    x.told.length = 0;
+    expect(org.getSnapshot()).toEqual({ status: "known", value: "a" });
     x.c.setAuth(never);
-    expect([x.auth.getSnapshot().status, x.c.localQueryResult(mine, {}).value === undefined || x.told.length > 0]).toEqual(["loading", true]);
+    expect([x.auth.getSnapshot().status, org.getSnapshot().status, x.told]).toEqual(["loading", "loading", ["identity"]]);
     x.c.close();
   });
 });

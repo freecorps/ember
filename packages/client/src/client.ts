@@ -798,6 +798,9 @@ function sameOwner(a: string, b: string): boolean {
 /** The same user for certain: what a write may go out again as. */
 const sameKnown = (a: string, b: string): boolean => a === b || (!opaque(a) && sameOwner(a, b));
 
+/** `answeredAs` of a token that does not say whose it is. */
+const UNSAID = "?";
+
 const opaque = (token: string | null | undefined): token is string => !!token && !jwtIdentity(token);
 
 /** sent: a fresh `auth` went out; failed: no token; gone: the socket was replaced (hello carries the token). */
@@ -1798,13 +1801,19 @@ export class EmberClient {
     return !!this.authFetcher && !this.tokenKnown && !!this.claimSpec(ref, opts);
   }
 
+  /**
+   * Waits for the token that names a call's shard (one that cannot be had: `shardOf` says so). With `samePerson` it is known
+   * who calls, and the claim of somebody else is not where their call goes.
+   */
+  private async tokenOfCaller(): Promise<void> {
+    const by = this.renewing ? this.tokenBefore! : null;
+    await this.fetchToken().catch(() => null);
+    if (by && this.token && !sameKnown(by, this.token)) throw new EmberError("identity_changed", "the signed-in identity changed before the call was sent", undefined, { outcome: "rejected" });
+  }
+
   /** `shardOf`, after the token when a `fromAuth` function needs its claim and it is not known yet (else right away). */
   private shardOrWait(opts: ShardOptions | undefined, ref: AnyFunctionReference, args: unknown): string | Promise<string> {
-    if (this.awaitsToken(ref, opts)) {
-      return this.fetchToken()
-        .catch(() => null)
-        .then(() => this.shardOf(opts, ref, args));
-    }
+    if (this.awaitsToken(ref, opts)) return this.tokenOfCaller().then(() => this.shardOf(opts, ref, args));
     return this.shardOf(opts, ref, args);
   }
 
@@ -1900,6 +1909,12 @@ export class EmberClient {
   /** The source answered with a token that does not say who it is: nothing runs as the user stored before any more. */
   private forgetStored(): void {
     this.identityTold = true;
+    // It named somebody before: caches outside the client are not this one's, whoever that is.
+    if (this.answeredAs !== undefined && this.answeredAs !== UNSAID && this.answeredAs !== "anon") {
+      this.answeredAs = UNSAID;
+      this.identityChanged(true);
+      this.emitIdentityChange("identityChanged");
+    }
     if (!this.storedIdentity) return;
     this.storedIdentity = null;
     this.rereadLocal();
@@ -3695,11 +3710,7 @@ export class EmberClient {
       return Promise.reject(e);
     }
     // `fromAuth` before the token is known: queued once it is, on the shard of its claim then (kept if it changes later).
-    if (this.awaitsToken(ref, opts)) {
-      return this.fetchToken()
-        .catch(() => null)
-        .then(() => this.enqueueMutation(ref, a, opts));
-    }
+    if (this.awaitsToken(ref, opts)) return this.tokenOfCaller().then(() => this.enqueueMutation(ref, a, opts));
     return this.enqueueMutation(ref, a, opts);
   }
 

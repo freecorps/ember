@@ -47,8 +47,9 @@ export function watchClaim(client: EmberClient, name: string): { subscribe(liste
   let last: ClaimState | undefined;
   let read: { token: string | null; known: boolean; source: unknown } | undefined;
   const getSnapshot = (): ClaimState => {
-    if (last && read?.token === c.token && read.known === c.tokenKnown && read.source === c.authFetcher) return last;
-    read = { token: c.token, known: c.tokenKnown, source: c.authFetcher };
+    const token = c.tokenInUse();
+    if (last && read?.token === token && read.known === c.tokenKnown && read.source === c.authFetcher) return last;
+    read = { token, known: c.tokenKnown, source: c.authFetcher };
     const next = claimOf(c, name);
     // A claim that is an object is a new one in each token, also when it says the same.
     if (last?.status === next.status && (last.value === next.value || JSON.stringify(last.value) === JSON.stringify(next.value))) return last;

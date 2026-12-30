@@ -918,7 +918,7 @@ function touch(writes: Set<string>, t: string, row: Record<string, unknown> | un
   if (row) for (const [f, v] of Object.entries(row)) writes.add(`${t}#${f}=${stableStringify(v)}`);
 }
 
-/** The caller and the claims, apart from what every new token has of its own (the runtime's `callerId`). */
+/** The caller and the claims, apart from what every new token has of its own: as the runtime's `callerId`, but for which of those a token has. */
 function callerKey(id: FakeIdentity | null): string | null {
   const lasting = (o: object | undefined) => Object.fromEntries(Object.entries(o ?? {}).filter(([k, v]) => v !== undefined && !["exp", "iat", "nbf", "jti"].includes(k)));
   return id && stableStringify([lasting({ ...id, claims: undefined }), lasting(id.claims)]);

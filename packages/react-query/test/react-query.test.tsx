@@ -790,6 +790,79 @@ describe("another token source of the same person (`setAuth` with `samePerson`, 
     x.ember.close();
   });
 
+  /** A server whose reads only an admin has, and ana, who is one, with a list, a live query and a list that is disabled. */
+  async function adminScreen() {
+    const server = new FakeEmberServer({
+      ident: true,
+      verify: (t) => (t === "opaque" ? { subject: "bob" } : { subject: read(t).sub, claims: { role: read(t).role } }),
+      queries: {
+        "same:named": (_db, _args, ctx) => (ctx.identity?.claims?.role === "admin" ? "for admins" : fail()),
+        "same:namedList": (_db, _args, ctx) => (ctx.identity?.claims?.role === "admin" ? { page: ["for admins"], isDone: true, continueCursor: "" } : fail()),
+      },
+    });
+    const fail = (): never => {
+      throw new FakeFunctionError("Forbidden", "admins only");
+    };
+    const ember = new EmberClient({ url: "https://ember.test", WebSocket: server.WebSocket, fetch: server.fetch, connectivity: null, heartbeat: false, defaultShard: SHARD, auth: () => jwt({ sub: "ana", org: "a", role: "admin" }) });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    new EmberQueryClient(ember, { ssr: false }).connect(queryClient);
+    const listed = (numItems: number) => emberPaginatedQuery(namedList, {}, { numItems });
+    await queryClient.fetchInfiniteQuery(listed(2));
+    const keys = [emberQuery(named, {}).queryKey, listed(1).queryKey, listed(2).queryKey];
+    new QueryObserver(queryClient, emberQuery(named, {})).subscribe(() => {});
+    new InfiniteQueryObserver(queryClient, listed(1)).subscribe(() => {});
+    new InfiniteQueryObserver(queryClient, { ...listed(2), enabled: false }).subscribe(() => {});
+    const states = () => keys.map((k) => { const s = queryClient.getQueryState(k)!; return [s.status, s.data === undefined]; });
+    await waitFor(() => expect(states()).toEqual([["success", false], ["success", false], ["success", false]]));
+    return { server, ember, queryClient, states };
+  }
+
+  it("what the new role may not read does not stay beside the error, nor in a list that is disabled", async () => {
+    const x = await adminScreen();
+    x.ember.setAuth(() => jwt({ sub: "ana", org: "a", role: "member" }), { samePerson: true });
+    await waitFor(() => expect(x.states()).toEqual([["error", true], ["error", true], ["pending", true]]));
+    x.ember.close();
+  });
+
+  it("a token that does not say whose it is: nothing of ana's stays", async () => {
+    const x = await adminScreen();
+    x.ember.setAuth(() => "opaque", { samePerson: true });
+    await waitFor(() => expect(x.states().every(([, gone]) => gone)).toBe(true));
+    x.ember.close();
+  });
+
+  it("a list whose first page is on its way is asked for again", async () => {
+    const x = await screenOf();
+    const late = emberPaginatedQuery(namedList, {}, { numItems: 7 });
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    const query = x.ember.query.bind(x.ember) as (...a: unknown[]) => Promise<unknown>;
+    let asked = 0;
+    (x.ember as unknown as { query: unknown }).query = async (...a: unknown[]) => {
+      const page = (a[1] as { paginationOpts?: { numItems: number } }).paginationOpts?.numItems === 7;
+      const answer = await query(...a);
+      if (page && ++asked === 1) await held;
+      return answer;
+    };
+    new InfiniteQueryObserver(x.queryClient, late).subscribe(() => {});
+    await waitFor(() => expect(asked).toBe(1));
+    x.ember.setAuth(() => jwt({ sub: "ana", org: "b" }), { samePerson: true });
+    await waitFor(() => expect(asked).toBe(2));
+    release();
+    await waitFor(() => expect((x.queryClient.getQueryData(late.queryKey) as { pages: Page[] } | undefined)?.pages[0]!.page).toEqual([`ana b undefined in ${SHARD}`]));
+    x.ember.close();
+  });
+
+  it("each list on the screen is read again once", async () => {
+    const x = await screenOf();
+    const lists = () => x.server.httpRequests.filter((r) => JSON.stringify(r).includes("List")).length;
+    const before = lists();
+    x.ember.setAuth(() => jwt({ sub: "ana", org: "b" }), { samePerson: true });
+    await waitFor(() => expect([x.shown.mineList!.at(-1), x.shown.namedList!.at(-1)]).toEqual(["ana b undefined in org:b", `ana b undefined in ${SHARD}`]));
+    expect(lists() - before).toBe(2);
+    x.ember.close();
+  });
+
   it("a value of the server's render stays while the first token is on its way", async () => {
     const server = new FakeEmberServer({ ident: true, verify: (t) => ({ subject: read(t).sub, claims: { org: read(t).org } }), queries: { "same:mine": () => "of the shard" } });
     let answer!: (t: string) => void;
