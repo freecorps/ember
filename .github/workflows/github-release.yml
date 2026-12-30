@@ -1,0 +1,38 @@
+# The GitHub Release of a version that is on npm: the release PR's notes, and each change with who made it
+# (scripts/github-release.ts, docs/RELEASING.md).
+#
+#   - release.yml calls it once every package is published;
+#   - or run it by hand (Actions → github-release → Run workflow) for a tag that has no page. A page that exists stays as it is.
+name: github-release
+
+on:
+  workflow_call:
+    inputs:
+      tag: { type: string, required: true }
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag of a published version (vX.Y.Z)"
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  page:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30 # npm may take minutes to show what it took
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # the tags, and the commits between two of them
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+      - run: bun scripts/github-release.ts "$TAG"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}

@@ -1,6 +1,7 @@
 # Publishes every @freecorps/ember-* package to npm with provenance. See docs/RELEASING.md.
 #
-#   - push a tag vX.Y.Z (must equal the version in packages/*/package.json) → ci.yml, verify-pack on Node 22, publish;
+#   - push a tag vX.Y.Z (must equal the version in packages/*/package.json) → ci.yml, verify-pack on Node 22, publish, and the
+#     version's page on GitHub (github-release.yml);
 #   - or run it by hand (Actions → release → Run workflow); a manual run is a dry run unless you untick it.
 #
 # Authentication, either:
@@ -84,3 +85,15 @@ jobs:
           EXPECT: ${{ github.ref_type == 'tag' && format('--expect-version {0}', github.ref_name) || '' }}
           DIST_TAG: ${{ inputs.dist_tag || 'latest' }}
         run: bun scripts/release.ts publish --no-build --provenance --tag "$DIST_TAG" $EXPECT $DRY_RUN
+
+  # Every package went out: the version gets its page on GitHub. A job of its own, so that what publishes to npm cannot write
+  # to the repository.
+  github-release:
+    needs: publish
+    if: github.ref_type == 'tag' && (github.event_name == 'push' || !inputs.dry_run)
+    permissions:
+      contents: write
+      pull-requests: read
+    uses: ./.github/workflows/github-release.yml
+    with:
+      tag: ${{ github.ref_name }}

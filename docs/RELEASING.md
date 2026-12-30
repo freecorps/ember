@@ -56,9 +56,9 @@ the prebuilt copy, and does an `ember dev` mutation + query round-trip. It delet
 Every pull request that changes what an operator sees or must do (a deploy step, a refusal, a release-noted behavior;
 each slice of the bucketed shard catalog, #218, `docs/design/catalog.md` §13, K17) carries an **"Operator notes"**
 section in its description, "None" included. The release PR aggregates the notes of every PR it ships under
-**"Breaking / operator notes"**, and that section of the merged release PR *is* the release's notes: nothing
-generates or publishes notes automatically (the publish job below only runs `npm publish`). If a GitHub Release is
-created for the tag, whoever creates it copies that section into the Release's body by hand.
+**"Breaking / operator notes"**, and that section of the merged release PR *is* the release's notes: the GitHub Release
+shows it as it stands there, under what the PR says before it (see "The page on GitHub"). So write both for who upgrades,
+and give the PR the title `chore(release): vX.Y.Z`, by which it is found.
 
 ## Publishing (GitHub Actions, recommended)
 
@@ -71,9 +71,24 @@ created for the tag, whoever creates it copies that section into the Release's b
    and `verify-pack` on Node 22, then `build` and
    `bun scripts/release.ts publish --provenance --expect-version v0.1.0`. The job fails if the tag does not match
    the package versions. Versions already on npm are skipped, so a partially failed release can be re-run. A package that fails to publish does not stop the others: everything that does not depend on it still goes out, and the job fails at the end naming what is left. The usual cause is a new package: trusted publishing is set up per package that already exists, so publish an empty `0.0.0` before the release (see below), or have `NPM_TOKEN` set.
+5. Once every package is published, the job `github-release` makes the version's page on GitHub.
 
 You can also start the workflow by hand (Actions → release → Run workflow). It is a dry run by default. Pick a
 `dist_tag` (for example `next`) for prereleases.
+
+### The page on GitHub
+
+`scripts/github-release.ts` makes it (`.github/workflows/github-release.yml`), after the last package is published and npm
+shows them all, which may take some minutes. It has the release PR's introduction and operator notes, then every pull
+request since the version before, by the type in its title (`feat`, `fix`, `perf`, and the rest folded), each with its
+author, who is thanked at the end. A prerelease (`v1.0.0-next.1`) is marked as one, and only the newest stable version is
+"Latest".
+
+- To see the page before the tag is pushed: `git tag vX.Y.Z` on the merge commit, then
+  `bun scripts/github-release.ts vX.Y.Z --dry-run`.
+- A page that exists is never written over, so it can be edited by hand. To make it again, delete the Release (not the tag)
+  and run Actions → github-release with the tag. That also makes the page of a version that has none.
+- If the job fails, the packages are on npm all the same: run the failed job again.
 
 ### npm authentication: pick one
 
@@ -122,7 +137,8 @@ every app writes goes into a table of its own, which an older release leaves as 
 
 ## Publishing by hand (fallback)
 
-Collect the "Operator notes" first, as in step 1 above.
+Collect the "Operator notes" first, as in step 1 above. Afterwards, make the page on GitHub with
+Actions → github-release.
 
 ```sh
 npm login                                  # an account with publish rights on @freecorps
