@@ -140,9 +140,12 @@ describe("another person (`otherPerson`, #1122)", () => {
     const seen: unknown[] = [];
     c.subscribe(mine, {}, {}, (v) => void seen.push(v.value ?? v.status));
     await until(() => seen.at(-1) === "ana's");
+    // (A cache over the client, as `ember-react-query`, empties itself when it is told.)
+    let told = 0;
+    c.onIdentityChange(() => void told++);
     c.setAuth(never, { otherPerson: true });
     await tick(5);
-    expect(seen).toEqual(["ana's", "loading"]);
+    expect([seen, told]).toEqual([["ana's", "loading"], 1]);
     c.close();
   });
 
