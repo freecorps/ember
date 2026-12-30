@@ -2983,7 +2983,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
             settled: () => this.armAlarm(),
             report: (e, applier) => {
               console.error("ember: replicated tables: a pull failed (keeping the copy, retrying with backoff)", e);
-              if (applier) this.reportError("mutation", REPLICA_APPLY_FN, { code: "PullFailed", message: e instanceof Error ? e.message : String(e) });
+              if (applier) this.reportError("mutation", REPLICA_APPLY_FN, { code: "PullFailed", message: e instanceof Error ? e.message : String(e) }, e);
             },
             // (One that refuses its schema applies nothing: that has its own report, and its own end.)
             failures: () => (this.refused ? null : failures),
@@ -4663,10 +4663,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /** `defineApp({ onError })`: tells the app's handler of an unhandled failure (on-error.ts), after the caller got it. */
-  private reportError(kind: "query" | "mutation" | "job", fn: string, error: { code: string; message?: string; kind?: string }): void {
+  private reportError(kind: "query" | "mutation" | "job", fn: string, error: { code: string; message?: string; kind?: string }, thrown?: unknown): void {
     const onError = this.cfg.app?.onError;
     if (!onError) return;
-    const done = reportFunctionError(onError, this.env as unknown as Record<string, unknown>, { fn, kind, shard: this.shardName, error });
+    const done = reportFunctionError(onError, this.env as unknown as Record<string, unknown>, { fn, kind, shard: this.shardName, error, thrown });
     if (done) this.ctx.waitUntil(done);
   }
 
@@ -9212,7 +9212,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     } catch (e) {
       if (e instanceof ColdMiss) throw e;
       const error = sendableError(errInfo(e, "Error"), msg.fn);
-      this.reportError("query", msg.fn, error);
+      this.reportError("query", msg.fn, error, e);
       this.emit(p, "query", msg.fn, error, undefined, "none");
       this.send(ws, { t: "qres", qid: msg.qid, ok: false, error });
     }
@@ -9483,7 +9483,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     } catch (e) {
       const message = messageOf(e);
       console.error(`ember: mutation ${fn} on ${this.shardName}: auth_unavailable: ${message}`);
-      this.reportError("mutation", fn, { code: "auth_unavailable", message });
+      this.reportError("mutation", fn, { code: "auth_unavailable", message }, e);
       return { code: "auth_unavailable", message: "the session could not be checked: retry" };
     }
     if (!fresh || fresh.subject !== att.identity.subject) return { code: "unauthenticated", message: "the session is no longer valid" };
@@ -9934,7 +9934,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (e instanceof ColdMiss) throw e;
       const info = errInfo(e, "Error");
       const error = toAction ? info : sendableError(info, fn);
-      this.reportError("query", fn, error);
+      this.reportError("query", fn, error, e);
       if (opts.caller) return { ok: false, error, metrics: metrics(0, error) };
       this.emit(p, "query", fn, error, undefined, "none");
       return { ok: false, error };

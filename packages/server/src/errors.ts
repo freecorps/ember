@@ -138,7 +138,12 @@ export type UnavailableReason =
    */
   | "maintenance"
   /** `ctx.authAdmin`: the Auth shard did not answer in time, or could not serve the call yet (#235). */
-  | "auth";
+  | "auth"
+  /**
+   * `ctx.auth.user()`: the first copy of Better Auth's users is on its way to this shard, as in the moments after its
+   * organization was created. A live query runs again when it arrives. `onError` is not told (#1100).
+   */
+  | "copying";
 
 /** The `data` of an `Unavailable` error raised by the runtime. */
 export interface UnavailableData {
@@ -262,13 +267,20 @@ export type WireError = { code: string; message: string; data?: WireData; kind?:
 /** Wire form of any thrown value. `fallback` is the code of values that carry none. */
 export function errorInfo(e: unknown, fallback = "Error"): WireError {
   try {
-    return infoOf(e, fallback);
+    const info = infoOf(e, fallback);
+    if (e instanceof Error) thrownAs.set(info, e);
+    return info;
   } catch {
     // Anything can be thrown: an object without a prototype has no text, and a getter of it may throw. A caller here is
     // often about to undo that one mutation, and its neighbours with it if this threw.
     return { code: fallback, message: "What was thrown cannot be read" };
   }
 }
+
+/** What each `errorInfo` was made from: for the app's `onError` alone, and never a part of what is sent. */
+const thrownAs = new WeakMap<object, Error>();
+/** The error that `info`, this very object, was made from by `errorInfo` in this isolate; undefined: not known. */
+export const thrownOf = (info: object): Error | undefined => thrownAs.get(info);
 
 function infoOf(e: unknown, fallback: string): WireError {
   if (isAppError(e)) {
@@ -310,7 +322,9 @@ export interface FunctionErrorReport {
   /** The error code (`"Error"` for a plain thrown value) and message, as the caller saw them. */
   code: string;
   message: string;
-  /** The stack where the runtime still has the thrown value (actions and HTTP routes); absent in queries and mutations. */
+  /** The `name` of what was thrown, where it is an error: `"TypeError"`, whose `code` is `"Error"`. */
+  name?: string;
+  /** Its stack, where it is an error and the runtime still has it. */
   stack?: string;
   /** When it failed (ms). */
   at: number;
@@ -363,7 +377,16 @@ export const REFUSAL_CODES: ReadonlySet<string> = new Set([
   "bad_shard",
 ]);
 
-/** Whether `onError` hears about this failure: not an application error, not a refusal. */
-export function isReportableError(e: { code: string; kind?: string }): boolean {
-  return e.kind !== "app" && !REFUSAL_CODES.has(e.code);
+/** Whether `onError` hears about this failure: not an application error, not a refusal, nor a copy that is on its way. */
+export function isReportableError(e: { code: string; kind?: string; data?: unknown }): boolean {
+  return e.kind !== "app" && !REFUSAL_CODES.has(e.code) && !(e.code === "Unavailable" && isCopying(e.data));
+}
+
+/** Never throws: `data` is what the function threw, and a shard asks after it committed the others of the batch. */
+function isCopying(data: unknown): boolean {
+  try {
+    return (data as { reason?: unknown } | null | undefined)?.reason === ("copying" satisfies UnavailableReason);
+  } catch {
+    return false;
+  }
 }
