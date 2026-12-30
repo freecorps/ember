@@ -54,8 +54,9 @@ export interface CronTickResult {
  * Singleton DO that evaluates `crons.ts` (driven by the Worker's `scheduled` handler,
  * which wakes it only on a minute some cron matches, plus a catch-up heartbeat) in each
  * cron's time zone and dispatches due crons to their shard as jobs. A failed dispatch is
- * retried by this DO's own alarm. Dispatch carries a dedup key `cron:<name>:<minute>`, so a
- * repeated or concurrent tick never runs a cron twice for the same minute.
+ * retried by this DO's own alarm. Dispatch names the cron and its minute, and the shard keeps the last
+ * minute it scheduled of each cron, so a repeated or concurrent tick never runs a cron twice for the
+ * same minute, not even when the first job is over and its row gone.
  */
 export class System extends DurableObject<EmberEnv> {
   private readonly parsed = new Map<string, CronExpr>();
@@ -244,7 +245,7 @@ export class System extends DurableObject<EmberEnv> {
             }
             if (due !== null) {
               const shard = shardStub(this.env, getEmberConfig().schema.manifest, c.shard);
-              const job: JobInput = { fn: c.fn, args: c.args ?? {}, kind: c.kind, runAt: due * MINUTE, dedupKey: `cron:${c.name}:${due}` };
+              const job: JobInput = { fn: c.fn, args: c.args ?? {}, kind: c.kind, runAt: due * MINUTE, dedupKey: `cron:${c.name}:${due}`, cron: { name: c.name, minute: due } };
               await shard.enqueueJob(c.shard, job);
             }
             return { name: c.name, first: !row || row.last_error !== null, due, last };
@@ -260,7 +261,7 @@ export class System extends DurableObject<EmberEnv> {
     const writes: Array<[query: string, ...params: Array<string | number | null>]> = [];
     for (const o of outcomes) {
       if (o.error !== undefined) {
-        // last_minute is not advanced: the next tick retries (dedup key keeps it exactly-once per minute).
+        // last_minute is not advanced: the next tick retries (the shard schedules a minute once).
         result.errors.push({ name: o.name, message: o.error });
         writes.push([
           `INSERT INTO _ember_crons(name, last_minute, last_error) VALUES (?, ?, ?)

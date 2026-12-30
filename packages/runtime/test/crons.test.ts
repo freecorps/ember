@@ -1,8 +1,8 @@
 import { createExecutionContext, createScheduledController, env, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { setEmberConfig, type CronDef, type EmberConfig } from "../src/config.ts";
 import { runAlarm } from "./alarms.ts";
-import { api, shardStub } from "./helpers.ts";
+import { api, shardStub, SOON } from "./helpers.ts";
 import worker, { config } from "./worker.ts";
 
 const DAY = 86_400_000;
@@ -134,4 +134,72 @@ describe("System crons: retry and first sighting without per-minute ticks", () =
       setEmberConfig(config);
     }
   });
+});
+
+describe("a tick whose answer is lost (#1096)", () => {
+  /** The shard namespace, whose `enqueueJob` does its work and then loses the answer. */
+  const deaf = (ns: DurableObjectNamespace): DurableObjectNamespace => {
+    const stubOf = (stub: object) =>
+      new Proxy(stub, {
+        get: (t, k) =>
+          k === "enqueueJob"
+            ? async (...a: unknown[]) => {
+                await (t as { enqueueJob(...a: unknown[]): Promise<unknown> }).enqueueJob(...a);
+                throw new Error("Network connection lost.");
+              }
+            : Reflect.get(t, k, t),
+      });
+    return new Proxy(ns, {
+      get: (t, k) => {
+        const f = Reflect.get(t, k, t) as unknown;
+        if (k === "get" || k === "getByName") return (...a: unknown[]) => stubOf((f as (...a: unknown[]) => object).apply(t, a));
+        return typeof f === "function" ? f.bind(t) : f;
+      },
+    });
+  };
+  const waiting = async (shard: string) => (await shardStub(shard).inspect()).jobs.map((j) => j.fn);
+  const ran = async (shard: string) => (await api("query", { fn: "runs:list", args: {}, shard })).body.value.length as number;
+
+  for (const [what, fn, end] of [
+    ["ran, and its row is kept", "jobs:record", "run"],
+    ["ran, and its row is gone (`retainMs: 0`)", "jobs:recordEphemeral", "run"],
+    ["was canceled", "jobs:record", "cancel"],
+  ] as const) {
+    it(`the same minute sent again is no second job, when the first ${what}`, async () => {
+      const shard = `org:lost-${fn.split(":")[1]}-${end}`;
+      const system = env.SYSTEM.get(env.SYSTEM.idFromName(`system-${shard}`));
+      // A minute whose job waits for the test to cancel it, or one that is due.
+      const minute = Math.floor(Date.now() / 60_000) + (end === "cancel" ? 60 : 0);
+      try {
+        setEmberConfig({ ...config, crons: [{ name: "lost", schedule: "* * * * *", shard, fn, args: { label: "once" } } as CronDef] });
+        const real = await runInDurableObject(system, (i) => {
+          const e = (i as unknown as { env: { SHARD: DurableObjectNamespace } }).env;
+          const ns = e.SHARD;
+          e.SHARD = deaf(ns);
+          return () => void (e.SHARD = ns);
+        });
+        try {
+          expect((await system.tick(minute * 60_000)).errors.map((e) => e.name)).toEqual(["lost"]);
+        } finally {
+          await runInDurableObject(system, real);
+        }
+        const runs = end === "run" ? 1 : 0;
+        if (end === "cancel") {
+          const [job] = (await shardStub(shard).inspect()).jobs;
+          expect(await shardStub(shard).cancelJob(shard, job!.job_id!)).toBe(true);
+        } else await vi.waitFor(async () => expect(await ran(shard)).toBe(1), SOON);
+        // System does not know that it arrived, and sends it again.
+        expect(await system.tick(minute * 60_000)).toMatchObject({ dispatched: [{ name: "lost", minute }], errors: [] });
+        expect(await waiting(shard)).toEqual([]);
+        expect(await ran(shard)).toBe(runs);
+        // Nor is a minute before it, whose call was slower than the next one's.
+        expect(await shardStub(shard).enqueueJob(shard, { fn, args: { label: "late" }, cron: { name: "lost", minute: minute - 1 } })).toEqual({ id: null });
+        // Another minute is another job.
+        await system.tick((minute + 61) * 60_000);
+        expect(await waiting(shard)).toEqual([fn]);
+      } finally {
+        setEmberConfig(config);
+      }
+    });
+  }
 });
