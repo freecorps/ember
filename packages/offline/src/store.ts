@@ -1648,7 +1648,13 @@ export class OfflineStore implements StorageAdapter {
     });
     // (Whoever has the shard, and with a new tag: a store of another tab that knows what was there is told by it.)
     const now = this.backend.holder ? { now: `${randomId()} ${NOBODY}` } : {};
-    const entry = await this.backend.commit(shard, { all: true, drop: [...mine.map((r) => r.key), markOf(shard)], delete: rows, ...now });
+    let entry: Awaited<ReturnType<OfflineBackend["commit"]>> = null;
+    try {
+      entry = await this.backend.commit(shard, { all: true, drop: [...mine.map((r) => r.key), markOf(shard)], delete: rows, ...now });
+    } catch (e) {
+      // A damaged file (#1012): every `clear()` would fail on it, and what was stored would never go.
+      if (!(await this.backend.discard?.(shard, e))) throw e;
+    }
     this.forget(shard);
     this.entries.set(shard, entry || null);
   }

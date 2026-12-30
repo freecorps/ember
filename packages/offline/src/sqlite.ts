@@ -64,6 +64,9 @@ const QUERIES_DDL = [
   `CREATE TABLE IF NOT EXISTS "_ember_local_holder" ("one" INTEGER PRIMARY KEY CHECK ("one" = 1), "tag" TEXT NOT NULL, "n" INTEGER NOT NULL) STRICT`,
 ];
 
+/** SQLite's `SQLITE_BUSY` and `SQLITE_LOCKED`, as the drivers word them. */
+const LOCKED = /is locked|SQLITE_(BUSY|LOCKED)/i;
+
 type ShardDb = { driver: SqlDriver & { close?(): void }; writer: ReturnType<typeof sqlReplicaWriter>; reader: BackendReader };
 
 export class SqliteBackend implements OfflineBackend {
@@ -287,6 +290,29 @@ export class SqliteBackend implements OfflineBackend {
     } catch {
       // Left on disk: empty, and opened again under the same name if the shard comes back.
     }
+    return true;
+  }
+
+  /**
+   * Deletes the database of a shard that cannot be opened or emptied, whatever is in it (with `remove`; #1012). Only for
+   * `clear()`: a read that fails may do so in passing, and must not cost the stored values. For the same reason not when
+   * `why` says that another connection has it: that one would go on with a file that is no longer there.
+   */
+  discard(shard: string, why: unknown): boolean {
+    const dbName = this.known.get(shard);
+    if (!this.removeDb || !dbName || LOCKED.test(String((why as Error)?.message ?? why))) return false;
+    const s = this.shards.get(shard);
+    if (s) {
+      if (!s.driver.close) return false;
+      s.driver.close();
+      this.shards.delete(shard);
+    }
+    this.prepared.delete(shard);
+    // The file first: while it may be there, the shard stays registered, for the next `clear()`.
+    this.removeDb(dbName);
+    this.freed.delete(dbName);
+    this.db.exec(`DELETE FROM "_ember_local_shards" WHERE "shard" = ?`, shard);
+    this.known.delete(shard);
     return true;
   }
 

@@ -101,7 +101,8 @@ Common options: `schema`, `queries` (functions that run locally, by name), `sync
 - A shard keeps the offline values of one signed-in user. Signing out keeps them on the device for the same user, and no
   local query shows them to anybody else. When another user signs in, the first one's go from each shard that the second
   one uses; the rest stays on the disk. `clear()` on the storage removes all of them at once, also what another tab
-  stored, and keeps the mutations that wait: call it at sign-out on a shared device. Another tab that is open and does
+  stored, and keeps the mutations that wait: call it at sign-out on a shared device. In SQLite it deletes the file of a
+  shard that is damaged (expo-sqlite, OPFS, and `sqliteStorage` with `remove`); without `remove` it rejects each time. Another tab that is open and does
   not share the storage (`coordinateTabs`) can store more after it.
 - An app that reads the TinyBase tables itself reads what is in them, whoever stored it: it must call `clear()` at
   sign-out. That also removes rows that the app itself wrote to those tables (see `tinybaseStorage` above).
