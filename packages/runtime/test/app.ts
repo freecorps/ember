@@ -458,6 +458,15 @@ const actions = {
     leaseMs: 1000,
     handler: async (ctx: ActionCtx, { label }: { label: string }) => ctx.runMutation("jobs:record" as any, { label } as any),
   }),
+  /** At most once, as in Convex: counts its runs in `probes.ran`, and throws after its effect when `fails`. */
+  once: internalAction({
+    args: { label: v.string(), fails: v.optional(v.boolean()) },
+    atMostOnce: true,
+    handler: async (_ctx: ActionCtx, { label, fails }: { label: string; fails?: boolean }) => {
+      probes.ran.set(label, (probes.ran.get(label) ?? 0) + 1);
+      if (fails) throw new Error("failed after its effect");
+    },
+  }),
   /** Counts its runs in `probes.ran` (no write: thousands of jobs stay cheap). */
   count: internalAction({
     args: { label: v.string() },

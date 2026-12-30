@@ -1,5 +1,6 @@
 // What `ember migrate convex` does where a value is another on Ember (#242): the file that `ctx.storage.get` gives (stored-blobs.ts), an
-// `ArrayBuffer` in an answer (buffers.ts), and code that knows what an id looks like (id-patterns.ts).
+// `ArrayBuffer` in an answer (buffers.ts), code that knows what an id looks like (id-patterns.ts), and the
+// actions that run later, at most once on Convex (run-once.ts).
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -215,4 +216,22 @@ it("the limits that are written are no higher than Ember allows, and never lower
     expect(x, k).toBeLessThanOrEqual(MAX_LIMITS[k as keyof typeof MAX_LIMITS]);
     expect(x, k).toBeGreaterThan(DEFAULT_LIMITS[k as keyof typeof DEFAULT_LIMITS]);
   }
+});
+
+describe("actions that the scheduler runs", () => {
+  const HEAD = 'import { internalAction, internalMutation, mutation } from "./_generated/server";\nimport { internal } from "./_generated/api";\n';
+  const JOBS = `${HEAD}export const send = internalAction({ args: {}, handler: async () => null });\nexport const charge = internalAction({ args: {}, handler: async () => null });\nexport const note = internalMutation({ args: {}, handler: async () => null });\n`;
+  const items = (body: string, files: Record<string, string> = {}) => convert({ "jobs.ts": JOBS, "a.ts": `${HEAD}export const go = mutation({ args: {}, handler: async (ctx) => { ${body} } });\n`, ...files }).r.findings.filter((f) => f.code === "scheduled-actions");
+
+  it("are one item to review, which names each once, those of a cron too", () => {
+    const crons = 'import { cronJobs } from "convex/server";\nimport { internal } from "./_generated/api";\nconst crons = cronJobs();\ncrons.interval("charge", { minutes: 5 }, internal.jobs.charge, {});\ncrons.interval("note", { minutes: 5 }, internal.jobs.note, {});\nexport default crons;\n';
+    const found = items("await ctx.scheduler.runAfter(0, internal.jobs.send, {}); const { scheduler } = ctx; await scheduler.runAt(1, internal.jobs.send, {}); await ctx.scheduler.runAfter(0, internal.jobs.note, {});", { "crons.ts": crons });
+    expect(found).toMatchObject([{ severity: "review", file: "a.ts", line: 3 }]);
+    expect(found[0]!.message).toMatch(/^2 actions are run by the scheduler or a cron: `jobs:send` \(.*\), `jobs:charge` \(.*crons.*\)\. .*atMostOnce: true/);
+  });
+
+  it("is none where only mutations are, or the action is called", () => {
+    expect(items("await ctx.scheduler.runAfter(0, internal.jobs.note, {});")).toEqual([]);
+    expect(convert({ "jobs.ts": JOBS, "a.ts": `${HEAD}export const go = internalAction({ args: {}, handler: async (ctx) => { await ctx.runAction(internal.jobs.send, {}); } });\n` }).r.findings.filter((f) => f.code === "scheduled-actions")).toEqual([]);
+  });
 });

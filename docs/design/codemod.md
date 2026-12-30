@@ -182,6 +182,7 @@ apps (how an option is built, what touches it, where that loads, the way to Bett
 | `migrate/package-functions.ts` | A Convex function that a package made and the app exports (`test/migrate-package-functions.test.ts`) |
 | `migrate/written-types.ts` | The types that the app wrote for functions and queries. It decides nothing about what converts (`test/migrate-written-types.test.ts` type-checks each app before and after) |
 | `migrate/stored-blobs.ts`, `migrate/buffers.ts`, `migrate/id-patterns.ts` | Values that are others on Ember: a stored file used as a `Blob`, an `ArrayBuffer` in an answer, a check that only takes Convex's ids (`test/migrate-values.test.ts`) |
+| `migrate/run-once.ts` | The actions given to the scheduler or a cron, which Convex runs at most once: one item for the app (`scheduled-actions`; `test/migrate-values.test.ts`) |
 | `migrate/crons.ts` | Crons, classed for due indexes: suggestions only (`test/migrate-due.test.ts`) |
 | `migrate/within.ts` | Tables whose rows are written together with a parent's, for `.within()` ([within.md](within.md)): suggestions only (`test/migrate-within.test.ts`) |
 | `migrate/components.ts` | Local components: skipped, and reported once |

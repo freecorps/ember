@@ -163,11 +163,11 @@ export async function runHandler<R>(run: Parameters<typeof actionRun<R>>[0]): Pr
 const fail = (code: string, message: string): MutationOutcome => ({ ok: false, error: { code, message } });
 const failWith = (error: WireError): MutationOutcome => ({ ok: false, error });
 
-/** How a scheduled run of `fn` is dispatched: its `action({ dispatch, leaseMs })` options (nothing for others). */
-export function actionDispatch(config: EmberConfig, fn: string): { dispatch?: "shard"; leaseMs?: number } {
+/** How a scheduled run of `fn` is dispatched: its `action({ dispatch, leaseMs, atMostOnce })` options (nothing for others). */
+export function actionDispatch(config: EmberConfig, fn: string): { dispatch?: "shard"; leaseMs?: number; atMostOnce?: true } {
   const f = lookup(config).fns.get(fn) as AnyRegisteredFunction | undefined;
   if (!f || f.type !== "action") return {};
-  return { ...(f.dispatch ? { dispatch: f.dispatch } : {}), ...(f.leaseMs ? { leaseMs: f.leaseMs } : {}) };
+  return { ...(f.dispatch ? { dispatch: f.dispatch } : {}), ...(f.leaseMs ? { leaseMs: f.leaseMs } : {}), ...(f.atMostOnce ? { atMostOnce: true } : {}) };
 }
 
 /**

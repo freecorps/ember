@@ -61,6 +61,8 @@ export interface SubscriberMark {
   source: number;
   key: string;
 }
+/** The error of an `action({ atMostOnce: true })` whose lease ran out after its consumer had begun, or may have. */
+export const JOB_LOST = { code: "JobLost", message: "the run began and did not report back within its lease; it may have done its work, and is not run again (atMostOnce)" };
 /** The error of an inbox entry whose subscriber was running when the shard stopped (#235). */
 export const SUBSCRIBER_KILLED = { code: "SubscriberKilled", message: "the shard stopped while this subscriber was running (its CPU or memory limit, or a restart)" };
 export const subscriberKilled = (error: string | null): boolean => error?.startsWith(`${SUBSCRIBER_KILLED.code}:`) ?? false;

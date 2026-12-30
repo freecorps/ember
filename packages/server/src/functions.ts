@@ -475,6 +475,12 @@ export interface RegisteredFunction<Type extends FunctionType, Vis extends Visib
    */
   readonly leaseMs?: number;
   /**
+   * Actions only: a scheduled run that began never begins again, as in Convex. One that throws, or that is lost (its
+   * consumer died, its lease ran out), ends as `failed`: nobody knows then how far it went. A run that has not begun is
+   * still handed on until one does. Unset: at least once, tried again up to `maxAttempts` times.
+   */
+  readonly atMostOnce?: true;
+  /**
    * Mutations and actions: `0` deletes the `_jobs` row of a scheduled run of this function as soon as it succeeds (or
    * is cancelled), instead of keeping it `scheduler.retainMs` (7 days) for `ctx.scheduler.get/list` and the dashboard:
    * one write less per job, and nothing for the hourly maintenance to collect. `ctx.scheduler.get(id)` of such a job
@@ -679,8 +685,8 @@ type SensitiveDef = { sensitive?: boolean };
  */
 type QueryLimitsDef = { limits?: Partial<Pick<Limits, "rowsRead" | "documentsRead" | "bytesRead">> };
 type MutationLimitsDef = { limits?: Partial<Limits> };
-/** How a scheduled run of an action is dispatched (see `RegisteredFunction.dispatch` and `leaseMs`). */
-type DispatchDef = { dispatch?: "queue" | "shard"; leaseMs?: number };
+/** How a scheduled run of an action is dispatched (see `RegisteredFunction.dispatch`, `leaseMs` and `atMostOnce`). */
+type DispatchDef = { dispatch?: "queue" | "shard"; leaseMs?: number; atMostOnce?: boolean };
 /** `retainMs: 0`: a scheduled run's `_jobs` row goes when it succeeds (see `RegisteredFunction.retainMs`). */
 type RetainDef = { retainMs?: 0 };
 /**
@@ -1147,6 +1153,11 @@ function builder(type: FunctionType, visibility: Visibility, chain: readonly Any
     if (d.sensitive) {
       if (type === "query") throw new Error("query(): `sensitive` applies to mutations and actions only");
       fn.sensitive = true;
+    }
+    if (d.atMostOnce !== undefined) {
+      if (type !== "action") throw new Error(`${type}(): \`atMostOnce\` applies to actions only (a mutation is saved once, or not at all)`);
+      if (typeof d.atMostOnce !== "boolean") throw new Error(`action(): atMostOnce must be true or false, got ${JSON.stringify(d.atMostOnce)}`);
+      if (d.atMostOnce) fn.atMostOnce = true;
     }
     if (d.dispatch !== undefined || d.leaseMs !== undefined) {
       if (type !== "action") throw new Error(`${type}(): \`dispatch\` and \`leaseMs\` apply to actions only`);

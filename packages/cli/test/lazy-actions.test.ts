@@ -36,6 +36,7 @@ import { errors } from "./errors";
 import { heavyLength } from "../lib/heavy";
 
 export const send = action({
+  atMostOnce: true,
   args: { to: v.string(), times: v.number().default(1) },
   returns: v.number(),
   errors: [errors.MessageTooLong],

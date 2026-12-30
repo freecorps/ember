@@ -233,6 +233,14 @@ describe("functions", () => {
     expect(() => actionGeneric({ leaseMs: 10, handler: async () => 1 })).toThrow(/at least 1000/);
   });
 
+  test("atMostOnce is kept on actions; refused on queries and mutations, and checked", () => {
+    expect(actionGeneric({ atMostOnce: true, handler: async () => 1 }).atMostOnce).toBe(true);
+    expect("atMostOnce" in actionGeneric({ atMostOnce: false, handler: async () => 1 })).toBe(false);
+    expect(() => mutationGeneric({ atMostOnce: true, handler: () => null } as never)).toThrow(/actions only/);
+    expect(() => queryGeneric({ atMostOnce: true, handler: () => 1 } as never)).toThrow(/actions only/);
+    expect(() => actionGeneric({ atMostOnce: "yes" as never, handler: async () => 1 })).toThrow(/true or false/);
+  });
+
   test("ctx.now / ctx.random are deterministic per mutation; auth identity is passed", () => {
     const seen: unknown[] = [];
     const m = mutationGeneric((ctx) => {
