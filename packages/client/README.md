@@ -52,6 +52,11 @@ The optimistic update itself (`store.getAllQueries` / `store.setQuery`) is in
 - `watchPaginatedQuery` for paginated queries (what `usePaginatedQuery` is built on). When the server refuses a page's
   cursor (`InvalidCursor`: a deploy or the query's own data gave the query another index, order or `eq` value) the list
   starts over from its first page, with no error shown.
+- `setAuth(source, { samePerson: true })`: another token source of whoever is signed in, for a session that now says
+  something else (another active organization, a role). What is on the screen stays, and calls wait for the new token. A
+  plain `setAuth` empties the screen at once, since the new source may answer for someone else. The client checks it: when
+  the source answers for somebody else, everything of the one before goes then. (Until then it is on the screen, so say it
+  only when you know it.)
 - `watchAuth(client)`: whether the client is signed in, as a store (`subscribe`, `getSnapshot`) of
   `{ status: "loading" | "authenticated" | "unauthenticated" | "refused", refreshing }`. It opens no connection, so
   `"authenticated"` means "there is a token and every request carries it"; one that the server then refuses, with
@@ -62,7 +67,7 @@ The optimistic update itself (`store.getAllQueries` / `store.setQuery`) is in
 - `watchClaim(client, "activeOrganizationId")`: one claim of the token in use, as a store of
   `{ status: "loading" | "known" | "signedOut" | "opaque", value }`. Its listeners hear of a change in the same turn in which
   the subscriptions of `fromAuth` functions move to another shard, so the screen changes with them. It is `"loading"` until the
-  token source answers (again after `setAuth`), and `"opaque"` for a token that is not a JWT. It gives no right: the client
+  token source answers (again after `setAuth`, but for `samePerson`), and `"opaque"` for a token that is not a JWT. It gives no right: the client
   reads the token without checking it, and what somebody may do is decided by `ctx.auth` in the function.
 - `connectionState()`: `online`, `connected`, the state of each shard's socket (`shards`), `hasEverConnected` (false: still
   loading, and not a lost connection), `pendingMutations`, and `pendingActions` (to ask before the tab is closed).

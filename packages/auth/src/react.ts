@@ -75,6 +75,8 @@ const signals = new WeakMap<object, number>();
 const renewed = new WeakMap<object, number>();
 /** Those whose last `none` was answered with a 5xx: the next question goes without the header, as a second try does. */
 const failed = new WeakSet<object>();
+/** The `fetchToken`s made because a signal's question had no answer: whoever was there may have signed out. */
+const doubted = new WeakSet<object>();
 /** Only to the page's own origin: another one's CORS may refuse the header, and the call with it. */
 const samePage = (url: string | URL): boolean => {
   const page = (globalThis as { location?: { href: string; origin: string } }).location;
@@ -149,7 +151,7 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
   const isAuthenticated = !!session || (first !== undefined && !known);
   const sid = session ? session.id : isAuthenticated ? first!.sid : undefined;
   const made = session ? madeOf(data!) : undefined;
-  const [now, setNow] = useState({ sid, made, turn: 0 });
+  const [now, setNow] = useState<{ sid: unknown; made: string | undefined; turn: number; doubted?: boolean }>({ sid, made, turn: 0 });
   if (made !== undefined && now.made !== made) {
     // The session that the page's token is of, loaded: nothing new.
     const same = now.sid === sid && now.made === undefined;
@@ -161,7 +163,7 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
   useEffect(() => {
     if (!doubt.current || isRefetching) return;
     doubt.current = false;
-    if (session && error && statusOf(error) !== 401) setNow((n) => ({ ...n, turn: n.turn + 1 }));
+    if (session && error && statusOf(error) !== 401) setNow((n) => ({ ...n, turn: n.turn + 1, doubted: true }));
   }, [data, error, isRefetching]);
 
   const fetchToken = useCallback(
@@ -250,13 +252,14 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
     },
     [authClient, now.turn, now.sid],
   );
+  if (now.doubted) doubted.add(fetchToken);
   // (`now.sid`, not `sid`: in the pass that React drops for `setNow`, `fetchToken` is still the last session's.)
   return { isLoading: (isPending || unknown) && !isAuthenticated, isAuthenticated, sessionId: isAuthenticated && typeof now.sid === "string" ? now.sid : undefined, fetchToken };
 }
 
 /** What is used of an `EmberClient`. */
 interface TokenClient {
-  setAuth(fetcher: (options?: { fresh?: boolean }) => Promise<string | null>): void;
+  setAuth(fetcher: (options?: { fresh?: boolean }) => Promise<string | null>, options?: { samePerson?: boolean }): void;
   clearAuth(): void;
 }
 type Source = BetterAuthToken["fetchToken"];
@@ -287,8 +290,10 @@ interface Given {
   answer?(is: Source | null): void;
   /** The provider that gave it. */
   by: object;
+  /** Whose it is: the next one of the same session is the same person's. */
+  sessionId?: string | undefined;
 }
-/** The token source each client has from a provider. One given twice is another user to the client, and empties it. */
+/** The token source each client has from a provider. One given twice is another user to the client (but for `samePerson`), and empties it. */
 const given = new WeakMap<object, Given>();
 /** The providers on the page, by client. */
 const mounted = new WeakMap<object, Set<object>>();
@@ -306,9 +311,9 @@ export interface EmberAuthProviderProps {
 
 /** Below `EmberProvider`, around the app: `client` calls Ember as whoever is signed in to `authClient`. */
 export function EmberAuthProvider({ client, authClient, initialToken, children }: EmberAuthProviderProps): ReactNode {
-  const { isLoading, isAuthenticated, fetchToken } = useBetterAuthToken(authClient, initialToken);
+  const { isLoading, isAuthenticated, sessionId, fetchToken } = useBetterAuthToken(authClient, initialToken);
   // Effects run in order: the client has the token before the children subscribe.
-  return createElement(Fragment, null, createElement(Token, { client, source: isLoading ? undefined : isAuthenticated ? fetchToken : null, wait: initialToken !== null, fetchToken }), children);
+  return createElement(Fragment, null, createElement(Token, { client, source: isLoading ? undefined : isAuthenticated ? fetchToken : null, wait: initialToken !== null, fetchToken, sessionId }), children);
 }
 
 interface TokenProps {
@@ -318,8 +323,9 @@ interface TokenProps {
   /** What is called while it is not known waits, and is not nobody's. */
   wait: boolean;
   fetchToken: Source;
+  sessionId: string | undefined;
 }
-function Token({ client, source, wait, fetchToken }: TokenProps) {
+function Token({ client, source, wait, fetchToken, sessionId }: TokenProps) {
   const [me] = useState(() => ({ knew: false }));
   useEffect(() => {
     const before = given.get(client);
@@ -335,13 +341,15 @@ function Token({ client, source, wait, fetchToken }: TokenProps) {
     me.knew = source !== null;
     // Another provider on the page gave its own, and gives the next one too.
     if (source && before?.source && !before.answer && before.by !== me && mounted.get(client)?.has(before.by)) return;
-    given.set(client, { source, by: me });
+    given.set(client, { source, by: me, sessionId });
     // The same source goes on: with another one the client would take what was called meanwhile for somebody else's.
     if (before?.answer) return before.answer(source);
     if ((before?.source ?? null) === source) return;
-    if (source) client.setAuth(source);
+    // The session says something new (another active organization): the screen stays, but for what its next token changes.
+    if (source && before?.source && sessionId !== undefined && before.sessionId === sessionId && !doubted.has(source)) client.setAuth(source, { samePerson: true });
+    else if (source) client.setAuth(source);
     else client.clearAuth();
-  }, [client, source, wait, me]);
+  }, [client, source, wait, me, sessionId]);
 
   useEffect(() => {
     const all = mounted.get(client) ?? new Set();
