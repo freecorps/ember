@@ -6,6 +6,7 @@
 //       one R2 object per batch; `lib:apply`: one insert or patch per issue; alerts → one `lib:deliver` job
 //   POST /<mount>/admin/sourcemaps, PUT /<mount>/admin/sourcemaps/blobs/<sha256> ─ source maps per release (the CLI)
 //   cron `retention` (daily) ─ deletes R2 date prefixes older than `retentionDays`, in bounded batches
+//   cron `issue-retention` (daily, only with `issueRetentionDays`) ─ deletes the issues without an event since then
 
 import { componentBuilders, cronJobs, defineComponent, defineSchema, defineTable, EMBED_PAGE_POLICY, EmberError, httpRouter, paginationOptsValidator, unsafeRef, v, type ComponentCtx, type DataModelFromSchema } from "@freecorps/ember-server";
 import { alertValidator, postWebhook, type SentryAlert } from "./alerts.ts";
@@ -80,6 +81,8 @@ type ACtx = ComponentCtx<typeof schema, Config>["action"];
 
 const HOUR = 3_600_000;
 const HOURS = 24;
+/** Issues a turn of `lib:expireIssues` reads (a row may hold a stack of 16 KiB). */
+const EXPIRE_BATCH = 200;
 const MAX_MAP_BYTES = 64 * MiB;
 const ref = {
   apply: unsafeRef<"mutation">("lib:apply"),
@@ -88,6 +91,7 @@ const ref = {
   consume: unsafeRef<"action">("lib:consume"),
   deliver: unsafeRef<"action">("lib:deliver"),
   retention: unsafeRef<"action">("lib:retention"),
+  expireIssues: unsafeRef<"mutation">("lib:expireIssues"),
 };
 
 /** `hourly` shifted so its last slot is `hour`, then `n` added there. */
@@ -417,6 +421,27 @@ const lib = {
       return r;
     },
   }),
+  /**
+   * Daily: deletes the issues whose last event came more than `issueRetentionDays` ago, a batch per transaction. When it
+   * came is `hourlyAt`: an event may say a time long past (a device that was offline, a wrong clock), and its issue is
+   * not old for that.
+   */
+  expireIssues: internalMutation({
+    args: { before: v.optional(v.number()), cursor: v.optional(v.string()) },
+    handler: (ctx, a) => {
+      const days = ctx.component.config.issueRetentionDays;
+      if (days === undefined) return { deleted: 0, more: false };
+      const before = a.before ?? ctx.now - days * HOURS * HOUR;
+      const cameBy = (i: Issue) => (i.hourlyAt + 1) * HOUR;
+      // Rows of before 0.13.1 may say a time that is still to come, which the range below would not reach.
+      if (a.cursor === undefined) for (const i of ctx.db.query("issues").withIndex("by_seen", (q) => q.gt("lastSeen", ctx.now)).take(EXPIRE_BATCH)) ctx.db.patch(i._id, { lastSeen: Math.min(ctx.now, cameBy(i)) });
+      const page = ctx.db.query("issues").withIndex("by_seen", (q) => q.lt("lastSeen", before)).paginate({ numItems: EXPIRE_BATCH, cursor: a.cursor ?? null });
+      const old = page.page.filter((i) => cameBy(i) <= before);
+      for (const i of old) ctx.db.delete(i._id);
+      if (!page.isDone) ctx.scheduler.runAfter(0, ref.expireIssues, { before, cursor: page.continueCursor });
+      return { deleted: old.length, more: !page.isDone };
+    },
+  }),
 };
 
 const issueFilters = { status: v.optional(status), level: v.optional(v.string()), release: v.optional(v.string()), project: v.optional(v.string()) };
@@ -612,7 +637,10 @@ export const sentry = defineComponent({
     const name = analyticsBinding(config, installName);
     return name ? [{ type: "analytics_engine" as const, name, dataset: (config?.analytics !== false && config?.analytics?.dataset) || DEFAULT_DATASET }] : [];
   },
-  crons: (config) => cronJobs({ shard: shardOf(config) }).daily("retention", { hour: 3, minute: 17 }, "lib:retention"),
+  crons: (config) => {
+    const crons = cronJobs({ shard: shardOf(config) }).daily("retention", { hour: 3, minute: 17 }, "lib:retention");
+    return config?.issueRetentionDays === undefined ? crons : crons.daily("issue-retention", { hour: 3, minute: 27 }, "lib:expireIssues");
+  },
   // The issue tables live on `config.shard`: the screens (scope "global") read and change them there.
   dashboardShard: (config) => shardOf(config),
   queues: {

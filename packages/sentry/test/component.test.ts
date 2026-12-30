@@ -504,6 +504,72 @@ describe("retention", () => {
   });
 });
 
+describe("issueRetentionDays", () => {
+  const DAY = 24 * 3_600_000;
+  const expire = "@sentry/lib:expireIssues";
+  const titles = async (h: ReturnType<typeof harness>) => (await h.issues()).map((i) => i.title.split(":")[0]).sort();
+
+  it("an issue goes once its last event came that long ago, whatever its status; one that comes back is new", async () => {
+    const h = harness({ issueRetentionDays: 30 });
+    await h.consume([errorEvent({ type: "Old" }), errorEvent({ type: "Ignored" }), errorEvent({ type: "Alive" })]);
+    const ignored = (await h.issues()).find((i) => i.title.startsWith("Ignored"))!;
+    await h.t.mutation(fn("lib:setStatus"), { id: ignored._id, status: "ignored" });
+    await h.t.advance(29 * DAY);
+    await h.consume([errorEvent({ type: "Alive" })]);
+    await h.t.mutation(unsafeRef(expire), {});
+    expect(await titles(h)).toEqual(["Alive", "Ignored", "Old"]);
+    await h.t.advance(2 * DAY);
+    await h.t.mutation(unsafeRef(expire), {});
+    expect((await h.issues()).map((i) => [i.title.split(":")[0], i.count])).toEqual([["Alive", 2]]);
+    expect(await h.consume([errorEvent({ type: "Ignored" })])).toMatchObject({ created: 1, alerts: 1 });
+    expect((await h.issues()).find((i) => i.title.startsWith("Ignored"))).toMatchObject({ status: "unresolved", count: 1 });
+  });
+
+  it("counts from when an event came, not from the time it says", async () => {
+    const h = harness({ issueRetentionDays: 30 });
+    const now = h.t.now();
+    await h.consume([errorEvent({ type: "Behind", at: now - 90 * DAY }), errorEvent({ type: "Ahead", at: now + 90 * DAY })]);
+    expect((await h.issues()).map((i) => i.lastSeen)).toEqual([now, now - 90 * DAY]);
+    await h.t.mutation(unsafeRef(expire), {});
+    expect(await titles(h)).toEqual(["Ahead", "Behind"]);
+    // A row of the version before, which kept the time that the event said.
+    const group = { project: "web", fingerprint: "f", n: 1, firstSeen: now, lastSeen: now + 90 * DAY, title: "Before", culprit: "", level: "error", release: "", environment: "", platform: "", eventId: "e", stack: "" };
+    await h.t.mutation(unsafeRef("@sentry/lib:apply"), { groups: [group] });
+    await h.t.advance(31 * DAY);
+    await h.t.mutation(unsafeRef(expire), {});
+    expect(await titles(h)).toEqual([]);
+  });
+
+  it("goes on in batches until none is left, past the ones it keeps", async () => {
+    const h = harness({ ...noAlerts, issueRetentionDays: 30 });
+    const now = h.t.now();
+    const some = (type: string, n: number, at?: number) => h.consume(Array.from({ length: n }, (_, i) => errorEvent({ type: `${type}${i}`, ...(at ? { at } : {}) })));
+    await some("Old", 250);
+    await h.t.advance(31 * DAY);
+    // They say an older time than the others, and came now: a whole batch of them is before the first to go.
+    await some("Kept", 210, now - DAY);
+    expect(await h.t.mutation(unsafeRef(expire), {})).toEqual({ deleted: 0, more: true });
+    await h.t.finishScheduled();
+    expect((await h.t.query(fn("dashboard:issues"), { paginationOpts: { numItems: 500, cursor: null } }) as { page: Array<{ title: string }> }).page.filter((i) => i.title.startsWith("Old"))).toEqual([]);
+    expect((await h.issues()).length).toBe(100);
+  });
+
+  it("is asked for: without it no cron and no issue goes; its range is checked", () => {
+    const crons = (config: object) => composeApp({ schema: defineSchema({ tables: {} }), functions: {}, app: harness(config).app }).crons.map((c) => [c.name, c.fn, c.shard]);
+    expect(crons({})).toEqual([["@sentry/retention", "@sentry/lib:retention", "global:main"]]);
+    expect(crons({ issueRetentionDays: 90, shard: "global:errors" })[1]).toEqual(["@sentry/issue-retention", "@sentry/lib:expireIssues", "global:errors"]);
+    for (const issueRetentionDays of [0, 1.5, 3651]) expect(() => crons({ issueRetentionDays })).toThrow(/issueRetentionDays must be an integer in 1\.\.3650/);
+  });
+
+  it("without it, an issue stays", async () => {
+    const h = harness(noAlerts);
+    await h.consume([errorEvent()]);
+    await h.t.advance(4000 * DAY);
+    expect(await h.t.mutation(unsafeRef(expire), {})).toEqual({ deleted: 0, more: false });
+    expect(await h.issues()).toHaveLength(1);
+  });
+});
+
 describe("dashboard", () => {
   it("the spec composes under the install's name, with the queries, row actions and the embed", () => {
     const { app } = harness();

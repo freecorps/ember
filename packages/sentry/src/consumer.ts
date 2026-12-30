@@ -248,8 +248,9 @@ async function consumeSlice(deps: ConsumerDeps, bucket: ReturnType<typeof r2Of>,
   const prepared: Array<{ m: QueuedEvent; e: SentryEvent; fingerprint: string; at: number; line: string; latest: Omit<IssueGroup, "project" | "fingerprint" | "n" | "firstSeen" | "lastSeen" | "receivedAt" | "pointer"> }> = [];
   for (const { m, e } of loaded) {
     try {
+      // (Never after it came: a device whose clock is ahead would keep its issue past `issueRetentionDays`.)
       const latest = { title: titleOf(e), culprit: culpritOf(e), level: levelOf(e), release: e.release ?? "", environment: e.environment ?? "", platform: e.platform ?? "", eventId: m.id, stack: stackText(e) };
-      prepared.push({ m, e, fingerprint: await fingerprintOf(e), at: timestampOf(e, m.receivedAt), line: JSON.stringify({ project: m.project, receivedAt: m.receivedAt, event: e }), latest });
+      prepared.push({ m, e, fingerprint: await fingerprintOf(e), at: Math.min(timestampOf(e, m.receivedAt), m.receivedAt), line: JSON.stringify({ project: m.project, receivedAt: m.receivedAt, event: e }), latest });
     } catch (err) {
       console.error(`ember-sentry: event ${m.id} is malformed, dropped: ${(err as Error).message}`);
       dropped++;
