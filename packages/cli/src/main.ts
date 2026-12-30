@@ -775,7 +775,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         ...(values.auth ? { auth: true } : {}),
       });
       console.log(
-        `Created in ${r.root}:\n${r.created.map((f) => `  ${f}`).join("\n")}\nNext: install @freecorps/ember-server @freecorps/ember-runtime @freecorps/ember-client${values.auth ? " @freecorps/ember-auth" : ""}, then \`ember dev\`.`,
+        `Created in ${r.root}:\n${r.created.map((f) => `  ${f}`).join("\n")}\nNext: install @freecorps/ember-server @freecorps/ember-runtime @freecorps/ember-client${values.auth ? " @freecorps/ember-auth" : ""}, then \`ember dev\`.\nCoding agents learn Ember from its skills: \`npx skills add freecorps/ember\`.`,
       );
       return 0;
     }
