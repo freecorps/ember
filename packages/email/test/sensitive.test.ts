@@ -239,6 +239,8 @@ describe("what is left of a sensitive send", () => {
     const h = harness({ rateLimit: undefined });
     fakeTransport();
     const ids = Array.from({ length: 50 }, () => h.mutate("@email/lib:send", big).id as string);
+    // The Outbox shows a page of them without reading them.
+    expect(h.query("@email/dashboard:outbox", { paginationOpts: { numItems: 50, cursor: null } }).page).toHaveLength(50);
     h.jobs().splice(0);
     h.advance(HOUR + 1);
     expect(h.mutate("@email/lib:maintain", {})).toBeTruthy();
@@ -264,8 +266,8 @@ describe("what is left of a sensitive send", () => {
     fakeTransport();
     const ids = [send(h).id, send(h).id, send(h).id, send(h).id];
     await h.tick();
-    for (let i = 0; i < 4; i++) for (let j = 0; j < (i ? 7 : 21); j++) h.mutate("@email/lib:applyEvents", { events: Array.from({ length: 100 }, (_, k) => event("delivered", `mid-${i + 1}`, {}, `${i}-${j}-${k}`)) });
-    expect(rows(h, "events")).toBe(4200);
+    for (let i = 0; i < 4; i++) for (let j = 0; j < (i ? 3 : 84); j++) h.mutate("@email/lib:applyEvents", { events: Array.from({ length: 100 }, (_, k) => event("delivered", `mid-${i + 1}`, {}, `${i}-${j}-${k}`)) });
+    expect(rows(h, "events")).toBe(9300);
     h.advance(DAY);
     await h.tick();
     expect(ids.map((id) => h.get(id))).toEqual([null, null, null, null]);
@@ -292,6 +294,7 @@ describe("what is left of a sensitive send", () => {
     h.mutate("@email/lib:maintain", {});
     expect(h.get(plain)).toMatchObject({ status: "failed", error: { code: "E_DELIVERY_UNKNOWN" } });
     expect(h.mutate("@email/lib:claim", { emailId: id })).toBeNull();
+    expect(h.mutate("@email/lib:sweepSensitive", {})).toBe(0);
     // Ready again: each goes on by the job that it left.
     h.driver.exec(`DELETE FROM "_ember_indexes"`);
     h.engine.migrate();
