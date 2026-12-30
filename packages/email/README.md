@@ -47,7 +47,9 @@ export const signup = mutation({
   Delivery goes through the `send_email` binding (the deploy adds it) or the REST API, with retries. The REST API's
   requests follow no redirect (`E_REDIRECTED`): a `fetch` of your own has to pass `init.redirect` on. A transport of
   your own (`setEmailTransport`) that calls the binding has to give it an attachment's `bytes`: it sends a string,
-  base64 too, as the file's text. Headers the
+  base64 too, as the file's text. The REST API's answer names the recipients that already bounced for good: they are
+  applied as the bounce's event would be (status, suppression, `hooks.onEvent`), and that event, when it comes, only adds
+  its details. Those that Cloudflare's own suppression list left out are added to the email's `suppressed`. Headers the
   provider refuses are dropped, keeping threading and `X-` headers. Since 0.10 the email row is written once (with its
   job), and the indexes on optional fields (idempotency key, provider message id, thread, snooze) are sparse: a send
   without key or thread writes 3 index rows instead of 6. Right after the upgrade those indexes backfill; until then

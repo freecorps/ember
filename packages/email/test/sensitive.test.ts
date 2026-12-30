@@ -1,7 +1,7 @@
 // `sensitive` sends (#1079): the content is in no answer and in no row but its own, goes when the send ends, however it
 // ends, and what is left goes later. The provider's events still count.
 import { describe, expect, test } from "vitest";
-import { TransportError } from "../src/index.ts";
+import { setEmailTransport, TransportError } from "../src/index.ts";
 import { parseDeliveryEvent } from "../src/events.ts";
 import { event, fakeTransport, harness } from "./harness.ts";
 
@@ -429,6 +429,19 @@ describe("the provider's events of a sensitive send", () => {
     expect(h.query("@email/lib:events", { id })).toMatchObject([{ type: "bounced", bounceType: "hard", raw: {} }]);
     expect(holding(h)).toEqual(["email$suppressions"]);
     // The app's hook has the recipient, as for any email.
+    expect(h.query("app:seen", { kind: "event" })).toMatchObject([{ recipient: "ana@user.test" }]);
+  });
+
+  test("count where the answer to the send says them, and it leaves nothing of the recipient", async () => {
+    const h = harness();
+    setEmailTransport(() => ({ send: async () => ({ messageId: "mid-1", bounced: ["ana@user.test"], suppressed: ["ana@user.test"] }) }));
+    const { id } = send(h);
+    await h.tick();
+    expect(h.get(id).status).toBe("bounced");
+    expect(holding(h)).toEqual(["email$suppressions"]);
+    expect(h.mutate("@email/lib:applyEvents", { events: [bounce()] })).toEqual([{ duplicate: true }]);
+    expect(h.query("@email/lib:events", { id })).toMatchObject([{ type: "bounced", raw: {} }]);
+    expect(holding(h)).toEqual(["email$suppressions"]);
     expect(h.query("app:seen", { kind: "event" })).toMatchObject([{ recipient: "ana@user.test" }]);
   });
 

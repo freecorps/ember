@@ -2,7 +2,7 @@
 // idempotency, suppressions, rate limit, scheduled sends, delivery retries, header fallback, events (dedup, out of
 // order, before finish, bounces → suppression), inbound threading, spam, auto-replies, hooks, inbox queries.
 import { composeApp, createFunctionHandle, defineApp } from "@freecorps/ember-server";
-import { email, TransportError } from "../src/index.ts";
+import { email, restTransport, setEmailTransport, TransportError } from "../src/index.ts";
 import { describe, expect, test } from "vitest";
 import { event, fakeTransport, harness, inbound, inboxHarness, probe, schema } from "./harness.ts";
 
@@ -312,6 +312,55 @@ describe("delivery events", () => {
     const r = h.mutate("app:signup", { email: "ana@user.test" });
     await h.tick();
     expect(h.get(r.id).status).toBe("delivered");
+  });
+
+  /** The REST transport over an API that answers 200 and says this of the recipients. */
+  const answering = (result: Record<string, unknown>) => {
+    let n = 0;
+    const fetch = (async () => Response.json({ success: true, errors: [], result: { message_id: `mid-${++n}`, delivered: [], queued: [], permanent_bounces: [], suppressed_recipients: [], ...result } })) as unknown as typeof globalThis.fetch;
+    setEmailTransport(() => restTransport({ accountId: "a", apiToken: "t", fetch }));
+  };
+  const suppressions = (h: ReturnType<typeof harness>) => h.query("@email/lib:suppressions", {}).page.map((s: any) => [s.email, s.reason]);
+  const hooked = (h: ReturnType<typeof harness>) => h.query("app:seen", { kind: "event" }).map((e: any) => [e.type, e.recipient]);
+
+  test("a bounce that the REST API's answer says is applied with the send, once", async () => {
+    const h = harness();
+    answering({ permanent_bounces: ["Ana@User.test"] });
+    const { id } = h.mutate("app:signup", { email: "ana@user.test" });
+    await h.tick();
+    expect(h.get(id)).toMatchObject({ status: "bounced", messageId: "mid-1" });
+    expect(suppressions(h)).toEqual([["ana@user.test", "hard_bounce"]]);
+    expect(hooked(h)).toEqual([["bounced", "ana@user.test"]]);
+    // Its own event, from the queue: the details, and nothing again (redelivered neither). One of another recipient counts.
+    const own = event("bounced", "mid-1", { bounceType: "hard", recipient: "ana@user.test", reason: "550 unknown", smtpStatus: "5.1.1" });
+    const other = event("bounced", "mid-1", { bounceType: "hard", recipient: "bia@user.test" }, "e2");
+    expect(h.mutate("@email/lib:applyEvents", { events: [own, own, other] })).toEqual([{ duplicate: true }, { duplicate: true }, { status: "bounced" }]);
+    expect(h.query("@email/lib:events", { id })).toMatchObject([{ eventId: "bounced-mid-1", recipient: "ana@user.test", reason: "550 unknown", smtpStatus: "5.1.1" }, { eventId: "e2" }]);
+    expect(hooked(h)).toEqual([["bounced", "ana@user.test"], ["bounced", "bia@user.test"]]);
+  });
+
+  test("a bounce said by both, its event first, counts once; a soft one before it does not stand for it", async () => {
+    const h = harness();
+    answering({ permanent_bounces: ["ana@user.test"] });
+    h.mutate("@email/lib:applyEvents", { events: [event("bounced", "mid-1", { bounceType: "hard", recipient: "ana@user.test" }), event("bounced", "mid-2", { bounceType: "soft", recipient: "ana@user.test" })] });
+    const a = h.mutate("app:signup", { email: "ana@user.test" });
+    await h.tick();
+    expect(h.get(a.id).status).toBe("bounced");
+    expect(hooked(h)).toEqual([["bounced", "ana@user.test"]]);
+    h.mutate("@email/lib:unsuppress", { email: "ana@user.test" });
+    h.mutate("app:signup", { email: "ana@user.test" });
+    await h.tick();
+    expect(suppressions(h)).toEqual([["ana@user.test", "hard_bounce"]]);
+    expect(hooked(h)).toHaveLength(3);
+  });
+
+  test("a recipient that Cloudflare left out is in `suppressed`, and the email is sent", async () => {
+    const h = harness();
+    answering({ suppressed_recipients: ["gone@user.test"], delivered: ["ana@user.test"] });
+    const { id } = h.mutate("@email/lib:send", { from: "x@acme.test", to: ["ana@user.test", "gone@user.test"], subject: "s", text: "t" });
+    await h.tick();
+    expect(h.get(id)).toMatchObject({ status: "sent", suppressed: ["gone@user.test"] });
+    expect(suppressions(h)).toEqual([]); // that list is Cloudflare's: an address taken off it is sent to again
   });
 
   test("a hard bounce or complaint that arrives before the send is recorded still suppresses the recipient", async () => {
