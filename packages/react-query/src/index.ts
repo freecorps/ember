@@ -583,13 +583,13 @@ export class EmberQueryClient {
   }
 
   /** What `read` answers, asked again when the token came to grant something else meanwhile: the answer may be of before. */
-  private asOfNow(read: () => Promise<unknown>): Promise<unknown> {
+  private asOfNow(read: (again: boolean) => Promise<unknown>, again = false): Promise<unknown> {
     const at = this.access;
-    return read().then(
-      (v) => (at === this.access ? v : this.asOfNow(read)),
+    return read(again).then(
+      (v) => (at === this.access ? v : this.asOfNow(read, true)),
       (e: unknown) => {
         if (at === this.access) throw e;
-        return this.asOfNow(read);
+        return this.asOfNow(read, true);
       },
     );
   }
@@ -621,8 +621,8 @@ export class EmberQueryClient {
     this.moves = moved.size > 0;
     if (!this.moves) return;
     this.access++;
-    // (A first page on its way is asked for again: `asOfNow`.)
-    for (const q of moved) if (isList(q) && q.state.fetchStatus !== "idle" && q.state.data === undefined) moved.delete(q);
+    // (What is on its way is asked for again, by `asOfNow`: a loader's would be cancelled for good.)
+    for (const q of moved) if (q.state.fetchStatus !== "idle" && q.state.data === undefined) moved.delete(q);
     qc.removeQueries({ predicate: (q) => moved.has(q) && q.getObserversCount() === 0 && !this.live.has(q.queryHash) });
     qc.resetQueries({ predicate: (q) => moved.has(q) }).catch(() => {});
   }
@@ -639,6 +639,11 @@ export class EmberQueryClient {
 
   /** queryFn for ember keys: the live value if there is one, else the first snapshot (or HTTP in SSR). */
   fetch(queryKey: QueryKey): Promise<unknown> {
+    return this.asOfNow((again) => this.fetchNow(queryKey, again));
+  }
+
+  /** `again`: the token came to grant something else while this was read. */
+  private fetchNow(queryKey: QueryKey, again: boolean): Promise<unknown> {
     const key = this.keyOf(queryKey);
     if (!key || key[3] === "skip") return Promise.reject(new Error("Ember: not an ember query key"));
     const { args, opts: named } = this.target(key);
@@ -656,10 +661,15 @@ export class EmberQueryClient {
     const l = byKey && this.live.get(byKey.query.queryHash) === byKey ? byKey : this.live.get(hashOf());
     if (l) this.reroute(l, key);
     const opts = named ?? l?.shard;
-    const now = this.client.localQueryResult(ref, args, opts);
+    let now = this.client.localQueryResult(ref, args, opts);
+    // The same person's next token is on its way, so there is no saying where the claim leads: the subscription stays where it
+    // is, and so does what it has. (Waited for, it would never come where the claim leads to the same shard: nothing changes.)
+    if (now.status === "loading" && l?.last && l.route?.current() === undefined) now = l.last;
     // After an identity change, until the subscription hands over a new snapshot: what it holds (or is about to show
     // again, while the token is fetched) is the previous identity's. Read over HTTP, as whoever is signed in now.
-    if (l?.stale && (now === l.stale || now.status === "loading")) {
+    // The same for a read that is made again: what the subscription has may be of the token before, and the shard sends nothing where
+    // the new one reads the same.
+    if (l && (l.stale ? now === l.stale || now.status === "loading" : again && now.status !== "loading")) {
       // Whichever comes first: the HTTP answer, or a newer snapshot the subscription accepts meanwhile (then the HTTP
       // answer, older, is dropped: TanStack writes the fetch's result, so it must be the newer one). The entry joins
       // `live.fetching`, which `push` settles with the first non-loading snapshot it accepts; `settled` keeps the later
@@ -690,12 +700,13 @@ export class EmberQueryClient {
         );
       });
     }
+    if (again && !l) return this.fetchOnce(ref, args, opts);
     if (now.status === "success") return Promise.resolve(now.value);
     // An error already there is not sent again: waiting for the next snapshot would never settle.
     if (now.status === "error") return Promise.reject(now.error);
     // Observed: its live subscription (`watch`) brings the value.
     if (l) return new Promise((resolve, reject) => (l.fetching ??= []).push({ key, resolve, reject }));
-    return this.asOfNow(() => this.fetchOnce(ref, args, opts));
+    return this.fetchOnce(ref, args, opts);
   }
 
   /** The first snapshot of a query nobody observes (prefetch), over a subscription of its own. */

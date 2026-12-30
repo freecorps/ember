@@ -74,6 +74,9 @@ function Messages({ roomId }: { roomId: Id<"rooms"> }) {
   What cannot be read again, on a bad network too, is an error or loading without its old value, since nothing says that the new
   claims may read it. A route's loader is not cancelled. A list that you cancel yourself meanwhile (`cancelQueries`) keeps its
   old pages until it is read again.
+- When what a person may read changes and the token does not say it (a PIN that opens or locks a screen, say), read the lists
+  again with `resetQueries`. After `invalidateQueries` TanStack keeps the pages of before beside a refusal, as it does with any
+  error.
 - Needs `@tanstack/react-query` 5.89.0 or later (`emberAction` reads the `QueryClient` from the `mutationFn` context).
 
 Contracts: [`docs/design/contracts.md`](https://github.com/freecorps/ember/blob/main/docs/design/contracts.md),

@@ -880,8 +880,8 @@ describe("another token source of the same person (`setAuth` with `samePerson`, 
     x.ember.close();
   });
 
-  it.each(["before", "after"])("what a loader asked for %s the source was replaced is not cancelled, and is of the new organization", async (when) => {
-    const x = await screenOf();
+  it.each([["before", "observed"], ["after", "observed"], ["before", "cached"], ["after", "cached"]] as const)("what a loader asked for %s the source was replaced is not cancelled, and is of the new organization (%s)", async (when, subscribeTo) => {
+    const x = await screenOf(subscribeTo);
     let answer!: (t: string) => void;
     const said = new Promise<string>((r) => (answer = r));
     const replace = () => x.ember.setAuth(() => said, { samePerson: true });
@@ -898,6 +898,36 @@ describe("another token source of the same person (`setAuth` with `samePerson`, 
     answer(jwt({ sub: "ana", org: "b" }));
     const [here, there] = [`ana b undefined in ${SHARD}`, "ana b undefined in org:b"];
     expect(await Promise.all(loads)).toEqual([here, there, [here], [there]]);
+    x.ember.close();
+  });
+
+  it.each([false, true])("what a loader waits for on the shard of before is asked of the new one (on the screen: %s)", async (observed) => {
+    const x = await screenOf("cached");
+    for (const ws of x.server.sockets) ws.hold();
+    const wanted = emberQuery(mine, { k: 9 } as never);
+    if (observed) new QueryObserver(x.queryClient, wanted).subscribe(() => {});
+    const load = x.queryClient.fetchQuery(wanted).then(String, (e: Error) => e.constructor.name);
+    // Subscribed on org a's shard, which has not answered, when the organization changes.
+    await waitFor(() => expect([...x.server.sockets].some((ws) => ws.sent.some((m) => JSON.stringify(m).includes('"k":9')))).toBe(true));
+    x.ember.setAuth(() => jwt({ sub: "ana", org: "b" }), { samePerson: true });
+    expect(await load).toBe("ana b undefined in org:b");
+    x.ember.close();
+  });
+
+  it.each(["observed", "cached"] as const)("a query read again while the token is on its way ends, and what it shows stays (%s)", async (subscribeTo) => {
+    const x = await screenOf(subscribeTo);
+    let answer!: (t: string) => void;
+    const said = new Promise<string>((r) => (answer = r));
+    x.ember.setAuth(() => said, { samePerson: true });
+    const again = x.queryClient.invalidateQueries({ predicate: (q) => q.queryKey[0] === "ember" });
+    // Before the source answers: with what the subscription has, as a query that the claim does not route.
+    await again;
+    expect([x.shown.mine, x.shown.named, x.queryClient.getQueryState(emberQuery(mine, {}).queryKey)?.fetchStatus]).toEqual([[], [], "idle"]);
+    // The same claims: the shard has nothing new to say.
+    answer(jwt({ sub: "ana", org: "a", iat: 5 } as Who));
+    expect(await x.ember.query(named, { k: 2 }, { transport: "http" })).toBe(`ana a undefined in ${SHARD}`);
+    await x.queryClient.invalidateQueries({ predicate: (q) => q.queryKey[0] === "ember" });
+    expect([x.shown.mine, x.shown.named]).toEqual([[], []]);
     x.ember.close();
   });
 
