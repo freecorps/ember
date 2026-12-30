@@ -48,7 +48,7 @@ Cloudflare and no Node-only API. Each file starts with a comment that says more.
   - A migration that creates, rebuilds or drops a projection's table calls `forgetTargetSql`.
   - Whatever walks every table of a schema has to treat a table with `manifest.projection` on purpose.
 - **Queue and bucket placement**: `stableHash` and `partitionOf` in `hash.ts` (MurmurHash3 x86_32).
-- **Origins** (`defineApp({ origins })`, #729) in `origins.ts`. **The runtime's names** `_ember:*` are refused to an app by `runtime-names.ts` (#817; runtime `test/runtime-functions.test.ts` has every way of naming one).
+- **Origins** (`defineApp({ origins })`, #729) in `origins.ts`. **Admitting a shard** (`defineApp({ admitShard })`, #1043) in `admit-shard.ts`. **The runtime's names** `_ember:*` are refused to an app by `runtime-names.ts` (#817; runtime `test/runtime-functions.test.ts` has every way of naming one).
 
 ## Replicas, due indexes and Better Auth
 

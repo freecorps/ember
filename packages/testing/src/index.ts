@@ -111,7 +111,7 @@ import { harnessReplicas } from "./replicas-layout.ts";
 import { HarnessDirectory } from "./directory.ts";
 import { exported } from "./exported.ts";
 import { activeEnv, openHarnessEnv } from "./harness-env.ts";
-import { ALONE, APPLY_ROWS, AUTH_HOST, CALL_APP, type AuthHost, type AuthRun, blobsOf, CTX_CALLS, type CtxCalls, ENV_OPEN, FILE_RULES, type FileRules, type FileRulesDefault, HELD_WAIT, type HeldEnd, type HeldKind, type HeldRunner, HeldRuns, RUN_ACTION, RUN_HELD, SHARD } from "./held-run.ts";
+import { ALONE, APPLY_ROWS, AUTH_HOST, CALL_APP, type AuthHost, type AuthRun, blobsOf, CTX_CALLS, type CtxCalls, ENV_OPEN, FILE_RULES, type FileRules, type FileRulesDefault, HELD_WAIT, type HeldEnd, type HeldKind, type HeldRunner, HeldRuns, type OfAnyApp, RUN_ACTION, RUN_HELD, SHARD } from "./held-run.ts";
 import { systemReader } from "./system-tables.ts";
 import { fromTemplate, keepTemplate, templateKey, weightOf } from "./template.ts";
 import { thrown } from "./thrown.ts";
@@ -193,7 +193,7 @@ export interface EmberTest {
   /** The same harness (same data and clock) calling as `identity`. */
   withIdentity(identity: Identity | { subject: string; claims?: Record<string, unknown> }): EmberTest;
   /** Runs `fn` in a mutation on `shard` (default: the default shard): set up or inspect data directly. */
-  run<R>(fn: (ctx: MutationCtx) => R, opts?: Options): Promise<R>;
+  run<R>(fn: (ctx: OfAnyApp<MutationCtx>) => R, opts?: Options): Promise<R>;
   /** Jobs scheduled and not run yet, soonest first. */
   scheduled(): ReadonlyArray<Job & { shard: string }>;
   /**
@@ -1058,7 +1058,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       due.jobEnded(j.shard, j.id);
     };
 
-    const runInline = async <R>(fn: (ctx: MutationCtx) => R, opts?: Options): Promise<R> => {
+    const runInline = async <R>(fn: (ctx: OfAnyApp<MutationCtx>) => R, opts?: Options): Promise<R> => {
       const shard = opts?.shard ?? defaultShard;
       if (globalIndexes.fills(shard)) await filled(shard);
       for (let w; (w = runs.wait("t.run")); ) await w;
@@ -1074,7 +1074,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         args: { kind: "object", fields: {} },
         handler: (ctx: MutationCtx) => {
           // A run of its own: when `syncValue` refused a Promise in it, it throws here, and there is nothing pending.
-          const out = syncRun("mutation", "t.run", () => fn(ctx));
+          const out = syncRun("mutation", "t.run", () => fn(ctx as OfAnyApp<MutationCtx>));
           if (out && typeof (out as { then?: unknown }).then === "function") {
             pending = out as unknown as PromiseLike<unknown>;
             return undefined;
@@ -1355,7 +1355,11 @@ export function emberTest(options: EmberTestOptions): EmberTest {
             syncReplicated();
             continue;
           }
-          if (!jobs.length) return n;
+          if (!jobs.length) {
+            // As `advance`: the clock may have passed the grace period of a file on its way to a job.
+            for (const shard of drivers.keys()) collect(shard);
+            return n;
+          }
           if (n >= maxJobs) throw new Error(`finishScheduled: more than ${maxJobs} jobs (a job that always reschedules itself?)`);
           await runJob(jobs[0]!);
           syncReplicated();

@@ -62,13 +62,15 @@ describe("the clear files of an encrypt", () => {
 
   it("a batch that dies after it has stored sealed files leaves the clear ones; the sealed ones go, and the resumed job ends", async () => {
     let die = true;
-    const w = await migrationWorld({ storage: KEEP, commitHook: () => { if (die) throw new Error("the shard died"); }, noCleanup: () => die });
+    let atDeath: string[] = [];
+    const w: MigrationWorld = await migrationWorld({ storage: KEEP, commitHook: () => { if (die) { atDeath = files(w); throw new Error("the shard died"); } }, noCleanup: () => die });
     const [mine, clear] = [await own(w, "the app's"), await put(w, "clear")];
     await insert(w, "notes", { title: "1", body: "x", attachments: [clear] });
     await start(w, "encrypt");
     await w.t.finishScheduled();
-    expect(await files(w)).toContain(clear);
-    expect(await files(w)).toHaveLength(3);
+    // (The last job is a day later: what no document names may be gone by then.)
+    expect(files(w)).toContain(clear);
+    expect(atDeath).toHaveLength(3);
     await w.t.advance(2 * DAY);
     expect((await files(w)).sort()).toEqual([mine, clear].sort());
     die = false;

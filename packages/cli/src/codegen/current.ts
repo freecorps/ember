@@ -1,9 +1,10 @@
-// What `ember codegen` generated from: a hash of the sources it read, kept in manifest.json (`sources`), so commands
+// What `ember codegen` generated from: a hash of the sources it read, kept in `.ember/codegen/sources.json`, so commands
 // that only read the result (`ember types`, `ember openapi`) reuse a current manifest.json and api.d.ts instead of
-// evaluating and type-checking the project again.
+// evaluating and type-checking the project again. Not in manifest.json: an app may commit `_generated`, and the hash
+// changes with every edit, a comment's too (#1039).
 
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative } from "node:path";
 import type { Project } from "../config.ts";
 import { byPosix, posix as toPosix } from "../paths.ts";
@@ -14,7 +15,7 @@ const FORMAT = "ember-codegen-sources-1";
 /** Files of the project root that change what codegen generates (auth mode, dependencies, compiler options). */
 const ROOT_FILES = ["ember.json", "package.json", "tsconfig.json"];
 
-/** What `sources` in manifest.json holds. */
+/** What codegen generated from (`CodegenResult.sources`). */
 export interface SourcesStamp {
   /** sha256 of the sources (see `sourcesHash`). */
   hash: string;
@@ -56,7 +57,7 @@ export function outsideFiles(project: Project, files: Iterable<string>): string[
     const inFunctions = relative(project.dir, f);
     if (!inFunctions.startsWith("..") && !isAbsolute(inFunctions)) continue;
     const rel = relative(project.root, f);
-    if (!isSourcePath(rel)) continue;
+    if (!isSourcePath(rel) || ROOT_FILES.includes(rel)) continue;
     out.add(toPosix(rel));
     if (rel.startsWith("..")) {
       const pkg = nearestPackageJson(dirname(f));
@@ -94,25 +95,37 @@ export function sourcesHash(project: Project, extra: string[] = []): string {
   return h.digest("hex");
 }
 
-/**
- * manifest.json and api.d.ts, when manifest.json says it was generated from the sources as they are now; null when
- * they are missing or out of date (the caller runs codegen instead).
- */
-export function currentManifest(project: Project): { manifest: EmberManifest; api: string } | null {
-  const manifestFile = join(project.generatedDir, "manifest.json");
-  const apiFile = join(project.generatedDir, "api.d.ts");
-  if (!existsSync(manifestFile) || !existsSync(apiFile)) return null;
-  let manifest: EmberManifest & { sources?: SourcesStamp };
+const stampFile = (project: Project) => join(project.stateDir, "codegen", "sources.json");
+const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+
+/** Remembers what the generated files on disk were made from. Without it (a directory that cannot be written) the next command runs codegen again. */
+export function keepSources(project: Project, sources: SourcesStamp, manifest: string, api: string): void {
+  const file = stampFile(project);
+  const text = JSON.stringify({ ...sources, manifest: sha(manifest), api: sha(api) });
   try {
-    manifest = JSON.parse(readFileSync(manifestFile, "utf8")) as EmberManifest & { sources?: SourcesStamp };
+    if (existsSync(file) && readFileSync(file, "utf8") === text) return;
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, text);
   } catch {
-    return null;
+    // A cache.
   }
-  const stamp = manifest.sources;
-  if (!stamp || typeof stamp.hash !== "string") return null;
-  const files = stamp.files ?? [];
-  // Paths as codegen writes them, or the manifest is not one to trust (nothing outside those is read).
-  if (!Array.isArray(files) || !files.every((f) => typeof f === "string" && isSourcePath(f))) return null;
-  if (sourcesHash(project, files) !== stamp.hash) return null;
-  return { manifest, api: readFileSync(apiFile, "utf8") };
+}
+
+/**
+ * manifest.json and api.d.ts, when they are the ones that codegen wrote here from the sources as they are now; null when
+ * they are missing, out of date or somebody else's (the caller runs codegen instead).
+ */
+export function currentManifest(project: Project): { manifest: EmberManifest; api: string; sources: SourcesStamp } | null {
+  try {
+    const { manifest: manifestHash, api: apiHash, ...sources } = JSON.parse(readFileSync(stampFile(project), "utf8")) as SourcesStamp & { manifest: string; api: string };
+    const files = sources.files ?? [];
+    // Paths as codegen writes them, or the stamp is not one to trust (nothing outside those is read).
+    if (!Array.isArray(files) || !files.every((f) => typeof f === "string" && isSourcePath(f))) return null;
+    const manifest = readFileSync(join(project.generatedDir, "manifest.json"), "utf8");
+    const api = readFileSync(join(project.generatedDir, "api.d.ts"), "utf8");
+    if (sha(manifest) !== manifestHash || sha(api) !== apiHash || sourcesHash(project, files) !== sources.hash) return null;
+    return { manifest: JSON.parse(manifest) as EmberManifest, api, sources };
+  } catch {
+    return null; // A file that is not there, or not JSON.
+  }
 }

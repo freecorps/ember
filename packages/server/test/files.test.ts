@@ -9,6 +9,7 @@ import {
   emberObjectKey,
   fileKey,
   FileStore,
+  isUploadToken,
   mutationGeneric as mutation,
   parseFileKey,
   partPlan,
@@ -644,6 +645,39 @@ describe("ctx.storage.generateUploadUrl", () => {
     expect(t.headers).toEqual({ "content-type": "image/png", "x-amz-checksum-sha256": btoa(String.fromCharCode(...new Uint8Array(32).fill(0xaa))) });
     const row = store.get(t.storageId)!;
     expect(row).toMatchObject({ state: "pending", sha256: SHA, size: 3, refcount: 0, key: fileKey("org:acme", SHA) });
+  });
+
+  test("with a secret the token says which shard gave the ticket, for which file, to who has it", () => {
+    const driver = createNodeSqliteDriver();
+    setup("proxy", undefined, undefined, driver);
+    const store = FileStore.ofDriver(driver, { shard: () => "org:acme", ticketSecret: "s1", signer: proxySigner({ secret: "s1" }) });
+    const t = store.generateUploadUrl({}, Date.now());
+    const [random] = t.token.split(".");
+    expect(t.token).toMatch(/^[0-9a-f]{48}\.[0-9a-f]{64}$/);
+    // (Also after a rotation of the secret.)
+    expect(isUploadToken(["s2", "s1"], t.shard, t.storageId, t.token)).toBe(true);
+    const other = store.generateUploadUrl({}, Date.now());
+    for (const [secret, shard, id, token] of [["s2", t.shard, t.storageId, t.token], ["s1", "org:other", t.storageId, t.token], ["s1", t.shard, other.storageId, t.token], ["s1", t.shard, t.storageId, random!], ["s1", t.shard, t.storageId, `${random}.`], ["s1", t.shard, t.storageId, `.${t.token.split(".")[1]}`]] as const) {
+      expect(isUploadToken([secret], shard, id, token)).toBe(false);
+    }
+    expect(store.uploadTarget(t.storageId, t.token).id).toBe(t.storageId);
+    expect(() => store.uploadTarget(t.storageId, other.token)).toThrow(/not found/);
+  });
+
+  test("a ticket for a file that is there is signed by the secret of now, whatever signed the one it came with", () => {
+    const driver = createNodeSqliteDriver();
+    setup("proxy", undefined, undefined, driver);
+    const by = (secret: string) => FileStore.ofDriver(driver, { shard: () => "org:acme", ticketSecret: secret, knownUploads: "skip", signer: proxySigner({ secret }) });
+    const first = by("s0").generateUploadUrl({ sha256: SHA }, Date.now());
+    by("s0").markReady(first.storageId, { size: 3, etag: null }, Date.now());
+    // Two rotations later the first secret is gone.
+    const store = by("s2");
+    const again = store.generateUploadUrl({ sha256: SHA }, Date.now());
+    expect(again).toMatchObject({ storageId: first.storageId, exists: true });
+    expect(isUploadToken(["s2", "s1"], again.shard, again.storageId, again.token)).toBe(true);
+    for (const t of [first.token, again.token]) expect(store.uploadTarget(first.storageId, t).id).toBe(first.storageId);
+    // The part that is not signed is no token of a signed ticket.
+    expect(() => store.uploadTarget(first.storageId, first.token.split(".")[0]!)).toThrow(/not found/);
   });
 
   test("sha256 unknown or multipart: tmp key; multipart has no URL", () => {

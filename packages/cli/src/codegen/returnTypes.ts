@@ -100,6 +100,26 @@ const COMPILER_OPTIONS: ts.CompilerOptions = {
   lib: ["lib.es2023.d.ts", "lib.dom.d.ts"],
 };
 
+/**
+ * What the app's modules are checked with: `COMPILER_OPTIONS`, and the global types that its tsconfig.json asks for (the
+ * nearest one to `ember/`, as an editor's; `extends` followed), so that `process.env` with `"types": ["node"]` is no error here
+ * (#1039). Its `lib` comes with its `types`: `@cloudflare/workers-types` stands in place of the DOM's, not beside it. An app that
+ * names no `types` keeps ours. `files`: the tsconfig files read.
+ */
+function compilerOptionsOf(projectDir: string): { options: ts.CompilerOptions; files: string[] } {
+  const file = ts.findConfigFile(projectDir, ts.sys.fileExists);
+  if (!file) return { options: COMPILER_OPTIONS, files: [] };
+  const source = ts.readJsonConfigFile(file, ts.sys.readFile);
+  // The options alone: which files it includes is of no interest, and its errors are for `tsc` to tell.
+  const parsed = ts.parseJsonSourceFileConfigFileContent(source, { ...ts.sys, readDirectory: () => [] }, dirname(file)).options;
+  const files = [file, ...(source.extendedSourceFiles ?? [])];
+  if (!parsed.types?.length) return { options: COMPILER_OPTIONS, files };
+  return { options: { ...COMPILER_OPTIONS, types: parsed.types, ...(parsed.typeRoots ? { typeRoots: parsed.typeRoots } : {}), ...(parsed.lib ? { lib: parsed.lib } : {}), configFilePath: file }, files };
+}
+
+/** What `compilerOptionsOf` changes. */
+const settingsOf = (o: ts.CompilerOptions) => JSON.stringify([o.types, o.typeRoots, o.lib]);
+
 /** A module's results, valid while its key and the named types before it are the same. */
 interface ModuleCache {
   /** Versions of the module and of every file it imports (transitively), and what was asked about it. */
@@ -188,6 +208,8 @@ export class TypeOracle {
   private readonly modules = new Map<string, ModuleCache>();
   private readonly checked = new Map<string, { key: string; diagnostics: string[] }>();
   private nextVersion = 0;
+  /** The tsconfig files that the last `infer` read. */
+  private configs: string[] = [];
   /** The modules of the last `infer` and the dependency key of each. */
   private last: Array<{ file: string; key: string }> = [];
   /**
@@ -227,12 +249,12 @@ export class TypeOracle {
     const inferred = this.builder?.getProgram().getSourceFiles().map((sf) => sf.fileName) ?? [];
     // The claims answer is a program of its own: the files auth.config.ts read (type-only imports included) count too,
     // also when the answer came from the cache file.
-    return [...inferred, ...(this.claimsCache?.files ?? [])];
+    return [...inferred, ...this.configs, ...(this.claimsCache?.files ?? [])];
   }
 
   /** A compiler host reading `virtual` files from memory and keeping one SourceFile per (file, text). */
-  private host(virtual: Map<string, string>): ts.CompilerHost {
-    const host = ts.createCompilerHost(COMPILER_OPTIONS, true);
+  private host(virtual: Map<string, string>, options = COMPILER_OPTIONS): ts.CompilerHost {
+    const host = ts.createCompilerHost(options, true);
     const read = host.readFile.bind(host);
     const exists = host.fileExists.bind(host);
     const getSf = host.getSourceFile.bind(host);
@@ -250,7 +272,7 @@ export class TypeOracle {
       this.files.set(key, { text, sf });
       return sf;
     };
-    return shareDeclarations(host, COMPILER_OPTIONS, (f) => virtual.has(resolve(f)));
+    return shareDeclarations(host, options, (f) => virtual.has(resolve(f)));
   }
 
   /**
@@ -321,7 +343,9 @@ export class TypeOracle {
 
   infer(o: InferOptions): InferResult {
     const virtual = new Map([...o.virtualFiles].map(([k, v]) => [resolve(k), v]));
-    const host = this.host(virtual);
+    const { options, files: configs } = compilerOptionsOf(o.projectDir);
+    this.configs = configs;
+    const host = this.host(virtual, options);
     const docsFile = resolve(o.generatedDir, "__ember_docs.ts");
     virtual.set(docsFile, DOCS_PROBE);
     const rootNames = [...o.modules.map((m) => m.file), docsFile];
@@ -331,7 +355,7 @@ export class TypeOracle {
     for (let restarts = 0; ; restarts++) {
       // Only its program and reference graph are used: its own diagnostics bookkeeping (declaration emits to compare
       // signatures) costs more than it saves here, where a module's results depend on its imports' bodies too (errors).
-      const builder = ts.createSemanticDiagnosticsBuilderProgram(rootNames, COMPILER_OPTIONS, host, this.builder);
+      const builder = ts.createSemanticDiagnosticsBuilderProgram(rootNames, options, host, this.builder);
       this.builder = builder;
       const inference = new Inference(builder.getProgram(), o, builder, this.modules, crashes, restarts === MAX_RESTARTS);
       const result = inference.run();
@@ -347,7 +371,7 @@ export class TypeOracle {
       }
       if (restarts === MAX_RESTARTS) {
         // `diagnostics()` checks the files with this builder's checker: not with one that crashed.
-        this.builder = ts.createSemanticDiagnosticsBuilderProgram(rootNames, COMPILER_OPTIONS, host, this.builder);
+        this.builder = ts.createSemanticDiagnosticsBuilderProgram(rootNames, options, host, this.builder);
         return result;
       }
     }
@@ -429,7 +453,7 @@ class Inference {
       if (!program.isSourceFileDefaultLibrary(sf) && (!ts.isExternalModule(sf) || augments(sf))) globals.push(`${sf.fileName}@${v}`);
     }
     const docs = program.getSourceFile(resolve(o.generatedDir, "__ember_docs.ts"));
-    this.sharedKey = `${globals.join(",")}|${docs ? this.dependencyKey(docs) : ""}|${o.generatedDir}|${o.projectDir}|${o.blobs}`;
+    this.sharedKey = `${globals.join(",")}|${docs ? this.dependencyKey(docs) : ""}|${o.generatedDir}|${o.projectDir}|${o.blobs}|${settingsOf(program.getCompilerOptions())}`;
   }
 
   /** The versions of `sf` and of everything it imports, transitively (TypeScript's reference graph). */
@@ -1110,8 +1134,10 @@ class TypePrinter {
   }
 
   private declaredByLib(symbol: ts.Symbol): boolean {
-    const decls = symbol.getDeclarations() ?? [];
-    return decls.length > 0 && decls.every((d) => this.program.isSourceFileDefaultLibrary(d.getSourceFile()));
+    const files = (symbol.getDeclarations() ?? []).map((d) => d.getSourceFile());
+    const isLib = (f: ts.SourceFile) => this.program.isSourceFileDefaultLibrary(f);
+    // (A package may declare more of one, as `@types/node` does of `URL`. Where the app does, its own members have to be written.)
+    return files.some(isLib) && files.every((f) => isLib(f) || /[\\/]node_modules[\\/]/.test(f.fileName));
   }
 }
 

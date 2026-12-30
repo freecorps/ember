@@ -37,6 +37,7 @@ import {
   proxyGetSignature,
   signedCacheControl,
   serveBlob,
+  isUploadToken,
   proxySigner,
   s3ObjectUrl,
   s3Signer,
@@ -200,6 +201,9 @@ export function fileSignerFromEnv(env: EmberEnv, basePath = ""): FileSigner | nu
     },
   };
 }
+
+/** What signs the tokens of uploads (`isUploadToken`). */
+export const ticketSecretFromEnv = (env: EmberEnv): string | undefined => storageSecrets(env)[0];
 
 /** The URLs of `v.blob()` bodies: always this Worker's, also where files have presigned ones. Null without a bucket. */
 export function blobUrlsFromEnv(env: EmberEnv, basePath = ""): BlobUrls | null {
@@ -432,7 +436,11 @@ export interface StorageDeps {
   basePath?: string;
   rpc: (shard: string) => FileRpc;
   checkShard: (shard: unknown) => string | null;
+  /** The app says which shards a client may reach (`defineApp({ admitShard })`): an upload goes to one only with a ticket that it signed. */
+  signedTickets: boolean;
 }
+
+const NOT_ITS_TICKET = "this is no upload ticket of that shard: with defineApp({ admitShard }) a ticket is signed (it needs EMBER_STORAGE_SECRET, which `ember deploy` sets), and one from before that is not taken";
 
 /** Largest body of the storage JSON calls (`multipart`, `confirm`): the WebSocket frame limit (1 MiB), as the Worker's API calls. */
 export const MAX_STORAGE_JSON_BYTES = MAX_FRAME_BYTES;
@@ -527,6 +535,7 @@ export async function handleStorageRequest(request: Request, url: URL, deps: Sto
     const id = url.searchParams.get("id") ?? "";
     const token = url.searchParams.get("token") ?? "";
     if (!shard || !id || !token) return fail(400, "bad_request", "expected ?shard, id and token");
+    if (deps.signedTickets && !isUploadToken(storageSecrets(deps.env), shard, id, token)) return fail(403, "shard_refused", NOT_ITS_TICKET);
     const t = await deps.rpc(shard).fileUploadTarget(shard, id, token);
     if (!t.ok) return fail(404, t.code, t.message);
     const row = t.value;
@@ -567,6 +576,7 @@ export async function handleStorageRequest(request: Request, url: URL, deps: Sto
     const id = typeof body.storageId === "string" ? body.storageId : "";
     const token = typeof body.token === "string" ? body.token : "";
     if (!shard || !id || !token) return fail(400, "bad_request", "expected {shard, storageId, token}");
+    if (deps.signedTickets && !isUploadToken(storageSecrets(deps.env), shard, id, token)) return fail(403, "shard_refused", NOT_ITS_TICKET);
     const rpc = deps.rpc(shard);
     if (route === "confirm") {
       const r = await confirmUpload(bucket, rpc, shard, id, token);

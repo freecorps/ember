@@ -27,6 +27,7 @@ import {
   type StorageAdapter,
 } from "./storage.ts";
 import { hashToken } from "./token-hash.ts";
+import { upgradeProtocols } from "./upgrade.ts";
 import { copyArgs, parse, stableStringify, stringify } from "./wire.ts";
 import type { PageHost } from "./paginate.ts";
 import { RoutedStore, type ClaimRoute } from "./route.ts";
@@ -49,7 +50,7 @@ export interface WebSocketLike {
   onclose: ((ev: any) => void) | null;
   onerror: ((ev: any) => void) | null;
 }
-export type WebSocketConstructor = new (url: string) => WebSocketLike;
+export type WebSocketConstructor = new (url: string, protocols?: string[]) => WebSocketLike;
 
 /**
  * The token source. `fresh` (#217 b4, docs/design/auth-refresh.md §5.1): the shard refused the last token as revoked
@@ -125,6 +126,14 @@ export interface EmberClientOptions {
    * token first, then socket, then subscriptions after `ready`.
    */
   pipelineConnect?: boolean;
+  /**
+   * Send the token with the request that opens a socket too, for an app that says which shards a caller may reach
+   * (`defineApp({ admitShard })`): the Worker is asked before the shard is, and by then only that request is there. The socket then
+   * waits for the token before it opens (as with `pipelineConnect: false`, but the subscriptions still go right after `hello`). The token goes as a
+   * WebSocket subprotocol, never in the URL, and only if it is a JWT (that of `@freecorps/ember-auth`'s clients is): the Worker's logs may keep that header. Needs a runtime of 0.13.1 or later: a browser closes a socket whose server does not
+   * know what it was offered. Default false.
+   */
+  tokenInUpgrade?: boolean;
   /**
    * While a shard's socket is still opening, fetch the first value of a new subscription over HTTP (one round trip
    * to the shard instead of the upgrade plus `sub`) and subscribe with `resume`, so the socket answers `unchanged`.
@@ -600,6 +609,15 @@ interface Conn {
   startGen?: number;
   /** The next connection's `hello` carries the token known now: the source just gave it, and is not asked again. */
   tokenNext?: boolean;
+  /** The token that the socket was opened with (`tokenInUpgrade`): what the Worker judged, whatever `hello` carries. */
+  offered?: string | null | undefined;
+  /** The Worker said that it is no longer good. */
+  offerEnded?: boolean;
+  /**
+   * The app keeps the caller from the shard (`shard_refused`), until the next socket opens: with which token, and whether
+   * it was no longer good, so that any other is worth a try (else one of another access).
+   */
+  shut?: { token: string | null; ended: boolean; error: EmberError; gen: number } | undefined;
   /** Refusals as revoked in a row (`revokedDelay`), the last one's time and `authGen`. */
   revoked?: { tries: number; at: number; gen: number } | undefined;
   /** The next connection's `hello` carries a fresh token (a `hello` refused as revoked). */
@@ -1988,7 +2006,16 @@ export class EmberClient {
       // carries the token of then, and `onReady` looks again. No restart, so a source that changes its mind at every
       // call cannot keep the sockets from ever opening.)
       else if ((conn.ws || conn.state === "connecting") && conn.startGen !== this.authGen) this.restart(conn);
+      // The app keeps the one before from the shard, not this one maybe: no waiting for the retry. (One that is connecting
+      // opens with it. And the tries still count: a source whose tokens all differ would else put an end to the backoff.)
+      else if (conn.state !== "connecting" && this.reopens(conn)) this.restart(conn, conn.attempt);
     }
+  }
+
+  /** Whether the token of now may reach a shard that refused the one before. */
+  private reopens({ shut }: Conn): boolean {
+    if (!shut || (this.authFetcher && !this.tokenKnown)) return false;
+    return shut.ended ? this.token !== shut.token : accessKey(this.token) !== accessKey(shut.token);
   }
 
   /** The source was replaced, and the socket has not got the new one's token yet: what it gets and says is not theirs. */
@@ -2677,13 +2704,17 @@ export class EmberClient {
         const { value, ...rest } = seed;
         Object.assign(sub, rest, { confirmed: { value } });
       }
+      // The app keeps this caller from the shard, for all that is known: while the refused socket waits for its next try. (Not once
+      // nothing waits: whoever asks then is the next try.)
+      const shut = this.conns.get(shard);
+      if (shut?.state === "waiting" && shut.shut?.gen === this.authGen) sub.error = shut.shut.error;
       this.subs.set(key, sub);
       index(this.subsByShard, shard, sub);
       index(this.subsByFn, fn, sub);
       this.recompute([sub]);
       const conn = this.ensure(shard);
       // A cached value may let the `sub` resume (nothing downloaded): it waits for the cache, briefly.
-      if (!sub.confirmed && !fresh && (this.offline || this.snapshots)) this.startLocal(sub);
+      if (!sub.confirmed && !sub.error && !fresh && (this.offline || this.snapshots)) this.startLocal(sub);
       if (!conn.ready && !sub.confirmed && !sub.local && !sub.localPending && !sub.httpFirst) this.maybeHttpFirst(conn, sub);
       if (this.subscribable(conn) && !sub.httpFirst && !sub.localPending && !conn.qids.has(sub.qid)) this.sendSub(conn, sub);
       if (sub.confirmed) this.persist([sub]);
@@ -2844,11 +2875,11 @@ export class EmberClient {
     void this.httpFirstQuery(conn, sub, abort?.signal, gen, idGen).then(
       (r) => {
         if (abort?.signal.aborted) return;
-        if (this.subs.get(sub.key) === sub && !sub.confirmed && !sub.error && gen === this.authGen && idGen === this.identityGen && r && accessKey(r.sentAs) === accessKey(this.token)) {
+        if (this.subs.get(sub.key) === sub && !sub.confirmed && (!sub.error || sub.error === conn.shut?.error) && gen === this.authGen && idGen === this.identityGen && r && accessKey(r.sentAs) === accessKey(this.token)) {
           // (Neither generation moves when a source goes from a token that does not say who it is to another one, or to none:
           // hence the token. The rest: `HttpFirstValue`'s fields but `value`.)
           const { value, sentAs: _, ...rest } = r;
-          Object.assign(sub, rest, { confirmed: { value }, authGen: gen, fromHttp: true });
+          Object.assign(sub, rest, { confirmed: { value }, authGen: gen, fromHttp: true, error: null });
           this.rumFirst(undefined, sub);
           sub.owner = tokenOwner(this.token);
           this.dropLocal(sub);
@@ -4027,7 +4058,8 @@ export class EmberClient {
     const known = conn.tokenNext === true && this.tokenKnown;
     conn.tokenNext = false;
     const ask = (fresh: boolean) => (known && !fresh && this.tokenKnown ? Promise.resolve(this.token) : this.fetchToken(fresh));
-    if (pipeline) {
+    const upgrade = this.options.tokenInUpgrade === true;
+    if (pipeline && !upgrade) {
       // Pipelined: the socket opens (DNS, TLS, upgrade) while the client still loads its storage (offline adapter,
       // clientId, pending queue); `hello` waits for both the load (it carries the clientId) and the token.
       const fresh = conn.freshNext === true;
@@ -4036,19 +4068,25 @@ export class EmberClient {
       // Handled below; never an unhandled rejection when this attempt is abandoned.
       tokenPromise.catch(() => undefined);
     } else {
-      try {
-        await this.init;
-        const fresh = conn.freshNext === true;
-        conn.freshNext = false;
-        tokenPromise = ask(fresh);
-        tokenPromise.catch(() => undefined);
-        // Serial mode: the socket opens only once the token is known.
-        await tokenPromise;
-      } catch (e) {
-        if (gen !== conn.gen) return;
-        this.report(new EmberError("auth_failed", `auth token fetch failed: ${(e as Error).message}`), { shard: conn.shard });
-        this.scheduleRetry(conn);
-        return;
+      const fresh = conn.freshNext === true;
+      conn.freshNext = false;
+      tokenPromise = this.init.then(() => ask(fresh));
+      for (;;) {
+        try {
+          // Serial mode: the socket opens only once the token is known.
+          await tokenPromise;
+          if (gen !== conn.gen || !upgrade || conn.startGen === this.authGen) break;
+        } catch (e) {
+          if (gen !== conn.gen) return;
+          if (!upgrade || conn.startGen === this.authGen) {
+            this.report(new EmberError("auth_failed", `auth token fetch failed: ${(e as Error).message}`), { shard: conn.shard });
+            this.scheduleRetry(conn);
+            return;
+          }
+        }
+        // What the socket is opened with has to be of who is signed in now: the source was replaced meanwhile.
+        conn.startGen = this.authGen;
+        tokenPromise = this.init.then(() => this.fetchToken());
       }
     }
     if (gen !== conn.gen || conn.ws) return;
@@ -4060,7 +4098,11 @@ export class EmberClient {
     let ws: WebSocketLike;
     try {
       conn.rumOpenAt = this.rumMark();
-      ws = new this.WS(`${this.wsBase}/ws?shard=${encodeURIComponent(conn.shard)}`);
+      const at = `${this.wsBase}/ws?shard=${encodeURIComponent(conn.shard)}`;
+      conn.offered = upgrade ? this.token : undefined;
+      conn.offerEnded = false;
+      ws = upgrade ? new this.WS(at, upgradeProtocols(this.token)) : new this.WS(at);
+      conn.shut = undefined;
     } catch (e) {
       this.report(new EmberError("connect_failed", (e as Error).message), { shard: conn.shard });
       this.scheduleRetry(conn);
@@ -4187,6 +4229,8 @@ export class EmberClient {
   /** Socket closed (by the server, the network or us): forget socket-scoped state and retry if still needed. */
   private onSocketGone(conn: Conn): void {
     this.detachSocket(conn);
+    // (Another token came between the refusal and the end of the socket.)
+    if (!conn.ws && this.reopens(conn)) return this.restart(conn, conn.attempt + 1);
     this.scheduleRetry(conn);
   }
 
@@ -4251,13 +4295,15 @@ export class EmberClient {
     }
   }
 
-  /** Close and reopen right away (identity change before `ready`, a refused `hello`), with the token known now. */
-  private restart(conn: Conn): void {
+  /** Close and reopen right away (identity change before `ready`, a refused `hello`), with the token known now. `attempt`: how many tries count. */
+  private restart(conn: Conn, attempt = 0): void {
     this.dropSocket(conn);
-    conn.tokenNext = true;
-    conn.attempt = 0;
-    if (this.needed(conn) && this.online && !this.closed) void this.connect(conn);
-    else {
+    conn.attempt = attempt;
+    if (this.needed(conn) && this.online && !this.closed) {
+      conn.tokenNext = true;
+      void this.connect(conn);
+    } else {
+      conn.tokenNext = false; // by the time it connects the token may have ended
       conn.state = this.online ? "idle" : "offline";
       this.emitState();
     }
@@ -5010,6 +5056,9 @@ export class EmberClient {
         if (m.code === "unauthenticated") {
           // Refused as revoked: a `hello` starts the socket over with a fresh token (instead of running signed out).
           if ((m.revoked === true || this.options.retryRefusedAuth) && this.restartRevoked(conn)) return;
+          conn.offerEnded = m.offered === true;
+          // About the token that was offered, and `hello` has a newer one: nothing is said of that. What comes next tells the rest.
+          if (m.offered && conn.offered !== conn.lastToken) return;
           this.refusedOn(conn);
           // The shard refused the hello's token: this socket runs signed out. Values cached for that identity are not
           // shown (its access may have been revoked) and are forgotten.
@@ -5017,6 +5066,17 @@ export class EmberClient {
           conn.as = null;
           if (refused) this.uncache(refused);
           for (const sub of this.shardSubs(conn.shard)) if (!sub.confirmed && sub.local?.source === "cache") this.forgetCached(sub);
+        }
+        if (m.code === "shard_refused") {
+          // The app does not let this caller reach the shard: said in place of a value, a cached one too. The socket ends, and is tried again later.
+          conn.shut = { token: (conn.offered === undefined ? conn.lastToken : conn.offered) ?? null, ended: conn.offerEnded === true || conn.tokenRefused === true, error: err, gen: this.authGen };
+          // (The source gave another while the socket was on its way.)
+          if (this.reopens(conn)) return this.restart(conn, conn.attempt + 1);
+          for (const sub of this.shardSubs(conn.shard)) {
+            if (!sub.confirmed && sub.local) this.forgetCached(sub);
+            sub.error = err;
+            this.recompute([sub]);
+          }
         }
         if (m.code === "bad_frame" && conn.ikRefusals) {
           conn.ikRefusals--; // a pipelined `resume.ik` refused by a server without "ident"; already resent
