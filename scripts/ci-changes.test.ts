@@ -123,7 +123,7 @@ describe("ci-changes", () => {
   });
 
   test("what only the static checks read runs the job `types` and nothing else", () => {
-    const files = ["knip.json", "scripts/any-allowlist.json", "scripts/check.ts", "scripts/check-any.ts", "scripts/check-turn-guard.test.ts", "scripts/local-passes.ts", "scripts/ci-changes.test.ts"];
+    const files = ["knip.json", "skills/ember/SKILL.md", "skills/ember/references/data.md", "scripts/any-allowlist.json", "scripts/check.ts", "scripts/check-any.ts", "scripts/check-turn-guard.test.ts", "scripts/local-passes.ts", "scripts/ci-changes.test.ts"];
     const on = (r: object) => Object.entries(r).filter(([, v]) => v === true).map(([k]) => k);
     for (const file of files) expect(on(detectChanges([file], workspaces)), file).toEqual(["types"]);
     // With a change of a package: that one's jobs, as without them.
