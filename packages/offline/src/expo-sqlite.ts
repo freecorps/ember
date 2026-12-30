@@ -137,14 +137,19 @@ export function loadExpoSqliteDelete(): ((name: string) => void) | null {
  * that it is given, so a WAL that no clean close had emptied stayed, with its rows.
  */
 function deleteAll(del: (name: string) => void, file: string): void {
-  for (const x of ["", ...SQLITE_COMPANIONS]) {
+  const errors: unknown[] = [];
+  const tryOne = (f: string) => {
     try {
-      del(file + x);
+      del(f);
     } catch (e) {
       // (`DatabaseNotFoundException`, on both platforms.)
-      if (!/not found/i.test(String((e as Error)?.message ?? e))) throw e;
+      if (!/not found/i.test(String((e as Error)?.message ?? e))) errors.push(e);
     }
-  }
+  };
+  tryOne(file);
+  // (One that stays does not keep the others.)
+  if (!errors.length) for (const x of SQLITE_COMPANIONS) tryOne(file + x);
+  if (errors.length) throw errors[0];
 }
 
 export interface ExpoSqliteStorageOptions extends OfflineOptions {

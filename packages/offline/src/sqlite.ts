@@ -75,7 +75,10 @@ const QUERIES_DDL = [
   `CREATE TABLE IF NOT EXISTS "_ember_local_holder" ("one" INTEGER PRIMARY KEY CHECK ("one" = 1), "tag" TEXT NOT NULL, "n" INTEGER NOT NULL) STRICT`,
 ];
 
-/** SQLite's `SQLITE_BUSY`, `SQLITE_LOCKED` and `SQLITE_PROTOCOL`, as the drivers word them. */
+/**
+ * SQLite's `SQLITE_BUSY`, `SQLITE_LOCKED` and `SQLITE_PROTOCOL` (in WAL mode, a race for the locks that another connection
+ * kept winning), as the drivers word them.
+ */
 const LOCKED = /is locked|locking protocol|SQLITE_(BUSY|LOCKED|PROTOCOL)/i;
 
 type ShardDb = { driver: SqlDriver & { close?(): void }; writer: ReturnType<typeof sqlReplicaWriter>; reader: BackendReader };

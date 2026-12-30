@@ -172,6 +172,22 @@ describe.skipIf(!hasBrowser)("offline storage in Chromium", () => {
     await ctx.close();
   }, 60_000);
 
+  it("opfs: clear() leaves no byte of a message in the files, in a storage whose name the pool encodes (#1012)", async () => {
+    kind = "opfs";
+    const ctx = await browser.newContext();
+    const name = `minha aplicação ${Date.now()}`;
+    const a = await open(ctx, name, true, [{ channel: "a", body: "a secret" }]);
+    await a.page.evaluate(() => (globalThis as any).t.sub("list", "messages:list", { channel: "a" }));
+    await waitSnap(a.page, "list", "s.status === 'success' && s.source === null");
+    await a.page.evaluate(() => (globalThis as any).t.flush());
+    const holding = () => a.page.evaluate((n) => (globalThis as any).t.holding(n, "a secret") as Promise<string[]>, name);
+    expect(await holding()).toHaveLength(1);
+    await a.page.evaluate(() => (globalThis as any).t.storage.clear());
+    expect(await holding()).toEqual([]);
+    expect(a.errors).toEqual([]);
+    await ctx.close();
+  }, 30_000);
+
   it("indexeddb: a follower's unawaited clear() then an update the leader already holds — the update lands after the clear", async () => {
     kind = "indexeddb";
     const ctx = await browser.newContext();

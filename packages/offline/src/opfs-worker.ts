@@ -77,6 +77,16 @@ const defaultSqlite3 = async (): Promise<Sqlite3Module> => {
   return await m.default();
 };
 
+/**
+ * The name under which the pool keeps a file: it encodes the one that a database is opened with (a space, an accent), and
+ * `unlink` answers `false` for one that is not encoded, as for any that it does not have. One with `#` or `?` it cuts there, and
+ * then every database of the storage is the same file, with the mutations that wait: that one is never deleted.
+ */
+function pooled(file: string): string {
+  if (/[#?]/.test(file)) throw new Error(`offline store: ${JSON.stringify(file)} cannot be deleted alone: do not use "#" or "?" in the name of an OPFS storage`);
+  return new URL(file, "file://localhost/").pathname;
+}
+
 /** Opens OPFS storage in this Worker (the leader's job). Call `close()` to release the files (pauses the VFS). */
 export async function openOpfsStore(options: OpfsWorkerOptions, loaded?: { pool?: SahPool }): Promise<OfflineStore> {
   const name = options.name ?? "ember";
@@ -127,8 +137,8 @@ export async function openOpfsStore(options: OpfsWorkerOptions, loaded?: { pool?
       grow();
       return db;
     },
-    // A shard left empty gives its file back to the pool. (`unlink` answers `false` for a name that it does not have.)
-    ...(p.unlink ? { remove: (n: string) => ["", ...SQLITE_COMPANIONS].forEach((x) => p.unlink!(`/${n}.db${x}`)) } : {}),
+    // A shard left empty gives its file back to the pool.
+    ...(p.unlink ? { remove: (n: string) => ["", ...SQLITE_COMPANIONS].forEach((x) => p.unlink!(pooled(`/${n}.db${x}`))) } : {}),
   });
   const close = store.close.bind(store);
   store.close = async () => {

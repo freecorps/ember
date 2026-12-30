@@ -487,7 +487,7 @@ describe("expo-sqlite", () => {
       override closeSync() {
         const wal = full ? readFileSync(`${this.path}-wal`) : null;
         super.closeSync();
-        if (wal) writeFileSync(`${this.path}-wal`, wal);
+        if (wal) for (const x of ["-wal", "-journal"]) writeFileSync(`${this.path}${x}`, wal);
       }
     }
     const s = expoSqliteStorage({
@@ -534,6 +534,8 @@ describe("expo-sqlite", () => {
     const srv = engineServer();
     await s.applyPatch(upd("org:1", srv.q("messages:list", { channel: "a" })));
     const be = (s as unknown as { backend: SqliteBackend }).backend;
+    // (`SQLITE_PROTOCOL`: another connection has the locks.)
+    for (const why of ["locking protocol", "SQLITE_PROTOCOL: sqlite3 result code 15"]) expect([be.discard("org:1", new Error(why)), asked]).toEqual([false, []]);
     expect(() => be.discard("org:1", new Error("disk I/O error"))).toThrow("currently open");
     expect(asked).toEqual([expect.stringMatching(/^m-\w+\.db$/)]);
     await s.close();
