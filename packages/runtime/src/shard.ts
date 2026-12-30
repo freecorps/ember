@@ -5138,6 +5138,16 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /** Puts a run into `entry` and (re)registers it in the read-set index. */
   private store(entry: QueryEntry, r: RunOutcome): void {
+    try {
+      this.fill(entry, r);
+    } catch (e) {
+      // Half filled, and with nobody to close it for: the next one to ask would get it as it is (#804).
+      if (!entry.subs.size) this.forget(entry.key);
+      throw e;
+    }
+  }
+
+  private fill(entry: QueryEntry, r: RunOutcome): void {
     if (this.unbumpedPass && r.json !== entry.json) entry.unbumpedAt = this.version;
     let known = this.knownTables.get(entry.fn);
     if (!known) this.knownTables.set(entry.fn, (known = new Set()));

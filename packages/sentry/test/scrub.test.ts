@@ -18,6 +18,19 @@ function setup() {
   return { queue, deps };
 }
 
+/**
+ * The CPU time of `f`, in ms. Not the clock's: a machine that runs every workspace's suite at once stretches that 17 times
+ * and more, and the work stays as it is (#278).
+ */
+const cpuMs = (f: () => void) => {
+  const before = process.cpuUsage();
+  f();
+  const { user, system } = process.cpuUsage(before);
+  return (user + system) / 1000;
+};
+/** About 80 ms for each of the inputs of 1 MiB on a laptop, linear in the size; a quadratic one takes minutes. */
+const staysLinear = (h: string) => expect(cpuMs(() => scrubE2ee({ message: h, extra: { [h.slice(0, 1000)]: h } })), h.slice(0, 12)).toBeLessThan(5000);
+
 describe("E2EE scrubbing at ingest", () => {
   it("envelopes, _e2ee, blind indexes and #k= keys never reach the queued event", async () => {
     const { queue, deps } = setup();
@@ -121,13 +134,8 @@ describe("E2EE scrubbing at ingest", () => {
       `"__e2ee${"\\".repeat(MiB / 2)}`,
       `"__e2ee"${" ".repeat(MiB)}`,
     ];
-    for (const h of hostile) {
-      const t = performance.now();
-      scrubE2ee({ message: h, extra: { [h.slice(0, 1000)]: h } });
-      // Generous for a loaded CI runner: the quadratic version took minutes on these inputs.
-      expect(performance.now() - t, h.slice(0, 12)).toBeLessThan(5000);
-    }
-  });
+    for (const h of hostile) staysLinear(h);
+  }, 60_000);
 
   it("blind indexes and envelopes with any whitespace (tabs, long runs) before or after the separator", () => {
     const e = scrubE2ee({ a: "_bi_email:\tEQHASH1", b: `_bi_email${" ".repeat(20)}=${" ".repeat(20)}EQHASH2`, c: `{"__e2ee"${" ".repeat(20)}:1,"ct":"CIPHERTEXTZ"}`, d: `{"__e2ee"\t\n:1,"ct":"CIPHERTEXTW"}` });
@@ -226,18 +234,8 @@ describe("E2EE scrubbing at ingest", () => {
       "\\\\u005f".repeat(MiB / 8),
       "&lowbar;".repeat(MiB / 8) + "bi&lowbar;x=",
     ];
-    for (const h of hostile) {
-      // The best of two runs: about 80 ms each on a laptop, linear in the size; a quadratic one takes minutes. One run
-      // alone can be stretched by a loaded machine (every workspace's suite at once), two rarely both are.
-      const times = [0, 1].map(() => {
-        const t = performance.now();
-        scrubE2ee({ message: h, extra: { [h.slice(0, 1000)]: h } });
-        return performance.now() - t;
-      });
-      expect(Math.min(...times), h.slice(0, 12)).toBeLessThan(5000);
-    }
-    // The per-input bound above is the linearity check; the test as a whole gets room for a machine running every
-    // workspace's suite at once (`bun run check`: ~17× slower here than alone, where it takes ~3 s).
+    for (const h of hostile) staysLinear(h);
+    // (Room for a machine running every workspace's suite at once: alone it takes some 2 s.)
   }, 60_000);
 
   it("a key is classified by its decoded name too: an escaped _bi_ or _e2ee key never lets its value through (CodeRabbit r4733881543)", () => {
