@@ -459,9 +459,10 @@ export class EmberQueryClient {
     const first = cursor === null;
     const query = this.queryAt(key);
     if (query && !first) {
-      if (this.regranted.has(query) && query.state.fetchMeta?.fetchMore) {
-        // One more page of a list that is being read again: not beside those of before. All of it again, which drops this one.
-        queueMicrotask(() => this.readAll(query));
+      if (query.state.fetchMeta?.fetchMore) {
+        // One more page of a list that is being read again, which TanStack stopped for it: not beside those of before. The list starts
+        // over, empty: a screen that asks for more whenever none is on its way would else stop every read, without end.
+        if (this.regranted.has(query)) queueMicrotask(() => this.startOver(query));
       } else if ((this.pagesUnder.get(query) ?? this.access) !== this.access) {
         return Promise.reject(new EmberError("identity_changed", "what the signed-in user may read changed while the list was read"));
       }
@@ -560,21 +561,23 @@ export class EmberQueryClient {
       // (Those whose claim moved have started over: `claimsChanged` runs first.)
       if (!list || (busy && q.state.data === undefined)) continue;
       // A disabled list is not read again, so nothing would say that it is old.
-      if (q.state.data === undefined || !q.isActive()) void qc.resetQueries({ predicate: (x) => x === q }).catch(() => {});
-      else this.readAll(q);
+      if (q.state.data === undefined || !q.isActive()) this.startOver(q);
+      else {
+        this.regranted.add(q);
+        qc.invalidateQueries({ predicate: (x) => x === q }).catch(() => {});
+      }
     }
   }
 
   /** How many times the token came to grant something else. */
   private access = 0;
-  /** Queries with a value read before the last time, until they have a new one. */
+  /** Queries with a value read before the last time, until they have a new one (of a live query: until the client tells of one). */
   private readonly regranted = new Set<Query>();
   /** The `access` that a list's pages are read under. */
   private readonly pagesUnder = new WeakMap<Query, number>();
 
-  private readAll(q: Query): void {
-    this.regranted.add(q);
-    this.queryClient?.invalidateQueries({ predicate: (x) => x === q }).catch(() => {});
+  private startOver(q: Query): void {
+    this.queryClient?.resetQueries({ predicate: (x) => x === q }).catch(() => {});
   }
 
   /** What `read` answers, asked again when the token came to grant something else meanwhile: the answer may be of before. */
@@ -723,7 +726,8 @@ export class EmberQueryClient {
     if (e.type === "removed") this.regranted.delete(e.query);
     else if (e.type === "updated" && this.regranted.has(e.query)) {
       const { type } = e.action;
-      if (type === "success" || type === "error") this.regranted.delete(e.query);
+      // (The `queryFn` of a live one answers with what the subscription has, which may be of before: `push` says when it is not.)
+      if (type === "error" || (type === "success" && !this.live.has(e.query.queryHash))) this.regranted.delete(e.query);
       // (At the first try that fails: TanStack's others take seconds.)
       if ((type === "error" || type === "failed") && e.query.state.data !== undefined) e.query.setState({ data: undefined, status: type === "error" ? "error" : "pending" });
     }
@@ -863,6 +867,7 @@ export class EmberQueryClient {
       if (s === l.stale) return;
       if (s.status !== "loading") l.stale = undefined;
     }
+    if (s.status === "success") this.regranted.delete(l.query);
     const waiting = l.fetching;
     if (waiting && s.status !== "loading") {
       l.fetching = undefined;

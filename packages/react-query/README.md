@@ -72,7 +72,8 @@ function Messages({ roomId }: { roomId: Id<"rooms"> }) {
   `@freecorps/ember-auth` uses for a change of organization): what is on the screen stays until its new value is here,
   `fromAuth` queries whose shard moved start over, and what is neither observed nor subscribed is removed.
   What cannot be read again, on a bad network too, is an error or loading without its old value, since nothing says that the new
-  claims may read it. A route's loader is not cancelled.
+  claims may read it. A route's loader is not cancelled. A list that you cancel yourself meanwhile (`cancelQueries`) keeps its
+  old pages until it is read again.
 - Needs `@tanstack/react-query` 5.89.0 or later (`emberAction` reads the `QueryClient` from the `mutationFn` context).
 
 Contracts: [`docs/design/contracts.md`](https://github.com/freecorps/ember/blob/main/docs/design/contracts.md),
