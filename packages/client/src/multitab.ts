@@ -55,7 +55,8 @@
 // goes out next; when the sender of the attempt out has left, a success (the outcome the shard's dedup would replay)
 // settles the waiting attempt without a resend, and anything else sends it (a refusal is that attempt's alone, never a
 // later one's). Server frames without a qid or mid (`authExpired`, qid-less `err`) go to
-// every tab of the group. The leader answers `ping` itself (it proves the leader is alive) and keeps its own heartbeat
+// every tab of the group, but for the refusal of a token before `ready`: that goes to the tabs that have it, and the
+// others are closed with 4101. The leader answers `ping` itself (it proves the leader is alive) and keeps its own heartbeat
 // on the real socket. It never forwards anything before the real `ready`: a tab's frames wait, and are then handled as
 // the shard would (an array frame without feature "batch", or a `resume.ik` without "ident", gets the qid-less
 // `bad_frame` the shard would send, so the client's pipelining fallbacks work unchanged).
@@ -950,6 +951,8 @@ class Leader {
   private stopped = false;
   /** The token that a tab brought last, for each of the latest users (`endOf`), whatever the shard. */
   private readonly lasts = new Map<string, { token: string; end: number | null }>();
+  /** The latest offers (`Member.protocols`) whose token was refused at the upgrade: a tab that comes with one again shares no socket with others. */
+  private readonly refusedOffers = new Set<string>();
 
   constructor(
     private readonly hub: MultiTab,
@@ -1262,7 +1265,8 @@ class Leader {
     const token = typeof hello.token === "string" ? hello.token : null;
     const identity = socketIdentityKey(token);
     const features = Array.isArray(hello.features) ? hello.features.map(String).join(",") : "";
-    const key = [m.url, hello.clientId, String(hello.protocol), features, identity].join("\n");
+    const offer = String(m.protocols);
+    const key = [m.url, hello.clientId, String(hello.protocol), features, identity, ...(this.refusedOffers.has(offer) ? [offer] : [])].join("\n");
     let g = this.groups.get(key);
     if (!g || g.closed) g = this.open(key, m.url, hello, identity, token, m.protocols);
     if (g.closed) return this.drop(m, { code: 1006, reason: "shared socket closed" }, false);
@@ -1918,7 +1922,11 @@ class Leader {
             // The shard refused the hello's token: this socket runs anonymous. The members that have that token are told
             // (each client treats its socket as signed out); nobody else joins it. (`offered`: the Worker did, of the upgrade's.)
             // The group stays (its members run anonymous on it) but is out of the map and never renewed.
-            // Nothing was said of another token of the same user: that tab leaves, and comes again on a socket with its own.
+            // Nothing was said of another token of the same user: that tab leaves, and tries again on another socket.
+            if (msg.offered === true) {
+              if (this.refusedOffers.size >= 50) this.refusedOffers.clear();
+              this.refusedOffers.add(String(g.protocols));
+            }
             g.refused = true;
             if (this.groups.get(g.key) === g) this.groups.delete(g.key);
             for (const m of [...g.members]) {

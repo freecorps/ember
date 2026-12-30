@@ -1278,6 +1278,10 @@ describe("multiTab: the leader's frames to the shard", () => {
       shared[0]!.onmessage!({ data: JSON.stringify(refusal) });
       await until(() => first.length > 0 && second.length > 0);
       expect([first, second]).toEqual([[refusal], [4101]]);
+      // The refused offer comes again first: the other tab does not join it.
+      await member(token("old"), token("new"));
+      await member(token("new"), token("new"));
+      expect(shared.slice(1).map((x) => x.protocols[1])).toEqual([token("old"), token("new")]);
     } finally {
       hub.close();
     }

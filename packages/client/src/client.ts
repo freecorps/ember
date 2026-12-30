@@ -5084,8 +5084,9 @@ export class EmberClient {
           const shut = (conn.shut = { token: (conn.offered === undefined ? conn.lastToken : conn.offered) ?? null, ended: conn.offerEnded === true || conn.tokenRefused === true, error: err, gen: conn.startGen ?? this.authGen });
           // (The source gave another while the socket was on its way.)
           if (this.reopens(conn)) return this.restart(conn, conn.attempt + 1);
-          // (Of the source before, and the one of now has not said who it is: `giveToken` goes on once it has.)
-          if (shut.gen === this.authGen || (this.tokenKnown || !this.authFetcher)) this.keptOut(conn, shut);
+          // (Else it is the source's before, and the one of now has not answered yet, which would have started the socket
+          // over: `giveToken` goes on once it has.)
+          if (shut.gen === this.authGen) this.keptOut(conn, shut);
         }
         if (m.code === "bad_frame" && conn.ikRefusals) {
           conn.ikRefusals--; // a pipelined `resume.ik` refused by a server without "ident"; already resent
