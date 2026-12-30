@@ -136,6 +136,7 @@ export * from "./components.ts";
 export { deterministicSection, envDeclarationOf, isUnsetUndefined, moduleEnv, setEnvSource, unsetIsUndefined, type EnvDeclaration, type EnvSource } from "./env.ts";
 export { actionRun, outsideAction, setActionScope, syncRun, syncValue, syncValues, type ActionScope, type SyncValue } from "./sync-value.ts";
 export * from "./channels.ts";
+export { admitsShard, type AdmitShard, type ShardAdmission } from "./admit-shard.ts";
 export type { AppOrigins, OriginProblem, OriginsInput } from "./origins.ts";
 export * from "./dashboard.ts";
 export * from "./http.ts";
