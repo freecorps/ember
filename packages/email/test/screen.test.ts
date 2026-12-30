@@ -1,6 +1,7 @@
 // hooks.onScreen: the app's filter judges an inbound message in the email() handler, before anything is stored.
+// hooks.onRoute: the app refuses one by its recipient, before its body is read.
 import { createFunctionHandle } from "@freecorps/ember-server";
-import { beforeEach, describe, expect, test } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 import { email, screenVerdictOf } from "../src/index.ts";
 import { screenHeaders } from "../src/component.ts";
 import { inboxHarness, probe } from "./harness.ts";
@@ -12,7 +13,7 @@ const threads = (h: H) => h.query("@email/lib:threads", { mailbox: "support" }).
 const thread = (h: H, id: string) => h.query("@email/lib:thread", { threadId: id });
 
 /** Drives the component's email() hook with a raw message (an HTML body and a PDF attachment when asked). */
-async function deliver(h: H, o: { from: string; subject?: string; dmarc?: string; inReplyTo?: string; attach?: boolean; html?: string }) {
+async function deliver(h: H, o: { from: string; subject?: string; dmarc?: string; inReplyTo?: string; attach?: boolean; html?: string; to?: string; unread?: boolean }) {
   const boundary = "b0undary";
   const raw = [
     `Authentication-Results: mx.cloudflare.net; dkim=pass; dmarc=${o.dmarc ?? "pass"} header.from=x; spf=pass`,
@@ -35,7 +36,9 @@ async function deliver(h: H, o: { from: string; subject?: string; dmarc?: string
   ].join("\r\n");
   const bytes = new TextEncoder().encode(raw);
   let rejected: string | null = null;
-  const msg = { from: o.from.replace(/.*<|>.*/g, ""), to: "support@acme.test", headers: new Headers(), raw: new Response(bytes).body!, rawSize: bytes.length, setReject: (r: string) => void (rejected = r), forward: async () => ({}), reply: async () => ({}) };
+  // `unread`: the body must not be read.
+  const body = o.unread ? new ReadableStream({ pull: () => Promise.reject(new Error("the body was read")) }, { highWaterMark: 0 }) : new Response(bytes).body!;
+  const msg = { from: o.from.replace(/.*<|>.*/g, ""), to: o.to ?? "support@acme.test", headers: new Headers(), raw: body, rawSize: bytes.length, setReject: (r: string) => void (rejected = r), forward: async () => ({}), reply: async () => ({}) };
   await (email as any).email.handler(h.ctxFor("@email/lib:send"), msg);
   return rejected as string | null;
 }
@@ -43,6 +46,8 @@ async function deliver(h: H, o: { from: string; subject?: string; dmarc?: string
 beforeEach(() => {
   probe.screen = () => null;
   probe.screened = [];
+  probe.route = () => null;
+  probe.routed = [];
 });
 
 describe("hooks.onScreen", () => {
@@ -162,6 +167,71 @@ describe("hooks.onScreen", () => {
     expect(msgs).toHaveLength(3);
     expect(msgs.map((m) => m.spam?.reason ?? null)).toEqual(["filter", "filter", null]);
     expect(threads(h)).toHaveLength(1);
+  });
+});
+
+describe("hooks.onRoute", () => {
+  const onRoute = createFunctionHandle("hooks:route");
+  const routed = () => screened({ hooks: { ...hooks, onRoute } });
+
+  test("gets the envelope recipient in lower case and the mailbox, the catch-all's too; null files the message", async () => {
+    const h = routed();
+    h.mutate("@email/lib:upsertMailbox", { name: "support", address: "support@acme.test", catchAll: true });
+    expect(await deliver(h, { from: "a@user.test", subject: "one", to: "Support+Tag@Acme.test" })).toBeNull();
+    expect(await deliver(h, { from: "b@user.test", subject: "two", to: "Gone-1@acme.test" })).toBeNull();
+    expect(probe.routed).toEqual([
+      { to: "support+tag@acme.test", mailbox: "support" },
+      { to: "gone-1@acme.test", mailbox: "support" },
+    ]);
+    expect(probe.screened).toHaveLength(2);
+    expect(threads(h)).toHaveLength(2);
+    // An address that nothing takes is refused as before, and the hook is not asked.
+    expect(await deliver(h, { from: "c@user.test", to: "x@other.test" })).toBe("Address not found");
+    expect(probe.routed).toHaveLength(2);
+  });
+
+  test("reject: refused before the body is read, whatever the sender rules say", async () => {
+    const h = routed();
+    h.mutate("@email/lib:setSenderRule", { pattern: "friend@user.test", action: "allow", mailbox: "support" });
+    h.mutate("@email/lib:setSenderRule", { pattern: "spam.test", action: "spam", mailbox: "support" });
+    h.mutate("@email/lib:setSenderRule", { pattern: "bad.test", action: "reject", mailbox: "support" });
+    probe.route = () => ({ reject: true });
+    for (const from of ["friend@user.test", "x@spam.test", "x@bad.test", "new@user.test"]) expect(await deliver(h, { from, unread: true }), from).toBe("Message rejected");
+    expect(threads(h)).toHaveLength(0);
+    expect(probe.screened).toHaveLength(0);
+    expect(h.query("@email/lib:senderRules", { mailbox: "support" }).page.map((r: any) => r.hits)).toEqual([0, 0, 0]);
+    // The rules still decide once it says nothing.
+    probe.route = () => ({ reject: false });
+    expect(await deliver(h, { from: "friend@user.test" })).toBeNull();
+    expect(await deliver(h, { from: "x@bad.test" })).toBe("Message rejected");
+    expect(threads(h).map((t) => t.status)).toEqual(["open"]);
+  });
+
+  test("a throw, or an answer that is none of its own, is logged and refuses nothing; no answer is no", async () => {
+    const h = routed();
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const answers: Array<() => unknown> = [
+        () => {
+          throw new Error("app bug");
+        },
+        () => "reject",
+        () => true,
+        () => ({ reject: "yes" }),
+        () => ({ action: "reject" }),
+      ];
+      for (const [i, answer] of answers.entries()) {
+        probe.route = answer;
+        expect(await deliver(h, { from: `s${i}@user.test`, subject: `s${i}` }), `answer ${i}`).toBeNull();
+        expect(error, `answer ${i}`).toHaveBeenCalledTimes(i + 1);
+      }
+      probe.route = () => undefined;
+      expect(await deliver(h, { from: "last@user.test", subject: "last" })).toBeNull();
+      expect(error).toHaveBeenCalledTimes(answers.length);
+      expect(threads(h)).toHaveLength(answers.length + 1);
+    } finally {
+      error.mockRestore();
+    }
   });
 });
 

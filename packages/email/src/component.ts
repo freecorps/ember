@@ -71,9 +71,10 @@ export type EmailInstallConfig = {
    * Functions of whoever writes this config, by a reference (`internal.support.onInbound`; `ConfigFunction`). A handle
    * (`createFunctionHandle(...)`) names the app's, also when a component installs this one. `onInbound` and `onEvent`: mutations
    * called in the same transaction as the message or event. `onScreen`: an action that judges an inbound message
-   * before it is filed (content filters, reputation lookups), see `InboundScreenInput`.
+   * before it is filed (content filters, reputation lookups), see `InboundScreenInput`. `onRoute`: a query that may
+   * refuse a message by its recipient, before its body is read and before the sender rules, see `InboundRouteInput`.
    */
-  hooks?: { onInbound?: ConfigFunction<"mutation">; onEvent?: ConfigFunction<"mutation">; onScreen?: ConfigFunction<"action"> };
+  hooks?: { onInbound?: ConfigFunction<"mutation">; onEvent?: ConfigFunction<"mutation">; onScreen?: ConfigFunction<"action">; onRoute?: ConfigFunction<"query"> };
   /** How long the email() handler waits for `hooks.onScreen` before it files the message as if there were none (default 5000 ms). */
   screenTimeoutMs?: number;
   /** Default layout for stored templates without one. */
@@ -140,7 +141,7 @@ const configV = v.optional(
     rateLimit: v.optional(v.object({ rate: v.number(), period: v.number(), capacity: v.optional(v.number()) })),
     maxAttempts: v.optional(v.number()),
     spamPerHour: v.optional(v.number()),
-    hooks: v.optional(v.object({ onInbound: v.optional(configFunction("mutation")), onEvent: v.optional(configFunction("mutation")), onScreen: v.optional(configFunction("action")) })),
+    hooks: v.optional(v.object({ onInbound: v.optional(configFunction("mutation")), onEvent: v.optional(configFunction("mutation")), onScreen: v.optional(configFunction("action")), onRoute: v.optional(configFunction("query")) })),
     screenTimeoutMs: v.optional(v.number()),
     layout: v.optional(v.any()),
     replyToken: v.optional(v.boolean()),
@@ -844,6 +845,15 @@ type SenderRuleDoc = { _id: GenericId<"senderRules">; mailbox: string; pattern: 
 export type SenderRule = Omit<SenderRuleDoc, "mailbox"> & { _creationTime?: number; mailbox: string | null };
 /** A screening decision: the rule that decided and which of the message's senders it matched. */
 export type SenderVerdict = { action: SenderAction; rule: SenderRule; sender: "from" | "replyTo" | "envelope"; email: string };
+
+/**
+ * What `hooks.onRoute` gets: the envelope recipient in lower case, a plus tag included (`support+x@…`), and the mailbox it
+ * was routed to: the one with that address, else the catch-all of its domain.
+ */
+export type InboundRouteInput = { to: string; mailbox: string };
+
+/** The answer of `hooks.onRoute`: `{ reject: true }` refuses the message; `null` (or nothing) lets it go on. */
+export type InboundRouteVerdict = { reject: boolean } | null;
 
 /**
  * What `hooks.onScreen` gets (as `{ message }`): an inbound message after routing and the sender rules, before
@@ -3188,6 +3198,11 @@ async function onEmail(ctx: ActCtx, message: import("@freecorps/ember-server").I
     message.setReject("Address not found");
     return;
   }
+  // The app's word on the recipient: before the body is read, and whatever a sender rule would say.
+  if (c.hooks?.onRoute && (await routeRefused(ctx, named(c.hooks.onRoute), { to: message.to.toLowerCase(), mailbox: route.mailbox }))) {
+    message.setReject("Message rejected");
+    return;
+  }
   const bytes = new Uint8Array(await new Response(message.raw).arrayBuffer());
   const p = await parseInbound(bytes);
   const from = p.from ?? { email: message.from.toLowerCase() };
@@ -3479,6 +3494,20 @@ export function screenHeaders(headers: ReadonlyArray<{ key: string; value: strin
     out.push({ key: h.key, value });
   }
   return out;
+}
+
+/** Whether `hooks.onRoute` refuses the message. A throw or an unknown answer does not: the message goes on as if there were no hook. */
+async function routeRefused(ctx: ActCtx, hook: string, input: InboundRouteInput): Promise<boolean> {
+  try {
+    const r = (await ctx.runQuery(unsafeRef<"query">(hook), input)) as InboundRouteVerdict;
+    // (A query that returns nothing answers `null` too.)
+    if (r === null) return false;
+    if (typeof r === "object" && typeof r.reject === "boolean") return r.reject;
+    console.error(`ember email: onRoute hook answered an unknown shape for a message to ${input.mailbox}; not refused`);
+  } catch (e) {
+    console.error(`ember email: onRoute hook failed for a message to ${input.mailbox}: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  return false;
 }
 
 /**

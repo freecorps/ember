@@ -2741,7 +2741,7 @@ Ember provides the building blocks (component and domain onboarding). The produc
 
 ```ts
 // ember/ember.config.ts
-export default defineApp().use(email, { config: { domains?, rateLimit?: { rate, period, capacity? }, hooks?: { onInbound?, onEvent? }, shard?, transport?: "binding" | "rest", binding?: "EMAIL", maxAttempts?: 5, spamPerHour?: 20, maxInboundBytes?, storeRaw?, layout? } });
+export default defineApp().use(email, { config: { domains?, rateLimit?: { rate, period, capacity? }, hooks?: { onInbound?, onEvent?, onScreen?, onRoute? }, shard?, transport?: "binding" | "rest", binding?: "EMAIL", maxAttempts?: 5, spamPerHour?: 20, maxInboundBytes?, storeRaw?, layout? } });
 const email = new Email(components.email);
 email.send(ctx, { from, to, cc?, bcc?, replyTo?, subject?, html?, text?, headers?, attachments?: [{ filename, contentType, file }], template?: { name, data }, tags?, idempotencyKey?, sendAt?, project? });
 ```
