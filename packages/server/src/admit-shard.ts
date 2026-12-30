@@ -53,7 +53,10 @@ export async function admitsShard(admit: AdmitShard, identity: Identity | null, 
   return (await admit(identity && ownIdentity(identity), { ...r, kind: r.shard.slice(0, at), key: r.shard.slice(at + 1) })) === true;
 }
 
-/** @internal `ShardAdmission.ipKey` of an address. */
+/**
+ * What to count callers by: the address, but for IPv6 its /64, since one customer has all the addresses of one. `"unknown"` without
+ * an address. `ShardAdmission.ipKey`, for the other limits of an app: `addressKey(request.headers.get("cf-connecting-ip"))`.
+ */
 export function addressKey(ip: string | null): string {
   if (!ip) return "unknown";
   if (!ip.includes(":")) return ip;
