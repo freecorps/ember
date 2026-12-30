@@ -1653,7 +1653,13 @@ export class OfflineStore implements StorageAdapter {
       entry = await this.backend.commit(shard, { all: true, drop: [...mine.map((r) => r.key), markOf(shard)], delete: rows, ...now });
     } catch (e) {
       // A damaged file (#1012): every `clear()` would fail on it, and what was stored would never go.
-      if (!(await this.backend.discard?.(shard, e))) throw e;
+      let gone: boolean | undefined;
+      try {
+        gone = await this.backend.discard?.(shard, e);
+      } catch (d) {
+        throw new Error(`offline store: what is stored of shard ${JSON.stringify(shard)} could be neither emptied nor deleted: ${(d as Error)?.message ?? d}`, { cause: e });
+      }
+      if (!gone) throw e;
     }
     this.forget(shard);
     this.entries.set(shard, entry || null);

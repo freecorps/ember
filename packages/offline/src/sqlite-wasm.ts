@@ -94,7 +94,7 @@ export interface SqliteWasmStorageOptions extends OfflineOptions {
   open: (name: string) => WasmSqliteDatabase;
   /** Shard databases kept open at once (least recently used closed first). Default 8. */
   maxOpenShards?: number;
-  /** Deletes a (closed) database by name, e.g. `(n) => poolUtil.unlink(`/${n}.db`)`: a shard left empty goes. */
+  /** Deletes a (closed) database by name, with its `-journal` and `-wal` (`SqliteStorageOptions.remove`), e.g. with `poolUtil.unlink`. */
   remove?: (name: string) => void;
 }
 

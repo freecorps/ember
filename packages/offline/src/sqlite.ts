@@ -34,7 +34,11 @@ import { entriesByKey, entryAfter, follows, heldIds, inStep, isBehind, type Back
 import { createOfflineStorage, type OfflineOptions, type OfflineStore } from "./store.ts";
 
 export type OpenSqlite = (name: string) => SqlDriver & { close?(): void };
-/** Deletes a database by name (closed first by the backend). Synchronous: the name may be opened again right after. */
+/**
+ * Deletes a database by name (closed first by the backend), with what SQLite keeps beside it (`SQLITE_COMPANIONS`): after a
+ * failure there may be rows in those too. Synchronous: the name may be opened again right after. It throws when something
+ * stays, and not when there is nothing to delete.
+ */
 export type RemoveSqlite = (name: string) => void;
 
 export interface SqliteStorageOptions extends OfflineOptions {
@@ -44,9 +48,16 @@ export interface SqliteStorageOptions extends OfflineOptions {
   open: OpenSqlite;
   /** Shard databases kept open at once (least recently used closed first). Default 8. */
   maxOpenShards?: number;
-  /** Deletes a database by name: a shard left empty has its database removed. Without it, empty databases stay. */
+  /**
+   * Deletes a database by name: a shard left empty has its database removed, and `clear()` that of one it can neither open nor
+   * empty. Without it, both stay. Not for files that other connections of yours have open: one of them would go on
+   * with a file that is no longer there, and with what it held.
+   */
   remove?: RemoveSqlite;
 }
+
+/** What SQLite adds to the name of a database for the files that it keeps beside it. */
+export const SQLITE_COMPANIONS = ["-wal", "-shm", "-journal"] as const;
 
 /** Commits that freed pages before an `incremental_vacuum` (of at most `VACUUM_PAGES` pages). */
 export const VACUUM_EVERY = 32;
@@ -64,8 +75,8 @@ const QUERIES_DDL = [
   `CREATE TABLE IF NOT EXISTS "_ember_local_holder" ("one" INTEGER PRIMARY KEY CHECK ("one" = 1), "tag" TEXT NOT NULL, "n" INTEGER NOT NULL) STRICT`,
 ];
 
-/** SQLite's `SQLITE_BUSY` and `SQLITE_LOCKED`, as the drivers word them. */
-const LOCKED = /is locked|SQLITE_(BUSY|LOCKED)/i;
+/** SQLite's `SQLITE_BUSY`, `SQLITE_LOCKED` and `SQLITE_PROTOCOL`, as the drivers word them. */
+const LOCKED = /is locked|locking protocol|SQLITE_(BUSY|LOCKED|PROTOCOL)/i;
 
 type ShardDb = { driver: SqlDriver & { close?(): void }; writer: ReturnType<typeof sqlReplicaWriter>; reader: BackendReader };
 

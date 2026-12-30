@@ -295,6 +295,25 @@ describe("opfs storage (Node wiring over SQLite-Wasm)", () => {
     await again.close();
   });
 
+  it("a shard left empty leaves none of the files that SQLite keeps beside a database in the pool either (#1012)", async () => {
+    const opfs = fakeOpfs();
+    const srv = engineServer();
+    srv.m("messages:send", { channel: "a", body: "hi" });
+    const list = srv.q("messages:list", { channel: "a" });
+    const args = { channel: "a" };
+    const name = `e-${Math.random().toString(36).slice(2)}`;
+    const s = await openOpfsStore({ name, schema, queries: offlineQueries, sqlite3: async () => opfs.module() });
+    await s.load();
+    const { files } = opfs.dir(name)!;
+    const main = [...files];
+    await s.applyPatch({ shard: "org:1", fn: "messages:list", args, argsJson: stableStringify(args), value: list, version: 1 });
+    const db = [...files].find((f) => !main.includes(f))!;
+    files.add(`${db}-journal`).add(`${db}-wal`);
+    await s.clear();
+    expect([...files]).toEqual(main);
+    await s.close();
+  });
+
   it("shards opened while the pool grows top it up again once that growth settles; close waits for it", async () => {
     const opfs = fakeOpfs();
     const srv = engineServer();

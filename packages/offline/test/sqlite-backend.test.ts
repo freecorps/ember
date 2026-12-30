@@ -332,6 +332,7 @@ describe("empty shard databases go; new ones vacuum incrementally", () => {
       const { s, list, make, damaged, left } = await device(harm);
       await s.clear();
       expect(left()).toEqual([]);
+      expect((s as unknown as { backend: SqliteBackend }).backend.storedShards()).toEqual([]);
       expect((await s.persistPending.load()).map((r) => r.mid)).toEqual(["x"]);
       await s.applyPatch(upd("org:1", list, 2));
       expect(left()).toEqual([damaged]);
@@ -471,6 +472,73 @@ describe("empty shard databases go; new ones vacuum incrementally", () => {
 });
 
 describe("expo-sqlite", () => {
+  it("clear() on a full disk takes the WAL too, which that close could not empty: up to 57 expo-sqlite deletes the one file it is given (#1012)", async () => {
+    const dir = tmp();
+    let [full, stuck] = [false, false];
+    /** One whose disk is full: no statement runs, and the checkpoint of a close fails, so that SQLite leaves the WAL. */
+    class Disk extends NodeExpoDatabase {
+      constructor(private readonly path: string) {
+        super(path);
+      }
+      override prepareSync(sql: string) {
+        if (full && !this.path.endsWith("m.db")) throw new Error("database or disk is full");
+        return super.prepareSync(sql);
+      }
+      override closeSync() {
+        const wal = full ? readFileSync(`${this.path}-wal`) : null;
+        super.closeSync();
+        if (wal) writeFileSync(`${this.path}-wal`, wal);
+      }
+    }
+    const s = expoSqliteStorage({
+      schema,
+      queries: offlineQueries,
+      name: "m",
+      openDatabaseSync: (n) => new Disk(join(dir, n)),
+      deleteDatabaseSync: (n) => {
+        if (!readdirSync(dir).includes(n)) throw new Error(`Database '${join(dir, n)}' not found`);
+        if (stuck && n.endsWith("-wal")) throw new Error(`Unable to delete the database file for '${n}' database`);
+        rmSync(join(dir, n));
+      },
+    });
+    const left = () => readdirSync(dir).filter((f) => !/^m\.db/.test(f));
+    const told = () => readdirSync(dir).filter((f) => readFileSync(join(dir, f)).includes("a secret"));
+    const srv = engineServer();
+    srv.m("messages:send", { channel: "a", body: "a secret" });
+    await s.load();
+    await s.applyPatch(upd("org:1", srv.q("messages:list", { channel: "a" })));
+    [full, stuck] = [true, true];
+    const why = await s.clear().then(() => null, (e: Error) => e);
+    expect([why?.message, (why?.cause as Error | undefined)?.message]).toEqual([expect.stringContaining("Unable to delete the database file"), "database or disk is full"]);
+    expect(told()).toEqual([expect.stringMatching(/^m-\w+\.db-wal$/)]);
+    stuck = false;
+    await s.clear();
+    expect([told(), left()]).toEqual([[], []]);
+    await s.close();
+  });
+
+  it("one that is open elsewhere is refused by expo-sqlite, and keeps its WAL", async () => {
+    const asked: string[] = [];
+    const dir = tmp();
+    const s = expoSqliteStorage({
+      schema,
+      queries: offlineQueries,
+      name: "m",
+      openDatabaseSync: (n) => new NodeExpoDatabase(join(dir, n)),
+      deleteDatabaseSync: (n) => {
+        asked.push(n);
+        throw new Error(`Unable to delete database '${n}' that is currently open. Close it prior to deletion.`);
+      },
+    });
+    await s.load();
+    const srv = engineServer();
+    await s.applyPatch(upd("org:1", srv.q("messages:list", { channel: "a" })));
+    const be = (s as unknown as { backend: SqliteBackend }).backend;
+    expect(() => be.discard("org:1", new Error("disk I/O error"))).toThrow("currently open");
+    expect(asked).toEqual([expect.stringMatching(/^m-\w+\.db$/)]);
+    await s.close();
+  });
+
   it("prepares each statement once, and only the replica databases use synchronous = NORMAL", async () => {
     const srv = engineServer();
     for (let i = 0; i < 5; i++) srv.m("messages:send", { channel: "a", body: `m${i}` });

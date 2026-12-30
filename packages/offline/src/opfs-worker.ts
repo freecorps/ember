@@ -18,6 +18,7 @@
 
 import { serveStorage, type Endpoint, type Served } from "./remote.ts";
 import { sqliteWasmStorage, type WasmSqliteDatabase } from "./sqlite-wasm.ts";
+import { SQLITE_COMPANIONS } from "./sqlite.ts";
 import type { OfflineOptions, OfflineStore } from "./store.ts";
 import { coordinateTabs, type LockManagerLike, type TabCoordinator, type TabRole } from "./tabs.ts";
 
@@ -126,8 +127,8 @@ export async function openOpfsStore(options: OpfsWorkerOptions, loaded?: { pool?
       grow();
       return db;
     },
-    // A shard left empty gives its file back to the pool.
-    ...(p.unlink ? { remove: (n: string) => void p.unlink!(`/${n}.db`) } : {}),
+    // A shard left empty gives its file back to the pool. (`unlink` answers `false` for a name that it does not have.)
+    ...(p.unlink ? { remove: (n: string) => ["", ...SQLITE_COMPANIONS].forEach((x) => p.unlink!(`/${n}.db${x}`)) } : {}),
   });
   const close = store.close.bind(store);
   store.close = async () => {
