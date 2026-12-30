@@ -497,6 +497,22 @@ function applyEarlyEvents(ctx: Ctx, emailId: GenericId<"emails">, messageId: str
   }
 }
 
+/** The event id of a bounce that the answer to the send said (it names no recipient: a sensitive email keeps it as it is). */
+const saidBounce = (messageId: string, recipient: string) => `${messageId}:bounced:${sha256Hex(recipient).slice(0, 16)}`;
+
+/**
+ * Bounces that the answer to the send said, as events `applyEarlyEvents` takes. Not one whose own event is here already
+ * (with its recipient, of a sensitive email too: it is stripped only once `finish` has said whose event it is).
+ */
+function storeSaidBounces(ctx: Ctx, messageId: string, recipients: string[]): void {
+  if (!recipients.length) return;
+  const known = new Set(ctx.db.query("events").withIndex("by_message", (q) => q.eq("messageId", messageId)).collect().filter((ev) => ev.type === "bounced" && ev.bounceType !== "soft").map((ev) => ev.recipient));
+  for (const recipient of new Set(recipients.map((r) => r.trim().toLowerCase()))) {
+    if (!recipient || known.has(recipient)) continue;
+    ctx.db.insert("events", { eventId: saidBounce(messageId, recipient), messageId, type: "bounced", recipient, terminal: true, at: ctx.now, receivedAt: ctx.now, bounceType: "hard", raw: {} });
+  }
+}
+
 /** The row that a sensitive email left for the late events of its provider id. */
 function goneEmail(ctx: Ctx, messageId: string): SensitiveDoc | null {
   return (ifReady(() => ctx.db.query("sensitive").withIndex("by_message", (q) => q.eq("messageId", messageId)).first()) ?? null) as SensitiveDoc | null;
@@ -683,7 +699,7 @@ async function deliver(ctx: ActCtx, emailId: string) {
   for (let round = 0; ; round++) {
     try {
       const r = await transport.send(msg);
-      await ctx.runMutation(unsafeRef<"mutation">("lib:finish"), { emailId, outcome: "sent", messageId: r.messageId, ...(dropped.length ? { droppedHeaders: dropped } : {}) });
+      await ctx.runMutation(unsafeRef<"mutation">("lib:finish"), { emailId, outcome: "sent", messageId: r.messageId, ...(r.bounced?.length ? { bounced: r.bounced } : {}), ...(r.suppressed?.length ? { suppressed: r.suppressed } : {}), ...(dropped.length ? { droppedHeaders: dropped } : {}) });
       return { messageId: r.messageId };
     } catch (err) {
       const t = err instanceof TransportError ? err : new TransportError((err as Error)?.message ?? String(err), "E_UNKNOWN", false);
@@ -762,7 +778,7 @@ function applyEvent(ctx: Ctx, ev: DeliveryEvent, used: () => boolean) {
     const before = ctx.db.query("events").withIndex("by_event", (q) => q.eq("eventId", kept.eventId)).first();
     if (before) return seenAgain(ctx, before);
   }
-  const id = ctx.db.insert("events", {
+  const doc = {
     eventId: kept.eventId,
     ...(e ? { emailId: e._id } : {}),
     messageId: ev.messageId,
@@ -775,7 +791,13 @@ function applyEvent(ctx: Ctx, ev: DeliveryEvent, used: () => boolean) {
     ...(ev.bounceType ? { bounceType: ev.bounceType } : {}),
     ...(ev.smtpStatus ? { smtpStatus: ev.smtpStatus } : {}),
     raw: kept.raw,
-  });
+  };
+  if (e && ev.type === "bounced" && ev.bounceType !== "soft" && ev.recipient) {
+    // The answer to the send said this bounce, and it was applied then: its event only brings the details.
+    const said = ctx.db.query("events").withIndex("by_event", (q) => q.eq("eventId", saidBounce(ev.messageId, ev.recipient!))).first();
+    if (said) return ctx.db.patch(said._id, doc), { duplicate: true };
+  }
+  const id = ctx.db.insert("events", doc);
   if (!e) {
     // It may be of a sensitive send whose `finish` has not come: then that strips it, and if none comes it is deleted.
     if (used()) {
@@ -1957,6 +1979,9 @@ export const emailFunctions = {
         error: v.optional(errorV),
         retryInMs: v.optional(v.number()),
         droppedHeaders: v.optional(v.array(v.string())),
+        /** What the answer to the send said of its recipients (`SendResult` of a transport). */
+        bounced: v.optional(v.array(v.string())),
+        suppressed: v.optional(v.array(v.string())),
       },
       handler: (ctx, a) => {
         const e = ctx.db.get(a.emailId);
@@ -1968,12 +1993,18 @@ export const emailFunctions = {
           // (`failed`: an ordinary one with no `to` left is `suppressed`, by a later try.)
           if (hidden && e.status === "failed" && !e.messageId && a.messageId) {
             ctx.db.patch(a.emailId, { messageId: a.messageId });
+            storeSaidBounces(ctx as unknown as Ctx, a.messageId, a.bounced ?? []);
             applyEarlyEvents(ctx as unknown as Ctx, a.emailId, a.messageId, true);
           }
           return null;
         }
         const error = a.error && hidden ? { code: a.error.code, message: NOT_KEPT } : a.error;
-        const extra = a.droppedHeaders?.length && !hidden ? { droppedHeaders: a.droppedHeaders } : {};
+        const extra = hidden
+          ? {}
+          : {
+              ...(a.droppedHeaders?.length ? { droppedHeaders: a.droppedHeaders } : {}),
+              ...(a.suppressed?.length ? { suppressed: [...new Set([...(e.suppressed ?? []), ...a.suppressed.map((r) => r.trim().toLowerCase())])] } : {}),
+            };
         if (a.outcome === "sent") {
           ctx.db.patch(a.emailId, { status: "sent", messageId: a.messageId!, sentAt: ctx.now, error: undefined, ...extra });
           // The thread's message of this email, looked up once for the timeline event and the Message-ID below.
@@ -1985,7 +2016,8 @@ export const emailFunctions = {
           const mid = normalizeMessageId(a.messageId);
           if (out && mid && !out.messageIdHeader) ctx.db.patch(out._id, { messageIdHeader: mid, messageIdRaw: bareMessageId(a.messageId)! });
           // Events can arrive before `finish` commits (the provider is fast): apply the ones already stored, exactly
-          // as `applyEvent` would have (status, suppression, onEvent hook).
+          // as `applyEvent` would have (status, suppression, onEvent hook), with the bounces the answer itself said.
+          storeSaidBounces(ctx as unknown as Ctx, a.messageId!, a.bounced ?? []);
           applyEarlyEvents(ctx as unknown as Ctx, a.emailId, a.messageId!, hidden);
           forget(ctx as unknown as Ctx, e as EmailDoc);
         } else if (a.outcome === "failed" || ((hidden && ifReady(() => sensitiveRow(ctx, e))?.content?.deadline) || Infinity) <= ctx.now + (a.retryInMs ?? 30_000)) {

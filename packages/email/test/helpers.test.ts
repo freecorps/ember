@@ -216,10 +216,13 @@ describe("transports", () => {
 
     const bodies: any[] = [];
     const rest = restTransport({ accountId: "a", apiToken: "t", fetch: (async (_: string, init: RequestInit) => (bodies.push(JSON.parse(String(init.body))), Response.json({ success: true, result: { message_id: "m" } }))) as typeof fetch });
-    await rest.send({ ...msg, attachments: [file, { ...logo, content: "AQI=" }] });
+    // (`inline` needs a content id in the REST API, and an `attachment` has none.)
+    await rest.send({ ...msg, attachments: [file, { ...logo, content: "AQI=" }, { ...file, disposition: "inline" }, { ...file, contentId: "x" }] });
     expect(bodies[0].attachments).toEqual([
       { filename: "a.bin", type: "application/octet-stream", disposition: "attachment", content },
       { filename: "logo.png", type: "image/png", disposition: "inline", content_id: "logo", content: "AQI=" },
+      { filename: "a.bin", type: "application/octet-stream", disposition: "attachment", content },
+      { filename: "a.bin", type: "application/octet-stream", disposition: "attachment", content },
     ]);
   });
 
@@ -237,6 +240,16 @@ describe("transports", () => {
     expect(seen[0].url).toBe("https://api.cloudflare.com/client/v4/accounts/acc/email/sending/send");
     expect(new Headers(seen[0].init.headers).get("authorization")).toBe("Bearer tok");
     expect(seen[0].body.reply_to).toBe("r@x.io");
+    // Every field that takes an address: `address` where it has a name (Cloudflare's OpenAPI schema requires it), as a string otherwise.
+    await t.send({ ...msg, from: { email: "a@x.io", name: "Shop" }, to: [{ email: "b@y.io", name: "Bia" }, { email: "c@y.io" }], cc: [{ email: "d@y.io", name: "Davi" }], bcc: [{ email: "e@y.io", name: "Eva" }], replyTo: { email: "r@x.io", name: "Help" } });
+    expect(seen[1].body).toMatchObject({
+      from: { address: "a@x.io", name: "Shop" },
+      to: [{ address: "b@y.io", name: "Bia" }, "c@y.io"],
+      cc: [{ address: "d@y.io", name: "Davi" }],
+      bcc: [{ address: "e@y.io", name: "Eva" }],
+      reply_to: { address: "r@x.io", name: "Help" },
+    });
+    expect(JSON.stringify(seen[1].body)).not.toMatch(/"email"|"replyTo"/);
     const busy = restTransport({ accountId: "a", apiToken: "t", fetch: (async () => Response.json({ success: false, errors: [{ code: 10004, message: "throttled" }] }, { status: 429 })) as typeof fetch });
     await expect(busy.send(msg)).rejects.toBeInstanceOf(TransportError);
     await expect(busy.send(msg)).rejects.toMatchObject({ permanent: false });
@@ -245,6 +258,8 @@ describe("transports", () => {
       restTransport({ accountId: "a", apiToken: "t", fetch: (async () => Response.json({ success: false, errors: [{ code, message }] }, { status: 400 })) as typeof fetch });
     await expect(rest4xx("E_SENDER_DOMAIN_NOT_AVAILABLE", "domain not available").send(msg)).rejects.toMatchObject({ code: "E_SENDER_DOMAIN_NOT_AVAILABLE", permanent: false });
     await expect(rest4xx(10000, "E_SENDER_DOMAIN_NOT_AVAILABLE: sending domain is not available yet").send(msg)).rejects.toMatchObject({ permanent: false });
+    // Its own code for a setup in progress: "No email was sent. Retry later."
+    await expect(rest4xx(10206, "email.sending.error.email.sending_not_ready").send(msg)).rejects.toMatchObject({ code: "10206", permanent: false });
     // Other 4xx stay permanent.
     await expect(rest4xx(10001, "invalid recipient").send(msg)).rejects.toMatchObject({ permanent: true });
     await expect(rest4xx("E_SENDER_NOT_VERIFIED", "not verified").send(msg)).rejects.toMatchObject({ permanent: true });
