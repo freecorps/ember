@@ -299,7 +299,7 @@ export async function codegen(project: Project, opts: CodegenOptions = {}): Prom
     if (!info) continue;
     const declared = f.errors;
     const inferred = info.errors.filter((c) => known.has(c));
-    const where = info.source ? ` (${relative(project.root, info.source.file)}:${info.source.line + 1})` : "";
+    const where = info.source ? ` (${relative(project.root, info.source.file).split("\\").join("/")}:${info.source.line + 1})` : "";
     if (f.errorsDeclared) {
       const missing = inferred.filter((c) => !declared!.includes(c));
       for (const c of missing) {

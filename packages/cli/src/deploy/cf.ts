@@ -197,9 +197,11 @@ export function resolveToken(env: NodeJS.ProcessEnv = process.env): string {
     const token = out.trim().split("\n").pop()?.trim();
     if (token) return token;
   } catch (e) {
-    const { code } = e as NodeJS.ErrnoException;
-    if (code === "ENOENT") why = " (npx was not found, so a login of wrangler could not be read)";
-    if (code === "ETIMEDOUT") why = " (`npx wrangler auth token` gave no answer in 60 seconds)";
+    const { code, status } = e as NodeJS.ErrnoException & { status?: number | null };
+    if (code === "ENOENT") why = "npx was not found, so a login of wrangler could not be read";
+    else if (code === "ETIMEDOUT") why = "`npx wrangler auth token` gave no answer in 60 seconds";
+    // (On Windows also when there is no npx: the shell says so, and ends with 1.)
+    else why = `\`npx wrangler auth token\` failed${typeof status === "number" ? ` with exit code ${status}` : ""}`;
   }
-  throw new Error(`No Cloudflare token: set CLOUDFLARE_API_TOKEN or log in with \`npx wrangler login\`${why}.`);
+  throw new Error(`No Cloudflare token: set CLOUDFLARE_API_TOKEN or log in with \`npx wrangler login\`${why && ` (${why})`}.`);
 }

@@ -67,7 +67,7 @@ it("runs npx through a shell on Windows, where it is a .cmd (#1074)", () => {
 it("takes the token of wrangler's login, and says so when npx is not there (#1074)", () => {
   const bin = mkdtempSync(join(tmpdir(), "ember-npx-"));
   dirs.push(bin);
-  expect(() => resolveToken({ PATH: bin })).toThrow(process.platform === "win32" ? /No Cloudflare token/ : /npx was not found/);
+  expect(() => resolveToken({ PATH: bin })).toThrow(process.platform === "win32" ? /`npx wrangler auth token` failed with exit code/ : /npx was not found/);
   // (What wrangler prints before it is no token.)
   if (process.platform === "win32") writeFileSync(join(bin, "npx.cmd"), "@echo off\r\necho a notice\r\necho token-of-%4\r\n");
   else writeFileSync(join(bin, "npx"), '#!/bin/sh\necho a notice\necho "token-of-$4"\n', { mode: 0o755 });

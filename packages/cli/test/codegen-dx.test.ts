@@ -10,6 +10,7 @@ import { contractsFromApiDts } from "../src/codegen/contracts.ts";
 import { currentManifest, sourcesHash } from "../src/codegen/current.ts";
 import { codegen, type CodegenResult } from "../src/codegen/index.ts";
 import type { Project } from "../src/config.ts";
+import { posix } from "../src/paths.ts";
 import { cleanup, sampleProject } from "./helpers.ts";
 
 const ERRORS = `import { defineErrors, v } from "@freecorps/ember-server";
@@ -344,7 +345,7 @@ describe("codegen DX (docs/design/dx.md)", () => {
 
   it("Go to Definition on api.rooms.post opens the handler (tsserver + api.d.ts.map)", async () => {
     const defs = await tsserverDefinition(project, "client.ts", "api.rooms.post");
-    expect(defs).toEqual([{ file: join(project.dir, "rooms.ts"), line: ROOMS.split("\n").findIndex((l) => l.startsWith("export const post")) + 1 }]);
+    expect(defs).toEqual([{ file: posix(join(project.dir, "rooms.ts")), line: ROOMS.split("\n").findIndex((l) => l.startsWith("export const post")) + 1 }]);
   });
 
   it("hover shows the contract, the docs and the errors", () => {

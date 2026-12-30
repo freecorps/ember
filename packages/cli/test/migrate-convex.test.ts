@@ -12,6 +12,7 @@ import ts from "typescript";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { RENAMED, SAME_NAME, VALUES_ONLY } from "../src/migrate/apis.ts";
 import { migrateConvex, verifyMigration, type MigrateResult } from "../src/migrate/index.ts";
+import { posix } from "../src/paths.ts";
 import { TMP } from "./helpers.ts";
 
 const FIXTURE = fileURLToPath(new URL("./fixtures/convex-app/convex", import.meta.url));
@@ -469,7 +470,7 @@ export const mutation = customMutation(raw, customCtx(triggers.wrapDB));
       const r = migrateConvex({ src: dir, inPlace: true });
       const text = readFileSync(join(dir, "triggers.ts"), "utf8");
       expect(text).toBe(`import { defineTriggers } from "./_generated/server";\nimport { notesTrigger } from "./fns";\n${registry}\nexport default defineTriggers({\n  notes: [notesTrigger],\n});\n`);
-      expect(r.written).toContain(join(dir, "triggers.ts"));
+      expect(r.written).toContain(posix(join(dir, "triggers.ts")));
       expect(r.files.find((f) => f.file === "triggers.ts")).toMatchObject({ status: "converted", changes: { triggers: 1 } });
       expect(readFileSync(join(dir, "fns.ts"), "utf8")).toContain("export const notesTrigger = ");
       // Again: nothing left to write.
