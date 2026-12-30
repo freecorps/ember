@@ -14,12 +14,17 @@ export class SelfWebSocket implements WebSocketLike {
   onerror: ((ev: any) => void) | null = null;
   private ws: WebSocket | null = null;
 
-  constructor(url: string) {
+  constructor(
+    readonly url: string,
+    readonly protocols: string[] = [],
+  ) {
     SelfWebSocket.log.push(this);
-    SELF.fetch(url.replace(/^ws/, "http"), { headers: { Upgrade: "websocket" } }).then(
+    SELF.fetch(url.replace(/^ws/, "http"), { headers: { Upgrade: "websocket", ...(protocols.length ? { "sec-websocket-protocol": protocols.join(", ") } : {}) } }).then(
       (res) => {
         const ws = res.webSocket;
-        if (!ws || this.readyState !== 0) return this.closed(1006);
+        // As a browser: a server that takes none of the protocols offered, or one that was not, has no socket.
+        const taken = res.headers.get("sec-websocket-protocol");
+        if (!ws || this.readyState !== 0 || (protocols.length ? !protocols.includes(taken ?? "") : taken !== null)) return this.closed(1006);
         ws.accept();
         this.ws = ws;
         this.readyState = 1;

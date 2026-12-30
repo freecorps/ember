@@ -41,6 +41,7 @@ it("refused before or instead of a commit: rejected, and nothing is written", as
     [400, "bad_request", send([] as never)],
     [400, "bad_shard", { fn: "messages:send", args: {}, shard: "nope" }],
     [401, "unauthenticated", send({ channel: "c", body: "x" }), "bad:ana"],
+    [403, "shard_refused", { ...send({ channel: "c", body: "x" }), shard: "room:of-eve" }, "good:ana"],
     [413, "too_large", `{"fn":"messages:send","args":{"body":"${"x".repeat(17 * 1024 * 1024)}"}}`],
     [400, "ValidationError", send({ channel: "c" })],
     [400, "Error", send({ channel: "c", body: "fail" })],

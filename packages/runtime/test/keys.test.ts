@@ -17,7 +17,7 @@ describe("rotated storage secrets", () => {
     const exp = Math.floor(Date.now() / 1000) + 600;
     const get = async (secret: string) => {
       const url = new URL(`http://ember/api/storage/get?k=f/x/missing&exp=${exp}&sig=${proxyGetSignature(secret, "f/x/missing", exp, "", "")}`);
-      const res = await handleStorageRequest(new Request(url), url, { env: e, checkShard: (s) => (typeof s === "string" ? s : null), rpc: () => ({}) as any });
+      const res = await handleStorageRequest(new Request(url), url, { env: e, checkShard: (s) => (typeof s === "string" ? s : null), rpc: () => ({}) as any, signedTickets: false });
       return res!.status;
     };
     // Signature accepted → the (missing) object is looked up: 404. Refused → 403.

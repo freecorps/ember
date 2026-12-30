@@ -152,7 +152,7 @@ import { tokenKeysOf } from "./tokens.ts";
 import { Backoff, BlobMover, type BlobBucket, type BlobRestores } from "./blobs.ts";
 import { COLD_ACCEPTED, ColdMover, hashOfLines, type ColdBucket, type ColdEraseAnswer, type ColdEraseRequest, type ColdRestoreAnswer, type ColdRestoreRequest, type ColdStatusAnswer, type ColdVerifyAnswer, type ImportColdAnswer } from "./cold.ts";
 import { COLD_FILES, ColdFiles } from "./cold-read.ts";
-import { blobUrlsFromEnv, fileSignerFromEnv, IMPORT_OBJECT_MS, r2BucketOf, ORPHAN_GRACE_MS, type FileResult, type FileRpc, type StuckCollectResult } from "./files.ts";
+import { blobUrlsFromEnv, fileSignerFromEnv, IMPORT_OBJECT_MS, r2BucketOf, ORPHAN_GRACE_MS, ticketSecretFromEnv, type FileResult, type FileRpc, type StuckCollectResult } from "./files.ts";
 import { DoSqlDriver, type SqlCounters } from "./sql-driver.ts";
 import { guardAtBoot } from "./turn-guard.ts";
 import { addSingletonCounts, currentSingletonScope, installSingletonHook, scopeEntryPoints, singletonScope, takeScopeCounts, takeSingletonCounts, type SingletonCounts } from "./singletons.ts";
@@ -1569,6 +1569,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       countRefs: (id) => countRefs(this.driver, this.cfg.schema.manifest, id),
       blobBacklog,
       blobUrls: blobUrlsFromEnv(env, this.cfg.basePath),
+      ...(ticketSecretFromEnv(env) ? { ticketSecret: ticketSecretFromEnv(env)! } : {}),
       ...(blobGrace !== undefined ? { blobGraceMs: blobGrace } : {}),
     };
     this.files = FileStore.ofDriver(this.driver, this.storageOpts);

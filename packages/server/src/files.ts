@@ -326,6 +326,17 @@ export const signedCacheControl = (exp: number, now: number): string => `private
 export const proxyGetSignature = (secret: string, key: string, exp: number, ct: string, dl: string): string =>
   hex(hmacSha256(secret, `ember-get\n${key}\n${exp}\n${ct}\n${dl}`));
 
+/**
+ * The token of an upload's ticket says which shard gave it, to who has the secret: `<random>.<signature>`. The Worker knows from it that the
+ * shard is there and let the caller upload, before it reaches the shard (`defineApp({ admitShard })`, #1043).
+ */
+const signedToken = (secret: string, shard: string, id: string, random: string): string => `${random}.${hex(hmacSha256(secret, `ember-upload\n${shard}\n${id}\n${random}`))}`;
+/** Whether `token` is of a ticket that `shard` gave for the file `id`. `secrets`: this generation's and those before. */
+export function isUploadToken(secrets: readonly string[], shard: string, id: string, token: string): boolean {
+  const at = token.indexOf(".");
+  return at > 0 && secrets.some((s) => sameToken(signedToken(s, shard, id, token.slice(0, at)), token));
+}
+
 export function contentDisposition(name: string): string {
   const ascii = name.replace(/[^\x20-\x7e]|["\\]/g, "_");
   return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`;
@@ -666,6 +677,8 @@ export interface FileStoreOptions {
   blobGraceMs?: number;
   /** Signs the URLs of bodies; null: there is no bucket. */
   blobUrls?: BlobUrls | null;
+  /** Signs the tokens of uploads (`isUploadToken`). Without it they are random alone. */
+  ticketSecret?: string;
   /**
    * How often documents name the file `id`, read from the documents; null: there are too many to read for one file. Asked while an import
    * is open, when `refcount` does not say it (import-window.ts). Without it, no file goes for want of a reference until the import ends.
@@ -794,6 +807,12 @@ export class FileStore {
     return this.exec(`SELECT * FROM ${q(FILES_TABLE)} WHERE "key" = ? AND "state" = 'pending' ORDER BY "created_at"`, key).map(toRow);
   }
 
+  /** (A file's own token may be from before they were signed, from an action's `store`, or signed by a secret that is gone since.) */
+  private ticketToken(shard: string, id: string, token: string): string {
+    const { ticketSecret } = this.options;
+    return ticketSecret ? signedToken(ticketSecret, shard, id, token.split(".")[0]!) : token;
+  }
+
   generateUploadUrl(opts: UploadOptions = {}, now: number): UploadTicket {
     const o = checkUploadOptions(opts);
     const shard = this.shardName();
@@ -806,11 +825,11 @@ export class FileStore {
       if (same) {
         // (A new file without a type: as one that `store` gets, whose object has the type of another.)
         const r = this.again(same, o.contentType ?? UNTYPED, now, o.collect);
-        return { storageId: r.id, shard, token: r.token, exists: true, expiresAt: now + ttl * 1000 };
+        return { storageId: r.id, shard, token: this.ticketToken(shard, r.id, r.token), exists: true, expiresAt: now + ttl * 1000 };
       }
     }
     const id = newStorageId(now);
-    const token = randomToken();
+    const token = this.ticketToken(shard, id, randomToken());
     // Straight to the key of its content only where nothing else of this shard has that key or waits for it. Else through t/, where what lies
     // there is what this client sent: the confirmation hashes that, and keeps the one object. (Nor is an object overwritten that is being deleted.)
     const at = o.sha256 && !multipart ? fileKey(shard, o.sha256) : null;
@@ -952,10 +971,14 @@ export class FileStore {
 
   // -------------------------------------------------------------------- runtime (Shard RPC) side
 
-  /** The pending upload behind (id, token); throws on a bad token. `token: null` = trusted caller. */
+  /**
+   * The pending upload behind (id, token); throws on a bad token. `token: null` = trusted caller. The random part says which
+   * upload it is: a ticket for a file that is there is signed anew. That part alone is no signed ticket's token.
+   */
   uploadTarget(id: string, token: string | null): FileRow {
     const r = this.get(id);
-    if (!r || (token !== null && !sameToken(r.token, token))) throw err("FileNotFound", `Upload ${id} not found`);
+    const isOf = (own: string, t: string) => sameToken(own, t) || (t.includes(".") && sameToken(own.split(".")[0]!, t.split(".")[0]!));
+    if (!r || (token !== null && !isOf(r.token, token))) throw err("FileNotFound", `Upload ${id} not found`);
     return r;
   }
 

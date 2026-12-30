@@ -1,10 +1,10 @@
-import { claimShardOf, outsideIdentity, componentQueueName, type AnyRegisteredFunction, type QueryCache, composeApp, appCrons, isRuntimeFunction, flattenFunctions, type FunctionErrorKind, hookShard, matchRoute, MAX_HTTP_BODY_BYTES as SERVER_MAX_HTTP_BODY_BYTES, projectionApplyFunction, replicaApplyFunction, replicatedTablesOf, REPLICATED_SOURCE, resolveTriggers, schemaInService, type ComposedQueue, type InboundEmailMessage } from "@freecorps/ember-server";
+import { admitsShard, claimShardOf, outsideIdentity, componentQueueName, type AnyRegisteredFunction, type QueryCache, composeApp, appCrons, isRuntimeFunction, flattenFunctions, type FunctionErrorKind, hookShard, matchRoute, MAX_HTTP_BODY_BYTES as SERVER_MAX_HTTP_BODY_BYTES, projectionApplyFunction, replicaApplyFunction, replicatedTablesOf, REPLICATED_SOURCE, resolveTriggers, schemaInService, type ComposedQueue, type InboundEmailMessage, type ShardAdmission } from "@freecorps/ember-server";
 import { isEmbedPage, withEmbedPolicy } from "./embed-policy.ts";
 import { unverifiedJwtPayload, type ShardSpec } from "@freecorps/ember-values";
 import { ActionRunner, DO_RPC_CAP_ERROR, runHandler, type ShardApi } from "./actions.ts";
 import type { AdminShardRpc } from "./admin-api.ts";
 import { ADMIN_MODULE, adminDataFunctions } from "./admin-data.ts";
-import { blobGraceOf, compactFormatOf, indexBuildBudgetOf, indexEnv, isValidShardName, resolvedCrons, setEmberConfig, type ActionJobMessage, type EmberAuthVerifyOptions, type EmberConfig, type EmberEnv, type ReplicationSourceRpc } from "./config.ts";
+import { appEnv, blobGraceOf, compactFormatOf, indexBuildBudgetOf, indexEnv, isValidShardName, resolvedCrons, setEmberConfig, type ActionJobMessage, type EmberAuthVerifyOptions, type EmberConfig, type EmberEnv, type ReplicationSourceRpc } from "./config.ts";
 import type { Identity } from "./engine-types.ts";
 import { actionStorage, r2BucketOf, isR2Event, type FileRpc, type R2EventMessage, type StorageDeps } from "./files.ts";
 import { deliverIndexBatch, isIndexMessage, type ExternalIndexRpc, type IndexMessage } from "./ai-indexes.ts";
@@ -19,6 +19,7 @@ import { MAX_LEASE_BATCH, MAX_QUERY_BATCH, revokeMatchError, type ActionJobClaim
 import { installOutsideCalls } from "./outside.ts";
 import { installSingletonHook, singletonScope, singletonScopesReady } from "./singletons.ts";
 import { isKnownShard, knownShardKinds } from "./shard-name.ts";
+import { refusedSocket, takeOffer, upgradeOffer, withoutOffer } from "./upgrade.ts";
 import { hasSystemBinding, shardStub, singletonStub } from "./stubs.ts";
 import type { RestoreJournalRow } from "./system.ts";
 import { heldBack } from "./token-checks.ts";
@@ -496,7 +497,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     }
     return actions(env).run(fn, args, shard, identity, { internal: true, asJson: true });
   };
-  const storageDeps = (env: EmberEnv): StorageDeps => ({ env, checkShard, rpc: (shard) => stub(env, shard) as unknown as FileRpc, ...(basePath ? { basePath } : {}) });
+  const storageDeps = (env: EmberEnv): StorageDeps => ({ env, checkShard, rpc: (shard) => stub(env, shard) as unknown as FileRpc, signedTickets: !!config.app?.admitShard, ...(basePath ? { basePath } : {}) });
   /** Whether `pathname` is under the mount point (always, without one). */
   const mounted = (pathname: string) => !basePath || pathname === basePath || pathname.startsWith(`${basePath}/`);
 
@@ -560,6 +561,24 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     return config.componentQueues.find((q) => componentQueueName(project, envName, q.queue) === name);
   };
 
+  const admit = config.app?.admitShard;
+  /** Whether the app keeps this caller from the shard (`defineApp({ admitShard })`): asked before the shard is reached, which makes it. */
+  const keptOut = async (env: EmberEnv, identity: Identity | null | undefined, shard: string, via: ShardAdmission["via"], call: PlatformCall): Promise<string | null> => {
+    if (!admit) return null;
+    try {
+      if (await admitsShard(admit, identity ?? null, { shard, via, env: appEnv(env) as ShardAdmission["env"] })) return null;
+    } catch (e) {
+      // (Of a socket's upgrade too, which is `silent` otherwise: it is the app's function that failed.)
+      const { silent: _, ...told } = call;
+      throw new PlatformFailure("unavailable", told, e);
+    }
+    return `the app does not let this caller reach ${shard} (defineApp({ admitShard }))`;
+  };
+  const refusal = async (...a: Parameters<typeof keptOut>): Promise<Response | null> => {
+    const message = await keptOut(...a);
+    return message === null ? null : error(403, "shard_refused", message);
+  };
+
   /**
    * Pre-warm a shard while the token is verified, only when that pays: the verify goes over the network (a
    * `sensitive` call, or a token that is not a JWT: a session token is looked up in the Auth DO) and the shard was not
@@ -568,7 +587,8 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
    */
   const contacted = new Map<string, number>();
   const prewarm = (env: EmberEnv, ctx: ExecutionContext, shard: string, tok: string | null, sensitive: boolean) => {
-    if (!tok || !config.auth || !warmWorthIt(tok, sensitive)) return;
+    // With `admitShard`, nobody reaches a shard before the app has said so.
+    if (admit || !tok || !config.auth || !warmWorthIt(tok, sensitive)) return;
     const now = Date.now();
     const at = contacted.get(shard);
     if (at !== undefined && now - at < WARM_TTL_MS) return;
@@ -672,6 +692,8 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     // Queries are never `sensitive` (as in `POST /api/query`).
     const identity = await verify(addressOf(request), tok, false, ctx, call);
     if (identity === null) return error(401, "unauthenticated", "invalid token");
+    const no = await refusal(env, identity, shard, "http", call);
+    if (no) return no;
     reached(shard);
     const t0 = performance.now();
     let outs: MutationOutcome[];
@@ -764,6 +786,8 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
       prewarm(env, ctx, shard, tok, false);
       const identity = await verify(addressOf(request), tok, false, ctx, call);
       if (identity === null) return new Response(stringify({ ok: false, error: { code: "unauthenticated", message: "invalid token" } }), { status: 401, headers: { "content-type": "application/json", "cache-control": "private, no-store" } });
+      const no = await refusal(env, identity, shard, "http", call);
+      if (no) return no;
       const r = await run(identity ?? null);
       return send(r.body, r.ok, { "cache-control": "private, no-store" });
     }
@@ -793,8 +817,17 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
             // The mark stays until the new copy is in the cache (a stale hit meanwhile starts no second refresh), and
             // goes on failure too (a later stale hit retries).
             ctx.waitUntil(
-              run(null)
-                .then((r) => (r.ok ? store(r.body) : undefined))
+              // (Or, the shard admitted no more, no copy: the next one that asks is refused.)
+              keptOut(env, null, shard, "http", call)
+                .then(
+                  async (no) => {
+                    if (no !== null) return void (await edge.delete(key));
+                    const r = await run(null);
+                    if (r.ok) await store(r.body);
+                  },
+                  // (The app's own function threw: told, though this caller has an answer. The shard's failures stay silent.)
+                  (e: unknown) => void failed(request, env, ctx, e),
+                )
                 .catch(() => undefined)
                 .finally(() => refreshing.delete(key.url)),
             );
@@ -803,6 +836,9 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
         }
       }
     }
+    // (A copy that the cache has is of a shard that was admitted: asked again when it is refreshed.)
+    const no = await refusal(env, null, shard, "http", call);
+    if (no) return no;
     const r = await run(null);
     if (!r.ok) return send(r.body, false, { "cache-control": "no-store" });
     ctx.waitUntil(store(r.body));
@@ -859,7 +895,16 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
         const upgrade: PlatformCall = { fn: "GET /ws", kind: "http", shard, silent: true };
         const identity = await verify(addressOf(request), tok, false, ctx, upgrade);
         if (identity === null) return error(401, "unauthenticated", "invalid token");
+        // The token that a client offers with the upgrade is for `admitShard` alone: `hello` says who the socket is, an invalid one's too.
+        const offer = upgradeOffer(request.headers);
+        if (admit) {
+          const who = identity ?? (await verify(addressOf(request), offer?.token ?? null, false, ctx, upgrade));
+          const no = await keptOut(env, who, shard, "socket", upgrade);
+          // A token that is no longer good is said to be, as `hello` would: the client may have a newer one.
+          if (no !== null) return takeOffer(refusedSocket([...(who === null ? [{ code: "unauthenticated", message: "invalid token", offered: true as const }] : []), { code: "shard_refused", message: who || offer?.token ? no : `${no}: a socket is anonymous there unless its client has tokenInUpgrade: true, and a JWT` }]), offer);
+        }
         const headers = new Headers(request.headers);
+        withoutOffer(headers);
         for (const k of [...headers.keys()]) if (k.startsWith("x-ember-")) headers.delete(k);
         headers.set("x-ember-shard", shard);
         if (identity) {
@@ -868,7 +913,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
           headers.set("x-ember-token", bearer(request, url)!);
         }
         reached(shard);
-        return rpc(upgrade, () => s.fetch(new Request(url, { headers })));
+        return takeOffer(await rpc(upgrade, () => s.fetch(new Request(url, { headers }))), offer);
       }
 
       if (url.pathname.startsWith("/api/storage/")) return (await (await filesApi()).handleStorageRequest(request, url, storageDeps(env)))!;
@@ -1105,6 +1150,8 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
             const out = await runner.run(fnName, args, shard, identity ?? null, { asJson: true });
             return out.ok ? json({ ok: true, value: out.value }) : json(out, 400);
           }
+          const no = await refusal(env, identity, shard, "http", call);
+          if (no) return no;
           // The shard may hold this identity as revoked (`revokeSockets`): the action never starts with it.
           if (identity) {
             const refused = await rpc(call, () => (stub(env, shard) as unknown as { checkIdentity(shard: string, identity: Identity): Promise<{ code: string; message: string; revoked?: true } | null> }).checkIdentity(shard, identity));
@@ -1121,6 +1168,8 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
         if (!verified) prewarm(env, ctx, shard, tok, sensitive);
         const identity = verified ? verified.identity : await verify(addressOf(request), tok, sensitive, ctx, call);
         if (identity === null) return error(401, "unauthenticated", "invalid token");
+        const no = await refusal(env, identity, shard, "http", call);
+        if (no) return no;
         reached(shard);
         // Wall time around the RPC (the DO's own clock does not advance during synchronous SQLite work): metrics.ts.
         const kind = kindPath === "/api/query" ? "query" : "mutation";

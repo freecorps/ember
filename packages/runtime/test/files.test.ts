@@ -839,7 +839,7 @@ describe("files: multipart create with the first part URLs", () => {
     const deps = {
       env: { SHARD: env.SHARD, EMBER_FILES: env.EMBER_FILES, ...creds } as never,
       rpc: (s: string) => shardStub(s) as unknown as FileRpc,
-      checkShard: (s: unknown) => (typeof s === "string" ? s : null),
+      checkShard: (s: unknown) => (typeof s === "string" ? s : null), signedTickets: false,
     };
     const s3Calls: string[] = [];
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -969,7 +969,7 @@ describe("files: what a confirmation goes by", () => {
     // The event of the object in t/, after the client: no file waits at that key any more.
     calls.length = 0;
     const event = { action: "PutObject", object: { key: tmp, size: data.length } };
-    expect(await handleR2Event(event as never, { env: { ...env, EMBER_FILES: bucket } as never, rpc, checkShard: String })).toEqual({ confirmed: [] });
+    expect(await handleR2Event(event as never, { env: { ...env, EMBER_FILES: bucket } as never, rpc, checkShard: String, signedTickets: false })).toEqual({ confirmed: [] });
     expect(calls).toEqual([]);
     // The client, once more.
     expect(await again()).toMatchObject({ ok: true });
