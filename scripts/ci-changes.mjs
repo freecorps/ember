@@ -82,6 +82,8 @@ const FILE_READS = [
   [/^docs\/design\/contracts\.md$/, ["@freecorps/ember-auth"]],
   // test/exports.test.ts: the names that its README lists.
   [/^packages\/convex-compat\/README\.md$/, ["@freecorps/ember-convex-compat"]],
+  // test/examples.test.ts: the eslint.config.js of its README, which it runs.
+  [/^packages\/eslint-plugin\/README\.md$/, ["@freecorps/eslint-plugin-ember"]],
   // test/index-build-walk.test.ts runs the CLI's index commands against a shard: these, and all that they import
   // (scripts/ci-changes.test.ts walks the imports).
   [/^packages\/cli\/src\/(catalog|config|deploy-lease|direct-fetch|directory|directory-instance|directory-losses|directory-migrate|directory-registry|due|global-indexes|halfway|index-commands|registry|secure-url|shard-walk|shards|deploy\/(cf|directory|global-indexes|preflight|schema-history))\.ts$/, ["@freecorps/ember-runtime"]],
