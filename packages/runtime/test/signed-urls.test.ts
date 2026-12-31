@@ -394,6 +394,26 @@ describe("what it costs", () => {
     c.close();
   });
 
+  it("an error is told once to who holds the URLs of before a hibernation, and these runs are counted apart", async () => {
+    const { shard, id } = await photo();
+    const c = await client(shard);
+    await subscribe(c, 1, "files:myUrl", { id });
+    await subscribe(c, 2, "files:gallery", {});
+    await evict(shard);
+    vi.setSystemTime(T0 + 20 * MIN);
+    await commit(shard);
+    await call("mutation", shard, "files:remove", { id });
+    await pass(shard, 6 * HOUR);
+    await settled(c);
+    expect(c.raw.map((x) => JSON.parse(x)).filter((m) => m.t === "err" && m.qid === 1)).toHaveLength(1);
+    await photo("dog", shard);
+    const had = await stats(shard);
+    await pass(shard, HOUR);
+    const now = await stats(shard);
+    expect([now.signedAgain - had.signedAgain, now.debouncedReruns - had.debouncedReruns, now.reruns - had.reruns]).toEqual([1, 0, 0]);
+    c.close();
+  });
+
   it("a socket whose identity ended is told so, and sets no alarm any more", async () => {
     const { shard, id } = await photo();
     const c = await client(shard, { token: `soon:amy:${30 * MIN}` });
@@ -427,6 +447,199 @@ describe("a socket whose identity the shard renews itself", () => {
     expect(values(c)).toHaveLength(7);
     upgrade.mockRestore();
     c.close();
+  });
+});
+
+describe("access that ends by time, which no commit says", () => {
+  beforeEach(() => under("refuse"));
+  const ended = (m: ServerMessage) => m.t === "err" && /the trial has ended/.test(m.message);
+  const refusals = (c: Client, qid = 1) => c.raw.map((x) => JSON.parse(x) as ServerMessage).filter((m) => ended(m) && (m as { qid?: unknown }).qid === qid).length;
+  const working = (c: Client, qid = 1) => values(c, qid).flatMap(urlsIn).filter((u) => endOf(u) > Date.now());
+  /** Amy's access ends after half an hour, Bob's does not. */
+  const HALF = { amy: [T0 + 30 * MIN, T0 + 1e12] };
+  const as = (shard: string, user: string, features?: string[]) => client(shard, { token: `good:${user}`, ...(features ? { features } : {}) });
+
+  it.each([false, true])("who has none any more gets no other URL, and who has goes on (hibernates before each alarm: %s)", async (hibernates) => {
+    const { shard, id } = await photo();
+    const [amy, bob] = [await as(shard, "amy"), await as(shard, "bob")];
+    for (const c of [amy, bob]) {
+      await subscribe(c, 1, "files:trialUrl", { id, off: HALF });
+      await subscribe(c, 2, "files:trialNested", { id, off: HALF });
+    }
+    await pass(shard, 24 * HOUR, () => (hibernates ? evict(shard) : undefined));
+    await Promise.all([amy, bob].map(settled));
+    for (const qid of [1, 2]) {
+      expect([values(amy, qid).length, working(amy, qid), good(values(bob, qid).at(-1)), values(bob, qid).length, refusals(bob, qid)], `${qid}`).toEqual([1, [], true, 25, 0]);
+    }
+    expect([1, 2].map((q) => refusals(amy, q))).toEqual([1, 1]);
+    // Only Bob's socket still waits for one.
+    expect((await attachments(shard)).filter((a) => a.urls)).toHaveLength(1);
+    amy.close();
+    bob.close();
+  });
+
+  it.each([
+    ["awake", () => undefined],
+    ["that hibernates before each alarm", evict],
+    // (The commit runs the check first, and it refuses: nobody is told by a wake.)
+    ["that a commit wakes when the access has ended", async (shard: string) => (await evict(shard), await commit(shard))],
+  ] as const)("the only subscriber of a shard %s: it is told once, and there is no alarm any more", async (_what, before) => {
+    const { shard, id } = await photo();
+    const amy = await as(shard, "amy");
+    await subscribe(amy, 1, "files:trialUrl", { id, off: HALF });
+    await pass(shard, 40 * MIN);
+    await before(shard);
+    await pass(shard, 6 * HOUR, () => before(shard));
+    await settled(amy);
+    expect([values(amy).length, refusals(amy), working(amy)]).toEqual([1, 1, []]);
+    expect((await attachments(shard)).map((a) => "urls" in a)).toEqual([false]);
+    amy.close();
+  });
+
+  it.each(["the next turn", "somebody who comes while the alarm is late"])("access that comes back: %s gives the whole value again", async (what) => {
+    const { shard, id } = await photo();
+    const off = { amy: [T0 + 30 * MIN, T0 + 90 * MIN] };
+    const [amy, bob] = [await as(shard, "amy"), await as(shard, "bob")];
+    for (const c of [amy, bob]) await subscribe(c, 1, "files:trialUrl", { id, off });
+    await pass(shard, 80 * MIN);
+    await settled(amy);
+    expect([values(amy).length, refusals(amy)]).toEqual([1, 1]);
+    if (what === "the next turn") await pass(shard, 60 * MIN);
+    else {
+      vi.setSystemTime(T0 + 3 * HOUR);
+      const eve = await as(shard, "eve");
+      await subscribe(eve, 1, "files:trialUrl", { id, off });
+      eve.close();
+    }
+    await settled(amy);
+    expect([values(amy).length, refusals(amy), good(values(amy).at(-1))]).toEqual([2, 1, true]);
+    amy.close();
+    bob.close();
+  });
+
+  // The alarm is late: whoever comes makes the value again, and those who are there would get it too.
+  it.each([
+    ["Bob, who is refused too", "bob", { ...HALF, bob: HALF.amy }],
+    ["Bob, who is not", "bob", HALF],
+    ["Amy, in another tab", "amy", HALF],
+  ])("a late alarm, and who comes is %s", async (_who, user, off) => {
+    const { shard, id } = await photo();
+    const amy = await as(shard, "amy");
+    await subscribe(amy, 1, "files:trialUrl", { id, off });
+    vi.setSystemTime(T0 + 61 * MIN);
+    const other = await as(shard, user);
+    await subscribe(other, 1, "files:trialUrl", { id, off });
+    await settled(amy);
+    expect([values(amy).length, refusals(amy)]).toEqual([1, 1]);
+    const admitted = !(user in off);
+    expect([working(other).length, refusals(other)]).toEqual(admitted ? [1, 0] : [0, 1]);
+    other.close();
+    amy.close();
+  });
+
+  it("a value that others keep: Amy's open check is asked again before a one-shot, a prefetch or another tab gets a URL signed later", async () => {
+    const { shard, id } = await photo();
+    const off = HALF;
+    const amy = await as(shard, "amy");
+    await subscribe(amy, 1, "files:trialUrl", { id, off });
+    // Her own socket is cut off from the turn that makes the value again, as if it had come from before this rule.
+    vi.setSystemTime(T0 + 40 * MIN);
+    await inside(shard, (i) => {
+      const all = (i as unknown as { queries: Map<string, { fn: string; readSet: Array<{ signed?: { at: number; from: number } }> }> }).queries;
+      for (const e of all.values()) if (e.fn === "files:trialUrl") for (const r of e.readSet) if (r.signed) r.signed = { ...r.signed, at: Date.now(), from: Date.now() };
+    });
+    for (const warm of [false, true]) {
+      const { body } = await api("query", { fn: "files:trialUrl", args: { id, off }, shard, ...(warm ? { warm } : {}) }, "good:amy");
+      expect(body).toMatchObject({ ok: false, error: { message: expect.stringMatching(/the trial has ended/) } });
+    }
+    expect(refusals(amy)).toBe(0);
+    const tab = await as(shard, "amy");
+    await subscribe(tab, 1, "files:trialUrl", { id, off });
+    await settled(amy);
+    expect([values(tab), refusals(tab), refusals(amy)]).toEqual([[], 1, 1]);
+    for (const c of [amy, tab]) c.close();
+  });
+
+  it("a commit that makes the value again in a later window; in the same one it is as for any other data", async () => {
+    const { shard, id } = await photo();
+    const [amy, bob] = [await as(shard, "amy"), await as(shard, "bob")];
+    const off = { amy: [T0 + 2 * MIN, T0 + 1e12] };
+    for (const c of [amy, bob]) await subscribe(c, 1, "files:trialUrl", { id, off });
+    const gates = async () => (await shardStub(shard).inspect()).stats.gateRuns;
+    const had = await gates();
+    vi.setSystemTime(T0 + 4 * MIN);
+    await call("mutation", shard, "files:rename", { id, title: "cat b" });
+    await settled(amy);
+    // (The value is the same one.)
+    expect([values(amy).length, refusals(amy), await gates()]).toEqual([1, 0, had]);
+    vi.setSystemTime(T0 + 6 * MIN);
+    await call("mutation", shard, "files:rename", { id, title: "own c" });
+    await Promise.all([amy, bob].map(settled));
+    expect([values(amy).length, refusals(amy), values(bob).length, refusals(bob), working(amy).length]).toEqual([1, 1, 2, 0, 1]);
+    // Asked once in that window.
+    const asked = await gates();
+    await call("mutation", shard, "files:rename", { id, title: "own d" });
+    expect(await gates()).toBe(asked);
+    amy.close();
+    bob.close();
+  });
+
+  it("who holds the URLs of before a hibernation, while the shard has others", async () => {
+    const { shard, id } = await photo();
+    const [amy, bob] = [await as(shard, "amy"), await as(shard, "bob")];
+    for (const c of [amy, bob]) await subscribe(c, 1, "files:trialUrl", { id, off: HALF });
+    await evict(shard);
+    vi.setSystemTime(T0 + 20 * MIN);
+    // It runs the queries, and asks who may see them: Amy still may.
+    await commit(shard);
+    await pass(shard, 45 * MIN);
+    await Promise.all([amy, bob].map(settled));
+    expect([values(amy).length, refusals(amy), values(bob).length, good(values(bob).at(-1))]).toEqual([1, 1, 2, true]);
+    amy.close();
+    bob.close();
+  });
+
+  it("a random walk: nobody gets a URL that could be signed only after its access had ended, and who has access holds a good one", async () => {
+    for (let seed = 1; seed <= 6; seed++) {
+      vi.setSystemTime(T0);
+      const random = seededRandom(seed);
+      const n = (below: number) => Math.floor(random() * below);
+      const { shard, id } = await photo();
+      const off = { amy: [T0 + (10 + n(200)) * MIN, T0 + 1e12], bob: [T0 + (10 + n(200)) * MIN, T0 + 1e12] } as Record<string, number[]>;
+      const tabs = await Promise.all(["amy", "amy", "bob", "eve"].map(async (user) => ({ user, c: await as(shard, user, ["rowdiff", "vdiff"].slice(0, n(3))), live: new Map<number, string>() })));
+      const log: string[] = [];
+      let qid = 0;
+      const look = async () => {
+        await Promise.all(tabs.map((t) => settled(t.c)));
+        for (const { user, c, live } of tabs) {
+          const at = `seed ${seed}, ${user}, at +${(Date.now() - T0) / MIN} min: ${log.join(" ")}`;
+          const end = off[user]?.[0] ?? Infinity;
+          // (An hour, and its window of 5 minutes.)
+          for (const u of c.raw.flatMap((x) => urlsIn(JSON.parse(x)))) expect(endOf(u) - 65 * MIN, at).toBeLessThanOrEqual(end);
+          for (const [q, fn] of live) if (Date.now() < end) expect(good(values(c, q).at(-1)), `${fn} ${q}, ${at}`).toBe(true);
+        }
+      };
+      for (let step = 0; step < 24; step++) {
+        const [what, t] = [n(9), tabs[n(4)]!];
+        log.push(`${what}:${tabs.indexOf(t)}`);
+        if (what <= 2 && t.live.size < 3) {
+          const fn = ["files:trialUrl", "files:trialUrl", "files:trialNested"][n(3)]!;
+          await subscribe(t.c, ++qid, fn, { id, off });
+          t.live.set(qid, fn);
+        } else if (what === 3) await call("mutation", shard, "files:rename", { id, title: `${n(2) ? "own" : "all"} ${step}` });
+        else if (what === 4) await evict(shard);
+        else if (what === 5) await commit(shard);
+        else if (what === 6) {
+          // The alarm is late, and somebody comes first.
+          vi.setSystemTime(Date.now() + n(120) * MIN);
+          await subscribe(t.c, ++qid, "files:trialUrl", { id, off });
+          t.live.set(qid, "files:trialUrl");
+          await pass(shard, 1);
+        } else await pass(shard, (1 + n(80)) * MIN, async () => void (n(2) && (await evict(shard))));
+        await look();
+      }
+      for (const { c } of tabs) c.close();
+    }
   });
 });
 

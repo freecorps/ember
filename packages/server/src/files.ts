@@ -195,8 +195,10 @@ export interface GetUrlOptions {
   /**
    * Seconds (default 3600, max 7 days) that the URL is good for, at least. The same file has the same URL for a twelfth of it (5 minutes
    * at least), so a browser that asks again finds it in its cache: ask for days for a page of photos. (With presigned R2 URLs, above 6 days
-   * and 11 hours it may end up to 14 hours sooner: they last 7 days at most.) Who is subscribed to the query gets another in time. A one-shot
-   * call may be given the value of a subscription, whose URL is good for that twelfth at least (or half of `expiresIn`, if that is less).
+   * and 11 hours it may end up to 14 hours sooner: they last 7 days at most.) Who is subscribed to the query gets another in time, if
+   * its `authorize` still lets it: the page loads the file again then, and a `<video>`, `<audio>` or PDF frame begins again. Keep the first URL
+   * while it plays, or ask for longer than it does. A one-shot call may be given the value of a subscription, whose URL is good for that
+   * twelfth at least (or half of `expiresIn`, if that is less).
    */
   expiresIn?: number;
   /** Served as an attachment with this file name. */

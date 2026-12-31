@@ -28,6 +28,13 @@ export function urlTimesOf(readSet: ReadSet): UrlTimes | undefined {
 /** Whether a value of the times `held`, from the same data, has the very URLs of one with this read set: each window had begun when it was signed. */
 export const sameUrls = (readSet: ReadSet, held: UrlTimes): boolean => readSet.every((e) => !e.signed || e.signed.from <= held[0]);
 
+/** Since when the newest signed URL of a value could be given: whoever was allowed the value at that time could have it. 0: it has none. */
+export function signedFrom(readSet: ReadSet | null): number {
+  let from = 0;
+  for (const { signed } of readSet ?? []) if (signed && signed.from > from) from = signed.from;
+  return from;
+}
+
 /** The times of each socket that holds a signed URL. */
 export class SocketUrls {
   private readonly of = new Map<string, UrlTimes>();
