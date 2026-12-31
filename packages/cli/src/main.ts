@@ -40,7 +40,7 @@ import { sentryPrefix, uploadSourceMaps } from "./sentry.ts";
 import { parsePartition } from "./import-partition.ts";
 import { importConvex, importLacks, movedText, verifyConvex, type ConvexImportReport } from "./import-convex.ts";
 import { deltaKept, importConvexDeltas } from "./import-convex-delta.ts";
-import { exportEmber, exportLacks, importEmber, invalidLack } from "./export.ts";
+import { exportEmber, exportLacks, importEmber, invalidLack, refusedLack } from "./export.ts";
 import { copiesLack } from "./import-copies.ts";
 import { keysStatus, keysStatusExitCode, rotateKeys, type RotateKind } from "./keys.ts";
 import { emberCommand } from "./ember-command.ts";
@@ -195,13 +195,18 @@ Commands:
                                           The environment's shards: size, schema version, last write. With the admin
                                           token on a bucketed environment, the live catalog (~ = approximate); else
                                           the registry's rows, labeled "registry snapshot" when no token is given
-  shards inspect <kind:key> [--env name | --url URL] [--json] [--admin-token T]
+  shards inspect <kind:key> [--env name | --url URL] [--unlisted] [--json] [--admin-token T]
                                           One shard, live (admin endpoints): size, schema and commit version,
                                           tables with row counts, open jobs, subscriptions, files, outbox. Without
                                           --env/--url: the running \`ember dev\`
   shards accept <kind:key> --by <name> [--env name | --url URL] [--yes] [--json] [--admin-token T]
                                           Bring back a shard stopped by PartialWrite with its data as it is (the
                                           other way out is \`restore\`); the shard records who accepted
+  <command> --shard kind:key --unlisted   The shard exists, though the app does not declare its kind and the shard
+                                          catalog does not list it: open it (a name that has no shard makes one).
+                                          For shards inspect and accept, restore, export, migrations, e2ee, auth
+                                          events skip, and the --shard of deploy --wait and --preflight. --all needs
+                                          none, and cold, due and shards upgrade have --force for it
   shards upgrade <kind:key> | --kind k | --all [--tables a,b] [--dry-run | --stop] [--rate N] [--yes] [--json]
          [--env name | --url URL] [--admin-token T] [--force]
                                           Store the tables of shards that exist in key format 4 (about a third to
@@ -879,6 +884,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           message: { type: "string" },
           wait: { type: "boolean" },
           shard: { type: "string", multiple: true },
+          unlisted: { type: "boolean" },
           "wait-timeout": { type: "string" },
           url: { type: "string" },
           "admin-token": { type: "string" },
@@ -939,7 +945,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           adminToken,
           schema: gen.schema,
           localRuntime: runtimeVersion(project.dir),
-          ...(values.shard?.length ? { shards: values.shard } : {}),
+          ...(values.shard?.length ? { shards: values.shard } : {}), ...(values.unlisted ? { unlisted: true } : {}),
           ...(allowSchemaRollback ? { allowSchemaRollback } : {}),
           ...(e2eeAllow.migration || e2eeAllow.downgrade ? { e2eeAllow } : {}),
           ...(env
@@ -968,7 +974,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         timeoutMs = Number(values["wait-timeout"]) * 1000;
         if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new Error("--wait-timeout must be a positive number of seconds");
       }
-      if (!values.wait && (values.shard?.length || timeoutMs !== undefined)) throw new Error("--shard and --wait-timeout need --wait (or --preflight for --shard)");
+      if (!values.wait && (values.shard?.length || values.unlisted || timeoutMs !== undefined)) throw new Error("--shard, --unlisted and --wait-timeout need --wait (or --preflight for the first two)");
       const project = loadProject();
       const env = targetEnv(project, values.env, "deploy");
       const dryRun = !!values["dry-run"];
@@ -1002,7 +1008,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           ...(values.wait
             ? {
                 wait: {
-                  ...(values.shard?.length ? { shards: values.shard } : {}),
+                  ...(values.shard?.length ? { shards: values.shard } : {}), ...(values.unlisted ? { unlisted: true } : {}),
                   ...(timeoutMs !== undefined ? { timeoutMs } : {}),
                   ...(values.url ? { url: values.url } : {}),
                 },
@@ -1123,7 +1129,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       // `--kind` belongs to `shards ls` only: no directory command scopes by kind, so it refuses `--kind` rather than
       // ignore it (the subcommand is read first, leniently, so the flags may come before it).
       const sharedOptions = { env: { type: "string" }, url: { type: "string" }, "admin-token": { type: "string" }, json: { type: "boolean" }, registry: { type: "string" } } as const;
-      const shardsOptions = { ...sharedOptions, kind: { type: "string" }, by: { type: "string" }, yes: { type: "boolean" } } as const;
+      const shardsOptions = { ...sharedOptions, kind: { type: "string" }, by: { type: "string" }, yes: { type: "boolean" }, unlisted: { type: "boolean" } } as const;
       const flag = { type: "boolean" } as const;
       const directoryOptions = { ...sharedOptions, yes: flag, "dry-run": flag, abort: flag, unlock: flag, "accept-quarantined": flag, "keep-legacy": flag, "drop-legacy": flag, quarantine: flag, "previous-instance": flag, "secrets-only": flag, bucket: { type: "string", multiple: true }, force: flag } as const;
       const upgradeOptions = { ...sharedOptions, kind: { type: "string" }, yes: flag, all: flag, tables: { type: "string" }, "dry-run": flag, stop: flag, rate: { type: "string" }, force: flag } as const;
@@ -1166,6 +1172,8 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         if ("quarantine" in values && values.quarantine && values.url) throw new Error("shards directory status --quarantine reads the registry of an environment: pass --env, not --url");
       }
       for (const k of ["by", "yes"] as const) if (sub !== "directory" && sub !== "accept" && k in values) throw new TypeError(`Unknown option '--${k}'`);
+      if ((sub ?? "ls") === "ls" && "unlisted" in values) throw new TypeError("Unknown option '--unlisted'");
+      const unlisted = "unlisted" in values && values.unlisted ? { unlisted: true } : {};
       const project = loadProject();
       if (sub === "directory") return await shardsDirectory(project, positionals.slice(1), values);
       if ((sub ?? "ls") === "ls") {
@@ -1204,18 +1212,18 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       const url = resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(env !== undefined ? { env } : {}) });
       if (sub === "accept") {
         const by = "by" in values && typeof values.by === "string" ? values.by : undefined;
-        const r = await acceptCommand({ url, adminToken, ...(env !== undefined ? { headers: { "x-ember-env": env } } : {}) }, { shard, ...(by !== undefined ? { by } : {}), ...("yes" in values && values.yes ? { yes: true } : {}), ...(values.json ? { json: true } : {}) });
+        const r = await acceptCommand({ url, adminToken, ...unlisted, ...(env !== undefined ? { headers: { "x-ember-env": env } } : {}) }, { shard, ...(by !== undefined ? { by } : {}), ...("yes" in values && values.yes ? { yes: true } : {}), ...(values.json ? { json: true } : {}) });
         return r && !r.refused ? 0 : 1; // declined: not accepted
       }
-      const r = await inspectShard({ url, adminToken }, shard);
+      const r = await inspectShard({ url, adminToken, ...unlisted }, shard);
       console.log(values.json ? JSON.stringify(r, null, 2) : formatShardReport(r));
       return 0;
     }
     case "auth": {
-      const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { kind: { type: "string" }, "app-shard": { type: "string" }, force: { type: "boolean" }, inbox: { type: "boolean" }, env: { type: "string" }, url: { type: "string" }, "admin-token": { type: "string" }, json: { type: "boolean" } } });
+      const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { kind: { type: "string" }, "app-shard": { type: "string" }, unlisted: { type: "boolean" }, force: { type: "boolean" }, inbox: { type: "boolean" }, env: { type: "string" }, url: { type: "string" }, "admin-token": { type: "string" }, json: { type: "boolean" } } });
       const usage = "usage: ember auth events skip <userId> --kind profile|session [--app-shard S] [--force] [--env name | --url URL] [--json] | ember auth shards status [--inbox] [--env name | --url URL] [--json] | ember auth shards restore-place-key --env name";
       if (positionals[0] === "shards" && positionals[1] === "restore-place-key") {
-        if (positionals.length !== 2 || !values.env || values.kind || values["app-shard"] || values.force || values.inbox || values.json) throw new Error(usage);
+        if (positionals.length !== 2 || !values.env || values.kind || values["app-shard"] || values.unlisted || values.force || values.inbox || values.json) throw new Error(usage);
         const project = loadProject();
         const adminToken = adminTokenOf(values.env, values["admin-token"]);
         if (!adminToken) throw new Error("ember auth shards restore-place-key reads the Auth shards' boot records through the admin endpoints: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
@@ -1234,7 +1242,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         return 0;
       }
       if (positionals[0] === "shards") {
-        if (positionals.length !== 2 || positionals[1] !== "status" || values.kind || values["app-shard"] || values.force) throw new Error(usage);
+        if (positionals.length !== 2 || positionals[1] !== "status" || values.kind || values["app-shard"] || values.unlisted || values.force) throw new Error(usage);
         const project = loadProject();
         const adminToken = adminTokenOf(values.env, values["admin-token"]);
         if (!adminToken) throw new Error("ember auth shards status uses the admin endpoints: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
@@ -1251,7 +1259,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       if (!adminToken) throw new Error("ember auth events skip uses the admin endpoints: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
       const env = values.env ? resolveEnv(project, values.env).name : undefined;
       const url = resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(env ? { env } : {}) });
-      const rows = await skipAuthEvents({ url, adminToken, ...(env ? { headers: { "x-ember-env": env } } : {}) }, { userId: positionals[2], kind: values.kind, ...(values["app-shard"] ? { appShard: values["app-shard"] } : {}), ...(values.force ? { force: true } : {}) });
+      const rows = await skipAuthEvents({ url, adminToken, ...(values.unlisted ? { unlisted: true } : {}), ...(env ? { headers: { "x-ember-env": env } } : {}) }, { userId: positionals[2], kind: values.kind, ...(values["app-shard"] ? { appShard: values["app-shard"] } : {}), ...(values.force ? { force: true } : {}) });
       console.log(values.json ? JSON.stringify(rows, null, 2) : formatSkip(positionals[2], rows, values.kind));
       return skipExitCode(rows);
     }
@@ -1457,6 +1465,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           yes: { type: "boolean" },
           "discard-newer": { type: "boolean" },
           "allow-catalog-rollback": { type: "boolean" },
+          unlisted: { type: "boolean" },
           json: { type: "boolean" },
           url: { type: "string" },
           "admin-token": { type: "string" },
@@ -1483,6 +1492,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         ...(values.yes ? { yes: true } : {}),
         ...(values["discard-newer"] ? { discardNewer: true } : {}),
         ...(values["allow-catalog-rollback"] ? { allowCatalogRollback: true } : {}),
+        ...(values.unlisted ? { unlisted: true } : {}),
         catalogOpenedAt: async () => {
           let rec: Awaited<ReturnType<typeof readMigrateRecord>>;
           try {
@@ -1612,7 +1622,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         if (!zip) throw new Error("usage: ember import ember <export.zip> [--env name | --url URL]");
         const r = await importEmber({ project, zip, target: target(), ...(values.fresh ? { fresh: true } : {}), ...(values.strict ? { strict: true } : {}), log });
         console.log(JSON.stringify(r, null, 2));
-        const lacks = [importLacks(r.shards.filter((s) => s.missing).map((s) => s.name)), invalidLack(r.shards), copiesLack(r.shards)].filter((x) => x !== null);
+        const lacks = [importLacks(r.shards.filter((s) => s.missing).map((s) => s.name)), invalidLack(r.shards), refusedLack(r.shards), copiesLack(r.shards)].filter((x) => x !== null);
         return exitWhole(lacks.length ? lacks.join("; ") : null, values["allow-missing"]);
       }
       if (!verify && source === "convex" && values["from-deployment"]) {
@@ -1662,6 +1672,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           url: { type: "string" },
           "admin-token": { type: "string" },
           shard: { type: "string" },
+          unlisted: { type: "boolean" },
           all: { type: "boolean" },
           kind: { type: "string" },
           module: { type: "string" },
@@ -1710,6 +1721,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         adminToken,
         project,
         ...(values.shard ? { shard: values.shard } : {}),
+        ...(values.unlisted ? { unlisted: true } : {}),
         ...(values.all ? { all: true } : {}),
         ...(values.kind ? { kind: values.kind } : {}),
         ...(values.module ? { module: values.module } : {}),
@@ -1776,6 +1788,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           url: { type: "string" },
           "admin-token": { type: "string" },
           shard: { type: "string" },
+          unlisted: { type: "boolean" },
           all: { type: "boolean" },
           kind: { type: "string" },
           component: { type: "string" },
@@ -1805,6 +1818,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         adminToken,
         project,
         ...(values.shard ? { shard: values.shard } : {}),
+        ...(values.unlisted ? { unlisted: true } : {}),
         ...(values.all ? { all: true } : {}),
         ...(values.kind ? { kind: values.kind } : {}),
         ...(values.component ? { component: values.component } : {}),
@@ -1974,7 +1988,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     case "export": {
       const { values } = parseArgs({
         args: rest,
-        options: { out: { type: "string" }, shard: { type: "string", multiple: true }, all: { type: "boolean" }, env: { type: "string" }, url: { type: "string" }, "admin-token": { type: "string" }, registry: { type: "string" }, "allow-missing": { type: "boolean" } },
+        options: { out: { type: "string" }, shard: { type: "string", multiple: true }, all: { type: "boolean" }, unlisted: { type: "boolean" }, env: { type: "string" }, url: { type: "string" }, "admin-token": { type: "string" }, registry: { type: "string" }, "allow-missing": { type: "boolean" } },
       });
       if (!values.out) throw new Error("usage: ember export --out <file.zip> (--shard kind:key ... | --all) [--allow-missing] [--env name | --url URL]");
       const project = loadProject();
@@ -1988,7 +2002,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         const reg = await D1Registry.open(accountClient(project, undefined, env.name), registryName(values.registry), { create: false });
         shards = await wholeCatalog({ exec: (sql, ...p) => reg.exec(sql, ...p), project: project.config.project, env: env.name, target: { url, adminToken } });
       }
-      const m = await exportEmber({ project, target: { url, adminToken }, shards, out: values.out, log: (l) => console.error(l) });
+      const m = await exportEmber({ project, target: { url, adminToken, ...(values.all || values.unlisted ? { unlisted: true } : {}) }, shards, out: values.out, log: (l) => console.error(l) });
       console.log(`${values.out}: ${m.shards.length} shard(s)`);
       return exitWhole(exportLacks(m), values["allow-missing"]);
     }

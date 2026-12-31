@@ -8,7 +8,7 @@ import { decodeJson, encodeJson } from "@freecorps/ember-values";
 import { BLOB_MAX_BYTES, BlobBodies, createEngine, defineSchema, defineTable, EmberError, makeConvexId, mutationGeneric as mutation, fileKey, FileStore, newImportKey, newStorageId, seededRandom, v, type Engine, type ImportBody, type ImportFileRow, type ImportExportPage, type SqlDriver } from "@freecorps/ember-server";
 import { createNodeSqliteDriver } from "@freecorps/ember-server/testing";
 import { loadProject, type Project } from "../src/config.ts";
-import { exportEmber, exportLacks, importEmber } from "../src/export.ts";
+import { exportEmber, exportLacks, importEmber, refusedLack } from "../src/export.ts";
 import { importConvexDeltas } from "../src/import-convex-delta.ts";
 import { importConvex, verifyConvex, type ImportTarget } from "../src/import-convex.ts";
 import { main } from "../src/main.ts";
@@ -394,6 +394,23 @@ describe("ember export and ember import ember", () => {
     expect([lost, to.calls.filter((c) => c === "PUT body").length, to.texts("org:a")[0]![0] === BIG]).toEqual([3, 3, true]);
     lost = 0;
     await expect(importEmber({ project, target: lose(99).target, zip: out("e.zip"), fresh: true })).rejects.toThrow(/does not take 1 uploaded v\.blob\(\) bodies/);
+  });
+
+  it("a shard that the target does not take (of a kind that was taken out, #1156) is named, and the others are imported", async () => {
+    await exportEmber({ project, target: source().target, shards: ["org:a", "org:b"], out: out("k.zip") });
+    let declared = false;
+    const to = deployment();
+    const answer = to.target.fetch!;
+    to.target.fetch = (async (url: string | URL, init?: RequestInit) =>
+      !declared && String(url).endsWith("/begin") && String(init!.body).includes('"org:a"') ? Response.json({ ok: false, error: { code: "bad_shard", message: "no shard" } }, { status: 400 }) : answer(url, init)) as typeof fetch;
+    const r = await importEmber({ project, target: to.target, zip: out("k.zip"), log });
+    expect(r.shards.map((s) => [s.name, s.refused, s.documents > 0])).toEqual([["org:a", true, false], ["org:b", undefined, true]]);
+    expect(warned()).toEqual([expect.stringMatching(/^warning: org:a is not imported, with its \d+ documents: .*bad_shard/)]);
+    expect(refusedLack(r.shards)).toMatch(/\(org:a\): to import them, declare the kind/);
+    // The same command, once the kind is declared: it alone is left.
+    declared = true;
+    const again = await importEmber({ project, target: to.target, zip: out("k.zip"), log });
+    expect([again.shards.map((s) => [s.refused, s.documents > 0]), refusedLack(again.shards)]).toEqual([[[undefined, true], [undefined, false]], null]);
   });
 
   it("an import that was cut goes on where it was", async () => {

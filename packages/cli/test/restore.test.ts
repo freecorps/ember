@@ -241,4 +241,33 @@ describe("restoreCommand", () => {
     expect(calls.find((c) => c.path === "/api/_ember/restore")?.body).toEqual({ shard: "chat:a", bookmark: bm(4), discardNewer: true });
     expect(lines.join("\n")).toMatch(/bookmarks cannot be listed/);
   });
+
+  /** The runtime of `fakeAdmin`, whose catalog does not list `old:a`, of a kind that the app no longer declares: it refuses the name, but for `?unlisted=1` (#1156). */
+  function forgetful() {
+    const { calls, fetchImpl } = fakeAdmin({ "global:main": rows, "chat:a": rows, "old:a": rows });
+    const fetch = (async (input: string | URL, init?: RequestInit) => {
+      const u = new URL(String(input));
+      const shard = u.searchParams.get("shard") ?? (init?.body ? (JSON.parse(String(init.body)) as { shard: string }).shard : "");
+      if (shard === "old:a" && u.searchParams.get("unlisted") !== "1") return Response.json({ ok: false, error: { code: "bad_shard", message: `no shard "old:a": unlisted=1 in the query opens it (CLI: --unlisted)` } }, { status: 400 });
+      return fetchImpl(input, init);
+    }) as typeof globalThis.fetch;
+    const lines: string[] = [];
+    return { restored: () => calls.filter((c) => c.path === "/api/_ember/restore").map((c) => c.body.shard as string), lines, base: { url: "https://x.example", adminToken: "adm", fetch, now: () => NOW, log: (l: string) => lines.push(l), yes: true } };
+  }
+
+  it("--all restores a shard that the registry lists and the runtime's catalog does not: one refused would stop them all", async () => {
+    const f = forgetful();
+    const done = await restoreCommand({ ...f.base, all: true, to: "-150m", catalog: async () => ["global:main", "chat:a", "old:a"] });
+    expect([done.length, f.restored().sort()]).toEqual([3, ["chat:a", "global:main", "old:a"]]);
+    // The command that undoes it is refused without the flag.
+    expect(f.lines.find((l) => l.includes("restored old:a"))).toMatch(/--shard old:a --to \S+ --yes --unlisted$/);
+  });
+
+  it("--shard is refused with the way out, and --unlisted takes it", async () => {
+    const f = forgetful();
+    await expect(restoreCommand({ ...f.base, shard: "old:a", to: "-150m" })).rejects.toThrow(/bad_shard.*--unlisted/);
+    expect(f.restored()).toEqual([]);
+    await restoreCommand({ ...f.base, shard: "old:a", unlisted: true, to: "-150m" });
+    expect(f.restored()).toEqual(["old:a"]);
+  });
 });

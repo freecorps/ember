@@ -466,11 +466,11 @@ export class WalkStop extends Error {
   }
 }
 
-/** Asks one shard to send its rows of `builds`. Null: it is done with each of them. */
+/** Asks one shard, of those that the catalog or the registry lists, to send its rows of `builds`. Null: it is done with each of them. */
 export async function askShard(target: AdminTarget, builds: readonly IndexBuild[], shard: string): Promise<NotDone | null> {
   let a: GidxArmAnswer;
   try {
-    a = await adminRequest<GidxArmAnswer>(target, "POST", "/api/_ember/directory/arm", { shard });
+    a = await adminRequest<GidxArmAnswer>({ ...target, unlisted: true }, "POST", "/api/_ember/directory/arm", { shard });
   } catch (e) {
     if (e instanceof AdminApiError && (e.status === 401 || e.status === 403)) throw e;
     return { error: (e as Error).message, ...(e instanceof AdminApiError && e.status === 404 ? { old: true as const } : {}) };

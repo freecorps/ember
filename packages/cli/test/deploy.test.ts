@@ -677,12 +677,16 @@ describe("ember deploy (mocked Cloudflare API)", () => {
     });
   });
 
-  it("waitForShards names the shards that the environment does not have (#1156)", async () => {
+  it("waitForShards names the shards that the runtime did not open, and asks for them all the same with --unlisted (#1156)", async () => {
     const lines: string[] = [];
     const main = { shard: "global:main", expectedVersion: "v", schemaVersion: "v", ready: true, staged: [], migrationError: null };
-    const answer = async () => Response.json({ ok: true, expectedVersion: "v", shards: [main], unknown: ["typo:x"] });
-    await waitForShards({ url: "https://x.workers.dev", adminToken: "t", expectedVersion: "v", shards: ["typo:x"], fetch: answer as unknown as typeof fetch, log: (l) => lines.push(l) });
-    expect(lines).toEqual(["  shards ready: global:main", "  not checked, the environment has no such shard: typo:x"]);
+    const answer = async (url: string) => Response.json({ ok: true, expectedVersion: "v", ...(new URL(url).searchParams.get("unlisted") === "1" ? { shards: [main, { ...main, shard: "old:x" }] } : { shards: [main], unknown: ["old:x"] }) });
+    const o = { url: "https://x.workers.dev", adminToken: "t", expectedVersion: "v", shards: ["old:x"], fetch: answer as unknown as typeof fetch, log: (l: string) => lines.push(l) };
+    await waitForShards(o);
+    expect(lines).toEqual(["  shards ready: global:main", "  not checked, not in the environment's shard catalog and of a kind that the app does not declare: old:x (--unlisted asks them all the same)"]);
+    lines.length = 0;
+    await waitForShards({ ...o, unlisted: true });
+    expect(lines).toEqual(["  shards ready: global:main, old:x"]);
   });
 
   it("waitForShards: admin disabled, wrong token and timeout are errors", async () => {

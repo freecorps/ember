@@ -41,6 +41,8 @@ export interface WaitOptions {
   adminToken: string;
   /** Shards to check; `global:main` is always included. */
   shards?: string[];
+  /** `--unlisted`: they exist, whatever the runtime's catalog says. */
+  unlisted?: boolean;
   /** Schema version of this deploy. */
   expectedVersion: string;
   /**
@@ -78,7 +80,7 @@ export async function waitForShards(o: WaitOptions): Promise<ShardStatus[]> {
   const deadline = now() + (o.timeoutMs ?? 5 * 60_000);
   const left = () => Math.ceil(deadline - now());
   const qs = new URLSearchParams(shards.map((s) => ["shard", s]));
-  const endpoint = apiUrl(checkCredentialUrl(o.url), `/api/_ember/status?${qs}`).href;
+  const endpoint = apiUrl(checkCredentialUrl(o.url), `/api/_ember/status?${qs}`, o.unlisted).href;
   const current = new Set(o.code?.version ? [o.code.version] : []);
   let askedLater = false;
   const isCurrent = async (version: string) => {
@@ -117,7 +119,7 @@ export async function waitForShards(o: WaitOptions): Promise<ShardStatus[]> {
         if (refused.length) throw new MigrationRefusedError(refused);
         if (!behind.size && body.shards.every((s) => s.ready) && left() > 0) {
           log(`  shards ready: ${body.shards.map((s) => s.shard).join(", ")}`);
-          if (body.unknown?.length) log(`  not checked, the environment has no such shard: ${body.unknown.join(", ")}`);
+          if (body.unknown?.length) log(`  not checked, not in the environment's shard catalog and of a kind that the app does not declare: ${body.unknown.join(", ")} (--unlisted asks them all the same)`);
           return body.shards;
         }
         line = lastShards = body.shards.map(say).join("; ");

@@ -60,6 +60,8 @@ export interface PreflightOptions {
   schema: { version: string };
   /** Only these shards (`--shard`); default: every shard of `catalog`. `global:main` is always checked. */
   shards?: string[];
+  /** `--unlisted`: `shards` exist, whatever a catalog says. */
+  unlisted?: boolean;
   /** The registry's shard catalog for this environment (undefined: none, e.g. a `--url` without `--env`). */
   catalog?: () => Promise<string[]>;
   /** The registry's deploy history for this environment (undefined: none, e.g. a `--url` without `--env`). */
@@ -234,7 +236,7 @@ export class CapabilitiesUnavailable extends Error {
 async function shardsToCheck(o: PreflightOptions, log: (l: string) => void): Promise<{ shards: string[]; unknown: string[] }> {
   if (o.shards?.length) {
     const asked = [...new Set(["global:main", ...o.shards])];
-    if (!o.catalog) return { shards: asked, unknown: [] };
+    if (!o.catalog || o.unlisted) return { shards: asked, unknown: [] };
     // Waking a shard that never existed would create it: only shards the catalog knows are asked.
     const known = new Set(await o.catalog());
     known.add("global:main");
@@ -249,7 +251,7 @@ async function shardsToCheck(o: PreflightOptions, log: (l: string) => void): Pro
 
 async function askShard(o: PreflightOptions & { headers?: Record<string, string> }, shard: string): Promise<PreflightOutcome> {
   try {
-    const res = await directFetch(o.fetch)(apiUrl(o.url, "/api/_ember/preflight"), {
+    const res = await directFetch(o.fetch)(apiUrl(o.url, "/api/_ember/preflight", o.unlisted || o.catalog !== undefined), {
       method: "POST",
       headers: { ...(o.headers ?? {}), authorization: `Bearer ${o.adminToken}`, "content-type": "application/json" },
       body: JSON.stringify({ shard, schema: o.schema, ...(o.e2eeAllow && (o.e2eeAllow.migration || o.e2eeAllow.downgrade) ? { e2eeAllow: o.e2eeAllow, ...(o.arm ? { arm: o.arm } : {}) } : {}) }),

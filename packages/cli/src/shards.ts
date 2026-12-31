@@ -14,6 +14,8 @@ export interface AdminTarget {
   timeoutMs?: number;
   /** Extra request headers (`x-ember-env`: the environment the caller means; another Worker refuses the call). */
   headers?: Record<string, string>;
+  /** The shards that it names exist, whatever the runtime's catalog says (`apiUrl`). */
+  unlisted?: boolean;
 }
 
 /** How long one admin call may take before it fails (a stalled Worker never hangs the CLI or `ember mcp`). */
@@ -37,7 +39,7 @@ export class AdminApiError extends Error {
  * A deadline that passes throws `AdminApiError` with code "timeout".
  */
 export async function adminFetch(t: AdminTarget, method: "GET" | "POST", path: string, body?: unknown): Promise<{ res: Response; text: string }> {
-  const url = apiUrl(checkCredentialUrl(t.url), path);
+  const url = apiUrl(checkCredentialUrl(t.url), path, t.unlisted);
   const ms = t.timeoutMs ?? ADMIN_TIMEOUT_MS;
   const signal = AbortSignal.timeout(ms);
   try {

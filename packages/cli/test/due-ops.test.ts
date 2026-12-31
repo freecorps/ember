@@ -152,7 +152,7 @@ describe("ember due retry", () => {
     due = [listed({ table: "box$items", index: "by_at", parked: 3 })];
     parked = { "box$items.by_at": ids(600) };
     expect(await run("retry", "--shard", "org:a", "--index", "box$items.by_at", "--all")).toBe("org:a: 600 parked rows of box$items.by_at to deliver again");
-    expect(requests).toEqual([{ method: "POST", path: "due/retry", q: {}, body: { shard: "org:a", table: "box$items", index: "by_at" } }]);
+    expect(requests).toEqual([{ method: "POST", path: "due/retry", q: { unlisted: "1" }, body: { shard: "org:a", table: "box$items", index: "by_at" } }]);
     expect(await run("retry", "--shard", "org:a", "--index", "box$items.by_at", ...ids(600).flatMap((id) => ["--id", id]), "--id", "gone", "--id", "r00000")).toBe("org:a: 600 parked rows of box$items.by_at to deliver again (1 of the ids given is not parked)");
     expect(requests.map((r) => (r.body as { ids: string[] }).ids.length)).toEqual([500, 101]);
     await fails("retry", "--shard", "org:a", "--index", "tasks.by_nothing", "--all").toThrow(/not a \.due\(\) index/);

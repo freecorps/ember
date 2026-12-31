@@ -63,11 +63,14 @@ export function checkCredentialUrl(url: string | URL, opts: CredentialUrlOptions
  * with `basePath` (`createEmberWorker({ basePath: "/ember" })`) is reached with `--url https://host/ember`, and
  * `new URL(path, base)` alone would drop that mount. `/ember` and `/ember/` are the same; a base's query and hash are
  * not kept. The result is always on the base's origin (a `path` that is not a plain absolute path throws).
+ * `unlisted` (`--unlisted`, or names that the registry lists): the admin API opens the shards that the request names also when it
+ * would refuse them, being of a kind that the app does not declare and not in the shard catalog (runtime `admin-shard.ts`, #1156).
  */
-export function apiUrl(base: string | URL, path: string): URL {
+export function apiUrl(base: string | URL, path: string, unlisted = false): URL {
   if (!path.startsWith("/") || path.startsWith("//")) throw new Error(`apiUrl: expected a path starting with "/", got ${JSON.stringify(path)}`);
   const b = new URL(base);
   const url = new URL(b.pathname.replace(/\/+$/, "") + path, b.origin);
   if (url.origin !== b.origin) throw new Error(`Refusing to send a request to ${url.origin}: the URL given was ${b.origin}`);
+  if (unlisted) url.searchParams.set("unlisted", "1");
   return url;
 }

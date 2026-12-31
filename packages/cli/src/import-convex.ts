@@ -66,6 +66,8 @@ export interface ImportTarget {
   url: string;
   adminToken: string;
   fetch?: typeof fetch;
+  /** The shards that it names exist, whatever the runtime's catalog says (`apiUrl`): for an export. */
+  unlisted?: boolean;
 }
 
 export interface ConvexImportOptions {
@@ -538,7 +540,7 @@ export class AdminClient {
     const direct = new URL(path, this.base);
     if (direct.origin !== this.base.origin) throw new Error(`Refusing to send the admin token to ${direct.origin}: this client was opened for ${this.base.origin}`);
     // Under the base's own path (a runtime mounted with `basePath`), not at the origin's root.
-    return apiUrl(this.base, path);
+    return apiUrl(this.base, path, this.t.unlisted);
   }
 
   async call<T>(method: "GET" | "POST" | "PUT", path: string, body?: unknown, headers: Record<string, string> = {}): Promise<T> {

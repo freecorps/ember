@@ -138,6 +138,8 @@ export interface RestoreClientOptions {
   url: string;
   adminToken: string;
   fetch?: typeof fetch;
+  /** `--unlisted`: the shard exists, whatever the runtime's catalog says. `restoreCommand` says so of every shard of `--all`. */
+  unlisted?: boolean;
 }
 
 export interface RestoreResult {
@@ -159,7 +161,7 @@ const copiesNote = (shards: string[]) =>
   `${JSON.stringify({ shard: shards[0], source: "auth" })}; GET /api/_ember/replicas?source=auth&shard=${encodeURIComponent(shards[0]!)} shows the state`;
 
 async function admin<T>(o: RestoreClientOptions, method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
-  const res = await directFetch(o.fetch)(apiUrl(checkCredentialUrl(o.url), path), {
+  const res = await directFetch(o.fetch)(apiUrl(checkCredentialUrl(o.url), path, o.unlisted), {
     method,
     headers: { authorization: `Bearer ${o.adminToken}`, ...(body ? { "content-type": "application/json" } : {}) },
     ...(body ? { body: JSON.stringify(body) } : {}),
@@ -301,13 +303,17 @@ export async function restoreCommand(o: RestoreCommandOptions): Promise<RestoreR
   const log = o.log ?? ((l: string) => console.log(l));
   const now = (o.now ?? Date.now)();
   const confirm = o.confirm ?? promptYesNo;
+  /** For the commands that are printed: what this one needed, they need too. */
+  const again = () => (o.unlisted ? " --unlisted" : "");
   if (!!o.all === !!o.shard) throw new Error("pass exactly one of --shard <kind:key> or --all");
+  // The names of `--all` come from the registry. One that the runtime refuses would stop the restore of all the others.
+  if (o.all) o = { ...o, unlisted: true };
 
   if (o.mark !== undefined) {
     if (!o.shard) throw new Error("--mark needs --shard");
     const row = await recordBookmark(o, o.shard, o.mark === true ? undefined : o.mark);
     log(`${o.shard}: bookmark ${row.bookmark} (${row.reason}, ${iso(row.at)})`);
-    log(`restore with: ember restore --shard ${o.shard} --to ${row.bookmark}`);
+    log(`restore with: ember restore --shard ${o.shard} --to ${row.bookmark}${again()}`);
     return [];
   }
 
@@ -327,7 +333,7 @@ export async function restoreCommand(o: RestoreCommandOptions): Promise<RestoreR
       const expired = r.at < now - PITR_RETENTION_MS;
       log(`  ${String(r.id).padStart(4)}  ${iso(r.at)}  ${ago(now - r.at).padStart(8)}  ${r.reason.padEnd(28)} ${r.bookmark || "(no bookmark: PITR was unavailable)"}${expired ? "  (expired)" : ""}`);
     }
-    log(`restore with: ember restore --shard ${o.shard} --to <bookmark | deploy:<version> | ISO time | -2h>`);
+    log(`restore with: ember restore --shard ${o.shard} --to <bookmark | deploy:<version> | ISO time | -2h>${again()}`);
     return [];
   }
 
@@ -384,7 +390,7 @@ export async function restoreCommand(o: RestoreCommandOptions): Promise<RestoreR
     }
     const out = await restoreShard(o, o.shard, r.bookmark, undefined, !!o.discardNewer);
     log(`restored ${o.shard} (version ${out.version}, schema ${out.schemaVersion?.slice(0, 12) ?? "-"})`);
-    log(`  undo: ember restore --shard ${o.shard} --to ${out.undo} --yes`);
+    log(`  undo: ember restore --shard ${o.shard} --to ${out.undo} --yes${again()}`);
     if (out.copies === "fresh") log("  its copies of Better Auth's rows (auth:*) are up to date again");
     if (out.copies === "waiting") log(copiesNote([out.shard]));
     return [out];
@@ -441,7 +447,7 @@ export async function restoreCommand(o: RestoreCommandOptions): Promise<RestoreR
   });
   const done = results.filter((r): r is RestoreResult => r.ok);
   for (const r of results) {
-    if (r.ok) log(`  restored ${r.shard}; undo: ember restore --shard ${r.shard} --to ${r.undo} --yes`);
+    if (r.ok) log(`  restored ${r.shard}; undo: ember restore --shard ${r.shard} --to ${r.undo} --yes${again()}`);
     else log(`  FAILED ${r.shard}: ${r.error}`);
   }
   const waiting = done.filter((r) => r.copies === "waiting").map((r) => r.shard);
