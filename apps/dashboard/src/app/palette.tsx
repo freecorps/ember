@@ -8,7 +8,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { path } from "./api.ts";
-import { href, navigate, useApi } from "./hooks.ts";
+import { href, navigate, useApi, useSearch } from "./hooks.ts";
 import type { Project, ShardRow } from "./pages/types.ts";
 
 export interface PaletteItem {
@@ -17,6 +17,8 @@ export interface PaletteItem {
   label: string;
   hint?: string;
   href: string;
+  /** A shard's name as typed, that the catalog does not have: after the shards that it has. */
+  unknown?: true;
 }
 
 export const PALETTE_GROUPS = [
@@ -38,8 +40,8 @@ export const USER_SEARCH_MIN = 3;
 const DEBOUNCE_MS = 200;
 
 /**
- * Items whose label (or hint) contains every typed word, case-insensitive; ranked by group, then by where the first
- * word matched (a prefix first), then by length. Pure: the browser test and the unit tests share it.
+ * Items whose label (or hint) contains every typed word, case-insensitive; ranked by group, what exists before
+ * a name only typed, then by where the first word matched (a prefix first), then by length. Pure.
  */
 export function rankItems(items: PaletteItem[], query: string): PaletteItem[] {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
@@ -56,6 +58,7 @@ export function rankItems(items: PaletteItem[], query: string): PaletteItem[] {
   scored.sort(
     (a, b) =>
       order(a.item.group) - order(b.item.group) ||
+      Number(a.item.unknown ?? false) - Number(b.item.unknown ?? false) ||
       (a.at < 0 ? 1e6 : a.at) - (b.at < 0 ? 1e6 : b.at) ||
       a.item.label.length - b.item.label.length,
   );
@@ -154,6 +157,9 @@ function PaletteBody({
       ? path("/api/users", { ...inEnv, q: term, limit: 8 })
       : null,
   );
+  const at = inEnv ? `${inEnv.project}/${inEnv.env}` : "";
+  const foundShards = useSearch(shards, at)?.shards;
+  const foundUsers = useSearch(users, at)?.users;
 
   const items = useMemo(() => {
     const out: PaletteItem[] = [];
@@ -204,7 +210,7 @@ function PaletteBody({
             href: base(t.id),
           });
       }
-      for (const r of shards.data?.shards ?? [])
+      for (const r of foundShards ?? [])
         out.push({
           id: `shard:${r.shard}`,
           group: "Shards",
@@ -215,13 +221,14 @@ function PaletteBody({
       if (
         term.includes(":") &&
         !/\s/.test(term) &&
-        !(shards.data?.shards ?? []).some((r) => r.shard === term)
+        !(foundShards ?? []).some((r) => r.shard === term)
       )
         out.push({
           id: `shard:${term}`,
           group: "Shards",
           label: term,
           hint: "open this shard",
+          unknown: true,
           href: href({ ...s, section: "shards", shard: term }),
         });
       for (const t of schema.data?.tables ?? [])
@@ -240,7 +247,7 @@ function PaletteBody({
           hint: f.type,
           href: href({ ...s, section: "functions", shard: f.name }),
         });
-      for (const u of users.data?.users ?? [])
+      for (const u of foundUsers ?? [])
         out.push({
           id: `user:${u.id}`,
           group: "Users",
@@ -255,10 +262,10 @@ function PaletteBody({
     scope,
     sections,
     specs.data,
-    shards.data,
+    foundShards,
     schema.data,
     fns.data,
-    users.data,
+    foundUsers,
     shard,
     term,
   ]);

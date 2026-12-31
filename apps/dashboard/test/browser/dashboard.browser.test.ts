@@ -294,6 +294,54 @@ describe.skipIf(!hasBrowser)("dashboard in Chromium", () => {
     prod.dashQueries.length = 0;
   });
 
+  it("Enter opens the shard on the list, whether the catalog has answered for what was typed or not (#330)", async () => {
+    const { page, problems, close } = await open("#/p/chat/prod/shards");
+    await page.getByRole("table", { name: "Shards" }).waitFor();
+    // The catalog's answer for `term` waits until the test lets it go.
+    const hold = async (term: string) => {
+      let answer!: () => void;
+      const held = new Promise<void>((r) => (answer = r));
+      const url = (u: URL) => u.pathname === "/api/shards" && u.searchParams.get("q") === term;
+      await page.route(url, async (route) => (await held, await route.continue()));
+      return { asked: page.waitForRequest((r) => url(new URL(r.url()))), answered: page.waitForResponse((r) => url(new URL(r.url()))), answer };
+    };
+    const beta = page.getByRole("option", { name: "org:beta" });
+    const detail = page.getByRole("complementary", { name: "Shard org:beta" });
+
+    // The picker: Enter after the search began and before its answer.
+    await page.keyboard.press("/");
+    await beta.waitFor();
+    const picker = await hold("beta");
+    await page.keyboard.type("beta");
+    await picker.asked;
+    await page.keyboard.press("Enter");
+    await detail.waitFor();
+    picker.answer();
+
+    // The palette: the same, with part of a name, which it also offers to open as it is (last).
+    await page.keyboard.press("h");
+    await page.getByText("Needs attention").waitFor();
+    const palette = page.getByRole("dialog", { name: "Command palette" });
+    const options = palette.getByRole("option");
+    const search = async () => {
+      await page.keyboard.press("Control+k");
+      await palette.getByRole("option", { name: /org:beta/ }).waitFor();
+      await page.keyboard.type("org:be");
+    };
+    const part = await hold("org:be");
+    await search();
+    await part.asked;
+    await expect.poll(() => options.allTextContents()).toEqual(["org:beta", "org:beopen this shard"]);
+    part.answer();
+    await part.answered;
+    await expect.poll(() => options.allTextContents()).toEqual(["org:beta", "org:beopen this shard"]);
+    await page.keyboard.press("Enter");
+    await detail.waitFor();
+    expect(page.url()).toContain("/shards/org%3Abeta");
+    expect(problems).toEqual([]);
+    await close();
+  });
+
   it("keyboard: section keys, shard search, row navigation; destructive restore needs the typed name", async () => {
     const { page, problems, close } = await open("#/p/chat/prod/health");
     await page.keyboard.press("s");
