@@ -10,6 +10,9 @@ const DIGIT = (() => {
   return t;
 })();
 
+/** Separator of physical table names: `<component>$<table>`. Never valid in an app table name. */
+export const TABLE_SEP = "$";
+
 /** A ULID from a timestamp (ms) and a [0,1) random source (deterministic when `random` is seeded). */
 export function ulid(time: number, random: () => number): string {
   let t = Math.max(0, Math.floor(time));

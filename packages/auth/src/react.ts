@@ -4,6 +4,7 @@
  * README, "TanStack Start".
  */
 import { createElement, Fragment, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { retryAfterMs } from "@freecorps/ember-values/retry-after";
 import { tokenEnd } from "@freecorps/ember-values/token-end";
 
 /** What is used of a Better Auth client (`createAuthClient` of `better-auth/react`). */
@@ -185,20 +186,21 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
       let none = false;
       // Whether the answer ends the `none` of the calls after it.
       let ends = false;
+      let later: number | undefined;
       // `now`: made from the session as it is; Ember's Worker answers no such call by itself.
       const get = (now: boolean) =>
         authClient.$fetch("/token", {
           method: "GET",
           throw: false,
           redirect: "manual",
-          ...(now && {
-            query: { disableCookieCache: true },
+          ...(now && { query: { disableCookieCache: true } }),
+          onResponse: ({ request, response }) => {
+            later = retryAfterMs(response.headers);
+            if (!now) return;
             // It leaves the Worker's cache as it was: the next call has to bring this answer's grant, which the cookie does.
-            onResponse: ({ request, response }) => {
-              const grant = response.headers.get("set-auth-grant");
-              ends = !!grant && grant.length <= MAX_COOKIE && !request.headers.has("authorization");
-            },
-          }),
+            const grant = response.headers.get("set-auth-grant");
+            ends = !!grant && grant.length <= MAX_COOKIE && !request.headers.has("authorization");
+          },
           ...(!now &&
             renews && {
               onRequest: ({ url, headers }) => {
@@ -243,7 +245,9 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
         }
         const status = statusOf(error);
         if (status === 401) return null;
-        throw new Error(`auth: /token ${status ? `answered ${String(status)}` : "gave no token"}`);
+        // (429: as `isRateLimited` of ember-client knows it, whose client waits that long.)
+        const limited = status === 429 ? { code: "RateLimited", data: later === undefined ? {} : { retryAfterMs: later } } : {};
+        throw Object.assign(new Error(`auth: /token ${status ? `answered ${String(status)}` : "gave no token"}`), limited);
       });
       const ask = { turn: mine, fresh, token };
       asked.current = ask;

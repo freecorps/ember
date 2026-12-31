@@ -1,5 +1,5 @@
 // `ConvexReactClient` (convex 1.52.0) over `EmberClient`. Internal: `/react` exports it.
-import { EmberClient, unsafeRef, watchAuth, type EmberClientOptions, type HydratedQuery, type OptimisticLocalStore as EmberStore, type QuerySnapshot, type WebSocketConstructor } from "@freecorps/ember-client";
+import { EmberClient, isRateLimited, unsafeRef, watchAuth, type EmberClientOptions, type HydratedQuery, type OptimisticLocalStore as EmberStore, type QuerySnapshot, type WebSocketConstructor } from "@freecorps/ember-client";
 import { unverifiedJwtPayload } from "@freecorps/ember-values";
 import { base, own, wire } from "./copy.ts";
 import { loggerOf, type Logger } from "./logger.ts";
@@ -263,7 +263,15 @@ export class ConvexReactClient {
         // Refused, but not before it was accepted: it was good, and has been revoked or has expired since.
         forced = before && before === this.calls.lastAccepted ? 1 : forced + 1;
         forcedAt = now;
-        const token = forced > MAX_FORCED ? null : await fetchToken({ forceRefreshToken: true }).catch((e: unknown) => this.logger.error(e));
+        const token =
+          forced > MAX_FORCED
+            ? null
+            : await fetchToken({ forceRefreshToken: true }).catch((e: unknown) => {
+                // A 429 of Better Auth says nothing of the session: the client asks again when it may (#289).
+                if (!isRateLimited(e)) return this.logger.error(e);
+                forced--;
+                throw e;
+              });
         if (token && token !== before) return take(token);
         signOut();
         return null;

@@ -293,6 +293,14 @@ identity that issued it: signed out it waits, another identity signing in drops 
 - Signed out (`setAuth(undefined)`, or a source that answers null), what the snapshot cache holds of that user is removed.
 - **A token source that cannot tell must throw, not return null.** Null says that nobody is signed in. One that fails says
   nothing: it is asked again, and until it answers everything stays as it is.
+- **A token source that is rate limited** (HTTP 429 of an auth endpoint) throws `rateLimited(res)`: an `EmberError` with the
+  code `RateLimited`, and `data.retryAfterMs` from `X-Retry-After` (Better Auth's header) or `Retry-After`. The client does
+  not call the source again before that time is over (an hour at most), whatever wants a token meanwhile, and nobody is
+  signed out: the token there is goes on until it ends. Coming back online, or to the tab, does not end the wait; `setAuth`
+  does. Without a time it is the usual backoff. `isRateLimited(e)` tells
+  the error in a sign-in form, also an `AuthError` of `@freecorps/ember-react-native`; an app's own `RateLimited`
+  (`defineErrors`, `@freecorps/ember-rate-limit`) is not one. Another origin's answer names no time unless its CORS
+  exposes the header (`Access-Control-Expose-Headers`).
 - **Session tokens and API keys** do not say whose they are. When the token source gives another one, the client takes it
   for the same user's, and a mutation that waits runs under it. Call `setAuth` when the user changes.
 

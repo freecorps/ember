@@ -190,6 +190,7 @@ import { REPLICA_APPLY_FN } from "./replication.ts";
 import { forgetLineage, GROUP_MAX_BYTES, GROUP_MAX_ROWS, layoutCommitted, layoutOf, PAUSE_RETRY_MS, Publisher, readPause, readVerified, REPLICAS_TEST_FLAG, replicasTest, replicatedTableSizes, sameTl, writePause, writeVerified, type RepPause } from "./replicated-publish.ts";
 import { cacheApiLayer, headSourceFor, Puller, type HeadCacheLayer, type PullApplyOutcome } from "./replicated-pull.ts";
 import { DUE_TEST_FLAG, dueFallbackMs, DueIndexes, dueTest, type DueInspection, type DueItem, type DueListed, type DueParkedPage } from "./due.ts";
+import { FileChanges } from "./file-changes.ts";
 import { BEGAN_ONCE, beganOnce, fitsInvocation, JOB_KILLED, JOB_LOST, JOB_TEST_FLAG, JobKills, jobKey, jobKillTest, KILLED_NO_ROOM, KILLED_SQL, LATE_JOB_MS, SUBSCRIBER_KILLED, SubscriberKills, subscriberKilled, SUSPECTS_TURN_MS, wasKilled, type JobKey, type JobTurn, type SubscriberMark } from "./killed-jobs.ts";
 import { ADMIN_EDITS } from "./admin-data.ts";
 import { messageOf, reportFunctionError } from "./on-error.ts";
@@ -1589,14 +1590,15 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         this.nextFilesAt = undefined;
         this.blobs.changed();
       },
-      onDelete: (id, found) => found !== "none" && this.rowMoved(FILES_TABLE, id),
+      // The engine's: in a mutation, whose commit is the next version, and who has that one may not have heard of the file.
+      onChange: (ids) => this.filesMoved(ids, this.version + 1),
       countRefs: (id) => countRefs(this.driver, this.cfg.schema.manifest, id),
       blobBacklog,
       blobUrls: blobUrlsFromEnv(env, this.cfg.basePath),
       ...(ticketSecretFromEnv(env) ? { ticketSecret: ticketSecretFromEnv(env)! } : {}),
       ...(blobGrace !== undefined ? { blobGraceMs: blobGrace } : {}),
     };
-    this.files = FileStore.ofDriver(this.driver, this.storageOpts);
+    this.files = FileStore.ofDriver(this.driver, { ...this.storageOpts, onChange: (ids) => this.filesMoved(ids, this.version) });
     this.bodies = BlobBodies.ofDriver(this.driver, this.storageOpts);
     this.blobs = new BlobMover({
       bodies: this.bodies,
@@ -1808,6 +1810,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.indexesBoot();
   }
 
+  private newestLogged(): number {
+    return Number(this.driver.exec("SELECT MAX(version) AS v FROM _ember_changes").rows[0]?.v ?? 0);
+  }
+  private versionAtBoot(newest: number): number {
+    return Math.max(Number(this.getMeta("version") ?? "0"), newest);
+  }
+
   /**
    * The first start with accepted data finished, once what every later one needs was read too: its tables are made as a
    * group and looked for by one of them. One that ended early, its migration refused, has shown nothing: the next is the first.
@@ -1948,11 +1957,14 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           const at = Date.now();
           this.driver.exec("INSERT INTO _ember_bookmarks(at, bookmark, reason) VALUES (?, ?, ?)", at, deploy.mark ?? "", deploy.mark ? `deploy:${deploy.id}` : `deploy-missed:${deploy.id}`);
           if (deploy.mark && deploy.inbox) inboxNoteBookmark(this.driver, deploy.mark, at, deploy.inbox);
+          // (The upgrade may have filled the change log.)
+          if (upgrade || newest === undefined) newest = this.newestLogged();
+          // Before the next line, which writes to what this one reads.
+          this.fileChanges.start(this.getMeta("deploy_version"), deploy.id, this.versionAtBoot(newest));
           this.setMeta("deploy_version", deploy.id);
         }
       });
-      // The upgrade may have filled the change log.
-      if (upgrade) newest = undefined;
+      if (upgrade && !deploy) newest = undefined;
     }
 
     // Before a query can read them: a table as it was at the bookmark can have a tenant that was erased since. `restoreFinish` empties
@@ -2061,8 +2073,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
     // The newest change-log entry carries the version (meta `version` is only what runtimes before v3 wrote).
     // Read by the guard's check (`guardAtBoot`), except on the first boot under a runtime with the guard.
-    newest ??= Number(this.driver.exec("SELECT MAX(version) AS v FROM _ember_changes").rows[0]?.v ?? 0);
-    this.version = this.lagged = Math.max(Number(this.getMeta("version") ?? "0"), newest);
+    newest ??= this.newestLogged();
+    this.version = this.lagged = this.versionAtBoot(newest);
+    if (!deploy) this.fileChanges.start(deployId, deployId, this.version);
     this.loadDedup();
     if (!cached) this.trimRing();
     this.loadOversized();
@@ -2486,7 +2499,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * Subscriptions restored by a wake that have not run yet (`${sid}\n${qk}` -> what to run; their `Sub.key` is "").
    * Each client holds its value as of the last commit before the hibernation, which is still the current state: nothing
    * commits while the object sleeps. They run lazily, all of them before anything can change results (a commit, a job
-   * run, any `_jobs` write, an index becoming ready: `warmAll`), so no update is lost and the first re-run diffs from
+   * run, any `_jobs` write, a file that changes, an index becoming ready: `warmAll`), so no update is lost and the first re-run diffs from
    * the value the client holds. A socket's `sub` and an `auth` that changes its identity run its dormant ones first.
    * Nothing else runs them: a wake that only reads (`q`, HTTP query, `ack`, a close, a token renewal, an alarm turn
    * that writes nothing) leaves them dormant, and the object can hibernate again without having run them. A renewal of a
@@ -2600,7 +2613,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /**
    * Before anything can change a result: every dormant subscription must hold its current value. Every write that can
    * change one calls it first: a commit, a job run and any other `_jobs` write (`ctx.scheduler.get`/`list` read them),
-   * an index becoming ready. A no-op once nothing is dormant.
+   * an upload that ends, a file that is deleted or collected, an index becoming ready. A no-op once nothing is dormant.
    */
   private warmAll(): void {
     if (this.dormant.size) this.warmDormant();
@@ -4974,8 +4987,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (gated) this.engine.runQuery(fn, args, ctx, { phase: "authorize", cold: this.oldRows.reader });
     const touched = new Set<string>();
     const r = this.engine.runQuery(fn, args, ctx, { touched, identity: track, ...(gated ? { phase: "handler" as const } : {}), nested: this.nestedMemo(), cold: this.oldRows.reader });
-    // Only what a later commit can be checked against: a read set the change log alone confirms (`resumable`).
-    if (this.resumable(r.readSet, this.version, undefined)) {
+    // Only what a later commit can be checked against (`logged`), and no signed URL that may end before its `sub` comes. A file that changes
+    // ends the memo generation.
+    if (this.logged(r.readSet) && !r.readSet.some((e) => e.signed !== undefined && e.signed * 1000 <= PREFETCH_TTL_MS)) {
       const now = Date.now();
       for (const [k, p] of this.prefetched) {
         if (this.prefetched.size < PREFETCH_MAX && now - p.at <= PREFETCH_TTL_MS) break;
@@ -5542,9 +5556,15 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    */
   private resumable(readSet: ReadSet, version: number, entry: QueryEntry | undefined): boolean {
     if (entry?.unbumpedAt !== undefined && version <= entry.unbumpedAt) return false;
-    // Job state (`ctx.scheduler.get/list`) is not in the change log, nor is a file that was deleted (`FileStoreOptions.onDelete`).
-    for (const e of readSet) if (e.kind !== "db" || e.table === JOBS_TABLE || e.table === FILES_TABLE) return false;
-    return true;
+    // Nor when it holds a signed URL: that may have ended while the client was away, and its version does not say when it was signed (#1155).
+    if (!this.logged(readSet) || readSet.some((e) => e.signed !== undefined)) return false;
+    // What became of a file is not in the change log: `fileChanges` says from which version on its answers are those of now.
+    return !readSet.some((e) => e.table === FILES_TABLE) || version > this.fileChanges.last();
+  }
+
+  /** Whether the change log (and `fileChanges`) tell when what this read set covers changed. Job state (`ctx.scheduler.get/list`) is in neither. */
+  private logged(readSet: ReadSet): boolean {
+    return readSet.every((e) => e.kind === "db" && e.table !== JOBS_TABLE);
   }
 
   /** Re-runs `gates` then `entries`, and sends the changed values (and `mids`) as one patch per socket. */
@@ -6023,6 +6043,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // Outside of the transaction, and before each one that may delete a file: the engine notices what 0.11 left once, at its first call, and that
     // may have been in a transaction that was rolled back (an import's call, a job).
     this.importNow();
+    // A commit of the same turn changed a file, and the version is about to go past the mark (file-changes.ts).
+    if (this.filesUntold) this.flushMovedRows();
     return this.driver.guard.commit((this.version + 1) % ringSize(this.cfg), fn);
   }
 
@@ -6493,9 +6515,27 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.movedRows.set(`${table} ${id}`, { table, id });
   }
 
+  /**
+   * Files changed, with no commit that says so (`FileStoreOptions.onChange`), in the transaction of that write: the queries that read them
+   * run again, and `resume` is told (`FileChanges`). Whoever starts such a write calls `warmAll` before its transaction.
+   */
+  private filesMoved(ids: readonly string[], version: number): void {
+    for (const id of ids) this.rowMoved(FILES_TABLE, id);
+    if (ids.length) this.filesUntold = true;
+    this.fileChanges.changed(version);
+  }
+  /** Files are in `movedRows`. */
+  private filesUntold = false;
+  private readonly fileChanges = new FileChanges({
+    getMeta: (k) => this.getMeta(k),
+    setMeta: (k, v) => this.setMeta(k, v),
+    rule: () => this.storageOpts.deleteInUse ?? "refuse",
+  });
+
   private flushMovedRows(): void {
     const rows = [...this.movedRows.values()];
     this.movedRows.clear();
+    this.filesUntold = false;
     // (Also what a nested query read of them, which no subscription may have now.)
     if (rows.length) this.memoGen++;
     if (!rows.length || (!this.queries.size && !this.gates.size)) return;
@@ -8574,7 +8614,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     await this.settleImport();
     const due = this.files.nextGcAt(this.importNow());
     if (due === null || due > Date.now()) return 0;
-    const batch = this.driver.transaction(() => this.files.gcBegin(Date.now(), 100));
+    const now = Date.now();
+    if (this.dormant.size && this.files.gcDue(now).some((f) => f.seen)) this.warmAll();
+    const batch = this.driver.transaction(() => this.files.gcBegin(now));
     if (!batch.length) return 0;
     const keys = [...new Set(batch.filter((b) => b.deleteObject).map((b) => b.key))];
     const bucket = r2BucketOf(this.env);
@@ -11459,11 +11501,19 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   async fileReady(shard: string, id: string, info: { size: number; etag: string | null; sha256?: string; key?: string; contentType?: string }): Promise<FileResult<FileRow>> {
+    this.warmForUpload(shard, id);
     return this.fileOp(shard, () => this.files.markReady(id, info, Date.now()), false, false, () => true);
   }
 
   async fileFail(shard: string, id: string): Promise<void> {
+    this.warmForUpload(shard, id);
     this.fileOp(shard, () => this.files.markFailed(id, Date.now()), false, false, () => true);
+  }
+
+  /** Before the end of an upload, which no commit says: those that wait since a hibernation have to hold the answer from before (`warmAll`). */
+  private warmForUpload(shard: string, id: string): void {
+    this.setShardName(shard);
+    if (this.dormant.size && !this.refused && this.files.get(id)?.state === "pending") this.warmAll();
   }
 
   /** The uploads that wait for the object at `key`. */
@@ -11567,6 +11617,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (!Array.isArray(ids) || ids.length > 1000) return { ok: false, code: "ValidationError", message: "fileStuckCollect: ids must be an array of at most 1000 ids" };
     const now = Date.now();
     const graceMs = Number.isSafeInteger(o?.graceMs) && o.graceMs >= 0 ? o.graceMs : ORPHAN_GRACE_MS;
+    this.warmForDelete(shard);
     return this.fileOp(shard, () => this.files.collectStuck(ids.filter((id) => typeof id === "string"), { olderThan: now - graceMs, now }), true, false, (out) => out.queued.length > 0);
   }
 
@@ -11580,13 +11631,17 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   async fileDelete(shard: string, id: string, opts?: DeleteFileOptions): Promise<FileResult<null>> {
-    this.setShardName(shard);
-    // Its queries read files then, and this is no commit: those that wait since a hibernation have to hold the file's answer first (`warmAll`).
-    if (this.storageOpts.deleteInUse === "allow" && !this.refused) this.warmAll();
+    this.warmForDelete(shard);
     return this.fileOp(shard, () => {
       this.files.delete(id, Date.now(), opts);
       return null;
     }, false, false, () => true);
+  }
+
+  /** As `warmForUpload`. With "refuse" a deleted file is served until its GC turn, which warms them. */
+  private warmForDelete(shard: string): void {
+    this.setShardName(shard);
+    if (this.storageOpts.deleteInUse === "allow" && !this.refused) this.warmAll();
   }
 }
 

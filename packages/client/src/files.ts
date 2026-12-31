@@ -18,6 +18,7 @@
 // over it (`subarray` / `new Uint8Array(buffer, offset, length)`), not a copy (`ArrayBuffer.slice`).
 
 import { redirected } from "@freecorps/ember-values";
+import { retryAfterMs } from "@freecorps/ember-values/retry-after";
 import type { EmberClient, FilesApi } from "./client.ts";
 import { EmberError } from "./errors.ts";
 import type { FunctionReference } from "./functions.ts";
@@ -85,16 +86,8 @@ export const DEFAULT_MULTIPART_THRESHOLD = 32 * 1024 * 1024;
 const DEFAULT_PART_ATTEMPTS = 3;
 const DEFAULT_RETRY_DELAY_MS = 500;
 const MAX_RETRY_DELAY_MS = 8_000;
+/** The longest wait that a part's `Retry-After` is followed for. */
 const MAX_RETRY_AFTER_MS = 30_000;
-
-/** The wait a `Retry-After` header asks for (seconds, or an HTTP date), capped; undefined when there is none. */
-function retryAfterMs(res: Response): number | undefined {
-  const h = res.headers.get("retry-after");
-  if (!h) return undefined;
-  const seconds = Number(h);
-  const ms = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(h) - Date.now();
-  return Number.isFinite(ms) ? Math.min(MAX_RETRY_AFTER_MS, Math.max(0, ms)) : undefined;
-}
 
 /** Why `signal` aborted, as fetch rejects with it. */
 const abortError = (signal: AbortSignal): unknown => signal.reason ?? Object.assign(new Error("The operation was aborted"), { name: "AbortError" });
@@ -276,7 +269,8 @@ export class ClientFiles implements FilesApi {
                 throw lost;
               }
               const backoff = Math.min(MAX_RETRY_DELAY_MS, baseDelay * 2 ** (attempt - 1));
-              const delay = (res && retryAfterMs(res)) ?? Math.round(backoff / 2 + (Math.random() * backoff) / 2);
+              const asked = res && retryAfterMs(res.headers);
+              const delay = asked !== undefined ? Math.min(MAX_RETRY_AFTER_MS, asked) : Math.round(backoff / 2 + (Math.random() * backoff) / 2);
               // The failed answer's body is not needed: released before the wait.
               await res?.body?.cancel().catch(() => undefined);
               await wait(delay, opts.signal);

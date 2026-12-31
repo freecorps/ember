@@ -294,7 +294,7 @@ let deployed: EmberConfig | undefined;
 // ------------------------------------------------------------------ driving a shard
 
 /** What the turns call: the shard's RPCs and its private boot. */
-export type Inst = Pick<Shard, "alarm" | "authInbox" | "authInboxSkip" | "authSessionEvents" | "authSessionSkip" | "cancelJob" | "enqueueJob" | "fileGenerateUpload" | "importBatch" | "importBegin" | "importBodies" | "importClose" | "importExport" | "importFinish" | "importLoad" | "inspect" | "mutation" | "query" | "registerShard" | "restoreFinish" | "settleActionJobs" | "status"> & { boot(): Promise<void>; env: Record<string, unknown>; cfg: EmberConfig; recordBookmark(reason: string): Promise<unknown>; registerInCatalog(resync: boolean): Promise<void> };
+export type Inst = Pick<Shard, "alarm" | "authInbox" | "authInboxSkip" | "authSessionEvents" | "authSessionSkip" | "cancelJob" | "enqueueJob" | "fileFail" | "fileGenerateUpload" | "fileReady" | "importBatch" | "importBegin" | "importBodies" | "importClose" | "importExport" | "importFinish" | "importLoad" | "inspect" | "mutation" | "query" | "registerShard" | "restoreFinish" | "settleActionJobs" | "status"> & { boot(): Promise<void>; env: Record<string, unknown>; cfg: EmberConfig; recordBookmark(reason: string): Promise<unknown>; registerInCatalog(resync: boolean): Promise<void> };
 export const inside = <T>(shard: string, f: (i: Inst, s: DurableObjectState) => T | Promise<T>): Promise<T> => runInDurableObject(shardStub(shard), (i, s) => f(i as unknown as Inst, s));
 export const idOf = (shard: string) => env.SHARD.idFromName(shard).toString();
 export const mutate = (i: Inst, shard: string, fn: string, args: unknown = {}) => i.mutation(shard, fn, args, null, true);
@@ -373,6 +373,19 @@ const endsImport = async (i: Inst, shard: string) => void expect(await i.importF
 /** Of three documents of one time, two are elsewhere: exactly then their times are remembered. */
 const movedWhole = (d: string) => (rowsOf(d, "_import_moved").length === 2) === (new Set(rowsOf(d, "docs").map((r) => JSON.stringify(r.filter((x) => typeof x === "number" && Math.floor(x) === 1_700_000_000_000)))).size > 1);
 
+/** Uploads that nobody has ended, made at version 0, and a commit after them. */
+async function uploadLater(i: Inst, shard: string, n: number): Promise<void> {
+  const ids: string[] = [];
+  while (ids.length < n) ids.push(((await i.fileGenerateUpload(shard, {} as never)) as unknown as { value: { storageId: string } }).value.storageId);
+  (i as unknown as { uploads: string[] }).uploads = ids;
+  expect(await mutate(i, shard, "t:add", { room: "a", n: 1 })).toMatchObject({ ok: true });
+}
+const uploaded = (i: Inst) => (i as unknown as { uploads: string[] }).uploads;
+/** An upload that is pending no more, and the version from which on its answers are those of now (file-changes.ts), go together. */
+const filesTold = (d: string, before: string): boolean => {
+  const pending = (of: string) => rowsOf(of, "_files").filter((r) => r.includes("pending")).length;
+  return pending(d) < pending(before) === (metaOf(d, "files_changed") !== metaOf(before, "files_changed"));
+};
 /** A turn, and what is there before it. */
 export interface Turn {
   setup?: (i: Inst, s: DurableObjectState, shard: string) => unknown;
@@ -559,8 +572,21 @@ export const turns: Record<string, Turn> = {
   "a session events delivery": {
     run: (i, _s, shard) => i.authSessionEvents(shard, 0, SESSIONS as never, { epoch: "1".repeat(32), why: "first", fn: "t:nothing" }),
   },
+  "the end of an upload": {
+    setup: async (i, _s, shard) => void (await uploadLater(i, shard, 1)),
+    run: async (i, _s, shard) => expect(await i.fileReady(shard, uploaded(i)[0]!, { size: 1, etag: "e" })).toMatchObject({ ok: true }),
+    pair: filesTold,
+    keeps: true,
+  },
+  "an upload that is refused": {
+    setup: async (i, _s, shard) => void (await uploadLater(i, shard, 1)),
+    run: (i, _s, shard) => i.fileFail(shard, uploaded(i)[0]!),
+    pair: filesTold,
+    keeps: true,
+  },
   "the file GC": {
     setup: async (i, s, shard) => {
+      await mutate(i, shard, "t:add", { room: "a", n: 1 });
       // More than one DELETE takes (90 ids each): the end of the turn is a transaction of two writes.
       for (let n = 0; n < 92; n++) expect((await i.fileGenerateUpload(shard, {} as never)).ok).toBe(true);
       // Held until the turn: due now, the shard's own alarm could collect them first.
@@ -568,6 +594,7 @@ export const turns: Record<string, Turn> = {
     },
     run: (i) => i.alarm(),
     ahead: 48 * later,
+    pair: filesTold,
   },
   "a mutation that writes the first bodies of a shard": {
     setup: (i) => void (i.env = { ...i.env, EMBER_FILES: undefined }),

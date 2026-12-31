@@ -10,7 +10,7 @@ import { BLOB_MOVER } from "../src/blobs.ts";
 import { blobGraceOf, filesGraceOf, setEmberConfig } from "../src/config.ts";
 import { createEmberWorker, type EmberConfig, type Shard } from "../src/index.ts";
 import { runAlarm } from "./alarms.ts";
-import { shardStub, sleep } from "./helpers.ts";
+import { connect, hello, is, shardStub, sleep, SOON } from "./helpers.ts";
 import { config } from "./worker.ts";
 
 const GRACE = 40 * 24 * 3_600_000;
@@ -945,6 +945,37 @@ describe("ctx.blobs and the URLs", () => {
     await inside(shard, (i) => i.alarm());
     expect(asked).toBe(1);
   });
+});
+
+it.each(["refuse", "allow"] as const)("deleteInUse %s: a client that comes back a day later with a value that has a body's URL in it gets a new one", async (deleteInUse) => {
+  createEmberWorker({ ...app, app: defineApp({ storage: { fileIds: "unique", deleteInUse } }) });
+  try {
+    const shard = fresh();
+    const { id } = await save(shard);
+    type Answer = { version: number; epoch: string; ik: string; unchanged?: boolean; value?: string };
+    const ask = async (fn: string, resume?: object) =>
+      (await (await fetch("/api/query", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ fn: `t:${fn}`, args: { id }, shard, resume }) })).json()) as Answer;
+    const [doc, url] = [await ask("get"), await ask("url")];
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 24 * 3_600_000 });
+    expect((await fetch(url.value!)).status).toBe(403);
+    const c = await connect(shard);
+    await hello(c, undefined, undefined, ["ident"]);
+    const back = async (fn: string, { version, epoch, ik }: Answer) => {
+      const [resume, qid] = [{ version, epoch, ik }, fn];
+      c.send({ t: "sub", qid, fn: `t:${fn}`, args: { id }, resume });
+      const snap = (await c.waitFor(is("snap", (m) => m.qid === qid), SOON.timeout)) as { unchanged?: boolean; value?: string };
+      return [snap, await ask(fn, resume)] as const;
+    };
+    for (const a of await back("get", doc)) expect(a).toMatchObject({ unchanged: true });
+    for (const a of await back("url", url)) {
+      expect(a.unchanged).toBeUndefined();
+      expect((await fetch(a.value!)).status).toBe(200);
+    }
+    c.close();
+  } finally {
+    vi.useRealTimers();
+    createEmberWorker(app);
+  }
 });
 
 describe("how long a body stays", () => {

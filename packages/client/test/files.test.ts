@@ -6,7 +6,7 @@ type Call = { method: string; url: string; headers: Record<string, string>; body
 
 /** Records storage traffic; answers like the Worker (multipart part size 10 bytes for the test). */
 /** What a part's attempts get, in order (then 200): a status, a status with `Retry-After`, or a lost request. */
-type PartAnswer = number | { status: number; retryAfter: string } | "network";
+type PartAnswer = number | { status: number; retryAfter: string; "x-retry-after"?: string } | "network";
 
 function storageFetch(opts: { failPart?: number; partUrls?: boolean; partSize?: number; parts?: Record<number, PartAnswer[]> } = {}) {
   const calls: Call[] = [];
@@ -43,8 +43,8 @@ function storageFetch(opts: { failPart?: number; partUrls?: boolean; partSize?: 
       const next = opts.parts?.[n]?.shift();
       if (next === "network") throw new TypeError("fetch failed");
       if (next !== undefined) {
-        const { status, retryAfter } = typeof next === "number" ? { status: next, retryAfter: undefined } : next;
-        return new Response("<Error><Code>SlowDown</Code><Message>try again</Message></Error>", { status, headers: retryAfter ? { "retry-after": retryAfter } : {} });
+        const { status, retryAfter, "x-retry-after": own } = typeof next === "number" ? { status: next } as { status: number; retryAfter?: string; "x-retry-after"?: string } : next;
+        return new Response("<Error><Code>SlowDown</Code><Message>try again</Message></Error>", { status, headers: { ...(retryAfter && { "retry-after": retryAfter }), ...(own && { "x-retry-after": own }) } });
       }
       return new Response(null, { status: 200, headers: { etag: `"etag-${n}"` } });
     }
@@ -160,7 +160,7 @@ describe("client.files.upload", () => {
 
   it("a part answered 5xx, 429 or lost on the network is sent again (exponential backoff, Retry-After) before the upload gives up", async () => {
     const { client } = setup(() => ({ multipart: { partSize: 10 } }));
-    const s = storageFetch({ parts: { 1: [503, "network"], 2: [{ status: 429, retryAfter: "2" }], 3: [500] } });
+    const s = storageFetch({ parts: { 1: [503, "network"], 2: [{ status: 429, retryAfter: "2", "x-retry-after": "soon" }], 3: [500] } });
     // The waits the upload asks for, run at once: timers set by `wait` in files.ts itself (the innermost frame of the
     // package's source), never the client's own (backoff, idle, heartbeat), whatever called into them.
     const waits: number[] = [];

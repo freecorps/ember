@@ -847,6 +847,22 @@ describe("EmberAuthProvider", () => {
       expect(sent).toEqual(["none", "none", "query", "none"]);
     });
 
+    it("a 429 says when to ask again, in the shape that `isRateLimited` of ember-client knows, for a plain question and a fresh one; no other failure does (#289)", async () => {
+      const { answers, token } = await signedIn(PAGE);
+      const answer = (status: number, headers: Record<string, string> = {}) => answers.push(() => new Response(JSON.stringify({ message: "Too many requests." }), { status, headers }));
+      for (const o of [undefined, { fresh: true }]) {
+        answer(429, { "x-retry-after": "7" });
+        const e = await token(o).catch((x: unknown) => x);
+        expect(e).toBeInstanceOf(Error);
+        expect(e).toMatchObject({ message: "auth: /token answered 429", code: "RateLimited", data: { retryAfterMs: 7000 } });
+        answer(429);
+        expect(await token(o).catch((x: unknown) => x)).toMatchObject({ code: "RateLimited", data: {} });
+        answer(503, { "retry-after": "7" });
+        expect(await token(o).catch((x: unknown) => x)).not.toHaveProperty("code");
+      }
+      expect(last()).toMatchObject({ isAuthenticated: true });
+    });
+
     it("while the server is down, each question is one request", async () => {
       const { sent, answers, write, token } = await signedIn(PAGE);
       await write();

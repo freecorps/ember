@@ -4,6 +4,7 @@ export { watchClaim, type ClaimState } from "./claim.ts";
 export { mutateOverHttp } from "./http-mutation.ts";
 export { watchPaginatedQuery, type PaginatedQueryHandle, type PaginatedSnapshot, type PaginationStatus } from "./paginate.ts";
 export * from "./errors.ts";
+export { isRateLimited, rateLimited, type RateLimitedError } from "./rate-limited.ts";
 export * from "./functions.ts";
 export * from "./storage.ts";
 export * from "./snapshot-cache.ts";

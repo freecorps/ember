@@ -1,6 +1,7 @@
 // The page's token fetcher (web/src/auth.ts) on its own, with fakes (no runtime): what an ended session, a network
 // blip and the Worker refresh's grants (#217 b4) do.
 import { describe, expect, it } from "vitest";
+import { isRateLimited } from "@freecorps/ember-client";
 import { createAuth } from "../web/src/auth.ts";
 
 const memory = () => {
@@ -24,6 +25,23 @@ describe("auth.fetchToken", () => {
     answer = () => new Response(JSON.stringify({ message: "unauthorized" }), { status: 401 });
     expect(await auth.fetchToken()).toBeNull();
     expect(auth.signedIn).toBe(false);
+  });
+});
+
+describe("a 429 of Better Auth's rate limiter (#289)", () => {
+  it("rejects with `RateLimited` and the wait, at a sign-in and at a token, and keeps the session", async () => {
+    const storage = memory();
+    const limited = async () => new Response(JSON.stringify({ message: "Too many requests." }), { status: 429, headers: { "x-retry-after": "9" } });
+    const auth = createAuth({ baseUrl: "https://app.test", storage, fetch: limited as typeof fetch });
+    const e = await auth.signIn({ email: "ada@x.dev", password: "pw-123456" }).catch((x: unknown) => x);
+    expect(isRateLimited(e)).toBe(true);
+    expect(e).toMatchObject({ message: "Too many requests.", data: { retryAfterMs: 9000 } });
+    expect(auth.signedIn).toBe(false);
+
+    storage.setItem("ember.session", "s1");
+    const signedIn = createAuth({ baseUrl: "https://app.test", storage, fetch: limited as typeof fetch });
+    await expect(signedIn.fetchToken()).rejects.toMatchObject({ code: "RateLimited", data: { retryAfterMs: 9000 } });
+    expect(signedIn.signedIn).toBe(true);
   });
 });
 
