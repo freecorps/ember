@@ -240,8 +240,9 @@ not deploy and wakes every shard again (`due arm`, above): safe, but about 33 mi
 50/s (`--due-arm-rate`). Secrets changed together, before one deploy, cost one walk; `--var` costs none.
 
 In `ember dev` the same names come from `.dev.vars` next to `ember.json`. Names starting with `EMBER_` belong to Ember,
-except `EMBER_PUBLIC_URL`: set it when the app reaches Ember through its own origin (`http://localhost:3000` behind a
-dev proxy), and file URLs have that origin instead of `ember dev`'s port.
+except two, for an app that reaches Ember through its own origin (`http://localhost:5173` behind Vite's proxy): with
+`EMBER_PUBLIC_URL` file URLs have that origin instead of `ember dev`'s port, and with `EMBER_AUTH_URL` Better Auth has it
+for the address that a social login comes back to (and for the issuer of its tokens).
 
 One `ember dev` runs per project: a second one says where the first answers and stops, since both would write the same
 local state. `ember dev --no-persist --port <other>` runs beside it with an empty state.

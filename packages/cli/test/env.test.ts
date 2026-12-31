@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Miniflare, Response as MfResponse, type Request as MfRequest } from "miniflare";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { buildWorker, runtimeVersion } from "../src/build.ts";
+import { buildWorker, runtimeVersion, type WorkerBuild } from "../src/build.ts";
 import { codegen } from "../src/codegen/index.ts";
 import { loadProject, validateConfig, type Project } from "../src/config.ts";
 import { CfClient } from "../src/deploy/cf.ts";
@@ -86,6 +86,9 @@ describe(".dev.vars", () => {
       const bad = loadDevVars(p);
       expect(bad.vars).toEqual({});
       expect(bad.warnings).toEqual([expect.stringMatching(/EMBER_PUBLIC_URL ignored .*not an http\(s\) URL/)]);
+      // And the address of the page that a dev server serves (#1137).
+      writeFileSync(join(p.root, ".dev.vars"), "EMBER_AUTH_URL=http://localhost:5173\n");
+      expect(loadDevVars(p)).toMatchObject({ vars: { EMBER_AUTH_URL: "http://localhost:5173" }, warnings: [] });
     } finally {
       cleanup(p);
     }
@@ -235,6 +238,7 @@ describe("ember dev: .dev.vars + auth.turnstile + admin reveal (Miniflare)", () 
   let project: Project;
   let mf: Miniflare;
   let url: URL;
+  let built: WorkerBuild;
   const PASS = "1x0000000000000000000000000000000AA";
   const SITEVERIFY = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
   /** Every siteverify call the Worker made, answered by the fake below. */
@@ -285,9 +289,11 @@ describe("ember dev: .dev.vars + auth.turnstile + admin reveal (Miniflare)", () 
       join(dir, "ember/modenvq.ts"),
       `import { query, env } from "./_generated/server";\nexport const greeting = query({ args: {}, handler: () => env.GREETING });\nexport const secret = query({ args: {}, handler: () => env.TURNSTILE_SECRET_KEY.length });\n`,
     );
+    const auth = join(dir, "ember/auth.config.ts");
+    writeFileSync(auth, readFileSync(auth, "utf8").replace("emailAndPassword: { enabled: true },", '$& socialProviders: { google: { clientId: "id", clientSecret: "secret" } },'));
     project = loadProject(dir);
     await codegen(project);
-    const build = await buildWorker(project);
+    const build = (built = await buildWorker(project));
     expect(build.auth).toMatchObject({ kind: "local", turnstile: true });
     // modenv.ts exports only actions: the entry imports it on first use (lazyActions), after the runtime installed env.
     expect(readFileSync(build.entry, "utf8")).toMatch(/= lazyActions\(\(\) => import\("[^"]*\/modenv\.ts"\)/);
@@ -324,6 +330,23 @@ describe("ember dev: .dev.vars + auth.turnstile + admin reveal (Miniflare)", () 
     const refused = await call("/api/query", { fn: "modenvq:secret", args: {}, shard: "global:main" });
     expect(refused.json).toMatchObject({ ok: false, error: { code: "EnvNotPublic", message: expect.stringMatching(/read env TURNSTILE_SECRET_KEY/) } });
     expect(JSON.stringify(refused.json)).not.toContain(PASS);
+  });
+
+  it("Better Auth is at `ember dev`'s own address, or at EMBER_AUTH_URL of .dev.vars: the page's, behind a dev server's proxy (#1137)", async () => {
+    const PAGE = "http://localhost:5173";
+    const redirect = async (vars: Record<string, string>) => {
+      // The port that Better Auth is told; the one that is opened may be any free one.
+      const dev = new Miniflare({ ...miniflareOptions(project, built, { port: 8787, persist: false, vars }), port: 0 });
+      try {
+        const res = await dev.dispatchFetch(new URL("/api/auth/sign-in/social", PAGE), { method: "POST", headers: { origin: PAGE, "content-type": "application/json" }, body: JSON.stringify({ provider: "google", callbackURL: "/" }) });
+        const body = (await res.json()) as { url?: string; code?: string };
+        return body.url ? new URL(body.url).searchParams.get("redirect_uri") : body.code;
+      } finally {
+        await dev.dispose();
+      }
+    };
+    expect(await redirect({})).toBe("http://127.0.0.1:8787/api/auth/callback/google");
+    expect(await redirect({ EMBER_AUTH_URL: PAGE })).toBe(`${PAGE}/api/auth/callback/google`);
   });
 
   it("EMBER_RUNTIME_VERSION is the bundled runtime's version", async () => {
