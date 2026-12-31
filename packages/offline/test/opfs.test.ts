@@ -316,17 +316,36 @@ describe("opfs storage (Node wiring over SQLite-Wasm)", () => {
     await s.close();
   });
 
-  it("a storage with `#` in its name, whose databases are all one file of the pool: no shard takes that file", async () => {
+  it("a name with which all databases would be one file of the pool is refused when the storage opens, before there is a file", async () => {
     const opfs = fakeOpfs();
-    const name = `a#${Math.random().toString(36).slice(2)}`;
-    const s = await openOpfsStore({ name, schema, queries: offlineQueries, sqlite3: async () => opfs.module() });
-    await s.load();
-    const { files } = opfs.dir(name)!;
-    expect([...files]).toEqual(["/a"]);
-    const { removeDb } = (s as unknown as { backend: { removeDb(n: string): void } }).backend;
-    expect(() => removeDb(`${name}-1`)).toThrow('do not use "#" or "?"');
-    expect([...files]).toEqual(["/a"]);
-    await s.close();
+    const o = { schema, queries: offlineQueries, sqlite3: async () => opfs.module() };
+    for (const name of ["a#b", "a?b", "#", "/a", "\\a", "\t/a"]) {
+      await expect(openOpfsStore({ ...o, name })).rejects.toThrow(`offline store: ${JSON.stringify(name)} cannot be the name of an OPFS storage: do not use "#" or "?" in it, nor "/" or "\\" at its start`);
+      // The Worker of the page: it fails as it loads, and with it the page's `load()`.
+      expect(() => serveOpfsStorage({ ...o, name, locks: null, scope: new MessageChannel().port1 as any })).toThrow('do not use "#" or "?"');
+    }
+    // Two of these would be one storage.
+    for (const name of ["a\ud800", "a\udfffb"]) await expect(openOpfsStore({ ...o, name })).rejects.toThrow("half of a surrogate pair");
+    expect(opfs.installs()).toBe(0);
+  });
+
+  it("every other character of a name gives the main database and a shard a file each", async () => {
+    const file = (db: string) => new URL(`/${db}.db`, "file://localhost/").pathname;
+    const refused = async (name: string) =>
+      openOpfsStore({ name, schema, queries: offlineQueries, sqlite3: async () => Promise.reject(new Error("opened")) }).then(
+        () => false,
+        (e: Error) => e.message !== "opened",
+      );
+    const no: string[] = [];
+    for (let c = 0; c < 0x10000; c++) {
+      if (c >= 0xd800 && c < 0xe000) continue;
+      for (const name of [`a${String.fromCharCode(c)}b`, `${String.fromCharCode(c)}b`]) {
+        if (await refused(name)) no.push(name);
+        else if (file(name) === file(`${name}-1`)) throw new Error(`${JSON.stringify(name)}: one file`);
+      }
+    }
+    expect(no).toEqual(["a#b", "#b", "/b", "a?b", "?b", "\\b"]);
+    for (const name of ["minha aplicação", "a%20b", "a/../b", "..", "a😀", ""]) expect([name, await refused(name)]).toEqual([name, false]);
   });
 
   it("shards opened while the pool grows top it up again once that growth settles; close waits for it", async () => {
