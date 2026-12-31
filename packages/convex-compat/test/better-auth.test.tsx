@@ -558,3 +558,27 @@ test.each([
   cleanup();
   client.close();
 });
+
+test("`EmberAuthProvider` has left, and a socket is open (#931): a change of the profile leaves the screen as it is, a sign-out ends it", async () => {
+  const s = makeServer({ verify: (t) => ({ subject: subjectOf(t).sub }) });
+  const client = new EmberClient({ url: "https://ember.test", WebSocket: s.WebSocket, fetch: s.fetch, connectivity: null, defaultShard: HOME, heartbeat: false, httpFirst: false });
+  const auth = fakeAuth(session("ana"));
+  const { rerender } = render(<EmberAuthProvider client={client} authClient={auth.client} />);
+  const seen: unknown[] = [];
+  client.subscribe(unsafeRef<"query">("items:me"), {}, {}, (x) => seen.push(x.status === "success" ? x.value : x.status));
+  await until(() => seen.at(-1) === "ana");
+  rerender(<></>);
+  await act(() => tick(10));
+  seen.length = 0;
+  const identities = vi.fn();
+  client.onIdentityChange(identities);
+  auth.signOut(); // (Every signal is the same: this one is of a change of the profile.)
+  await until(() => auth.asked.length === 2);
+  await act(() => tick(20));
+  expect([seen.filter((x) => x !== "ana"), identities.mock.calls.length]).toEqual([[], 0]);
+  auth.answers.push(() => ({ data: null, error: { status: 401 } }));
+  auth.signOut();
+  await until(() => seen.at(-1) === null);
+  expect(auth.asked).toHaveLength(3);
+  client.close();
+});
