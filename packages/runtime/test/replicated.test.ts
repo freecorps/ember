@@ -3,10 +3,10 @@
 // bootstrap snapshot cut at the log, backoff of one target without holding the others, gap → resync, log GC, bounded
 // concurrency, the catalog. End to end with real shards: examples/files-auth-jobs/test/replicated.test.ts.
 import { env, runInDurableObject } from "cloudflare:test";
-import { createEngine, defineSchema, defineShard, defineTable, mutationGeneric, v, type ReplicaApplyArgs, type ReplicaApplyResult, type RowChange } from "@freecorps/ember-server";
-import { describe, expect, it } from "vitest";
+import { createEngine, defineSchema, defineShard, defineTable, mutationGeneric, replicatedSnapshot, v, type ReplicaApplyArgs, type ReplicaApplyResult, type RowChange } from "@freecorps/ember-server";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DoSqlDriver, drainBroadcast, ensureBroadcastTables, listDirectory, logReplicated, nextBroadcastAt, registerShard, resyncAllTargets, syncBroadcastTargets, broadcastStatus, type BroadcastOptions } from "../src/index.ts";
-import { replicatedSet, resyncTarget } from "../src/replicated.ts";
+import { replicatedSet, resyncRestoredMain, resyncTarget } from "../src/replicated.ts";
 
 const HOUR_AHEAD = 60 * 60_000;
 const box = () => env.OUTBOX.get(env.OUTBOX.idFromName(`replicated-${crypto.randomUUID()}`));
@@ -69,13 +69,14 @@ function fakeTargets() {
     }
     const d = args as Extract<ReplicaApplyArgs, { rows: unknown[] }>;
     if (s.seq < d.prev) return { seq: s.seq, applied: 0, skipped: d.rows.length, resync: true };
+    const skipped = d.rows.filter((r) => r.seq <= s.seq).length;
     for (const r of d.rows) {
       if (r.seq <= s.seq) continue;
       if (r.op === "delete") s.rows.delete(String(r.id));
       else s.rows.set(String(r.id), r.doc!);
       s.seq = r.seq;
     }
-    return { seq: s.seq, applied: d.rows.length, skipped: 0 };
+    return { seq: s.seq, applied: d.rows.length - skipped, skipped };
   };
   return { state, calls, failing, begun, deliver, maxInFlight: () => maxInFlight };
 }
@@ -475,6 +476,502 @@ describe(".replicated() source (global:main)", () => {
     });
   });
 
+  describe("global:main is back at an earlier time, without `ember restore` (#853)", () => {
+    beforeEach(() => void vi.spyOn(console, "error").mockImplementation(() => {}));
+    afterEach(() => void vi.restoreAllMocks());
+    const GAP = 2 ** 32;
+    const ALL = ["org:a", "org:b", "room:1"];
+    type Point = { rows: Map<string, Array<Record<string, SqlStorageValue>>>; sequence: Array<Record<string, SqlStorageValue>> };
+    type Outcome = "ok" | "lost" | "refused";
+    /** `global:main` with three targets that have its first row, and the steps of its life. */
+    const world = (f: (w: ReturnType<typeof make>) => Promise<void>) =>
+      runInDurableObject(box(), async (_i, { storage }) => {
+        const w = make(storage);
+        for (const target of ALL) registerShard(w.driver, schema.manifest, target);
+        w.fx("first");
+        await w.settle();
+        w.t.calls.length = 0;
+        await f(w);
+      });
+    const make = (storage: DurableObjectStorage) => {
+      const t = fakeTargets();
+      const { sql } = storage;
+      let src = source(storage);
+      const names = () => sql.exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'`).toArray().map((r) => String(r.name));
+      const drain = (outcome: (target: string, args: ReplicaApplyArgs) => Outcome = () => "ok", o: Partial<BroadcastOptions> = {}) =>
+        drainBroadcast(src.driver, schema.manifest, {
+          ...opts(t, { maxAttempts: 1_000 }),
+          deliver: async (target, args) => {
+            const how = outcome(target, args);
+            if (how === "refused") throw new Error("refused");
+            const res = await t.deliver(target, args);
+            if (how === "lost") throw new Error("the answer is lost");
+            return res;
+          },
+          ...o,
+        });
+      return {
+        t,
+        drain,
+        get driver() {
+          return src.driver;
+        },
+        fx: (base: string) => src.run("w:put", { table: "fxRates", doc: { base, rate: 1 } }),
+        /** Only the orgs receive it. */
+        plan: (name: string) => src.run("w:put", { table: "plans", doc: { name } }),
+        del: (id: string) => src.run("w:del", { id }),
+        restart: () => void (src = source(storage)),
+        /** The object dies after its targets applied what it sent and before it wrote that they did. */
+        async diesUnconfirmed() {
+          await drain(() => "lost");
+          sql.exec("UPDATE _ember_bcast_targets SET attempts = 0, next_at = 0, last_error = NULL");
+          src = source(storage);
+        },
+        /** One turn in which every target is due. */
+        settleOnce(how: Outcome | ((target: string) => Outcome)) {
+          sql.exec("UPDATE _ember_bcast_targets SET next_at = 0");
+          return drain(typeof how === "string" ? () => how : how);
+        },
+        async settle() {
+          for (let i = 0; i < 50; i++) {
+            sql.exec("UPDATE _ember_bcast_targets SET next_at = 0");
+            if ((await drain()).next === null) return;
+          }
+          throw new Error(`not settled: ${JSON.stringify(broadcastStatus(src.driver))}`);
+        },
+        point: (): Point => ({ rows: new Map(names().map((n) => [n, sql.exec(`SELECT * FROM "${n}"`).toArray()])), sequence: sql.exec("SELECT name, seq FROM sqlite_sequence").toArray() }),
+        /** What Cloudflare's point-in-time restore does: the storage as it was, and a new object. */
+        restore(to: Point) {
+          storage.transactionSync(() => {
+            for (const n of names()) sql.exec(`DELETE FROM "${n}"`);
+            for (const [n, rows] of to.rows) for (const r of rows) sql.exec(`INSERT INTO "${n}" (${Object.keys(r).map((c) => `"${c}"`).join()}) VALUES (${Object.keys(r).map(() => "?").join()})`, ...Object.values(r));
+            sql.exec("DELETE FROM sqlite_sequence");
+            for (const r of to.sequence) sql.exec("INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)", r.name, r.seq);
+          });
+          src = source(storage);
+        },
+        seq: () => broadcastStatus(src.driver).seq,
+        copies: () => t.calls.filter((c) => "snapshot" in c.args && c.args.snapshot?.first).map((c) => c.target).sort(),
+        /** Whether each target has the rows of `global:main` that its kind receives, and no other. */
+        same: () =>
+          ALL.map((target) => {
+            const should = replicatedSnapshot((q, ...p) => src.driver.exec(q, ...p).rows, schema.manifest, target.split(":")[0]!);
+            const has = t.state.get(target)!.rows;
+            return has.size === should.length && should.every((r) => JSON.stringify(has.get(String(r.id))) === JSON.stringify(r.doc));
+          }),
+      };
+    };
+    const yes = [true, true, true];
+
+    it("a changed row: every target ends with global:main's rows, and the numbers go on above those of the erased time", async () => {
+      await world(async (w) => {
+        const gone = w.fx("gone");
+        await w.settle();
+        const p = w.point();
+        for (let i = 0; i < 9; i++) w.fx(`undone ${i}`);
+        await w.settle();
+        const erased = w.seq();
+        w.restore(p);
+        w.del(gone);
+        w.t.calls.length = 0;
+        await w.settle();
+        expect(w.same()).toEqual(yes);
+        expect(w.copies()).toEqual(ALL);
+        expect(w.seq()).toBe(erased + GAP);
+        // A delivery of the erased time that is still under way.
+        await w.t.deliver("org:a", { source: "global:main", prev: erased, rows: [{ seq: erased + 1, table: "fxRates", id: "late", op: "upsert", doc: {} }] });
+        expect(w.same()).toEqual(yes);
+        // The next change goes the usual way, also after another start.
+        w.t.calls.length = 0;
+        w.fx("next");
+        await w.settle();
+        w.restart();
+        w.fx("and next");
+        await w.settle();
+        expect([w.same(), w.copies()]).toEqual([yes, []]);
+      });
+    });
+
+    it("the object stops between the first change and its delivery: the next start finds the marks too high", async () => {
+      await world(async (w) => {
+        const gone = w.fx("gone");
+        await w.settle();
+        const p = w.point();
+        for (let i = 0; i < 9; i++) w.fx(`undone ${i}`);
+        await w.settle();
+        w.restore(p);
+        w.del(gone);
+        w.restart();
+        await w.settle();
+        expect([w.same(), w.copies()]).toEqual([yes, ALL]);
+      });
+    });
+
+    it("the first changes pass the targets' marks in one delivery: the ones that were skipped show it", async () => {
+      await world(async (w) => {
+        const gone = w.fx("gone");
+        await w.settle();
+        const p = w.point();
+        w.fx("undone");
+        await w.settle();
+        w.restore(p);
+        w.del(gone);
+        for (let i = 0; i < 4; i++) w.fx(`new ${i}`);
+        await w.settle();
+        expect([w.same(), w.copies()]).toEqual([yes, ALL]);
+      });
+    });
+
+    it("the first delivery ends at the very number of the marks: all of it was skipped, and none of it was sent before", async () => {
+      await world(async (w) => {
+        const p = w.point();
+        for (let i = 0; i < 3; i++) w.fx(`undone ${i}`);
+        await w.settle();
+        w.restore(p);
+        for (let i = 0; i < 3; i++) w.fx(`new ${i}`);
+        await w.settle();
+        expect([w.same(), w.copies()]).toEqual([yes, ALL]);
+      });
+    });
+
+    it("the same, after deliveries that were refused: a mark where none of them ended shows it", async () => {
+      await world(async (w) => {
+        const gone = w.fx("gone");
+        await w.settle();
+        const p = w.point();
+        w.fx("undone");
+        await w.settle();
+        w.restore(p);
+        w.del(gone);
+        for (let i = 0; i < 4; i++) w.fx(`new ${i}`);
+        await w.settleOnce("refused");
+        w.fx("one more");
+        await w.settleOnce("refused");
+        w.fx("and one");
+        await w.settle();
+        expect([w.same(), w.copies()]).toEqual([yes, ALL]);
+      });
+    });
+
+    it("refused, and then rows that a target does not receive: the mark that it is asked for is where none ended", async () => {
+      await world(async (w) => {
+        const p = w.point();
+        for (let i = 0; i < 4; i++) w.fx(`undone ${i}`);
+        await w.settle();
+        w.restore(p);
+        w.fx("new");
+        await w.settleOnce("refused");
+        for (let i = 0; i < 6; i++) w.plan(`p${i}`);
+        w.fx("one more");
+        await w.settleOnce((target) => (target.startsWith("org:") ? "refused" : "ok"));
+        expect(broadcastStatus(w.driver).targets.map((x) => x.snapshot)).toEqual([1, 1, 1]);
+        await w.settle();
+        expect([w.same(), w.copies()]).toEqual([yes, ALL]);
+      });
+    });
+
+    it("the object stops between changes that pass the marks and their delivery: the next start knows that they were not sent", async () => {
+      await world(async (w) => {
+        const gone = w.fx("gone");
+        await w.settle();
+        const p = w.point();
+        w.fx("undone");
+        await w.settle();
+        w.restore(p);
+        w.del(gone);
+        for (let i = 0; i < 4; i++) w.fx(`new ${i}`);
+        w.restart();
+        await w.settle();
+        expect([w.same(), w.copies()]).toEqual([yes, ALL]);
+      });
+    });
+
+    it("what it costs: one row more in a turn that sends new rows, whatever the targets and changes, and none in a second try", async () => {
+      await world(async (w) => {
+        const written = async (turn: () => Promise<unknown>) => {
+          const before = w.driver.rowsWritten;
+          await turn();
+          return w.driver.rowsWritten - before;
+        };
+        w.fx("the first writes the row");
+        await w.drain();
+        for (const changes of [1, 5]) {
+          for (let i = 0; i < changes; i++) w.fx(`x${i}`);
+          expect(await written(() => w.drain())).toBe(ALL.length + changes + 1);
+        }
+        w.fx("y");
+        expect(await written(() => w.drain(() => "refused"))).toBe(ALL.length + 1);
+        w.driver.exec("UPDATE _ember_bcast_targets SET next_at = 0");
+        expect(await written(() => w.drain())).toBe(ALL.length + 1);
+      });
+    });
+
+    it("a rollback to a version that does not keep what it sent, and a new deploy: a target that has more tells it, so no copy", async () => {
+      await world(async (w) => {
+        w.fx("one");
+        await w.settle();
+        const sent = () => w.driver.exec("SELECT v FROM _ember_bcast_meta WHERE k = 'sent'").rows[0]!.v as string;
+        const kept = sent();
+        w.fx("by the earlier version");
+        await w.settle();
+        w.fx("and one that it could not confirm");
+        await w.diesUnconfirmed();
+        w.driver.exec("UPDATE _ember_bcast_meta SET v = ? WHERE k = 'sent'", kept);
+        w.restart();
+        w.fx("next");
+        await w.settle();
+        expect([w.same(), w.copies(), sent()]).toEqual([yes, [], String(w.seq())]);
+      });
+    });
+
+    it("a copy counts as sent, a parked target's too", async () => {
+      await world(async (w) => {
+        const sent = () => Number(w.driver.exec("SELECT v FROM _ember_bcast_meta WHERE k = 'sent'").rows[0]!.v);
+        const lasts = () => broadcastStatus(w.driver).targets.map((t) => t.last_seq);
+        for (let i = 0; i < 3; i++) w.plan(`p${i}`);
+        resyncAllTargets(w.driver, schema.manifest);
+        await w.settle();
+        expect([lasts(), sent()]).toEqual([[4, 4, 4], 4]);
+        w.plan("one");
+        w.driver.exec("UPDATE _ember_bcast_targets SET snapshot = 1, dead = 1, next_at = 0");
+        await (await w.drain()).parked;
+        expect([lasts(), sent()]).toEqual([[5, 5, 5], 5]);
+      });
+    });
+
+    it("a `global:main` of a version that did not keep what it sent, and stopped before it wrote that its targets had it: no copy", async () => {
+      await world(async (w) => {
+        w.fx("one");
+        await w.diesUnconfirmed();
+        w.driver.exec("DELETE FROM _ember_bcast_meta WHERE k = 'sent'");
+        w.restart();
+        for (let i = 0; i < 3; i++) w.plan(`p${i}`);
+        w.fx("next");
+        await w.settle();
+        expect([w.same(), w.copies()]).toEqual([yes, []]);
+      });
+    });
+
+    it("rows that a target does not receive take the numbers past its mark: it is asked for the mark first", async () => {
+      await world(async (w) => {
+        const p = w.point();
+        w.fx("undone");
+        await w.settle();
+        w.restore(p);
+        for (let i = 0; i < 4; i++) w.plan(`p${i}`);
+        w.fx("new");
+        // The orgs are down, so the room alone can show it.
+        await w.drain((target) => (target.startsWith("org:") ? "refused" : "ok"));
+        expect(broadcastStatus(w.driver).targets.map((x) => x.snapshot)).toEqual([1, 1, 1]);
+        await w.settle();
+        expect([w.same(), w.copies()]).toEqual([yes, ALL]);
+      });
+    });
+
+    it("the same with a copy as the last thing that the targets had, and no row sent before", async () => {
+      await world(async (w) => {
+        expect(resyncAllTargets(w.driver, schema.manifest)).toBe(3);
+        await w.settle();
+        const p = w.point();
+        w.fx("undone");
+        await w.settle();
+        w.t.calls.length = 0;
+        w.restore(p);
+        for (let i = 0; i < 4; i++) w.plan(`p${i}`);
+        w.fx("new");
+        await w.drain((target) => (target.startsWith("org:") ? "refused" : "ok"));
+        expect(broadcastStatus(w.driver).targets.map((x) => x.snapshot)).toEqual([1, 1, 1]);
+        expect(w.t.state.get("room:1")!.seq).toBe(2);
+        await w.settle();
+        expect([w.same(), w.copies()]).toEqual([yes, ALL]);
+      });
+    });
+
+    it("a target that is asked for its mark, and has the one it should: one call more in this start, no copy", async () => {
+      await world(async (w) => {
+        w.restart();
+        for (const n of [1, 2]) {
+          for (let i = 0; i < 4; i++) w.plan(`p${n}${i}`);
+          w.fx(`new ${n}`);
+          await w.settle();
+        }
+        const room = w.t.calls.filter((c) => c.target === "room:1").map((c) => ("rows" in c.args ? c.args.rows!.length : "copy"));
+        expect([w.same(), room, w.copies()]).toEqual([yes, [0, 1, 1], []]);
+      });
+    });
+
+    it("a copy that is under way when the restore shows does not count as the one that is asked for", async () => {
+      await world(async (w) => {
+        const p = w.point();
+        for (let i = 0; i < 9; i++) w.fx(`undone ${i}`);
+        await w.settle();
+        w.restore(p);
+        w.fx("new");
+        expect(resyncTarget(w.driver, schema.manifest, "org:b")).toBe(true);
+        let shown = (): void => {};
+        const wait = new Promise<void>((r) => (shown = r));
+        const seen = vi.mocked(console.error).mockImplementation(() => shown());
+        await w.drain(undefined, { deliver: async (target, args) => (target === "org:b" ? wait.then(() => w.t.deliver(target, args)) : w.t.deliver(target, args)) });
+        expect(seen).toHaveBeenCalledOnce();
+        expect(broadcastStatus(w.driver).targets.map((x) => x.snapshot)).toEqual([1, 1, 1]);
+        await w.settle();
+        expect(w.same()).toEqual(yes);
+        expect(ALL.map((x) => w.t.state.get(x)!.seq)).toEqual([w.seq(), w.seq(), w.seq()]);
+      });
+    });
+
+    it("a restore by `ember restore` raises the numbers too: undone outside Ember, it still shows", async () => {
+      await world(async (w) => {
+        const p = w.point();
+        for (let i = 0; i < 3; i++) w.fx(`before ${i}`);
+        await w.settle();
+        const q = w.point();
+        w.restore(p);
+        expect(resyncRestoredMain(w.driver, schema.manifest)).toBe(3);
+        // As many changes as the restore undid: the marks would be `q`'s, over other rows.
+        for (let i = 0; i < 3; i++) w.fx(`instead ${i}`);
+        await w.settle();
+        expect([w.same(), w.seq()]).toEqual([yes, 1 + GAP + 3]);
+        w.restore(q);
+        w.fx("next");
+        await w.settle();
+        expect(w.same()).toEqual(yes);
+      });
+    });
+
+    it("asks for all once in a start; a number that is none of a source resyncs its target and moves nothing", async () => {
+      await world(async (w) => {
+        let high = 2 ** 40;
+        const wild = (seq: () => number) => ({ deliver: async (target: string, args: ReplicaApplyArgs) => ({ ...(await w.t.deliver(target, args)), ...(target === "org:a" && "rows" in args ? { seq: seq() } : {}) }) });
+        for (const n of [2 ** 52, Infinity]) {
+          w.fx("x");
+          await w.drain(undefined, wild(() => n));
+          await w.settle();
+        }
+        expect([w.copies(), w.seq()]).toEqual([["org:a", "org:a"], 3]);
+        w.t.calls.length = 0;
+        for (let i = 0; i < 3; i++) {
+          w.fx("y");
+          await w.drain(undefined, wild(() => (high += 4 * GAP)));
+          await w.settle();
+        }
+        expect(w.copies()).toEqual(["org:a", "org:a", ...ALL]);
+        expect([w.same(), w.seq()]).toEqual([yes, high]);
+      });
+    });
+
+    it("the numbers go up and the copies are asked for together, or neither", async () => {
+      await world(async (w) => {
+        const p = w.point();
+        for (let i = 0; i < 9; i++) w.fx(`undone ${i}`);
+        await w.settle();
+        w.restore(p);
+        w.fx("new");
+        const exec = w.driver.exec.bind(w.driver);
+        const dies = vi.spyOn(w.driver, "exec").mockImplementation((q, ...a) => {
+          if (q.startsWith("INSERT INTO sqlite_sequence")) throw new Error("it dies here");
+          return exec(q, ...a);
+        });
+        await expect(w.drain()).rejects.toThrow("it dies here");
+        dies.mockRestore();
+        expect(broadcastStatus(w.driver)).toMatchObject({ seq: 2, targets: [{ snapshot: 0 }, { snapshot: 0 }, { snapshot: 0 }] });
+        await w.settle();
+        expect(w.same()).toEqual(yes);
+      });
+    });
+
+    it("a delivery whose answer was lost, and more than one of them after it: no copy", async () => {
+      await world(async (w) => {
+        for (let i = 0; i < 5; i++) w.fx(`n${i}`);
+        await w.drain(() => "lost", { batch: 2 });
+        for (let i = 0; i < 5; i++) w.fx(`m${i}`);
+        w.restart();
+        w.driver.exec("UPDATE _ember_bcast_targets SET next_at = 0");
+        expect(await w.drain(undefined, { batch: 2 })).toMatchObject({ next: null, delivered: 30 });
+        expect([w.same(), w.copies()]).toEqual([yes, []]);
+      });
+    });
+
+    it.each<[string, (w: ReturnType<typeof make>) => Promise<unknown> | void]>([
+      ["a lost answer, and more changes before the next try", (w) => (w.fx("one"), w.drain(() => "lost"))],
+      ["a refused delivery", (w) => (w.fx("one"), w.drain(() => "refused"))],
+      ["several lost answers in a row", async (w) => {
+        for (let i = 0; i < 3; i++) {
+          w.fx(`n${i}`);
+          w.plan(`n${i}`);
+          await w.settleOnce("lost");
+        }
+      }],
+      ["a start", (w) => w.restart()],
+      ["an object that died before it wrote that its targets had what it sent", (w) => (w.fx("one"), w.plan("one"), w.diesUnconfirmed())],
+      ["the same, twice", async (w) => {
+        w.fx("one");
+        await w.diesUnconfirmed();
+        w.fx("two");
+        await w.diesUnconfirmed();
+      }],
+    ])("without a restore there is no copy: %s", async (_n, step) => {
+      await world(async (w) => {
+        await step(w);
+        for (let i = 0; i < 3; i++) w.plan(`p${i}`);
+        w.fx("next");
+        await w.settle();
+        expect([w.same(), w.copies()]).toEqual([yes, []]);
+      });
+    });
+
+    it("random lives: no copy without a restore, and after one every target has global:main's rows once its tables change", async () => {
+      for (let seed = 1; seed <= 40; seed++) {
+        let x = seed * 2654435761;
+        const dice = (n: number) => ((x = Math.imul(x ^ (x >>> 15), 2246822519) + 0x9e3779b9) >>> 8) % n;
+        const steps: string[] = [];
+        await world(async (w) => {
+          const restores = seed % 2 === 0;
+          let point = w.point();
+          let ids: string[] = [];
+          const write = () => {
+            for (let n = 1 + dice(4); n > 0; n--) {
+              if (ids.length && dice(4) === 0) w.del(ids.splice(dice(ids.length), 1)[0]!);
+              else ids.push(dice(2) ? w.fx(`${steps.length}.${n}`) : w.plan(`${steps.length}.${n}`));
+            }
+          };
+          let at = [...ids];
+          for (let i = 0; i < 12; i++) {
+            const step = (["write", "write", "drain", "faults", "faults", "restart", "dies", "point", restores ? "restore" : "write"] as const)[dice(9)]!;
+            steps.push(step);
+            if (step === "write") write();
+            else if (step === "drain") await w.drain();
+            else if (step === "faults") await w.settleOnce(() => (["ok", "lost", "refused"] as const)[dice(3)]!);
+            else if (step === "restart") w.restart();
+            else if (step === "dies") await w.diesUnconfirmed();
+            else if (step === "point") [point, at] = [w.point(), [...ids]];
+            else {
+              w.restore(point);
+              ids = [...at];
+              write();
+              w.fx("after the restore");
+              // (A delivery that ends at the very number of a mark looks like one whose answer was lost.)
+              if (dice(2) && ![...w.t.state.values()].some((s) => s.seq === w.seq())) {
+                steps.push("refused");
+                await w.settleOnce(() => (dice(3) ? "refused" : "ok"));
+                write();
+              } else if (dice(2)) {
+                steps.push("restart");
+                w.restart();
+              }
+              await w.settle();
+              expect(w.same(), `seed ${seed}: ${steps.join()}`).toEqual(yes);
+            }
+          }
+          w.fx("last");
+          await w.settle();
+          expect(w.same(), `seed ${seed}: ${steps.join()}`).toEqual(yes);
+          if (!restores) expect(w.copies(), `seed ${seed}: ${steps.join()}`).toEqual([]);
+        });
+      }
+    });
+  });
+
   it("delivers with bounded concurrency; a schema change resyncs every target once", async () => {
     const t = fakeTargets();
     await runInDurableObject(box(), async (_i, state) => {
@@ -497,6 +994,10 @@ describe(".replicated() source (global:main)", () => {
       expect(broadcastStatus(driver).targets).toEqual([]);
       expect(syncBroadcastTargets(driver, next.manifest)).toBe(20);
       expect(broadcastStatus(driver).targets.every((x) => x.snapshot === 1)).toBe(true);
+      // A bucketed catalog has emptied the legacy table: the targets are the list.
+      expect(await drainBroadcast(driver, next.manifest, opts(t))).toMatchObject({ snapshots: 20 });
+      state.storage.sql.exec("DELETE FROM _ember_shard_directory");
+      expect(syncBroadcastTargets(driver, schema.manifest)).toBe(20);
     });
     // global:main of an app that never had `.replicated()` tables runs the same check at every boot: it creates nothing.
     await runInDurableObject(box(), async (_i, state) => {

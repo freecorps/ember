@@ -15,6 +15,9 @@
 //   source in the target (exactly once in effect), gap → resync, snapshot pages cut at the log's last seq.
 // - **Bootstrap:** a new target arrives with `snapshot = 1` (its registration); a deploy that changes the replicated
 //   tables (`replicatedVersion`) resyncs every target, and so does a restore of `global:main` or of the target.
+// - **A `global:main` that is back at an earlier time (#853)** without `ember restore`, which asks for the resyncs itself:
+//   its numbers went back and the targets' marks did not, so they would skip its next changes. An answer shows it: a mark at
+//   a number that this target cannot have been given (`drainBroadcast`). Every target is resynced then, under higher numbers.
 // - **GC:** log rows every live target has scanned are deleted at the end of each drain (targets waiting for a
 //   snapshot or parked do not hold the log: the snapshot replaces what they missed).
 
@@ -34,7 +37,7 @@ import {
   type SqlDriver,
 } from "@freecorps/ember-server";
 import { isValidShardName } from "./config.ts";
-import { within } from "./slow-sends.ts";
+import { settled, within } from "./slow-sends.ts";
 import { parse, stringify } from "./wire.ts";
 
 /**
@@ -72,11 +75,54 @@ const drainReady = new WeakSet<Db>();
 /** The `.replicated()` tables of a manifest, as a set (empty: nothing of this module runs). */
 export const replicatedSet = (m: Pick<SchemaManifest, "tables">): ReadonlySet<string> => new Set(replicatedTablesOf(m));
 
+/** What this start of the object knows (#853). A restore of the object starts it again. */
+interface Start {
+  /**
+   * No object before this one sent a target a row above it: `SENT` then, or the log's last number if a version that does not
+   * keep it ran last. No `last_seq` was above it.
+   */
+  from: number;
+  /** `SENT` now. Null: not kept, or not by the last version that ran, and the first turn writes `from`. */
+  sent: number | null;
+  /**
+   * The last row of each delivery of this start that a target has not confirmed. A delivery is applied whole or not at all, so
+   * the target's mark is one of these numbers or still what it was.
+   */
+  tried: Map<string, readonly number[]>;
+  /** The targets a turn is sending a copy to now. One that is asked for meanwhile takes its target out: it begins after this one. */
+  copying: Set<string>;
+  /** It asked every target for a restore, so a later sign is not another one. */
+  askedAll: boolean;
+}
+const starts = new WeakMap<Db, Start>();
+/**
+ * The meta row with a number that no row sent to a target is above, and no target's `last_seq`. Written before the first new
+ * row of a turn goes out, and before a copy counts: once a turn as a rule.
+ */
+const SENT = "sent";
+/** Taken before the first row of this start, by its first commit or turn. */
+function startOf(db: Db): Start {
+  let s = starts.get(db);
+  if (!s) {
+    const v = rows(db, `SELECT v FROM ${BROADCAST_META} WHERE k = '${SENT}'`)[0]?.v;
+    // A target that has more: an earlier version ran since (a rollback), so the number says nothing of what that one sent.
+    const sent = v === undefined || rows(db, `SELECT 1 AS x FROM ${BROADCAST_TARGETS} WHERE last_seq > ? LIMIT 1`, Number(v)).length ? null : Number(v);
+    starts.set(db, (s = { from: sent ?? currentSeq(db), sent, tried: new Map(), copying: new Set(), askedAll: false }));
+  }
+  return s;
+}
+function keepSent(db: Db, start: Start, seq: number): void {
+  if (start.sent !== null && seq <= start.sent) return;
+  db.exec(`INSERT INTO ${BROADCAST_META} (k, v) VALUES ('${SENT}', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v`, String(seq));
+  start.sent = seq;
+}
+
 /** Appends the commit's changes to `.replicated()` tables to the log. Call inside the commit's transaction. */
 export function logReplicated(db: Db, tables: ReadonlySet<string>, changes: readonly RowChange[], now = Date.now()): number {
   let n = 0;
   for (const c of changes) {
     if (!tables.has(c.table)) continue;
+    if (!n) startOf(db);
     db.exec(`INSERT INTO ${BROADCAST_LOG} (tbl, sid, op, doc, at) VALUES (?, ?, ?, ?, ?)`, c.table, c.id, c.after ? "upsert" : "delete", c.after ? stringify(c.after) : null, now);
     n++;
   }
@@ -89,8 +135,21 @@ export function currentSeq(db: Db): number {
   return r ? Number(r.seq) : 0;
 }
 
+/** An answered number from here on is no number of a source. 2^53 is where they stop being exact. */
+export const MAX_JUMP = 2 ** 52;
+/** No jump goes past it: 2^40 changes are left before 2^53, whatever a target answered. */
+const HIGHEST = 2 ** 53 - 2 ** 40;
+/** How far the numbers go up after a restore (`id-floor.ts` does the same with ids): above all that the erased time gave. */
+export const RESTORE_GAP = 2 ** 32;
+/** The numbers of `table` go on at `to`, never back from `last`: its row in `sqlite_sequence` exists only once a change was numbered. */
+export function raiseSeq(db: { exec(sql: string, ...params: Array<string | number>): unknown }, table: string, last: number, to: number): void {
+  db.exec(`DELETE FROM sqlite_sequence WHERE name = ?`, table);
+  db.exec(`INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)`, table, Math.max(last, Math.min(to, HIGHEST)));
+}
+
 /** Asks for a full copy to `target` (new target, gap, restore, admin). Clears a parked target. */
 function requestSnapshot(db: Db, target: string, now: number): void {
+  starts.get(db)?.copying.delete(target);
   db.exec(
     `INSERT INTO ${BROADCAST_TARGETS} (target, kind, snapshot, next_at) VALUES (?, ?, 1, ?)
      ON CONFLICT (target) DO UPDATE SET snapshot = 1, dead = 0, attempts = 0, next_at = excluded.next_at, last_error = NULL`,
@@ -146,7 +205,8 @@ export function syncBroadcastTargets(db: Db, m: Pick<SchemaManifest, "tables">, 
     for (const t of rows(db, `SELECT target, kind FROM ${BROADCAST_TARGETS}`)) {
       if (!kindReceivesReplicated(m, String(t.kind))) db.exec(`DELETE FROM ${BROADCAST_TARGETS} WHERE target = ?`, t.target as string);
     }
-    for (const r of rows(db, `SELECT shard, kind FROM ${DIRECTORY_TABLE}`)) {
+    // The targets too: a bucketed catalog empties the legacy table.
+    for (const r of rows(db, `SELECT shard, kind FROM ${DIRECTORY_TABLE} UNION SELECT target, kind FROM ${BROADCAST_TARGETS}`)) {
       if (!kindReceivesReplicated(m, String(r.kind))) continue;
       requestSnapshot(db, String(r.shard), now);
       n++;
@@ -167,6 +227,21 @@ export function resyncAllTargets(db: Db, m: Pick<SchemaManifest, "tables">, now 
       requestSnapshot(db, String(r.shard), now);
       n++;
     }
+    return n;
+  });
+}
+
+/**
+ * `global:main` is back at an earlier time: every target is resynced, and in the same transaction the numbers go up above
+ * those of the erased time (`above`: one that a target answered). A delivery of that time that is still under way then finds
+ * the target's mark above it, and is skipped; and if this restore is undone outside Ember, the marks show it. Not between two
+ * of these from the same point: both go on at the same number.
+ */
+export function resyncRestoredMain(db: Db, m: Pick<SchemaManifest, "tables">, above = 0): number {
+  return db.transaction(() => {
+    const n = resyncAllTargets(db, m);
+    const last = currentSeq(db);
+    raiseSeq(db, BROADCAST_LOG, last, Math.max(last, above) + RESTORE_GAP);
     return n;
   });
 }
@@ -319,6 +394,8 @@ export async function drainBroadcast(db: Db, m: Pick<SchemaManifest, "tables">, 
     ensureBroadcastTables(db);
     drainReady.add(db);
   }
+  const start = startOf(db);
+  if (start.sent === null) keepSent(db, start, start.from);
   const maxAttempts = opts.maxAttempts ?? BROADCAST_MAX_ATTEMPTS;
   const base = opts.backoffBaseMs ?? 1_000;
   const cap = opts.backoffMaxMs ?? 5 * 60_000;
@@ -344,7 +421,7 @@ export async function drainBroadcast(db: Db, m: Pick<SchemaManifest, "tables">, 
     out.failed++;
     const attempts = t.attempts + 1;
     if (attempts < maxAttempts) {
-      db.exec(`UPDATE ${BROADCAST_TARGETS} SET attempts = ?, next_at = ?, last_error = ? WHERE target = ?`, attempts, Date.now() + Math.min(cap, base * 2 ** (attempts - 1)), err, t.target);
+      db.exec(`UPDATE ${BROADCAST_TARGETS} SET attempts = ?, next_at = ?, last_error = ? WHERE target = ? AND snapshot = ?`, attempts, Date.now() + Math.min(cap, base * 2 ** (attempts - 1)), err, t.target, t.snapshot);
       return;
     }
     if (t.snapshot) {
@@ -380,8 +457,15 @@ export async function drainBroadcast(db: Db, m: Pick<SchemaManifest, "tables">, 
     return cut;
   };
 
-  const snapshot = async (t: Target): Promise<Target> => {
-    const cut = await sendCopy(t);
+  /** Null: another copy was asked for while this one was out, which has all that this one has. */
+  const snapshot = async (t: Target): Promise<Target | null> => {
+    start.copying.add(t.target);
+    const sent = await settled(() => sendCopy(t));
+    if (!start.copying.delete(t.target)) return null;
+    if (!sent.ok) throw sent.error;
+    const cut = sent.value;
+    start.tried.delete(t.target);
+    keepSent(db, start, cut);
     db.exec(`UPDATE ${BROADCAST_TARGETS} SET snapshot = 0, last_seq = ?, scan_seq = ?, attempts = 0, last_error = NULL, delivered_at = ? WHERE target = ?`, cut, cut, Date.now(), t.target);
     out.snapshots++;
     return { ...t, snapshot: 0, attempts: 0, last_seq: cut, scan_seq: cut };
@@ -410,7 +494,9 @@ export async function drainBroadcast(db: Db, m: Pick<SchemaManifest, "tables">, 
         // (What `sendCopy` cuts at: nothing is awaited before it does.)
         state.cut = currentSeq(db);
         const cut = await sendCopy(t, deliver);
-        db.exec(`UPDATE ${BROADCAST_TARGETS} SET snapshot = 0, dead = 0, last_seq = ?, scan_seq = ?, attempts = 0, next_at = 0, last_error = NULL, delivered_at = ? WHERE target = ? AND dead = 1`, cut, cut, Date.now(), t.target);
+        keepSent(db, start, cut);
+        const { rowsWritten } = db.exec(`UPDATE ${BROADCAST_TARGETS} SET snapshot = 0, dead = 0, last_seq = ?, scan_seq = ?, attempts = 0, next_at = 0, last_error = NULL, delivered_at = ? WHERE target = ? AND dead = 1`, cut, cut, Date.now(), t.target);
+        if (rowsWritten) start.tried.delete(t.target);
       } catch (e) {
         const err = e instanceof Error ? e.message : String(e);
         console.error(`ember: replicated tables: resync of ${t.target} failed ${t.attempts + 1} times, still parked: ${err}`);
@@ -421,17 +507,37 @@ export async function drainBroadcast(db: Db, m: Pick<SchemaManifest, "tables">, 
     }
   };
 
+  /** This turn found that `global:main` was restored: every target waits for its copy, so nothing more is sent. */
+  let restored = false;
+  /** #853: `t` answered `seq`, or skipped rows up to it, which it was never given: `global:main` is back at an earlier time. */
+  const neverGiven = (t: Target, seq: number, what: string) => {
+    const usable = Number.isSafeInteger(seq) && seq < MAX_JUMP;
+    const all = usable && !start.askedAll;
+    console.error(`ember: replicated tables: ${t.target} ${what}: resyncing ${all ? "every target, since global:main may have been restored to an earlier time" : "it"}`);
+    if (all) {
+      resyncRestoredMain(db, m, seq);
+      restored = start.askedAll = true;
+      return;
+    }
+    db.transaction(() => {
+      requestSnapshot(db, t.target, Date.now());
+      if (usable) raiseSeq(db, BROADCAST_LOG, currentSeq(db), seq);
+    });
+  };
+
   const serve = async (t: Target) => {
     if (t.snapshot) {
       try {
-        t = await snapshot(t);
+        const copied = await snapshot(t);
+        if (!copied) return;
+        t = copied;
       } catch (e) {
         fail(t, e instanceof Error ? e.message : String(e));
         return;
       }
     }
     // A few batches per turn and target; the rest goes next turn (the alarm comes back at once).
-    for (let round = 0; round < 10; round++) {
+    for (let round = 0; round < 10 && !restored; round++) {
       const cut = currentSeq(db);
       let page = pages.get(t.scan_seq);
       if (page?.cut !== cut) {
@@ -460,20 +566,45 @@ export async function drainBroadcast(db: Db, m: Pick<SchemaManifest, "tables">, 
         if (log.length < batch) return;
         continue;
       }
+      // Where its mark can be: at any row that an object before this one may have sent (`mark` is the last), or at the end of a
+      // delivery of this one that got no answer.
+      const again = send.filter((r) => r.seq <= start.from).length;
+      const mark = again ? send[again - 1]!.seq : t.last_seq;
+      const tried = start.tried.get(t.target) ?? [];
+      const given = (seq: number) => seq <= mark || tried.includes(seq);
+      const sent = Math.max(start.from, mark, ...tried);
+      const fresh = send.find((r) => r.seq > sent);
+      const last = send[send.length - 1]!.seq;
       let res: ReplicaApplyResult;
       try {
+        // Rows of this start that its kind does not receive may have taken the numbers past its mark, so that it would skip nothing: it
+        // is asked for its mark, which is the answer to no rows. Once: then its `last_seq` is above `from`.
+        if (fresh && fresh.seq > sent + 1 && t.last_seq <= start.from) {
+          const { seq } = await opts.deliver(t.target, { source: REPLICATED_SOURCE, prev: t.last_seq, rows: [] });
+          if (restored) return;
+          if (!given(seq)) return neverGiven(t, seq, `holds seq ${seq}, which it cannot have been given`);
+        }
+        // All that this turn may send, so that its other deliveries need not write it.
+        if (start.sent === null || last > start.sent) keepSent(db, start, currentSeq(db));
+        if (last > start.from) start.tried.set(t.target, [...tried.filter((x) => x !== last), last]);
         res = await opts.deliver(t.target, { source: REPLICATED_SOURCE, prev: t.last_seq, rows: send });
       } catch (e) {
-        fail(t, e instanceof Error ? e.message : String(e));
+        if (!restored) fail(t, e instanceof Error ? e.message : String(e));
         return;
       }
+      if (restored) return;
       if (res.resync) {
         console.error(`ember: replicated tables: ${t.target} is behind the source (seq ${res.seq} < ${t.last_seq}): resyncing it`);
         requestSnapshot(db, t.target, Date.now());
         return;
       }
-      const last = send[send.length - 1]!.seq;
-      db.exec(`UPDATE ${BROADCAST_TARGETS} SET last_seq = ?, scan_seq = ?, attempts = 0, last_error = NULL, delivered_at = ? WHERE target = ?`, last, scanned, Date.now(), t.target);
+      // (A second try carries at least the rows of the first: no lost answer leaves a mark above its last one.)
+      if (res.seq > last) return neverGiven(t, res.seq, `holds seq ${res.seq}, above the ${last} it was given`);
+      const skipped = send[res.skipped - 1]?.seq;
+      if (skipped !== undefined && !given(skipped)) return neverGiven(t, res.seq, `skipped the rows up to seq ${skipped}, which it cannot have been given`);
+      start.tried.delete(t.target);
+      // Not if a copy was asked for meanwhile, which counts.
+      db.exec(`UPDATE ${BROADCAST_TARGETS} SET last_seq = ?, scan_seq = ?, attempts = 0, last_error = NULL, delivered_at = ? WHERE target = ? AND snapshot = 0`, last, scanned, Date.now(), t.target);
       out.delivered += send.length;
       t = { ...t, last_seq: last, scan_seq: scanned, attempts: 0 };
       if (log.length < batch) return;
@@ -482,7 +613,7 @@ export async function drainBroadcast(db: Db, m: Pick<SchemaManifest, "tables">, 
 
   const queue = [...due];
   const workers = Array.from({ length: Math.min(Math.max(1, opts.concurrency ?? 8), queue.length) }, async () => {
-    for (let t = queue.shift(); t; t = queue.shift()) await serve(t);
+    for (let t = queue.shift(); t && !restored; t = queue.shift()) await serve(t);
   });
   await Promise.all(workers);
 

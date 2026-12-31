@@ -27,7 +27,7 @@
 import type { ReplicaApplyArgs, ReplicaApplyResult, ReplicaSnapshotRow } from "@freecorps/ember-server";
 import { guarded, GUARD_DDL, storageKey } from "@freecorps/ember-server/turn-guard";
 import { getEmberConfig, isValidShardName, type EmberEnv } from "./config.ts";
-import { PARKED_RETRY_MS } from "./replicated.ts";
+import { MAX_JUMP, PARKED_RETRY_MS, raiseSeq as raiseSeqOf, RESTORE_GAP } from "./replicated.ts";
 import type { Shard } from "./shard.ts";
 import { batchBytes, keepOpen, openUntil, roomFor, settled, within, type Late, type OpenSend, type SendKind } from "./slow-sends.ts";
 import { shardStub } from "./stubs.ts";
@@ -191,19 +191,8 @@ function currentSeq(sql: SqlStorage): number {
   return r ? Number(r.seq) : 0;
 }
 
-/** An answered number from here on is no number of a source. 2^53 is where they stop being exact. */
-const MAX_JUMP = 2 ** 52;
-/** No jump goes past it: 2^40 changes are left before 2^53, whatever a target answered. */
-const HIGHEST = 2 ** 53 - 2 ** 40;
-/** The numbers go on at `to`, never back: its row in `sqlite_sequence` exists only once a change was numbered. */
-function raiseSeq(sql: SqlStorage, to: number): void {
-  const at = Math.max(currentSeq(sql), Math.min(to, HIGHEST));
-  sql.exec(`DELETE FROM sqlite_sequence WHERE name = '${REPLICATION_TABLE}'`);
-  sql.exec(`INSERT INTO sqlite_sequence (name, seq) VALUES ('${REPLICATION_TABLE}', ?)`, at);
-}
+const raiseSeq = (sql: SqlStorage, to: number) => raiseSeqOf(sql, REPLICATION_TABLE, currentSeq(sql), to);
 
-/** How far the numbers go up after a restore (`id-floor.ts` does the same with ids): above all that the erased time gave. */
-const RESTORE_GAP = 2 ** 32;
 /** The objects that asked every target since their start. A restore starts the object again, so a later sign is not one. */
 const allAsked = new WeakSet<object>();
 /** The targets of an object that skipped a first try since its start, and were resynced for it. */
