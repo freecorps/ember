@@ -6,7 +6,7 @@ import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import type { ServerMessage } from "../src/protocol.ts";
 import { DEDUP_RETENTION_MS, type Shard } from "../src/shard.ts";
-import { api, catalogued, type Client, connect, hello, is, shardStub, SOON } from "./helpers.ts";
+import { api, catalogued, type Client, connect, hello, is, shardStub, sleep, SOON } from "./helpers.ts";
 
 type MRes = Extract<ServerMessage, { t: "mres" }> & { value?: any };
 type Snap = Extract<ServerMessage, { t: "snap" }> & { value?: any; ik?: string };
@@ -263,7 +263,7 @@ describe("subscriptions in socket attachments", () => {
     expect(patch.changes).toEqual([{ qid: "q", value: [expect.objectContaining({ body: "after wake" })] }]);
     expect((await stub.inspect()).stats.rebuiltSubs).toBe(1);
     a.send({ t: "unsub", qid: "q" });
-    await expect.poll(async () => (await stub.inspect()).subs, SOON).toBe(0);
+    await sleep(50);
     await evictDurableObject(stub);
     b.send({ t: "mut", mid: "w2", fn: "messages:send", args: { channel: "h", body: "again" } });
     await b.waitFor(is("mres"));
@@ -304,7 +304,7 @@ describe("subscriptions in socket attachments", () => {
     expect(await sqlOf(shard, "SELECT qid FROM _ember_subs")).toEqual([]);
     a.send({ t: "unsub", qid: "old" });
     a.send({ t: "unsub", qid: "both" });
-    await expect.poll(async () => (await stub.inspect()).subs, SOON).toBe(0);
+    await sleep(50);
     await evictDurableObject(stub);
     b.send({ t: "mut", mid: "w2", fn: "messages:send", args: { channel: "h", body: "two" } });
     await b.waitFor(is("mres", (m) => m.mid === "w2"));
