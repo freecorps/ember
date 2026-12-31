@@ -71,8 +71,7 @@ describe("the uniqueness directory at N = 4 (§5.2)", () => {
     const email = `race-${rnd()}@directory.test`;
     const res = await Promise.all([0, 1, 2, 3].map((k) => signUp(k, email)));
     const statuses = res.map((r) => r.status);
-    expect(statuses.filter((s) => s === 200)).toHaveLength(1);
-    expect(statuses.filter((s) => s !== 200).every((s) => s === 422)).toBe(true);
+    expect([...statuses].sort()).toEqual([200, 422, 422, 422]);
     const winner = statuses.indexOf(200);
     const { user } = (await res[winner]!.json()) as { user: { id: string } };
     // The winner's confirm (or, co-located, its own transaction) makes the entry active, naming its row.
