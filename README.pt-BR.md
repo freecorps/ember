@@ -343,6 +343,7 @@ Toda a documentação técnica do repositório está em inglês:
 | [docs/design/e2ee.md](docs/design/e2ee.md) | Modelo de ameaças, criptografia, sigchains, Key Transparency e migrações de E2EE |
 | [docs/PERFORMANCE.md](docs/PERFORMANCE.md) | Benchmarks e melhorias de performance medidas |
 | [docs/migrate-from-convex.md](docs/migrate-from-convex.md) | Guia do `ember migrate convex` |
+| [docs/upgrade-0.14.md](docs/upgrade-0.14.md) | O que procurar em um app, e no ambiente dele, ao passar da 0.13.5 para a 0.14 |
 | [docs/RELEASING.md](docs/RELEASING.md) | Empacotamento, export conditions e publicação no npm |
 | [docs/spikes/](docs/spikes) | Evidências de protótipos, benchmarks em produção na Cloudflare e medições de E2EE |
 
