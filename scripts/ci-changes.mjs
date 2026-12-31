@@ -215,6 +215,19 @@ export const AUTH_LINEAGE_MODEL_PATHS = [
 ];
 
 /**
+ * The witness's model (#1011, docs/design/contracts.md "Cross-shard replication"; `packages/auth/test/witness-model/`), which
+ * `test:model` runs too: the model, the checker it shares with the commands' model, the rules it runs (restore-witness.ts)
+ * and the drain that it describes.
+ */
+export const AUTH_WITNESS_MODEL_PATHS = [
+  /^packages\/auth\/test\/witness-model\//,
+  /^packages\/auth\/test\/commands-model\/checker\.ts$/,
+  /^packages\/runtime\/src\/(auth-outbox|replication|restore-witness)\.ts$/,
+  /^packages\/auth\/package\.json$/,
+  /^packages\/auth\/vitest\.model\.config\.ts$/,
+];
+
+/**
  * Auth commands and Auth triggers' model (#235, docs/design/auth-commands.md §14; `packages/auth/test/commands-model/`,
  * `bun run --cwd packages/auth test:model:commands`), its own CI job (`test (auth commands model)`): the
  * models import nothing outside their directory but vitest. The code it describes lands in #235's slices, which add
@@ -505,7 +518,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
   const replicatedModel = normalized.some((f) => REPLICATED_MODEL_PATHS.some((re) => re.test(f)));
   const gidxModel = normalized.some((f) => GIDX_MODEL_PATHS.some((re) => re.test(f)));
   const convexCorpus = normalized.some((f) => CONVEX_CORPUS_PATHS.some((re) => re.test(f)));
-  const authModel = normalized.some((f) => [AUTH_REFRESH_MODEL_PATHS, AUTH_MOVE_MODEL_PATHS, AUTH_LINEAGE_MODEL_PATHS].some((paths) => paths.some((re) => re.test(f))));
+  const authModel = normalized.some((f) => [AUTH_REFRESH_MODEL_PATHS, AUTH_MOVE_MODEL_PATHS, AUTH_LINEAGE_MODEL_PATHS, AUTH_WITNESS_MODEL_PATHS].some((paths) => paths.some((re) => re.test(f))));
   const authDirectoryModel = normalized.some((f) => AUTH_DIRECTORY_MODEL_PATHS.some((re) => re.test(f)));
   const authCommandsModel = normalized.some((f) => AUTH_COMMANDS_MODEL_PATHS.some((re) => re.test(f)));
   const restAffected = packages

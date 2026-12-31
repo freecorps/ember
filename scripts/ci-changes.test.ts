@@ -339,6 +339,12 @@ describe("ci-changes", () => {
       expect(r.test_auth_model, f).toBe(true);
       expect(r.test_auth_models, f).toBe(true);
     }
+    // So does the witness's of the organizations' replicas (#1011).
+    for (const f of ["packages/auth/test/witness-model/model.ts", "packages/runtime/src/restore-witness.ts", "packages/runtime/src/replication.ts"]) {
+      const r = detectChanges([f], workspaces);
+      expect(r.test_auth_model, f).toBe(true);
+      expect(r.test_auth_models, f).toBe(true);
+    }
     for (const f of [
       "packages/auth/test/directory-model/reservation-model.ts",
       "packages/runtime/test/directory-model/checker.ts",
