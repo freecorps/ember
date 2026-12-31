@@ -1506,6 +1506,8 @@ export class EmberClient {
     this.tokenInFlight = null;
     this.refreshMisses = 0;
     this.limited = undefined;
+    // (Nor is a question owed to the source before: this one is asked now.)
+    this.refreshOwed = false;
     // The new source answers for itself: it may well give the token refused before (accepted since).
     this.refused = null;
     // Hydrated values belong to the request that rendered them: not to whoever signs in now.

@@ -267,6 +267,28 @@ describe("a rate limited token source", () => {
     s.c.close();
   });
 
+  it.each([false, 30 * S])("a question that a hidden app owes goes with its source: the next person's is asked once (renewed ahead: %s)", async (ahead) => {
+    let revoked = false;
+    let tell!: (e: ConnectivityEvent) => void;
+    const s = start(() => mint("ana", 900), { refreshAuthBeforeExpiryMs: ahead, connectivity: { subscribe: (emit) => ((tell = emit), () => {}) } }, { revoked: () => revoked });
+    s.open();
+    await pass(S);
+    s.answer = limited(70);
+    revoked = true;
+    s.server.revokeSockets();
+    await pass(5 * S);
+    tell("background");
+    await pass(70 * S);
+    revoked = false;
+    let asked = 0;
+    s.c.setAuth(async () => (asked++, mint("bob", 900)));
+    await pass(S);
+    tell("foreground");
+    await pass(5 * S);
+    expect([asked, s.value]).toEqual([1, "bob"]);
+    s.c.close();
+  });
+
   it("a socket that waited with the source opens as soon as another one answers, not after its own backoff", async () => {
     const s = start(limited(600), { backoff: { initialMs: 20 * S, maxMs: 20 * S }, random: () => 1 });
     s.open();
