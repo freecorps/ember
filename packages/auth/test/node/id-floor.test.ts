@@ -192,6 +192,21 @@ describe("the bookmark's first field", () => {
     }
   });
 
+  it.each([2 ** 21, 2 ** 29])("where the line has ended (field %i), a step of several is a gap for each still", (field) => {
+    const at = (n: number) => (field + n).toString(16);
+    const o = object();
+    o.boot("0");
+    o.boot(at(0));
+    const back = o.saved();
+    // Three starts, then a restore to before them, which moves the field on by one more: above every floor there was.
+    for (const n of [1, 2, 3]) o.boot(at(n));
+    const restored = back();
+    restored.boot(at(4));
+    const [was, is] = [o.floors(), restored.floors()];
+    expect(is.session! - was.session!).toBe(GAP_MANY);
+    expect(is.user! - was.user!).toBe(GAP);
+  });
+
   it("a plugin that is not there at that boot: its models get their gap when it is back", () => {
     const without = { ...options, plugins: [] } as BetterAuthOptions;
     const o = object();
@@ -342,6 +357,18 @@ describe("a step whose time is kept (#1145): what the object can have made since
     for (const t of all) o.sql.exec(`DROP TRIGGER "${t}"`);
     o.boot(hex(0), T);
     expect([triggers(), all.includes(`${ID_FLOOR_TABLE}:before-1145`)]).toEqual([all, true]);
+  });
+
+  it.each([false, true])("and when it alone is gone, or has another text (%s)", (other) => {
+    const o = object();
+    o.boot(hex(0), T);
+    const name = `${ID_FLOOR_TABLE}:before-1145`;
+    const text = () => o.sql.exec(`SELECT sql FROM sqlite_master WHERE name = ?`, name).toArray()[0]?.sql;
+    const was = text();
+    o.sql.exec(`DROP TRIGGER "${name}"`);
+    if (other) o.sql.exec(`CREATE TRIGGER "${name}" AFTER UPDATE ON "${ID_FLOOR_TABLE}" BEGIN SELECT 1; END`);
+    o.boot(hex(0), T);
+    expect([text(), typeof was]).toEqual([was, "string"]);
   });
 });
 

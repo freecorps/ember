@@ -757,8 +757,14 @@ export default defineConfig({ test: { server: { deps: { inline: [/better-auth/, 
     that cannot be read or does not come within 2 s (once, until it can be read again), and the first change after a
     rollback to a version that did not keep the time. Then the ids go up at once by all that the short gaps left out.
 
-  So do not keep these ids in a 32-bit column. Text ids, the default, are not affected. An id could still be given twice
-  after a restore that erases more rows than such a gap: a loop of your own code can create that many in a few seconds.
+  So do not keep these ids in a 32-bit column. Once they have passed 32 bits, make the column wider: ids never come down
+  again. Text ids, the default, are not affected. An id could still be given twice after a restore that erases more rows
+  than such a gap: a loop of your own code can create that many in a few seconds.
+  **After a restore that erased an import** (`importUsers`, `importAuthTables`), the next sign-up can get an id that an
+  imported person had. Imported rows keep their ids, so one row can be further away than any gap (it is the distance
+  between the ids that counts, not how many rows there are), and the restored object cannot know of it. So before
+  sign-ups open again, import again, or import one row with an id above every id there was: new ids go on above it, also
+  once you delete it. An import that meets an id which another person has by now writes nothing and names the id.
   **Before the upgrade of an app with integer ids** from a version without this rule, check the columns and the code that
   keep one in 32 bits: at the first start after it, the ids can go up by a large number at once (a bookmark's field above
   100 is some 2 billion).

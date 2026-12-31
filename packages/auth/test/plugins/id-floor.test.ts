@@ -183,6 +183,61 @@ it("a restore: the ids given since are not given again, and a start without one 
   }
 });
 
+describe("imported rows, which bring ids of their own", () => {
+  const load = (user: Row[], account: Row[] = []) => (stub() as unknown as AuthRpc).importAuthTables({ tables: { user, account } });
+  const old = (id: number, more: Row = {}) => ({ id, name: "Imported", email: `old-${id}-${rnd()}@example.test`, emailVerified: true, createdAt: "2020-01-01T00:00:00.000Z", updatedAt: "2020-01-01T00:00:00.000Z", ...more });
+  /** Each restore is one step up from the time it goes back to. */
+  const [BEFORE, AFTER] = ["00000100", "00000101"];
+  const again = (at: Record<string, Row[]>) => restore(at, AFTER);
+  const TABLES = ["user", "account", "session", ID_FLOOR_TABLE, "_ember_auth_meta"];
+
+  it("a restore to before an import whose ids are further than the gap goes on among them; once a row above them is there again, above it", async () => {
+    await person(); // it runs
+    generations.set(NAME, BEFORE);
+    await restart();
+    const last = (await person()).id;
+    const at = await rowsOf(...TABLES);
+    // The gap ends in the middle of these two: the distance counts, not how many rows there are.
+    const users = [old(last + SHORT - 20), old(last + 2 * SHORT)];
+    const highest = users[1]!.id;
+    expect(await load(users)).toMatchObject({ ok: true, imported: { user: 2 } });
+    const since = (await person()).id;
+    expect(since).toBe(highest + 1);
+
+    // What stays open: the object cannot know of rows that no row, floor or record shows any more.
+    await again(at);
+    const next = (await person()).id;
+    expect([next > users[0]!.id, next < highest]).toEqual([true, true]);
+
+    // The remedy, by the import again or by one row alone.
+    await again(at);
+    expect(await load(users)).toMatchObject({ ok: true, imported: { user: 2 } });
+    expect((await person()).id).toBeGreaterThan(highest);
+    await again(at);
+    expect(await load([old(since + 1)])).toMatchObject({ ok: true });
+    expect((await person()).id).toBe(since + 2);
+    // Also once that row is gone.
+    await sql(`DELETE FROM "user" WHERE "id" > ?`, since);
+    expect((await person()).id).toBe(since + 3);
+  });
+
+  it("an import that meets an id with another person under it is refused by id, with nothing written; its own rows are skipped", async () => {
+    const taken = (await person()).id;
+    const [free, mine] = [taken + 10, old(taken + 11)];
+    expect(await load([mine])).toMatchObject({ ok: true });
+    const account = (userId: number) => ({ id: userId + 1_000_000, accountId: String(userId), providerId: "credential", userId, password: "x", createdAt: mine.createdAt, updatedAt: mine.updatedAt });
+    expect(await load([old(free), old(taken), mine], [account(taken)])).toEqual({ ok: false, error: expect.stringMatching(new RegExp(`^the user ids "${taken}" belong to other rows here .*nothing was imported`)) });
+    expect(await sql(`SELECT "id" FROM "user" WHERE "id" = ?`, free)).toEqual([]);
+    expect(await sql(`SELECT "id" FROM "account" WHERE "id" = ?`, account(taken).id)).toEqual([]);
+    // Two of one id in the call itself.
+    expect(await load([old(free), old(free, { createdAt: "2021-01-01T00:00:00.000Z" })])).toMatchObject({ ok: false, error: expect.stringContaining(`"${free}"`) });
+    // The same person: by the time they were made, though they changed their email here, or by the email, with no time given.
+    expect(await load([{ ...mine, email: "changed@example.test" }])).toMatchObject({ ok: true, skipped: 1 });
+    const { createdAt: _, ...untimed } = mine;
+    expect(await load([{ ...untimed, email: mine.email.toUpperCase() }])).toMatchObject({ ok: true, skipped: 1 });
+  });
+});
+
 it("a start a step up skips what the object can have made since the last one; a rollback takes whole gaps, as this version does after it", async () => {
   const floors = async () => Object.fromEntries((await sql(`SELECT "model", "id", "at", "skipped" FROM "${ID_FLOOR_TABLE}" WHERE "model" IN ('user', 'session')`)).map((r) => [r.model, r])) as Record<string, Row>;
   const kept = async () => JSON.parse(String((await sql(`SELECT "value" FROM "_ember_auth_meta" WHERE "key" = 'id_floor'`))[0]!.value)) as { field: string; steps: number; time?: number };

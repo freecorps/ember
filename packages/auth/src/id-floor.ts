@@ -20,6 +20,11 @@
  * - **By the time**, for one step up since a start whose time is kept and is not later than now. Then no other start came
  *   between: only the rows made since that one can be erased, no more than the object can make in that time (`RATE`).
  *
+ * **What neither knows: an erased row that came with an id of its own** (`importAuthTables`). One such row moves the highest
+ * id by any distance, and a restore to before it leaves nothing that says so: ids go on below it, or among the imported ones.
+ * It is the distance that counts, not how many rows there were. Once a row with an id above them all is there again, every
+ * new one goes above that: importing again, before anybody signs up, is the remedy (README).
+ *
  * After two steps or more the object is on the line again, with all that the short gaps left out: a time that was erased may
  * have been there. A gap by the time alone would end among the ids of a rollback, or of starts that each had their own.
  */
@@ -42,12 +47,12 @@ interface Kept {
   time?: number;
 }
 
-/** What a step adds to the line: more than the rows of the 30 days that a restore can reach (6.5 a second all along). */
+/** What a step adds to the line: more than the rows that an object numbers in the 30 days that a restore can reach (6.5 a second all along). */
 export const GAP = 2 ** 24;
 /** Of `session` and `verification`, whose rows can be that many. */
 export const GAP_MANY = 2 ** 32;
 /**
- * Ids skipped for each second since the last step, of a gap by the time. Above what one object can create: in production
+ * Ids skipped for each second since the last step, of a gap by the time. Above what one object numbers itself: in production
  * about 250 sign-ups or 360 sign-ins a second, by their CPU time (docs/PERFORMANCE.md); on a laptop, with nothing before the
  * object, 580 new users and 1,340 verifications (bench/id-rate.ts). A loop of the app's own code can make 18,000: more of it
  * than the gap, and then erased, is what stays open.
@@ -108,9 +113,9 @@ export function idFloorDDL(options: BetterAuthOptions): string[] {
  * the line after a step of the field, and what the others have had for a plugin that is back. (Not where the ids near what
  * JavaScript holds, 2^52: that gap was cut, `bootIdFloors`.)
  */
-function addSkipped(sql: SqlLike, current: boolean): void {
+function addSkipped(sql: SqlLike): void {
   const there = sql.exec(`SELECT 1 AS x FROM pragma_table_info(?) WHERE name = 'skipped'`, ID_FLOOR_TABLE).toArray().length > 0;
-  if (there && current) return;
+  const name = `${ID_FLOOR_TABLE}:before-1145`;
   const many = `"model" IN (${[...MANY].map(lit).join(", ")})`;
   const gap = (n: string, of = "") => `(${n}) * CASE WHEN ${of}${many} THEN ${GAP_MANY} ELSE ${GAP} END`;
   const line = (at: string, of = "") => `MIN(${gap(at, of)}, ${Number.MAX_SAFE_INTEGER})`;
@@ -119,11 +124,12 @@ function addSkipped(sql: SqlLike, current: boolean): void {
     sql.exec(`ALTER TABLE "${ID_FLOOR_TABLE}" ADD COLUMN "skipped" INTEGER NOT NULL DEFAULT 0`);
     sql.exec(`UPDATE "${ID_FLOOR_TABLE}" SET "skipped" = ${line(`"at"`)}`);
   }
-  sql.exec(`DROP TRIGGER IF EXISTS "${ID_FLOOR_TABLE}:before-1145"`);
-  sql.exec(
-    `CREATE TRIGGER "${ID_FLOOR_TABLE}:before-1145" AFTER UPDATE OF "at" ON "${ID_FLOOR_TABLE}" WHEN NEW."at" <> OLD."at" AND NEW."skipped" = OLD."skipped" AND NEW."id" < ${2 ** 52} BEGIN ` +
-      `UPDATE "${ID_FLOOR_TABLE}" SET "id" = NEW."id" - ${gap(`NEW."at" - OLD."at"`, "NEW.")} + ${now} - NEW."skipped", "skipped" = ${now} WHERE "model" = NEW."model"; END`,
-  );
+  const trigger =
+    `CREATE TRIGGER "${name}" AFTER UPDATE OF "at" ON "${ID_FLOOR_TABLE}" WHEN NEW."at" <> OLD."at" AND NEW."skipped" = OLD."skipped" AND NEW."id" < ${2 ** 52} BEGIN ` +
+      `UPDATE "${ID_FLOOR_TABLE}" SET "id" = NEW."id" - ${gap(`NEW."at" - OLD."at"`, "NEW.")} + ${now} - NEW."skipped", "skipped" = ${now} WHERE "model" = NEW."model"; END`;
+  if (sql.exec(`SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?`, name).toArray()[0]?.sql === trigger) return;
+  sql.exec(`DROP TRIGGER IF EXISTS "${name}"`);
+  sql.exec(trigger);
 }
 
 /** The id that a new row of the model goes above. */
@@ -198,7 +204,7 @@ export function bootIdFloors(sql: SqlLike, options: BetterAuthOptions, current: 
       sql.exec(`INSERT INTO "${ID_FLOOR_TABLE}" ("model", "tbl", "id", "at") VALUES (?, ?, ?, 0) ON CONFLICT ("model") DO UPDATE SET "tbl" = excluded."tbl", "id" = MAX("id", excluded."id")`, t.key, t.name, high.get(t.key)!);
     }
   }
-  addSkipped(sql, current);
+  addSkipped(sql);
   const [row] = sql.exec(`SELECT "value" FROM "_ember_auth_meta" WHERE "key" = ?`, ID_FLOOR_META).toArray();
   const kept: Kept = row ? JSON.parse(String(row.value)) : { steps: 0 };
   const more = stepsOf(kept, field);
@@ -225,12 +231,12 @@ export function bootIdFloors(sql: SqlLike, options: BetterAuthOptions, current: 
     if (!r) continue;
     const [to, gap] = MANY.has(t.key) ? [many, GAP_MANY] : [few, GAP];
     // A model whose plugin was not there at a step gets it when it is back: its floor waited, and so did its rows. (The line
-    // ends at what JavaScript holds; each step past it is a gap still.)
-    const skip = to > Number(r.skipped) ? to - Number(r.skipped) : more ? gap : 0;
+    // ends at what JavaScript holds; from there on each step is a gap still.)
+    const skip = Math.max(to - Number(r.skipped), to === Number.MAX_SAFE_INTEGER ? more * gap : 0);
     if (!skip) continue;
     const top = Math.max(Number(r.id), highest(sql, t.name));
-    // Always an integer that JavaScript holds, with as much room again above it. (Two restores to one time from fields so
-    // high, 2^28 steps and for `GAP_MANY` 2^20, would go on from one place.)
+    // Always an integer that JavaScript holds, with as much room again above it. (Once the line has ended, 2^29 steps and for
+    // `GAP_MANY` 2^21, two restores to one time can go on from one place for a model whose plugin is back.)
     sql.exec(`UPDATE "${ID_FLOOR_TABLE}" SET "id" = ?, "at" = ?, "skipped" = ? WHERE "model" = ?`, top + Math.min(skip, Math.floor((Number.MAX_SAFE_INTEGER - top) / 2)), next.steps, to, t.key);
   }
   return more > 0;
