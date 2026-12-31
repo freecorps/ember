@@ -2507,8 +2507,8 @@ class EngineImpl implements Engine {
       url: (ref, o) => {
         alive(st.tx);
         const url = new BlobBodies(st.tx.exec, this.storageOpts).url(ref, o, st.now);
-        // A body never changes, so nobody has to be told. With "allow", though, a value with a URL is not confirmed to a client that comes back.
-        if (url !== null && this.storageOpts.deleteInUse === "allow") st.tx.readSet?.push({ ...fileRead(ref.id), signed: true });
+        // A body never changes, so nobody has to be told. But a value with a URL is not confirmed to a client that comes back.
+        if (url !== null) st.tx.readSet?.push({ ...fileRead(ref.id), signed: true });
         return url;
       },
     };

@@ -5523,10 +5523,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    */
   private resumable(readSet: ReadSet, version: number, entry: QueryEntry | undefined): boolean {
     if (entry?.unbumpedAt !== undefined && version <= entry.unbumpedAt) return false;
-    if (!this.logged(readSet)) return false;
-    // Nor when it holds a signed URL: that may have ended while the client was away, and its version does not say when it was signed. Only with
-    // "allow": with "refuse" such a value was always confirmed.
-    if (this.storageOpts.deleteInUse === "allow" && readSet.some((e) => e.signed)) return false;
+    // Nor when it holds a signed URL: that may have ended while the client was away, and its version does not say when it was signed (#1155).
+    if (!this.logged(readSet) || readSet.some((e) => e.signed)) return false;
     // What became of a file is not in the change log: `fileChanges` says from which version on its answers are those of now.
     return !readSet.some((e) => e.table === FILES_TABLE) || version > this.fileChanges.last();
   }
