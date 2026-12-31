@@ -341,6 +341,31 @@ describe("encrypted presence across a rotation", () => {
     expect(calls).toBeLessThan(10);
   });
 
+  it("messages of one member are told in the order they came, whichever opens first; another member's do not wait for them", async () => {
+    const r = relay();
+    const ch = encryptedChannels(r.src, { user: "ana", key: () => ({ epoch: 3, key: k3 }) }).channel<{ n: number }>("room:1");
+    for (const n of [1, 2, 3]) ch.publish({ n });
+    await until(() => r.sentMsg.length === 3);
+    // The key for the first message comes last.
+    let answer!: () => void;
+    const slow = new Promise<void>((done) => (answer = done));
+    let asked = 0;
+    const key = (): any => (asked++ === 0 ? slow.then(() => ({ epoch: 3, key: k3 })) : { epoch: 3, key: k3 });
+    const got: string[] = [];
+    encryptedChannels(r.src, { user: "bia", key }).channel<{ n: number }>("room:1").subscribe((m) => {
+      got.push(`${m.from} ${m.data.n}`);
+      if (m.data.n === 1) throw new Error("the listener's own");
+    });
+    r.deliver({ from: "m1", user: "ana", data: r.sentMsg[0] });
+    r.deliver({ from: "m1", user: "ana", data: r.sentMsg[1] });
+    r.deliver({ from: "m2", user: "ana", data: r.sentMsg[2] });
+    await until(() => got.length === 1);
+    expect(got).toEqual(["m2 3"]);
+    answer();
+    await until(() => got.length === 3);
+    expect(got).toEqual(["m2 3", "m1 1", "m1 2"]);
+  });
+
   it("leave() sends what publish accepted before it (a cursor removal on close), then leaves", async () => {
     const r = relay();
     let rawLeft = false;

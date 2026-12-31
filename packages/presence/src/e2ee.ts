@@ -30,6 +30,7 @@ import { decodeJson, encodeJson, v } from "@freecorps/ember-values";
 import type { ChannelDefinition, ChannelRequest, Identity } from "@freecorps/ember-server";
 import type { Channel, ChannelMember, ChannelMessage, ChannelOptions } from "@freecorps/ember-client";
 import type { ChannelSource } from "./presence.ts";
+import { lastWordOf, takesLastWord } from "./last-word.ts";
 import { sendable } from "./sendable.ts";
 
 const LABEL = "ember-presence:v1";
@@ -160,6 +161,7 @@ export function encryptedChannels(client: ChannelSource, o: EncryptedChannelsOpt
     channel<T = unknown, S = unknown>(name: string, opts: ChannelOptions<S> = {}): Channel<T, S> {
       sendable(opts.state, "state");
       const raw = client.channel<Sealed, Sealed>(name, { ...(opts.shard !== undefined ? { shard: opts.shard } : {}) });
+      const giveWord = lastWordOf<Sealed>(raw);
       let queue: Promise<unknown> = Promise.resolve();
       const changeListeners = new Set<() => void>();
       // Opened member states by (sender, ciphertext): the value, "pending" while it opens, "failed" when it did not
@@ -173,6 +175,10 @@ export function encryptedChannels(client: ChannelSource, o: EncryptedChannelsOpt
       let sealedEpoch = -1;
       /** State seals queued and not done yet (a reseal waits for them: never two at once). */
       let sealing = 0;
+      /** The last word (`last-word.ts`), the epoch that the channel has it under, and its seals under way: as the state's. */
+      let word: { value: T } | undefined;
+      let wordEpoch = -1;
+      let wording = 0;
       let seenEpoch = -1;
       let graceTimer: ReturnType<typeof setTimeout> | undefined;
       let left = false;
@@ -211,11 +217,28 @@ export function encryptedChannels(client: ChannelSource, o: EncryptedChannelsOpt
         lastState = { value: state };
         pushState(state);
       };
-      /** After a rotation this client's own state is sealed again under the new epoch (the old one stops opening). */
+      /** Seals the last word and gives it to the channel, which says it when this client no longer can. */
+      const pushWord = (value: T) => {
+        wording++;
+        queue = queue
+          .then(async () => {
+            const sealed = await seal(o, epochs, name, "msg", value);
+            giveWord!({ c: sealed.c });
+            wordEpoch = sealed.epoch;
+            return true;
+          })
+          .catch(() => false)
+          .then((ok) => {
+            wording--;
+            if (ok) after();
+          });
+      };
+      /** After a rotation this client's own state and last word are sealed again under the new epoch (the old one stops opening). */
       const resealIfMoved = () => {
         const e = epochs.get(name);
-        if (left || !lastState || !e || sealing > 0 || e.epoch <= sealedEpoch) return;
-        pushState(lastState.value);
+        if (left || !e) return;
+        if (lastState && sealing === 0 && e.epoch > sealedEpoch) pushState(lastState.value);
+        if (word && wording === 0 && e.epoch > wordEpoch) pushWord(word.value);
       };
       /**
        * The room's epoch moved (seen by an open or a seal): states that did not open are tried again, the member list
@@ -286,7 +309,7 @@ export function encryptedChannels(client: ChannelSource, o: EncryptedChannelsOpt
         learn();
         fire();
       });
-      return {
+      const channel: Channel<T, S> = {
         name: raw.name,
         shard: raw.shard,
         status: () => raw.status(),
@@ -314,15 +337,25 @@ export function encryptedChannels(client: ChannelSource, o: EncryptedChannelsOpt
           return true;
         },
         setState,
-        subscribe: (listener: (m: ChannelMessage<T>) => void) =>
-          raw.subscribe((m) => {
-            void open(o, epochs, name, "msg", m.data, m.user).then((r) => {
-              after();
-              // Checked again once opened: the epoch may have moved (and the grace ended) while it was opening.
-              if (!r || left || !acceptable(epochs, name, r.epoch, grace)) return o.onDropped?.(name, "msg");
-              listener({ data: r.value as T, from: m.from, user: m.user });
-            });
-          }),
+        subscribe: (listener: (m: ChannelMessage<T>) => void) => {
+          // They open side by side, and whichever is done first must not overtake: of each member in the order they came (a
+          // cursor that is gone, then its last position, would stay for good).
+          const last = new Map<string, Promise<void>>();
+          return raw.subscribe((m) => {
+            const opened = open(o, epochs, name, "msg", m.data, m.user);
+            const told = (last.get(m.from) ?? Promise.resolve())
+              .then(() => opened)
+              .then((r) => {
+                after();
+                // Checked again once opened: the epoch may have moved (and the grace ended) while it was opening.
+                if (!r || left || !acceptable(epochs, name, r.epoch, grace)) return o.onDropped?.(name, "msg");
+                listener({ data: r.value as T, from: m.from, user: m.user });
+              })
+              .catch(() => undefined) // (the listener's own problem)
+              .then(() => void (last.get(m.from) === told && last.delete(m.from)));
+            last.set(m.from, told);
+          });
+        },
         onChange: (l: () => void) => {
           const w = () => l();
           changeListeners.add(w);
@@ -330,6 +363,8 @@ export function encryptedChannels(client: ChannelSource, o: EncryptedChannelsOpt
         },
         leave: () => {
           left = true;
+          // Said under the epoch of now, whatever this client has seen of it (and if it had no key before).
+          if (word) pushWord(word.value);
           if (graceTimer !== undefined) clearTimeout(graceTimer);
           offChange();
           changeListeners.clear();
@@ -346,6 +381,14 @@ export function encryptedChannels(client: ChannelSource, o: EncryptedChannelsOpt
           void queue.then(go, go);
         },
       };
+      // Only over a channel that takes one: whoever uses this one says it by itself otherwise.
+      if (!giveWord) return channel;
+      return takesLastWord(channel, (data: T) => {
+        sendable(data, "data");
+        if (left) return;
+        word = { value: data };
+        pushWord(data);
+      });
     },
   };
 }

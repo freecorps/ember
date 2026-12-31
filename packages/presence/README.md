@@ -83,7 +83,10 @@ room.close();
 | `state` | none | this member's state (at most 512 chars of JSON) |
 | `cursorThrottleMs` | 50 | at most one cursor message per window; the last position always goes |
 | `typingTimeoutMs` | 5000 | an indicator not refreshed for this long goes away (refreshed at half of it while on) |
-| `cursorTimeoutMs` | 0 | an idle cursor goes away after this long (0: when its member leaves) |
+| `cursorTimeoutMs` | 0 | an idle cursor goes away after this long (0: when its tab closes or its member leaves) |
+
+The tabs of a `multiTab` client are one member. When one of them closes or crashes, the others in the room lose its
+cursor, and the member stays with the tabs that are left.
 
 ## Encrypted rooms: `@freecorps/ember-presence/e2ee`
 
@@ -99,7 +102,7 @@ Every payload (typing, cursors) and member state is AES-256-GCM under a key deri
 name, with a fresh IV and the room, kind, epoch and **sender** (`user`) in the AAD: a receiver opens it only as the
 member the shard says sent it, so the shard cannot show Ana's state or cursor as Bia's. Only the room's current epoch
 opens, plus the previous one for `epochGraceMs` (default 30 s) after this client sees the epoch move: a member removed
-at a rotation, who keeps the old key, cannot speak in the room; a client re-seals its own state under the new epoch.
+at a rotation, who keeps the old key, cannot speak in the room; a client re-seals its own state (and what is said for it when its tab is gone) under the new epoch.
 
 The shard relays ciphertext; it still sees who is in which room, when, and how big each message is, and it can drop
 or replay a message of the same sender within the room and epoch (ephemeral data), or show it as another connection
