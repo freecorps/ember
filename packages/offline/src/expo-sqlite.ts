@@ -6,7 +6,7 @@
 //   import { expoSqliteStorage } from "@freecorps/ember-offline/expo-sqlite";
 //   createEmberClient({ url, storage: expoSqliteStorage({ schema, queries: { messages } }) })
 
-import type { SqlDriver, SqlResult, SqlRow, SqlValue } from "@freecorps/ember-server";
+import { undoSavepoint, type SqlDriver, type SqlResult, type SqlRow, type SqlValue } from "@freecorps/ember-server";
 import { SQLITE_COMPANIONS, SqliteBackend } from "./sqlite.ts";
 import { createOfflineStorage, type OfflineOptions, type OfflineStore } from "./store.ts";
 
@@ -99,8 +99,7 @@ export function expoSqliteDriver(db: ExpoSqliteDatabase): SqlDriver & { close():
         db.execSync(`RELEASE ${name}`);
         return out;
       } catch (e) {
-        db.execSync(`ROLLBACK TO ${name}`);
-        db.execSync(`RELEASE ${name}`);
+        undoSavepoint((sql) => db.execSync(sql), name);
         throw e;
       }
     },

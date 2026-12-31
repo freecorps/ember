@@ -172,6 +172,8 @@ export interface OfflineBackend {
    * it, readable or not. `false`: it did not, and the shard is as it was.
    */
   discard?(shard: string, why: unknown): Promise<boolean> | boolean;
+  /** Optional, at the end of a `clear()`: what is left on the disk of values deleted earlier goes, as far as it can. It does not throw. */
+  cleared?(): Promise<void> | void;
   /**
    * Optional: deletes the rows of a shard that no stored record holds, by what the disk says and not the caller, in one
    * transaction. Not for a backend whose tables the app writes to as well (TinyBase): such a row may be the app's.

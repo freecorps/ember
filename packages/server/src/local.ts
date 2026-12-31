@@ -28,12 +28,12 @@ import { idPrefix } from "./ids.ts";
 import { idOfTable, isTableFirst } from "./table-first.ts";
 import type { IndexKind } from "./indexKinds.ts";
 import { decodeRow, encodeFields, fieldOf, tableLayout } from "./layout.ts";
-import { applyMigration, backfillStep, planMigration, storedVersion } from "./migrate.ts";
+import { applyMigration, backfillStep, planMigration, storedVersion, tablesEverIn } from "./migrate.ts";
 import { QueryImpl, sqlPluginQuery, sqlScan, type QueryEnv, type ScannedRow, type TableRuntime } from "./query.ts";
 import type { SchemaManifest } from "./schema.ts";
 import { writeShapeOf } from "./variants.ts";
 import { searchIndexKind, tokenize } from "./search.ts";
-import { aggregateKind } from "./aggregate.ts";
+import { aggregateKind, aggregatesOf, aggregateTable } from "./aggregate.ts";
 import { vectorIndexKind } from "./vector.ts";
 import { aiSearchIndexKind } from "./aiSearch.ts";
 import { isExternalKind } from "./external.ts";
@@ -411,6 +411,28 @@ export function wipeLocalDatabase(driver: SqlDriver): void {
     for (const n of names(`sql LIKE 'CREATE VIRTUAL TABLE%'`)) driver.exec(`DROP TABLE IF EXISTS ${q(n)}`);
     for (const n of names(`1`)) driver.exec(`DROP TABLE IF EXISTS ${q(n)}`);
   });
+}
+
+/**
+ * Deletes every row that Ember stored in a database of `prepareLocalDatabase`, in the caller's transaction: also of the tables that left
+ * the schema, of those that only a newer version of the app has (another tab), and the groups that a backfill put in an aggregate's
+ * tables. The tables stay: another connection may use them. One that no schema of this database named is not Ember's, and is left alone,
+ * as is one with such a name and other columns: the app may have put its own where Ember's was.
+ */
+export function emptyLocalDatabase(driver: SqlDriver, schema: LocalSchema): void {
+  const empty = (name: string, ...columns: string[]) => {
+    const has = new Set(driver.exec(`SELECT name FROM pragma_table_info(?)`, name).rows.map((r) => String(r.name)));
+    if (columns.every((c) => has.has(c))) driver.exec(`DELETE FROM ${q(name)}`);
+  };
+  // (Both lists, and not one over the other: each version of a table may have aggregates that the other one does not name.)
+  for (const [table, t] of [...Object.entries(tablesEverIn(driver)), ...Object.entries(schema.manifest.tables)]) {
+    empty(table, "_rowid", "_id", "_creationTime");
+    for (const a of aggregatesOf(t)) {
+      const groups = aggregateTable(table, a.name);
+      empty(groups, "key", "count", "v");
+      empty(`${groups}__mm`, "key", "n");
+    }
+  }
 }
 
 /** `LocalReader` over a local SQLite prepared with `prepareLocalDatabase`: the server's SQL (and FTS5). */

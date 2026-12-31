@@ -277,6 +277,11 @@ function readDroppedTables(driver: SqlDriver): Record<string, TableManifest> {
   return row ? (JSON.parse(String(row.value)) as Record<string, TableManifest>) : {};
 }
 
+/** Every table of the schemas this database has had, by what they last said of it: the stored one, and those that later ones left out. */
+export function tablesEverIn(driver: SqlDriver): Record<string, TableManifest> {
+  return { ...readDroppedTables(driver), ...readStoredManifest(driver, true)?.tables };
+}
+
 /** What a plan was made from: `applyMigration` does not read and parse it a second time (the manifest of a large app is some 400 KB). */
 const plannedFrom = new WeakMap<MigrationPlan, Pick<Introspection, "stored" | "dropped" | "tables">>();
 
