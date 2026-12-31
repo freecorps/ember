@@ -470,6 +470,13 @@ const limiter = new RateLimiter(components.rateLimiter, { ask: { kind: "token bu
       "stays as it is because it is given back as a Promise by `f0`, which returns `f1`, which stays as it is because it returns `f3`, which stays async because it awaits `f4` …",
       "returns `f4`, which awaits `f3`, which stays async because it awaits `f4` …", "stays async because it awaits `f4` …", "awaits `f3`, which stays async because it awaits `f4` …",
     ], { 0: "awaits `f0`, which stays as it is because it returns `f1`, which stays as it is because it returns `f0` …" }],
+    // (`f1` lost its reason when what takes an answer that holds only on one way was kept for the others.)
+    ["a helper that asks two others of a circle, each of which leads to it on another way", [
+      ...uses(4), HASH(0, "await f5(x);"), HASH(1, "await f0(x); await f2(x);"), HASH(2, "await f4(x);"), "function f3(x: string): any { return f0(x); }", HASH(4, "await f3(x);"), HASH(5, "await f3(x); await f2(x);"), ...uses(1, 2, 5),
+    ], [
+      "stays async because it awaits `f5` …", "awaits `f0`, which stays async because it awaits `f5` …", "awaits `f4`, which awaits `f3`, which returns `f0`, which stays async because it awaits `f5` …",
+      "returns `f0`, which stays async because it awaits `f5` …", "awaits `f3`, which returns `f0`, which stays async because it awaits `f5` …", "awaits `f3`, which returns `f0`, which stays async because it awaits `f5` …",
+    ], {}],
   ])("says of a circle what each helper says by itself: %s", (_, code, says, items) => {
     const short = (why: string | undefined) => why?.replace(/ \(a\.ts:\d+\)/g, "").replaceAll(", an async function that is not a database helper", " …");
     const { r, a } = analysisOf(() => workOf({ "a.ts": `import { query } from "./_generated/server";\nconst encoder = new TextEncoder();\nfunction keep(x: unknown) { return !!x; }\n${code.join("\n")}\n` }));
