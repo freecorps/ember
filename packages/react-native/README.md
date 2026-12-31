@@ -85,8 +85,8 @@ if (r.status === "granted") {
 - `registerForPush(options?)`: asks for permission, registers Android channels and notification categories, and returns
   `{ status: "granted", token, provider: "expo" | "apns" | "fcm", platform, environment?, publicKey? }`, `denied`
   or `unsupported`. `pushEnvironment()` is the build's APNs environment (recorded by the `@freecorps/ember-expo-push` config plugin).
-- A 429 of an auth endpoint is an `AuthError` with `code: "RateLimited"` and, when the answer says it,
-  `data.retryAfterMs` (`isRateLimited(e)` tells it). It never signs the user out, and `EmberClient` asks for a token again
+- A 429 of an auth endpoint is an `AuthError` with `rateLimited: true` (`isRateLimited(e)` tells it) and, when the answer
+  says it, `data.retryAfterMs`. Its `code` is the answer's, or `HTTP_429`. It never signs the user out, and `EmberClient` asks for a token again
   only when that time is over.
 - Storage helpers: `AsyncStoragePendingStorage` (a key per mutation; a write made on a start with no network is of who was
   signed in last on that phone), `secureTokenStore`, `memoryTokenStore`, `keyValueTokenStore`,

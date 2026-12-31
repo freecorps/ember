@@ -1,7 +1,7 @@
 // A token source that is rate limited (a 429 of an auth endpoint, #289) says when to ask again: the client waits that long,
 // whatever wants a token meanwhile, and nobody is signed out.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { EmberError, isRateLimited, rateLimited, unsafeRef, watchAuth, type EmberClientOptions } from "../src/index.ts";
+import { EmberError, isRateLimited, rateLimited, unsafeRef, watchAuth, type ConnectivityEvent, type EmberClientOptions } from "../src/index.ts";
 import { makeClient, messagesServer, SHARD } from "./helpers.ts";
 import { useRealTime, useSimulatedTime } from "./sim-time.ts";
 
@@ -28,6 +28,8 @@ describe("rateLimited", () => {
     expect(wait({ "retry-after": new Date(START + 20 * S).toUTCString() })).toEqual({ retryAfterMs: 20 * S });
     expect(wait({ "retry-after": new Date(START - 20 * S).toUTCString() })).toEqual({ retryAfterMs: 0 });
     expect(wait({ "retry-after": "soon" })).toEqual({});
+    // One that says nothing does not hide the other.
+    for (const bad of ["soon", "", "-5", "try 5", "Infinity"]) expect(wait({ "x-retry-after": bad, "retry-after": "2" }), bad).toEqual({ retryAfterMs: 2 * S });
     expect(wait({})).toEqual({});
   });
 
@@ -38,11 +40,14 @@ describe("rateLimited", () => {
     expect(isRateLimited(new EmberError("RateLimited", "the component's", { name: "send", retryAfter: 5 }, { kind: "app" }))).toBe(false);
     expect(isRateLimited(new EmberError("auth_failed", "x"))).toBe(false);
     expect(isRateLimited(null)).toBe(false);
+    // As the React Native client says it, whose `code` is the server's.
+    expect(isRateLimited(Object.assign(new Error("later"), { code: "HTTP_429", rateLimited: true }))).toBe(true);
+    expect(isRateLimited(Object.assign(new Error("no"), { code: "HTTP_403", rateLimited: false }))).toBe(false);
   });
 });
 
 /** A client whose source answers what `answer` does now; `asked`: when it was called, in seconds from the start. */
-function start(answer: () => string | null, opts: Partial<EmberClientOptions> = {}) {
+function start(answer: () => string | null | Promise<string | null>, opts: Partial<EmberClientOptions> = {}) {
   const server = messagesServer({ verify: (t) => (claims(t).exp * S <= Date.now() ? null : { subject: claims(t).sub, exp: claims(t).exp }) });
   const s = {
     server,
@@ -173,6 +178,112 @@ describe("a rate limited token source", () => {
     expect(s.asked.length).toBe(2);
     expect(s.value).toBe("ana");
     expect(s.auth.getSnapshot()).toEqual({ status: "authenticated", refreshing: false });
+    s.c.close();
+  });
+
+  it("of two questions under way, the longest wait stands, whatever the other one fails with", async () => {
+    for (const second of [() => new Error("no network"), () => refusal({ "x-retry-after": "5" })]) {
+      const s = start(() => mint("ana"));
+      s.open();
+      await pass(S);
+      s.asked.length = 0;
+      let fail!: (e: Error) => void;
+      s.answer = () => new Promise<never>((_, no) => (fail = no));
+      await pass(270 * S);
+      s.answer = limited(60);
+      // A fresh one does not wait for the renewal that is held.
+      s.server.revokeSockets();
+      await pass(S);
+      expect(s.asked).toHaveLength(2);
+      fail(second());
+      s.answer = () => mint("ana");
+      await pass(57 * S);
+      expect(s.asked).toHaveLength(2);
+      await pass(5 * S);
+      expect(s.asked).toHaveLength(3);
+      expect(s.value).toBe("ana");
+      s.c.close();
+      vi.setSystemTime(START);
+    }
+  });
+
+  it("with nothing that needs a token (`watchAuth` alone), it is asked again only once something does", async () => {
+    const s = start(limited(10));
+    await pass(60 * S);
+    expect([s.asked, s.auth.getSnapshot().status]).toEqual([[0], "loading"]);
+    s.answer = () => mint("ana");
+    s.open();
+    await pass(S);
+    expect([s.asked.length > 1, s.value, s.auth.getSnapshot().status]).toEqual([true, "ana", "authenticated"]);
+    s.c.close();
+  });
+
+  it("an application's own `RateLimited` is no wait of the source", async () => {
+    const s = start(() => {
+      throw new EmberError("RateLimited", "the component's", { retryAfterMs: 60 * S }, { kind: "app" });
+    });
+    s.open();
+    await pass(S);
+    s.answer = () => mint("ana");
+    await pass(5 * S);
+    expect(s.value).toBe("ana");
+    s.c.close();
+  });
+
+  it("the wait that the Worker asked of a socket stands beside the source's: one socket until it is over", async () => {
+    let tell!: (e: ConnectivityEvent) => void;
+    const opened: number[] = [];
+    const s = start(() => mint("ana", 40), { connectivity: { subscribe: (emit) => ((tell = emit), () => {}) }, refreshAuthBeforeExpiryMs: 30 * S });
+    const Base = s.server.WebSocket;
+    (s.c as unknown as { WS: unknown }).WS = class {
+      constructor(url: string) {
+        opened.push(Math.round((Date.now() - START) / S));
+        return new Base(url);
+      }
+    };
+    s.open();
+    await pass(9 * S);
+    s.answer = limited(50);
+    const [ws] = s.server.open(SHARD);
+    ws!.deliver(JSON.stringify({ t: "err", code: "shard_rate_limited", message: "later", retryAfterMs: 60 * S }));
+    await pass(1);
+    ws!.drop(1013, "shard_rate_limited");
+    await pass(32 * S);
+    // The token has ended, and the source is not to be asked: the socket waits for both.
+    tell("background");
+    tell("foreground");
+    await pass(S);
+    s.c.setAuth(async () => mint("ana"));
+    await pass(24 * S);
+    expect(opened).toEqual([0]);
+    await pass(5 * S);
+    expect(opened).toEqual([0, 69]);
+    expect(s.value).toBe("ana");
+    s.c.close();
+  });
+
+  it("a long wait: the sockets wait with the source, and a source that replaces it and fails at first does not leave them there", async () => {
+    let sockets = 0;
+    const s = start(limited(3600));
+    const Base = s.server.WebSocket;
+    (s.c as unknown as { WS: unknown }).WS = class {
+      constructor(url: string) {
+        sockets++;
+        return new Base(url);
+      }
+    };
+    s.open();
+    await pass(1800 * S);
+    expect([s.asked.length, sockets <= 2, s.errors.length <= 2]).toEqual([1, true, true]);
+    let up = false;
+    s.c.setAuth(async () => {
+      if (!up) throw new Error("no network");
+      return mint("bob");
+    });
+    await pass(S);
+    up = true;
+    await pass(5 * S);
+    expect(s.value).toBe("bob");
     s.c.close();
   });
 

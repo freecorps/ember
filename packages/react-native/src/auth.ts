@@ -150,10 +150,11 @@ const LATE_GRANT_MS = 65_000;
 const upFor = () => (typeof globalThis.performance?.now === "function" ? performance.now() : Date.now());
 
 export class AuthError extends Error {
+  /** A 429, whatever its `code`: what `isRateLimited` goes by. */
+  readonly rateLimited: boolean;
   constructor(
     /** Of Better Auth's answer; 0 for `REDIRECTED`, which is none. */
     readonly status: number,
-    /** Better Auth's; `RateLimited` for every 429 (`isRateLimited`). */
     readonly code: string,
     message: string,
     /** Of a 429: how long to wait, when the answer said it. */
@@ -161,6 +162,7 @@ export class AuthError extends Error {
   ) {
     super(message);
     this.name = "AuthError";
+    this.rateLimited = status === 429;
   }
 }
 
@@ -458,12 +460,8 @@ export class EmberAuthClient {
       }
     }
     if (stored) await stored;
-    if (res.status === 429) {
-      const { code, data: wait } = rateLimited(res);
-      throw new AuthError(429, code, String(data?.message ?? "too many requests"), wait);
-    }
     if (!res.ok) {
-      throw new AuthError(res.status, String(data?.code ?? `HTTP_${res.status}`), String(data?.message ?? res.statusText ?? "auth request failed"));
+      throw new AuthError(res.status, String(data?.code ?? `HTTP_${res.status}`), String(data?.message ?? res.statusText ?? "auth request failed"), res.status === 429 ? rateLimited(res).data : undefined);
     }
     return { status: res.status, data: data as T, headers: res.headers, resetHere, seq };
   }

@@ -12,15 +12,15 @@ function fakeAuthServer(opts: { now: () => number; jwtOnSession?: boolean; jwtOn
   const sessions = new Map<string, string>(); // session token -> user id
   const calls: Array<{ method: string; path: string; headers: Record<string, string>; body: any }> = [];
   let n = 0;
-  const limited: { wait?: number } = {};
+  const limited: { wait?: number; code?: string } = {};
   const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input));
     const headers = (init?.headers ?? {}) as Record<string, string>;
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
     const path = url.pathname.replace("/api/auth", "");
     calls.push({ method: init?.method ?? "GET", path, headers, body });
-    // Better Auth's rate limiter: no `code`, and a header of its own.
-    if (limited.wait !== undefined) return new Response(JSON.stringify({ message: "Too many requests. Please try again later." }), { status: 429, headers: { "x-retry-after": String(limited.wait) } });
+    // Better Auth's rate limiter: no `code` (a plugin's 429 may have one), and a header of its own.
+    if (limited.wait !== undefined) return new Response(JSON.stringify({ message: "Too many requests. Please try again later.", code: limited.code }), { status: 429, headers: { "x-retry-after": String(limited.wait) } });
     const bearer = headers.authorization?.replace(/^Bearer /, "");
     const userId = bearer ? sessions.get(bearer) : undefined;
     const json = (status: number, data: unknown, extra: Record<string, string> = {}) =>
@@ -150,22 +150,28 @@ describe("EmberAuthClient", () => {
     expect(auth.getState().status).toBe("signedOut");
   });
 
-  it("a 429 is `RateLimited` with the wait of X-Retry-After, and signs nobody out (#289)", async () => {
+  it("a 429 is told by `isRateLimited`, with the wait of X-Retry-After, keeps the code it had, and signs nobody out (#289)", async () => {
     const { server, store, make } = setup();
     const auth = make();
     server.limited.wait = 7;
     const refused = await auth.signInEmail({ email: "eve@x.dev", password: "pw-123456" }).catch((e) => e);
     expect(refused).toBeInstanceOf(AuthError);
     expect(isRateLimited(refused)).toBe(true);
-    expect(refused).toMatchObject({ status: 429, code: "RateLimited", message: "Too many requests. Please try again later.", data: { retryAfterMs: 7000 } });
+    expect(refused).toMatchObject({ status: 429, code: "HTTP_429", message: "Too many requests. Please try again later.", data: { retryAfterMs: 7000 } });
+    server.limited.code = "TOO_MANY_ATTEMPTS";
+    const plugins = await auth.signInEmail({ email: "eve@x.dev", password: "pw-123456" }).catch((e) => e);
+    expect([plugins.code, isRateLimited(plugins)]).toEqual(["TOO_MANY_ATTEMPTS", true]);
     expect(auth.getState().status).toBe("signedOut");
 
     delete server.limited.wait;
+    delete server.limited.code;
+    const wrong = await auth.signInEmail({ email: "eve@x.dev", password: "pw-123456" }).catch((e) => e);
+    expect([wrong.code, isRateLimited(wrong), wrong.data]).toEqual(["INVALID_EMAIL_OR_PASSWORD", false, undefined]);
     await auth.signUpEmail({ email: "eve@x.dev", password: "pw-123456", name: "Eve" });
     const kept = store.map.get("ember.session");
     server.limited.wait = 3;
-    await expect(auth.fetchToken({ fresh: true })).rejects.toMatchObject({ code: "RateLimited", data: { retryAfterMs: 3000 } });
-    await expect(auth.getSession()).rejects.toMatchObject({ code: "RateLimited" });
+    await expect(auth.fetchToken({ fresh: true })).rejects.toMatchObject({ rateLimited: true, data: { retryAfterMs: 3000 } });
+    await expect(auth.getSession()).rejects.toMatchObject({ rateLimited: true });
     expect(auth.getState()).toMatchObject({ status: "signedIn", user: { email: "eve@x.dev" } });
     expect(store.map.get("ember.session")).toBe(kept);
     delete server.limited.wait;

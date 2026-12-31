@@ -18,10 +18,10 @@
 // over it (`subarray` / `new Uint8Array(buffer, offset, length)`), not a copy (`ArrayBuffer.slice`).
 
 import { redirected } from "@freecorps/ember-values";
+import { retryAfterMs } from "@freecorps/ember-values/retry-after";
 import type { EmberClient, FilesApi } from "./client.ts";
 import { EmberError } from "./errors.ts";
 import type { FunctionReference } from "./functions.ts";
-import { retryAfterMs } from "./rate-limited.ts";
 import { copyArgs } from "./wire.ts";
 
 /** What `ctx.storage.generateUploadUrl()` returns (mirrors @freecorps/ember-server's UploadTicket). */

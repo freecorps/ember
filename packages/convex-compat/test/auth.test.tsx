@@ -5,6 +5,7 @@
 import { act, cleanup, render, renderHook, screen } from "@testing-library/react";
 import { useMemo, type ReactNode } from "react";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { rateLimited } from "@freecorps/ember-client";
 import type { FakeEmberServer } from "@freecorps/ember-client/testing";
 import { AuthLoading, Authenticated, AuthRefreshing, ConvexProviderWithAuth, Unauthenticated, useConvexAuth, useMutation, useQuery, type AuthTokenFetcher, type ConvexReactClientOptions } from "../src/react.ts";
 import type { FunctionReference } from "../src/server.ts";
@@ -229,6 +230,51 @@ describe("setAuth", () => {
     client.watchQuery(api.me).onUpdate(() => {});
     await until(() => calls(onChange).at(-1) === false);
     expect(error).toHaveBeenCalledWith(expect.objectContaining({ message: "no network" }));
+    await client.close();
+  });
+
+  test("a forced fetch that is rate limited signs nobody out: asked again when it may be (#289)", async () => {
+    vi.useFakeTimers({ now: 1e12 });
+    const s = server();
+    const { client } = makeClient(s);
+    const onChange = vi.fn();
+    const forced: number[] = [];
+    client.setAuth(async ({ forceRefreshToken }) => {
+      if (!forceRefreshToken) return jwt("ana");
+      if (forced.push((Date.now() - 1e12) / 1000) === 1) throw rateLimited(new Response(null, { status: 429, headers: { "x-retry-after": "20" } }));
+      return jwt("ana", 4e9, 1);
+    }, onChange);
+    const watch = client.watchQuery(api.me);
+    watch.onUpdate(() => {});
+    await vi.advanceTimersByTimeAsync(1_000);
+    s.revokeSockets(HOME);
+    await vi.advanceTimersByTimeAsync(19_000);
+    expect(forced).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(forced).toHaveLength(2);
+    expect(seen(s).at(-1)).toBe(jwt("ana", 4e9, 1));
+    expect([watch.localQueryResult(), calls(onChange)]).toEqual(["ana", [true]]);
+    await client.close();
+  });
+
+  test.each<[string, string[]]>([["revoked", []], ["refused from the start", [jwt("ana")]]])("the same for a 429 that names no time, however often it comes (#289; a token %s)", async (_, bad) => {
+    vi.useFakeTimers({ now: 1e12 });
+    const s = server(bad);
+    const { client } = makeClient(s);
+    const onChange = vi.fn();
+    let forced = 0;
+    client.setAuth(async ({ forceRefreshToken }) => {
+      if (!forceRefreshToken) return jwt("ana");
+      if (++forced <= 5) throw rateLimited(new Response(null, { status: 429 }));
+      return jwt("ana", 4e9, 1);
+    }, onChange);
+    const watch = client.watchQuery(api.me);
+    watch.onUpdate(() => {});
+    await vi.advanceTimersByTimeAsync(1_000);
+    s.revokeSockets(HOME);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(seen(s).at(-1)).toBe(jwt("ana", 4e9, 1));
+    expect([watch.localQueryResult(), calls(onChange)]).toEqual(["ana", [true]]);
     await client.close();
   });
 

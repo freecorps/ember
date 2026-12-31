@@ -1,6 +1,7 @@
 import { browserConnectivity, type ConnectivityEvent, type ConnectivitySource } from "./connectivity.ts";
 import type { Asker } from "./http-mutation.ts";
 import { EmberError, errorFromWire, type WireErrorLike } from "./errors.ts";
+import { isRateLimited } from "./rate-limited.ts";
 import { CHANNEL_KEEPALIVE_MS, Channels, type Channel, type ChannelOptions } from "./channels.ts";
 import type { ClientFiles, UploadData, UploadedFile, UploadFileOptions } from "./files.ts";
 import {
@@ -1556,6 +1557,7 @@ export class EmberClient {
         this.restart(conn);
       }
     }
+    this.waitNoMore();
     // Whose a mutation is that was called before that source first answered, nobody can say any more.
     for (const p of [...this.pending]) if (p.unnamed) this.drop(p);
     if (announce) this.emitIdentityChange(fetcher && "identityChanged");
@@ -1580,6 +1582,7 @@ export class EmberClient {
     this.tokenApplied = this.tokenSeq;
     for (const over of [...this.overtaken]) over();
     void this.reauthAll();
+    this.waitNoMore();
     this.authMoved();
     return true;
   }
@@ -2076,11 +2079,19 @@ export class EmberClient {
     return Math.max(this.sourceWait(), this.refreshMisses > 0 ? Math.min(REFRESH_BACKOFF_MAX_MS, 1_000 * 2 ** this.refreshMisses) : 0);
   }
 
-  /** What the source failed with asks for a wait. (By its shape: the error may come from another copy, or from the app.) */
-  private limit(e: unknown): void {
-    const { code, data } = (e ?? {}) as { code?: unknown; data?: { retryAfterMs?: unknown } | null };
-    const ms = code === "RateLimited" ? Number(data?.retryAfterMs) : 0;
-    this.limited = ms > 0 ? { until: Date.now() + Math.min(MAX_SOURCE_WAIT_MS, ms), error: e } : undefined;
+  /** What the source failed with may ask for a wait. (Of two questions that overlapped, the longest one stands.) */
+  private limit(error: unknown): void {
+    const ms = isRateLimited(error) ? Math.min(MAX_SOURCE_WAIT_MS, Number(error.data?.retryAfterMs)) : 0;
+    if (ms > this.sourceWait()) this.limited = { until: Date.now() + ms, error };
+  }
+
+  /** The sockets that waited with a source replaced since: by their own backoff again, or as soon as the new one answers. */
+  private waitNoMore(): void {
+    for (const conn of [...this.conns.values()]) {
+      if (conn.state !== "waiting" || !conn.forSource) continue;
+      this.scheduleRetry(conn);
+      conn.forSource = true;
+    }
   }
 
   /** How long the source is not to be asked yet. */
@@ -2147,8 +2158,11 @@ export class EmberClient {
       // The app keeps the one before from the shard, not this one maybe: no waiting for the retry. (One that is connecting
       // opens with it. And the tries still count: a source whose tokens all differ would else put an end to the backoff.)
       else if (conn.state !== "connecting" && this.reopens(conn)) this.restart(conn, conn.attempt);
-      // It waited for the source, which has answered (or was replaced).
-      else if (conn.state === "waiting" && conn.forSource) this.restart(conn, conn.attempt);
+      // It waited for the source, which has answered. (The Worker's own wait goes on.)
+      else if (conn.state === "waiting" && conn.forSource) {
+        if (this.heldFor(conn)) this.scheduleRetry(conn);
+        else this.restart(conn, conn.attempt);
+      }
       // The refusal was said to the source before, and this one's token is of the same user: it is theirs too, until the next try.
       else if (conn.state === "waiting" && conn.shut && conn.shut.gen !== this.authGen) this.keptOut(conn, conn.shut);
     }
@@ -4374,7 +4388,7 @@ export class EmberClient {
 
   /** How long the Worker would still refuse a socket, or the source would have no token for it. */
   private heldFor({ hold }: Conn): number {
-    return Math.min(MAX_HOLD_MS, Math.max(hold ? hold.until - Date.now() : 0, this.holds() ? 0 : this.sourceWait()));
+    return Math.max(hold ? Math.min(MAX_HOLD_MS, hold.until - Date.now()) : 0, this.holds() ? 0 : this.sourceWait());
   }
 
   /**

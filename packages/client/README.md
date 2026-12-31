@@ -297,7 +297,7 @@ identity that issued it: signed out it waits, another identity signing in drops 
   code `RateLimited`, and `data.retryAfterMs` from `X-Retry-After` (Better Auth's header) or `Retry-After`. The client does
   not call the source again before that time is over (an hour at most), whatever wants a token meanwhile, and nobody is
   signed out: the token there is goes on until it ends. Without a time it is the usual backoff. `isRateLimited(e)` tells
-  the error in a sign-in form, also when it comes from `@freecorps/ember-react-native`; an app's own `RateLimited`
+  the error in a sign-in form, also an `AuthError` of `@freecorps/ember-react-native`; an app's own `RateLimited`
   (`defineErrors`, `@freecorps/ember-rate-limit`) is not one. Another origin's answer names no time unless its CORS
   exposes the header (`Access-Control-Expose-Headers`).
 - **Session tokens and API keys** do not say whose they are. When the token source gives another one, the client takes it
