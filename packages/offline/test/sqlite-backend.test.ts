@@ -435,19 +435,104 @@ describe("empty shard databases go; new ones vacuum incrementally", () => {
     });
   });
 
+  describe("a storage whose name is that of another one's shard file: its queue is never deleted as a shard (#1132)", () => {
+    const SHARD_FILE = "m-b3702fa4ac6dea6af712aa26"; // of org:1, in the storage "m"
+    const device = async (o: { first: "shard" | "storage" }) => {
+      const dir = tmp();
+      const srv = engineServer();
+      srv.m("messages:send", { channel: "a", body: "a secret" });
+      const list = srv.q("messages:list", { channel: "a" });
+      const removed: string[] = [];
+      const make = async (name: string, s: LocalSchema = schema) => {
+        const store = sqliteStorage({
+          schema: s as typeof schema,
+          queries: offlineQueries,
+          name,
+          open: (n) => createNodeSqliteDriver(join(dir, `${n}.db`)),
+          remove: (n) => (removed.push(n), rmSync(join(dir, `${n}.db`))),
+        });
+        await store.load();
+        return store;
+      };
+      const mutation = (mid: string) => ({ mid, shard: "org:1", fn: "messages:send", args: {}, createdAt: 1, identity: null }) as never;
+      const steps = {
+        shard: async () => {
+          const s = await make("m");
+          await s.applyPatch(upd("org:1", list));
+          await s.persistPending.put(mutation("of m"));
+          await s.close();
+        },
+        storage: async () => {
+          const s = await make(SHARD_FILE);
+          await s.persistPending.put(mutation("of the other"));
+          await s.close();
+        },
+      };
+      await steps[o.first]();
+      await steps[o.first === "shard" ? "storage" : "shard"]();
+      expect(files(dir)).toEqual([`${SHARD_FILE}.db`, "m.db"]);
+      const waits = async (name: string) => {
+        const s = await make(name);
+        const mids = (await s.persistPending.load()).map((x) => x.mid);
+        await s.close();
+        return mids;
+      };
+      return { dir, list, make, removed, both: async () => [await waits("m"), await waits(SHARD_FILE)] };
+    };
+    const BOTH = [["of m"], ["of the other"]];
+
+    it.each(["shard", "storage"] as const)("clear(), and a shard that its last value leaves (made first: the %s)", async (first) => {
+      const { make, removed, both } = await device({ first });
+      const s = await make("m");
+      await s.clear();
+      expect((await s.runQueryLocally(req("org:1")))?.value ?? []).toEqual([]);
+      await s.persistPending.remove("of m");
+      const be = (s as unknown as { backend: SqliteBackend }).backend;
+      be.commit("org:1", { drop: ["none"] });
+      await s.persistPending.put({ mid: "of m", shard: "org:1", fn: "messages:send", args: {}, createdAt: 1, identity: null } as never);
+      await s.close();
+      expect([await both(), removed]).toEqual([BOTH, []]);
+    });
+
+    it.each(["closed", "open"])("a shard that cannot be emptied, and is %s: clear() says so", async (how) => {
+      const { dir, make, removed, both } = await device({ first: "shard" });
+      const s = await make("m");
+      if (how === "open") await s.runQueryLocally(req("org:1"));
+      const harm = createNodeSqliteDriver(join(dir, `${SHARD_FILE}.db`));
+      harm.exec(`CREATE TRIGGER "harm" BEFORE DELETE ON "messages" BEGIN SELECT RAISE(ABORT, 'it cannot be emptied'); END`);
+      harm.close?.();
+      await expect(s.clear()).rejects.toThrow("it cannot be emptied");
+      await s.close();
+      expect([await both(), removed]).toEqual([BOTH, []]);
+    });
+
+    it("a new version of the schema that resets the replica", async () => {
+      const { make, both } = await device({ first: "shard" });
+      const other = defineSchema({ tables: { ...schema.tables, messages: defineTable({ channel: v.number(), body: v.number() }) } });
+      const s = await make("m", other);
+      expect((s as unknown as { backend: SqliteBackend }).backend.openShard("org:1").queries).toEqual([]);
+      await s.close();
+      expect(await both()).toEqual(BOTH);
+    });
+  });
+
   describe("clear() leaves no text of a shard in the bytes of its files (#1132)", () => {
     const WORDS = ["firstsecret", "latersecret", "oldsecret"];
     /** `old`: the shard was made by a version of the app whose schema had one table more. */
-    const device = async (journal: string, o: { remove?: (path: string) => void; onExec?: (sql: string) => void } = {}) => {
+    const device = async (journal: string, o: { then?: string; remove?: (path: string) => void; onExec?: (sql: string) => void } = {}) => {
       const dir = tmp();
-      const make = (s: LocalSchema = schema) =>
+      const modes: string[] = [];
+      const make = (s: LocalSchema = schema, mode = journal) =>
         sqliteStorage({
           schema: s as typeof schema,
           queries: offlineQueries,
           name: "m",
           open: (n) => {
             const d = createNodeSqliteDriver(join(dir, `${n}.db`));
-            d.exec(`PRAGMA journal_mode = ${journal}`);
+            const [name, exclusive] = mode.split(" ");
+            if (exclusive) d.exec(`PRAGMA locking_mode = EXCLUSIVE`);
+            d.exec(`PRAGMA journal_mode = ${name}`);
+            if (n !== "m") modes.push(name!.toLowerCase());
             return { exec: (sql, ...p) => (n !== "m" && o.onExec?.(sql), d.exec(sql, ...p)), transaction: (f) => d.transaction(f), close: () => d.close?.() };
           },
           ...(o.remove ? { remove: (n: string) => o.remove!(join(dir, `${n}.db`)) } : {}),
@@ -457,7 +542,7 @@ describe("empty shard databases go; new ones vacuum incrementally", () => {
       await before.load();
       (before as unknown as { backend: SqliteBackend }).backend.commit("org:1", { upsert: [{ table: "left", doc: { _id: "left_01HZY3Q8W5ABCDEFGHJKMNPQ01", _creationTime: 1, body: "oldsecret" } }] });
       await before.close();
-      const s = make();
+      let s = make();
       await s.load();
       const srv = engineServer();
       for (let i = 0; i < 40; i++) srv.m("messages:send", { channel: "a", body: `firstsecret ${i} ${"x".repeat(300)}` });
@@ -466,6 +551,11 @@ describe("empty shard databases go; new ones vacuum incrementally", () => {
       for (let i = 0; i < 40; i++) srv.m("messages:send", { channel: "b", body: `latersecret ${i} ${"x".repeat(300)}` });
       await s.applyPatch(upd("org:1", srv.q("messages:list", { channel: "b" }), 2));
       await s.persistPending.put({ mid: "x", shard: "org:1", fn: "messages:send", args: {}, createdAt: 1, identity: null } as never);
+      if (o.then) {
+        await s.close();
+        s = make(schema, o.then);
+        await s.load();
+      }
       /** The files of the shard with such a word in their bytes, while the store is open. */
       const told = () => {
         const out: string[] = [];
@@ -475,7 +565,11 @@ describe("empty shard databases go; new ones vacuum incrementally", () => {
         }
         return out;
       };
-      return { s, srv, told, left: () => files(dir).filter((f) => f !== "m.db"), usable: async () => {
+      const mode = () => {
+        const { driver } = (s as unknown as { backend: { shard(n: string): { driver: SqlDriver } } }).backend.shard("org:1");
+        return [driver.exec("PRAGMA journal_mode").rows[0]!.journal_mode, modes.at(-1)];
+      };
+      return { s, srv, told, mode, left: () => files(dir).filter((f) => f !== "m.db"), usable: async () => {
         const list = srv.q("messages:list", { channel: "a" });
         await s.applyPatch(upd("org:1", list, 3));
         expect((await s.runQueryLocally(req("org:1")))!.value).toEqual(list);
@@ -495,16 +589,20 @@ describe("empty shard databases go; new ones vacuum incrementally", () => {
       await usable();
     });
 
-    it.each([["WAL", "nothing deletes files"], ["DELETE", "nothing deletes files"], ["WAL", "the file cannot be deleted"], ["DELETE", "the file cannot be deleted"]])("the file stays, without them (%s, %s)", async (journal, why) => {
+    const JOURNALS = ["WAL", "DELETE", "TRUNCATE", "PERSIST", "MEMORY", "DELETE EXCLUSIVE", "PERSIST EXCLUSIVE", "WAL EXCLUSIVE", "PERSIST, then MEMORY", "PERSIST, then WAL", "WAL, then PERSIST"];
+    it.each(JOURNALS.flatMap((j) => [[j, "nothing deletes files"], [j, "the file cannot be deleted"]] as const))("the file stays, without them (%s; %s)", async (journals, why) => {
+      const [journal, then] = journals.split(", then ");
       let stuck = true;
       const remove = (p: string) => {
         if (stuck) throw new Error("EPERM");
         for (const x of ["", ...SQLITE_COMPANIONS]) rmSync(p + x, { force: true });
       };
-      const { s, told, left, usable } = await device(journal, why === "nothing deletes files" ? {} : { remove });
+      const { s, told, mode, left, usable } = await device(journal!, { ...(then ? { then } : {}), ...(why === "nothing deletes files" ? {} : { remove }) });
       for (const w of WORDS) expect(told().join()).toContain(w);
       await s.clear();
       expect([told(), left()]).toEqual([[], [expect.stringMatching(/^m-/)]]);
+      const [now, asked] = mode();
+      expect(now).toBe(asked);
       stuck = false;
       // It is in the list of shards still: the next one deletes it, where that works by then.
       await s.clear();
@@ -528,7 +626,7 @@ describe("empty shard databases go; new ones vacuum incrementally", () => {
       await s.close();
     });
 
-    it.each(["WAL", "DELETE"])("a disk that is full by then: clear() works as it did, and the next one takes the rest (%s)", async (journal) => {
+    it.each(["WAL", "DELETE", "PERSIST"])("a disk that is full by then: clear() works as it did, and the next one takes the rest (%s)", async (journal) => {
       let full = false;
       const { s, told, usable } = await device(journal, {
         onExec: (sql) => {

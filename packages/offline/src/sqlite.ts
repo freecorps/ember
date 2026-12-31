@@ -82,6 +82,12 @@ const QUERIES_DDL = [
  */
 const LOCKED = /is locked|locking protocol|SQLITE_(BUSY|LOCKED|PROTOCOL)/i;
 
+/**
+ * Whether the file is the main database of a storage too: one whose name is that of a shard's file of another (`m-<hash>`). It holds
+ * mutations that no server has, so no shard takes it along.
+ */
+const holdsQueue = (driver: SqlDriver): boolean => driver.exec(`SELECT 1 FROM sqlite_master WHERE "type" = 'table' AND "name" = '_ember_local_pending'`).rows.length > 0;
+
 type ShardDb = { driver: SqlDriver & { close?(): void }; writer: ReturnType<typeof sqlReplicaWriter>; reader: BackendReader };
 
 export class SqliteBackend implements OfflineBackend {
@@ -276,6 +282,7 @@ export class SqliteBackend implements OfflineBackend {
     const dbName = this.known.get(shard);
     if (!this.removeDb || !close || !dbName) return false;
     try {
+      if (holdsQueue(d)) return false;
       const hasRow = (sql: string) => d.exec(sql).rows.length > 0;
       if (hasRow(`SELECT 1 FROM "_ember_local_queries" LIMIT 1`) || hasRow(`SELECT 1 FROM "_ember_local_log" LIMIT 1`)) return false;
       for (const t of Object.keys(this.schema.manifest.tables)) if (hasRow(`SELECT 1 FROM "${t.replace(/"/g, '""')}" LIMIT 1`)) return false;
@@ -313,7 +320,8 @@ export class SqliteBackend implements OfflineBackend {
    * After `clear()`, where the file of a shard stays: SQLite overwrites nothing that it deletes, so the text of the rows is in
    * the bytes of the file still. The full-text indexes are emptied (a deleted row leaves its words in them), then `VACUUM` writes the
    * database anew, without its free pages, and the checkpoint cuts the WAL to nothing. It costs by what is left, which is
-   * nothing: 10 ms after 40,000 rows, and a few pages of the disk. (`secure_delete` instead makes the commit itself write more, so
+   * nothing. A rollback journal gets the old pages, and `PERSIST`, or a connection with `locking_mode = EXCLUSIVE`, leaves them in it, as does
+   * a connection in `MEMORY` mode with the journal of one before it: so all of it is done in `TRUNCATE` mode, and then the mode is as it was. 10 ms after 40,000 rows, and a few pages of the disk. (`secure_delete` instead makes the commit itself write more, so
    * that `clear()` fails on a disk with less room, and leaves those words.) Never throws: the rows are gone from every query, and on a full disk, or with
    * the file open elsewhere, the next `clear()` does it.
    */
@@ -327,6 +335,9 @@ export class SqliteBackend implements OfflineBackend {
     };
     attempt(() => {
       const { driver } = this.shard(shard);
+      const mode = String(driver.exec("PRAGMA journal_mode").rows[0]?.journal_mode ?? "wal");
+      const rollback = /^\w+$/.test(mode) && mode !== "wal";
+      if (rollback) attempt(() => driver.exec("PRAGMA journal_mode = TRUNCATE"));
       const tables = driver.exec(`SELECT "name", "sql" FROM sqlite_master WHERE "type" = 'table' AND "sql" IS NOT NULL ORDER BY "name"`).rows.map((r) => ({ name: String(r.name), sql: String(r.sql) }));
       const quoted = (name: string) => `"${name.replace(/"/g, '""')}"`;
       // A table that left the schema with rows in it is kept by the migration.
@@ -334,23 +345,35 @@ export class SqliteBackend implements OfflineBackend {
       for (const { name, sql } of tables) if (/^CREATE VIRTUAL TABLE[^(]* USING fts5\(/i.test(sql)) attempt(() => driver.exec(`INSERT INTO ${quoted(name)} (${quoted(name)}) VALUES ('rebuild')`));
       // (The second is for a `VACUUM` that failed: it frees what it can without a copy.)
       for (const sql of ["VACUUM", "PRAGMA incremental_vacuum", "PRAGMA wal_checkpoint(TRUNCATE)"]) attempt(() => driver.exec(sql));
+      if (rollback) attempt(() => driver.exec(`PRAGMA journal_mode = ${mode}`));
     });
   }
 
   /**
    * Deletes the database of a shard that cannot be opened or emptied, whatever is in it (with `remove`; #1012). Only for
    * `clear()`: a read that fails may do so in passing, and must not cost the stored values. For the same reason not when
-   * `why` says that another connection has it: that one would go on with a file that is no longer there.
+   * `why` says that another connection has it: that one would go on with a file that is no longer there. Nor when the file holds
+   * the queue of another storage (`holdsQueue`), as far as it can still be read.
    */
   discard(shard: string, why: unknown): boolean {
     const dbName = this.known.get(shard);
     if (!this.removeDb || !dbName || LOCKED.test(String((why as Error)?.message ?? why))) return false;
     const s = this.shards.get(shard);
-    if (s) {
-      if (!s.driver.close) return false;
-      s.driver.close();
-      this.shards.delete(shard);
+    if (s && !s.driver.close) return false;
+    let driver = s?.driver;
+    let keep = false;
+    try {
+      keep = holdsQueue((driver ??= this.openDb(dbName)));
+    } catch (e) {
+      // Nothing in it can be read, by that other storage either. Unless it is only busy.
+      keep = LOCKED.test(String((e as Error)?.message ?? e));
     }
+    if (s) {
+      if (keep) return false;
+      s.driver.close!();
+      this.shards.delete(shard);
+    } else driver?.close?.();
+    if (keep) return false;
     this.prepared.delete(shard);
     // The file first: while it may be there, the shard stays registered, for the next `clear()`.
     this.removeDb(dbName);

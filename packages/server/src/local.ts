@@ -400,11 +400,14 @@ export function prepareLocalDatabase(driver: SqlDriver, schema0: LocalSchema): {
   return { reset };
 }
 
-/** Drops every table (virtual tables first; their shadow tables and triggers go with them). */
+/**
+ * Drops every table (virtual tables first; their shadow tables and triggers go with them). Not those of the main database of an offline
+ * storage, which can be in the same file (packages/offline `sqlite.ts`, `holdsQueue`): the mutations in it are on no server.
+ */
 export function wipeLocalDatabase(driver: SqlDriver): void {
   driver.transaction(() => {
     const names = (where: string) =>
-      driver.exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND ${where}`).rows.map((r) => String(r.name));
+      driver.exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('_ember_local_meta', '_ember_local_pending', '_ember_local_shards') AND ${where}`).rows.map((r) => String(r.name));
     for (const n of names(`sql LIKE 'CREATE VIRTUAL TABLE%'`)) driver.exec(`DROP TABLE IF EXISTS ${q(n)}`);
     for (const n of names(`1`)) driver.exec(`DROP TABLE IF EXISTS ${q(n)}`);
   });
