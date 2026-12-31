@@ -423,14 +423,154 @@ describe("client.channel()", () => {
       ws.held!.push(JSON.stringify({ t: "authExpired" }));
       ws.release();
       ws.hold();
-      await until(() => out(ws).length === 3);
-      expect(out(ws)[2]).toBe("join room:1");
+      await until(() => out(ws).length === 2);
       ws.held!.unshift(msg("room:1", "org a's"));
+      expect(ch.status()).toBe("connecting");
       ws.release();
       await until(() => ch.status() === "joined");
+      expect(out(ws)[2]).toBe("join room:1");
       ws.deliver(msg("room:1", "org b's"));
       await until(() => got.length > 0);
       expect(got).toEqual(["org b's"]);
+    });
+
+    describe("other claims of the same user that the shard refuses (#807)", () => {
+      /** The shard knows the claims of `takes`; Ana is in `room:1` with those of org "a", and Zoe hears what is said there. */
+      async function inOrg(takes: Set<string>, authorize: (org: unknown) => boolean = () => true) {
+        const claims = (t: string) => JSON.parse(Buffer.from(t.split(".")[1]!, "base64url").toString()) as { sub: string; org: string };
+        const s = server({
+          verify: (t) => (takes.has(claims(t).org) ? { subject: claims(t).sub, claims: { org: claims(t).org } } : null),
+          ephemeral: { authorize: (id) => authorize((id as { claims?: { org?: unknown } } | null)?.claims?.org) },
+        });
+        const errors: string[] = [];
+        const a = makeClient(s, { auth: () => jwt({ org: "a" }), onError: (e) => void errors.push(e.code) });
+        const z = makeClient(s, { auth: () => jwt({ sub: "zoe", org: "a" }) });
+        open.push(a, z);
+        const ch = a.channel<string>("room:1");
+        const others = z.channel<string>("room:1");
+        const heard: string[] = [];
+        others.subscribe((m) => heard.push(m.data));
+        await until(() => ch.status() === "joined" && others.members().length === 2);
+        const ws = s.history.find((x) => x.identity?.subject === "ana")!;
+        return { s, a, ch, others, heard, errors, ws, from: ws.sent.length };
+      }
+      const sub = (n: string) => jwt({ org: n });
+
+      it("no channel is in under the claims before; it joins once the shard takes a token of the current ones", async () => {
+        const takes = new Set(["a"]);
+        const { a, ch, others, heard, errors, ws, from } = await inOrg(takes);
+        a.setAuth(() => sub("b"));
+        await until(() => ch.status() === "refused");
+        expect([ch.error()?.code, errors, ch.members(), ch.self()]).toEqual(["unauthenticated", ["unauthenticated"], [], null]);
+        expect(ch.publish("as org a?")).toBe(false);
+        // Nor is one opened now, nor by a state; the others see that Ana is out.
+        const late = a.channel("room:2", { state: { n: 1 } });
+        ch.setState({ n: 2 });
+        expect([late.status(), late.error()?.code]).toEqual(["refused", "unauthenticated"]);
+        await until(() => others.members().length === 1);
+        expect(out(ws, from).filter((x) => !x.startsWith("auth"))).toEqual(["leave room:1"]);
+        takes.add("b");
+        a.setAuth(() => jwt({ org: "b", iat: 2 }));
+        await until(() => ch.status() === "joined" && late.status() === "joined" && others.members().length === 2);
+        expect(ch.error()).toBe(null);
+        expect(ch.publish("as org b")).toBe(true);
+        await until(() => heard.length > 0);
+        expect(heard).toEqual(["as org b"]);
+      });
+
+      it("back to the claims that the shard took: in again", async () => {
+        const { a, ch } = await inOrg(new Set(["a"]));
+        a.setAuth(() => sub("b"));
+        await until(() => ch.status() === "refused");
+        a.setAuth(() => sub("a"));
+        await until(() => ch.status() === "joined");
+      });
+
+      it("a channel opened after the refusal, or before the answer, with none open before, is told or waits too", async () => {
+        const { a, ch, ws } = await inOrg(new Set(["a", "c"]));
+        ch.leave();
+        a.setAuth(() => sub("b"));
+        await until(() => out(ws).at(-1)?.startsWith("auth"));
+        await tick(); // (the refusal has come: the fake server answers in microtasks)
+        const late = a.channel("room:2");
+        expect([late.status(), late.error()?.code]).toEqual(["refused", "unauthenticated"]);
+        late.leave();
+        ws.hold();
+        a.setAuth(() => sub("c"));
+        await until(() => ws.sent.some((m) => typeof m === "object" && m.t === "auth" && m.token === sub("c")));
+        const early = a.channel("room:3");
+        expect(early.status()).toBe("connecting");
+        expect(out(ws)).not.toContain("join room:3");
+        ws.release();
+        await until(() => early.status() === "joined");
+      });
+
+      it("the first channel, opened after the token went out: it asks whether the shard took it, once, and joins", async () => {
+        const { a, ch, ws, from } = await inOrg(new Set(["a", "b"]));
+        ch.leave();
+        a.setAuth(() => sub("b"));
+        await until(() => out(ws).at(-1)?.startsWith("auth"));
+        const late = a.channel("room:2");
+        late.setState({ n: 1 });
+        expect(late.status()).toBe("connecting");
+        await until(() => late.status() === "joined");
+        expect(ws.sent.slice(from).filter((m) => typeof m === "object" && m.t === "sub")).toHaveLength(1);
+      });
+
+      it("two in a row: the refusal of the first says nothing of the second, and the other way round", async () => {
+        for (const [takes, end, open] of [["c", "joined", true], ["b", "refused", true], ["c", "joined", false], ["b", "refused", false]] as const) {
+          const { a, ch: first, ws, from } = await inOrg(new Set(["a", takes]));
+          let ch = first;
+          if (!open) ch.leave();
+          const seen: string[] = [];
+          ch.onChange(() => seen.push(ch.status()));
+          ws.hold();
+          a.setAuth(() => sub("b"));
+          const auths = () => out(ws, from).filter((x) => x.startsWith("auth")).length;
+          await until(() => auths() === 1);
+          a.setAuth(() => sub("c"));
+          await until(() => auths() === 2);
+          // Nothing is asked before the shard has said which it takes.
+          expect(out(ws, from).filter((x) => !x.startsWith("auth"))).toEqual(open ? [] : ["leave room:1"]);
+          if (!open) ch = a.channel("room:2");
+          ws.release();
+          await until(() => ch.status() === end);
+          expect(seen.filter((x) => x !== "connecting" && x !== end)).toEqual([]);
+        }
+      });
+
+      it("back to claims that are on their way: only the answer to the last token counts, not one to the same claims before", async () => {
+        for (const last of ["refused", "joined"] as const) {
+          const takes = new Set(["a", "b", "c"]);
+          const { a, ch, others, heard, ws, from } = await inOrg(takes);
+          const seen: string[] = [];
+          let said = false;
+          ch.onChange(() => {
+            seen.push(ch.status());
+            if (ch.status() === "joined" && !said) said = ch.publish("as whom?");
+          });
+          ws.hold();
+          for (const [i, org] of ["b", "c", "b"].entries()) {
+            // The first "b" and "c" are taken either way: it is the last token that the shard may not take.
+            if (i === 2 && last === "refused") takes.delete("b");
+            a.setAuth(() => jwt({ org, iat: i }));
+            await until(() => out(ws, from).filter((x) => x.startsWith("auth")).length === i + 1);
+          }
+          // The answers come one at a time.
+          const answers = ws.held!;
+          ws.held = null;
+          for (const data of answers) {
+            ws.onmessage?.({ data });
+            await tick();
+          }
+          await until(() => ch.status() === last);
+          expect(seen.filter((x) => x !== "connecting" && x !== last)).toEqual([]);
+          if (last === "refused") {
+            await until(() => others.members().length === 1);
+            expect([ch.publish("as org c?"), heard, out(ws, from).filter((x) => x.startsWith("join"))]).toEqual([false, [], []]);
+          }
+        }
+      });
     });
 
     it("a socket that opens meanwhile, as nobody, joins nothing until then", async () => {
