@@ -1,6 +1,6 @@
 // `@convex-dev/better-auth/react` (0.13.1) over @freecorps/ember-auth/react. README, "Better Auth".
 import { useBetterAuthToken, type BetterAuthReactClient } from "@freecorps/ember-auth/react";
-import { Component, createElement, useCallback, useEffect, useMemo, type ReactNode } from "react";
+import { Component, createElement, Fragment, useCallback, useEffect, useMemo, useRef, type ReactNode } from "react";
 import { Authenticated, ConvexProviderWithAuth, Effect, useConvexAuth } from "../auth.ts";
 import type { AuthTokenFetcher, ConvexReactClient } from "../client.ts";
 import { ConvexProvider, useQuery } from "../hooks.ts";
@@ -32,7 +32,7 @@ export function ConvexBetterAuthProvider({
       again: () => again?.(),
     };
   }, [client]);
-  const { isLoading, isAuthenticated, sessionId, fetchToken } = useBetterAuthToken(authClient, initialToken);
+  const { isLoading, isAuthenticated, sessionId, userId, fetchToken } = useBetterAuthToken(authClient, initialToken);
   // One function for a session, or the provider takes a new name of the user for another sign-in: it would be loading,
   // and what is below `Authenticated` gone.
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -46,11 +46,24 @@ export function ConvexBetterAuthProvider({
       signing.again();
     }
   };
-  // Effects run in order: the client asks for the new token before the children's effects call anything.
+  const user = useRef(userId);
+  // Another user's session: what the client has of the one before goes now, not once the new token is here (#1122). Convex's
+  // `setAuth` cannot say it. (Only for another session: `userId` is a token's subject at first, which need not be the user's id.)
+  const other = () => {
+    if (user.current && userId && user.current !== userId) (client as Partial<ConvexReactClient>).ember?.setAuth(() => new Promise(() => {}), { otherPerson: true });
+  };
+  // (After `other`, which is below.)
+  useEffect(() => void (user.current = userId));
+  // Effects run in order: `other`, then the client asks for the new token before the children's effects call anything.
   return createElement(
-    ConvexProviderWithAuth,
-    { client: signing, useAuth },
-    createElement(ConvexProvider, { client: client as ConvexReactClient }, createElement(Effect, { run: renew, deps: [session, fetchToken] }), children),
+    Fragment,
+    null,
+    createElement(Effect, { run: other, deps: [sessionId] }),
+    createElement(
+      ConvexProviderWithAuth,
+      { client: signing, useAuth },
+      createElement(ConvexProvider, { client: client as ConvexReactClient }, createElement(Effect, { run: renew, deps: [session, fetchToken] }), children),
+    ),
   );
 }
 

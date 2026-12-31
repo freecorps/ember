@@ -299,6 +299,55 @@ describe.each([
 
   // (Convex's package goes on with the token it has, until that ends.)
   if (name === "Ember's") {
+    test("another user: a query outside `Authenticated` shows nothing of the one before while the token is on its way (#1122)", async () => {
+      const s = server();
+      const { client } = makeClient(s);
+      const auth = fakeAuth(session("ana"));
+      const app = (more?: ReactNode) => (
+        <ConvexBetterAuthProvider client={client} authClient={auth.client}>
+          <Me />
+          {more}
+        </ConvexBetterAuthProvider>
+      );
+      const { rerender } = render(app());
+      await until(() => shown() === "in ana");
+      let answer!: () => void;
+      const held = new Promise<void>((r) => (answer = r));
+      auth.answers.push(async () => (await held, { data: { token: jwt("bo") } }));
+      auth.set(session("bo"));
+      await until(() => shown() === "loading undefined");
+      // Nor does what is mounted meanwhile.
+      const late: unknown[] = [];
+      const Late = () => (late.push(useQuery(api.me)), null);
+      rerender(app(<Late />));
+      await tick(20);
+      expect([shown(), late.filter(Boolean)]).toEqual(["loading undefined", []]);
+      answer();
+      await until(() => shown() === "in bo");
+      expect(late.filter(Boolean)).not.toContain("ana");
+      await leave(client);
+    });
+
+    test("another session of the same user: what a query outside `Authenticated` shows stays", async () => {
+      const { client } = makeClient(server());
+      const auth = fakeAuth(session("ana"));
+      const seen: unknown[] = [];
+      const Seen = () => (seen.push(useQuery(api.me)), null);
+      render(
+        <ConvexBetterAuthProvider client={client} authClient={auth.client}>
+          <Me />
+          <Seen />
+        </ConvexBetterAuthProvider>,
+      );
+      await until(() => shown() === "in ana");
+      const from = seen.length;
+      auth.answers.push(() => ({ data: { token: `h.${Buffer.from(JSON.stringify({ sub: "ana", sid: "s2", sessionId: "s2", exp: 4e9 })).toString("base64url")}.s` } }));
+      auth.set({ data: { session: { id: "s2" }, user: { id: "ana" } }, isPending: false });
+      await until(() => auth.asked.length === 2 && shown() === "in ana");
+      expect(seen.slice(from)).not.toContain(undefined);
+      await leave(client);
+    });
+
     test("another active organization: the server has the new token at once, and nothing is mounted anew", async () => {
       const { on, changed, kept, who, convex } = await form();
       const before = on.asked;
