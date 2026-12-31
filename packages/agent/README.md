@@ -527,6 +527,12 @@ is found only in the thread it is given with, so a check of the thread is enough
   `console.warn`, as in Convex.
 - What the hooks show: the answer at once; but one saved while a reply to the same prompt is being streamed shows when
   that ends.
+- **Two agents that answer one prompt, and both ask for approval**: when the first one's text comes before the second
+  one's result, `listUIMessages` (and `toUIMessages`) gives two UI messages, as in Convex. The first has the second call
+  still as `approval-requested`, though it was approved and ran; the second has its output, without its input. So a
+  client that reads the query itself shows a call that waits for nobody. An answer sent from there is refused ("was
+  already handled"), and nothing runs twice. `useUIMessages` joins the two messages, and shows both calls with their
+  outputs.
 
 The save that ends a reply deletes its stream, in the same transaction. The hooks read messages and streams by two
 queries, and show a reply once and never shorter than it was, whichever of the two answers first, also after a reconnect.
