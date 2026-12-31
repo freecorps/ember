@@ -6,7 +6,7 @@ import { defineSchema, defineTable, mutation, query, v } from "@freecorps/ember-
 import { setEmberConfig } from "../src/config.ts";
 import type { Identity } from "../src/engine-types.ts";
 import type { ClientMessage, ServerMessage } from "../src/protocol.ts";
-import { connect as dial, hello, is, shardStub, sleep, type Client } from "./helpers.ts";
+import { connect as dial, hello, is, shardStub, sleep, SOON, type Client } from "./helpers.ts";
 import { config } from "./worker.ts";
 
 /** What a token gives by itself, and what its session gives when asked. */
@@ -20,6 +20,8 @@ let gate: Promise<unknown> | null = null;
 let looking = 0;
 /** The hook checks no more tokens of this client for so many seconds (#674); -1: it throws a 429 of somebody else, which does not say how long. */
 let held = 0;
+/** What it throws says that it is not to be logged, nor told to `onError` (#428). */
+let unreported = false;
 /** The addresses that it was told. */
 let clients: unknown[] = [];
 /** What the app does right after an answer. */
@@ -27,6 +29,7 @@ let after: (() => void) | null = null;
 const verify = async (token: string, o?: { sensitive?: boolean; client?: string }): Promise<Identity | null> => {
   clients.push(o?.client);
   if (held) throw Object.assign(new Error("injected: too many"), { status: 429, ...(held > 0 ? { retryAfter: held } : {}) });
+  if (unreported) throw Object.assign(new Error("injected: a made-up kid"), { unreported });
   if (down) throw new Error("injected: ember.claims failed");
   const s = sessions.get(token);
   if (!o?.sensitive) return s?.token ?? null;
@@ -71,7 +74,7 @@ afterAll(() => {
   setEmberConfig(config);
 });
 const logged = vi.spyOn(console, "error").mockImplementation(() => {});
-beforeEach(() => void (logged.mockClear(), ([down, gate, looking, after, held, clients] = [false, null, 0, null, 0, []])));
+beforeEach(() => void (logged.mockClear(), ([down, gate, looking, after, held, unreported, clients] = [false, null, 0, null, 0, false, []])));
 
 let n = 0;
 const newShard = () => `live:${++n}`;
@@ -194,6 +197,30 @@ it("a hook that holds a client's tokens back: 429 with `Retry-After` over HTTP a
     const r = await post("/api/query", call);
     expect([r.status, r.headers.get("retry-after")]).toEqual([503, "1"]);
     expect([reports.length, logged.mock.calls.length]).toEqual([1, 1]);
+  } finally {
+    if (app) config.app = app;
+    else delete config.app;
+  }
+});
+
+it("a hook that could not check a token for what anyone can send (`unreported`, #428): 503 and 1013 as any other, no log and no `onError`", async () => {
+  const shard = newShard();
+  const reports: unknown[] = [];
+  const app = config.app;
+  config.app = { ...app, onError: (r: unknown) => void reports.push(r) } as never;
+  try {
+    const c = await dial(shard);
+    await hello(c, "c1", session(who("gold")));
+    unreported = true;
+    const r = await SELF.fetch("http://ember/api/query", { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer x" }, body: JSON.stringify({ shard, fn: "app:write", args: {} }) });
+    expect([r.status, r.headers.get("retry-after")]).toEqual([503, "1"]);
+    expect(await r.json()).toMatchObject({ ok: false, error: { code: "auth_unavailable" } });
+    c.send({ t: "mut", mid: "m1", fn: "app:pay", args: {} } as ClientMessage);
+    await vi.waitFor(() => expect(c.frames.find((f) => f.t === "mres")).toMatchObject({ mid: "m1", ok: false, error: { code: "auth_unavailable" } }), SOON);
+    const code = new Promise<number>((done) => c.ws.addEventListener("close", (e) => done(e.code)));
+    c.send({ t: "auth", token: "x" } as ClientMessage);
+    expect(await code).toBe(1013);
+    expect([reports, logged.mock.calls]).toEqual([[], []]);
   } finally {
     if (app) config.app = app;
     else delete config.app;

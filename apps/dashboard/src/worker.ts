@@ -445,14 +445,16 @@ export const ROUTES: Route[] = [
     async run(c) {
       const s = scope(c.q);
       if (s instanceof Response) return s;
-      const term = (c.q.get("q") ?? "").trim().slice(0, 100);
+      const name = (c.q.get("q") ?? "").trim();
+      const term = name.slice(0, 100);
       const filter = term ? " AND shard LIKE ? ESCAPE '\\'" : "";
-      const params: unknown[] = [s.project, s.env, CATALOG_SENTINEL_KEY, ...(term ? [`%${likeEscape(term)}%`] : [])];
+      // (The name itself first: the 500 largest can leave it out.)
+      const params: unknown[] = [s.project, s.env, CATALOG_SENTINEL_KEY, ...(term ? [`%${likeEscape(term)}%`] : []), name];
       const db = c.env.REGISTRY!;
       // The catalog only (D1): no shard is woken up. The live status (`status=1`) asks the project, which wakes each
       // shard it names (up to 50 Durable Objects): the SPA asks for it only on demand (a button), never per keystroke.
       const [rows, envRow] = await allOf(db, [
-        db.prepare(`SELECT * FROM shards WHERE project = ? AND env = ? AND key IS NOT ?${filter} ORDER BY db_size DESC LIMIT 500`).bind(...params),
+        db.prepare(`SELECT * FROM shards WHERE project = ? AND env = ? AND key IS NOT ?${filter} ORDER BY shard = ? DESC, db_size DESC LIMIT 500`).bind(...params),
         db.prepare("SELECT schema_version FROM environments WHERE project = ? AND env = ?").bind(s.project, s.env),
       ]);
       const shards = (rows ?? []) as Array<Record<string, unknown> & { shard: string }>;

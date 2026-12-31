@@ -320,7 +320,10 @@ shards cannot register.
   - stages a plain (`db`) index too when documents may be missing from it. A migration adds the index's key column empty and
     records the backfill later, so a cut between the two leaves an index that looks right and finds nothing. A key is NULL only until
     it is filled, so one NULL is enough to stage it, and the index itself finds the first one with a single seek. In a sparse index
-    NULL also means "not in the index", and only a scan of the table would find it: a sparse index is always staged;
+    NULL also means "not in the index", and only a scan of the table would find it: a sparse index is always staged. An index that the
+    migration fills itself (`smallIndexes`) has no NULL once it is full, so it is filled after everything else, the new manifest
+    included: before that, a rollback would find an index of the name that its schema has, full, with the keys of other fields (#1029).
+    After it, whichever version runs next sees by the manifest whether the index is its own, and makes it again if not;
   - counts the file references again. They are statements of their own, and one too low has the GC delete a file a document names;
   - forgets how far the shard's copies of other shards' tables had got, and asks each source for a fresh one. A source that had given
     up on the stopped shard sends nothing until it is asked. In `global:main` it has every shard load the replicated tables again;

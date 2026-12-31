@@ -111,7 +111,7 @@ import {
 import { ActionRunner, ephemeralJobs, actionDispatch, type ShardApi } from "./actions.ts";
 import { withTimeout, type RpcBudget } from "./directory-merge.ts";
 import { callerId, sameIdentityClaims, tokenId } from "./identity.ts";
-import { heldBack, renewalTime, TokenChecks, type Asker, type Checked } from "./token-checks.ts";
+import { heldBack, renewalTime, TokenChecks, unreported, type Asker, type Checked } from "./token-checks.ts";
 import { invocationBudget } from "./directory-reader.ts";
 import {
   ANON,
@@ -3136,7 +3136,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * none set, it sets one (absolute, persisted, armed on the alarm) when the bucket's `need(b)` from `EMBER_DIR_GEN` is
    * above the generation it recorded (`dir_gen`: a lower one, a rollback's, is ignored), at `now + hash(name) mod W`;
    * or, for a legacy shard (`catalog_registered` and no `dir_registered`), once at `now + hash(name) mod 24 h` (the
-   * fixed spread, D-53). The successful re-registration deletes it in the same meta write (`persistDirAck`).
+   * fixed spread, D-53). A bump that comes while that spread still waits for longer than the bump's window sets the time
+   * anew, within the window (F10, #368); the wait after a failure stays as it is (m10). The successful re-registration
+   * deletes it in the same meta write (`persistDirAck`).
    */
   private reregDue(): boolean {
     const rec = this.bucketLayout();
@@ -3144,10 +3146,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (!rec || !name) return false;
     const now = dirNow();
     const at = this.getMeta("dir_rereg_at");
-    if (at !== null) return now >= Number(at);
+    if (at !== null && now >= Number(at)) return true;
     const b = bucketOf(name, rec.n);
     const gen = dirGenOf(this.env);
-    const spread = dirNeed(gen, b) > Number(this.getMeta("dir_gen") ?? "0") ? dirWindowS(gen, b) * 1000 : this.getMeta("dir_registered") === null && this.getMeta("catalog_registered") !== null ? LEGACY_SPREAD_MS : null;
+    const window = dirNeed(gen, b) > Number(this.getMeta("dir_gen") ?? "0") ? dirWindowS(gen, b) * 1000 : null;
+    if (at !== null && (window === null || Number(at) <= now + window || this.getMeta("dir_rereg_fail") !== null)) return false;
+    const spread = window ?? (this.getMeta("dir_registered") === null && this.getMeta("catalog_registered") !== null ? LEGACY_SPREAD_MS : null);
     if (spread === null) return false;
     const due = now + (stableHash(`ember-rereg:${name}`) % spread);
     this.setMeta("dir_rereg_at", String(due));
@@ -4652,7 +4656,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const run = (async () => {
       try {
         const manifest = this.cfg.schema.manifest;
-        await drainBroadcast(this.driver, manifest, {
+        const { parked } = await drainBroadcast(this.driver, manifest, {
           deliver: async (target, args) => {
             if (REPLICAS_TEST_FLAG && replicasTest.pushRpcs !== undefined) replicasTest.pushRpcs++;
             const stub = shardStub(this.env, manifest, target) as unknown as Shard;
@@ -4661,6 +4665,14 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
             return out.value as ReplicaApplyResult;
           },
         });
+        if (parked) {
+          // Not awaited: this alarm turn and the next deliveries go on beside them.
+          const rearm = () => {
+            this.nextBcastAt = undefined;
+            this.armAlarm();
+          };
+          this.ctx.waitUntil(parked.catch((e) => this.parts.fail("broadcast", e)).then(rearm));
+        }
       } catch (e) {
         this.parts.fail("broadcast", e);
       } finally {
@@ -9600,8 +9612,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (fresh) fresh = outsideIdentity(fresh);
     } catch (e) {
       const message = messageOf(e);
-      console.error(`ember: mutation ${fn} on ${this.shardName}: auth_unavailable: ${message}`);
-      this.reportError("mutation", fn, { code: "auth_unavailable", message }, e);
+      if (!unreported(e)) {
+        console.error(`ember: mutation ${fn} on ${this.shardName}: auth_unavailable: ${message}`);
+        this.reportError("mutation", fn, { code: "auth_unavailable", message }, e);
+      }
       return { code: "auth_unavailable", message: "the session could not be checked: retry" };
     }
     if (!fresh || fresh.subject !== att.identity.subject) return { code: "unauthenticated", message: "the session is no longer valid" };
@@ -9658,7 +9672,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       return { identity: null, revoked: true };
     } catch (e) {
       // (One that the hook holds back is as many as its client sends.)
-      if (heldBack(e) === null) console.error(`ember: a socket of ${this.shardName ?? "?"}: auth_unavailable: ${messageOf(e)}`);
+      if (heldBack(e) === null && !unreported(e)) console.error(`ember: a socket of ${this.shardName ?? "?"}: auth_unavailable: ${messageOf(e)}`);
       return { identity: null, revoked: false, unavailable: true };
     }
   }

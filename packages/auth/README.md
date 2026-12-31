@@ -470,8 +470,16 @@ export default defineAuth({
       Ember sets them as `customRules: { <path>: false }`, and a `customRules` key of yours that matches the path wins:
       a `/**` rule of yours also covers `/token`, `/get-session` and `/ok`, so name them `false` before it if they
       should stay exempt. Requests no endpoint serves (unknown paths, CORS preflights) never reach the limiter: they
-      answer 404 and write nothing. The exception is a route with a path parameter (`/callback/:id`): any value is
-      served, so each value gets a bucket of its own (#291). Server-side calls (`auth.api`) are never limited.
+      answer 404 and write nothing. Server-side calls (`auth.api`) are never limited.
+    - **Routes with a path parameter.** Better Auth counts each value apart, so made-up values were never refused. Here
+      these have one bucket per address for all values that have the same limit: `/reset-password/:token`,
+      `/callback/:id`, `/callback/:id/oauth-proxy`, and of the SSO plugin `/sso/callback/:providerId`,
+      `/sso/saml2/sp/acs/:providerId`, `/sso/saml2/sp/slo/:providerId` and `/sso/saml2/logout/:providerId`. Every other
+      route keeps a bucket for each value: `/scim/v2/*`, where an identity provider sends many users from one address, and
+      the endpoints of your own plugins (`/x/:id`; limit those where they run, if a value there is a guess).
+      A rule of yours matches the path as it came: `/callback/github` has a bucket of its own then, and what
+      `/callback/g*` matches is counted apart from the rest. With `storage: "memory"` or `"secondary-storage"` each value
+      has a bucket of its own on every route.
     - **The client IP** is Cloudflare's `cf-connecting-ip`, never the client-chosen `x-forwarded-for`.
       `advanced.ipAddress.ipAddressHeaders` replaces it (an empty list counts as unset here, where Better Auth would
       fall back to `x-forwarded-for`). The same option decides `session.ipAddress` and the api-key plugin's request
@@ -734,8 +742,9 @@ export default defineConfig({ test: { server: { deps: { inline: [/better-auth/, 
   row was deleted then and that nothing in the object names any more; and a row that your own SQL replaces (`REPLACE`).
   After a restore of the object to an earlier time the ids go on after a gap: 16.7 million (2^24), and 4.3 billion (2^32)
   for sessions and verifications, or a multiple of it. Ember sees a restore by a change of the object's bookmark, which
-  Cloudflare does not document as a mark of one. It was seen to change without one too, with the same gap, and how often
-  is not measured: do not keep these ids in a 32-bit column. A bookmark that cannot be read, or does not come within 2 s,
+  Cloudflare does not document as a mark of one. It also changes without one, with the same gap, at nearly every start
+  after 80 s or more without a call: 2 to 14 times an hour on one object in production. After 128 such starts the ids are
+  above 2^31, those of sessions and verifications after one: do not keep these ids in a 32-bit column. A bookmark that cannot be read, or does not come within 2 s,
   counts as a restore too, once until it can be read again. Text ids, the default, are not affected.
   **Before the upgrade of an app with integer ids**, check the columns and the code that keep one in 32 bits: at the first
   start after it, the ids can go up by a large number at once (a bookmark's field above 100 is some 2 billion).
@@ -746,9 +755,20 @@ export default defineConfig({ test: { server: { deps: { inline: [/better-auth/, 
     `POST /api/_ember/replicas/resync` with `{ "all": true, "source": "auth" }` and the admin token. Until then a member who
     is removed can keep their access in the organization's shard.
   - An organization that was created after that time is gone from the `Auth` object, and its shard keeps its rows.
-  - Ember sees a restore by a change of the object's bookmark, which can change without one too: then each organization's
-    shard is sent its rows once more, which changes nothing. Each time logs `the bookmark generation went from … to …` with
-    the number of organizations. How often that happens is not measured.
+  - Ember sees a restore by a change of the object's bookmark, which changes without one too, at nearly every start after
+    80 s or more without a call. Measured on one object in production over 60 h: 13.7 times an hour in 8 busy
+    hours, 1.9 to 2.9 an hour in the others, and not once after less than a minute without a call. Then each organization's
+    shard is sent its rows once more. Where nothing was wrong **no copied row changes and no trigger on one runs**, but it is not free:
+    - One delivery for each organization (a few for a large one), which wakes its shard: 1 with one organization, 2,000
+      with 2,000.
+    - In each shard, a live query runs again when it calls `ctx.db.replicaStatus` or reads a whole table copied from the
+      `Auth` object. One that reads certain rows, by id or by an index with `eq`, does not. Subscribers get nothing when
+      the result is the same; a query that returns the `updatedAt` of `replicaStatus` is pushed.
+    - An organization with more than 200 copied rows also writes, and then deletes, one small row for each of them.
+    - **With session events**, every app shard that ever got one is told too. It asks for the sessions of every user it
+      holds, and your subscriber runs once for each of them with `sessionsResync`, also when nothing changed.
+
+    Each time logs `the bookmark generation went from … to …` with the number of organizations.
 - **The organization's shard is woken for the user.** When the Worker hands out a JWT (`/token`, `/get-session`), it
   wakes the shard of the active organization, so the first query after a sign-in or a change of organization finds it
   awake. It costs one request to that shard, at most once per 30 s in each Worker isolate, and never delays the answer.

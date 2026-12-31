@@ -1,5 +1,5 @@
 {
-  "$comment": "The public Convex corpus of scripts/convex-corpus-ci.ts (#246). Each GitHub app is fetched from codeload by full commit SHA and its tarball checked against sha256; `app` is the app root inside it (the --app of scripts/convex-corpus.ts), `src` its Convex functions folder, `install` the folders whose dependencies are installed (scripts disabled, frozen lockfile). Moving a SHA is a deliberate change: update sha, sha256 and the baseline in the same commit.",
+  "$comment": "The public Convex corpus of scripts/convex-corpus-ci.ts (#246). Each GitHub app is fetched from codeload by full commit SHA and its tarball checked against sha256; `app` is the app root inside it (the --app of scripts/convex-corpus.ts), `src` its Convex functions folder, `install` the folders whose dependencies are installed (scripts disabled, frozen lockfile), `self` where the exports of the repository's own package are built (`dist`) and what they are built from (`src`): nothing is built here, so an app that imports that package gets its sources (#463). Moving a SHA is a deliberate change: update sha, sha256 and the baseline in the same commit.",
   "apps": [
     {
       "name": "fixture",
@@ -53,8 +53,12 @@
           "pm": "npm"
         }
       ],
+      "self": {
+        "dist": "./dist/",
+        "src": "./packages/convex-helpers/"
+      },
       "license": "Apache-2.0",
-      "shape": "convex-helpers patterns: triggers, custom functions, RLS, relationships, migrations, sessions (imports the unbuilt package by self-reference)"
+      "shape": "convex-helpers patterns: triggers, custom functions, RLS, relationships, migrations, sessions (imports its own package)"
     },
     {
       "name": "agent",
@@ -69,6 +73,10 @@
           "pm": "npm"
         }
       ],
+      "self": {
+        "dist": "./dist/",
+        "src": "./src/"
+      },
       "license": "Apache-2.0",
       "shape": "the agent component's example: nested components (agent, workflow, rag, rate limiter), tools, streaming, crons"
     },
@@ -89,6 +97,10 @@
           "pm": "npm"
         }
       ],
+      "self": {
+        "dist": "./dist/",
+        "src": "./src/"
+      },
       "license": "Apache-2.0",
       "shape": "Better Auth as a Convex component (auth.config.ts, http routes, email), the example app of the component"
     }

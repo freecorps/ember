@@ -10,7 +10,8 @@ const ISOLATED = ["test/auth-status.test.ts", "test/dashboard.test.ts", "test/re
 export default defineConfig({
   ...workerdSourceResolve,
   plugins: [
-    workerdBundle(),
+    // (The Worker of wrangler.test.jsonc: no test file of `pull` imports it.)
+    workerdBundle({ also: ["test/worker.ts"] }),
     cloudflareTest({
       wrangler: { configPath: "./wrangler.test.jsonc" },
       miniflare: {
@@ -31,6 +32,8 @@ export default defineConfig({
     projects: [
       { extends: true, test: { name: "shared", isolate: false, include: ["test/**/*.test.ts"], exclude: ISOLATED } },
       { extends: true, test: { name: "isolated", isolate: true, include: ISOLATED } },
+      // The `.replicated()` tables once more, pulled from R2 (#345): the runtime's test flag turns that layout on.
+      { extends: true, define: { __EMBER_REPLICAS_TEST__: "true" }, test: { name: "pull", isolate: true, include: ["test/replicated.test.ts"] } },
     ],
   },
 });

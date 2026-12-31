@@ -1066,9 +1066,6 @@ export function applyMigration(driver: SqlDriver, plan: MigrationPlan, next: Sch
         if (i < sql.length) driver.exec(sql[i]!);
       }
     }
-    // Before the new manifest is written: were only a part of this transaction ever saved (#493), the next boot would still
-    // find the old one, drop these indexes and make them again.
-    if (build) for (const x of build.indexes) buildIndex(driver, next, build.kinds, x);
     const put = (key: string, value: string) =>
       driver.exec(`INSERT INTO "_ember_meta" ("key", "value") VALUES (?, ?) ON CONFLICT ("key") DO UPDATE SET "value" = excluded."value"`, key, value);
     // Written only when it changes: most schemas never drop a table.
@@ -1082,6 +1079,9 @@ export function applyMigration(driver: SqlDriver, plan: MigrationPlan, next: Sch
     const needs = rows(driver, `SELECT name, sql FROM sqlite_master WHERE type = 'table'`).flatMap((r) => (Object.hasOwn(next.tables, String(r.name)) && typeof r.sql === "string" ? (markerOfSql(r.sql) ?? []) : []));
     const marker = Math.max(0, ...needs.map(Number));
     if (marker > Number(readStorageMarker(driver) ?? 0)) put("storage", String(marker));
+    // Last: were only a part of this transaction ever saved (#493), no index has keys while the manifest is still the old one. Whoever runs
+    // next goes by the manifest: the old version would take an index of that name for its own, though the keys are of other fields (#1029).
+    if (build) for (const x of build.indexes) buildIndex(driver, next, build.kinds, x);
   });
   return { changed: true, fromVersion: plan.fromVersion, toVersion: next.version, steps: plan.steps, staged: stagedIndexes(driver) };
 }

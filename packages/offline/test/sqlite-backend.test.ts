@@ -5,13 +5,23 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { stableStringify } from "@freecorps/ember-client";
-import type { SqlDriver } from "@freecorps/ember-server";
+import { defineSchema, defineTable, v, type LocalSchema, type SqlDriver } from "@freecorps/ember-server";
 import { createNodeSqliteDriver } from "@freecorps/ember-server/testing";
 import { engineServer, offlineQueries, schema } from "./app.ts";
 import { NodeExpoDatabase } from "./backends.ts";
-import { SqliteBackend, sqliteStorage, VACUUM_EVERY } from "../src/sqlite.ts";
+import { SQLITE_COMPANIONS, SqliteBackend, sqliteStorage, VACUUM_EVERY } from "../src/sqlite.ts";
+import { createOfflineStorage } from "../src/store.ts";
 import { expoSqliteStorage } from "../src/expo-sqlite.ts";
 
+const prng = (seed: number) => {
+  let a = seed * 0x9e3779b9;
+  return () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+};
 const dirs: string[] = [];
 afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
@@ -428,6 +438,302 @@ describe("empty shard databases go; new ones vacuum incrementally", () => {
       expect((await next.runQueryLocally(req("org:1")))!.value).toEqual(list);
       await next.close();
     });
+  });
+
+  describe("clear() leaves no text of a shard in the bytes of a file that stays (#1132)", () => {
+    const WORDS = ["firstsecret", "latersecret"];
+    const mutation = (shard: string, mid = "x") => ({ mid, shard, fn: "messages:send", args: {}, createdAt: 1, identity: null }) as never;
+    const device = async (journal: string, o: { then?: string; remove?: (path: string) => void; waits?: string; onExec?: (sql: string, path: string) => void } = {}) => {
+      const dir = tmp();
+      const modes: string[] = [];
+      const make = (mode = journal) =>
+        sqliteStorage({
+          schema,
+          queries: offlineQueries,
+          name: "m",
+          open: (n) => {
+            const d = createNodeSqliteDriver(join(dir, `${n}.db`));
+            const [name, exclusive] = mode.split(" ");
+            if (exclusive) d.exec(`PRAGMA locking_mode = EXCLUSIVE`);
+            d.exec(`PRAGMA journal_mode = ${name}`);
+            if (n !== "m") modes.push(name!.toLowerCase());
+            return { exec: (sql, ...p) => (n !== "m" && o.onExec?.(sql, join(dir, `${n}.db`)), d.exec(sql, ...p)), transaction: (f) => d.transaction(f), close: () => d.close?.() };
+          },
+          ...(o.remove ? { remove: (n: string) => o.remove!(join(dir, `${n}.db`)) } : {}),
+        });
+      let s = make();
+      await s.load();
+      const srv = engineServer();
+      for (let i = 0; i < 40; i++) srv.m("messages:send", { channel: "a", body: `firstsecret ${i} ${"x".repeat(300)}` });
+      await s.applyPatch(upd("org:1", srv.q("messages:list", { channel: "a" })));
+      // Rows that went before `clear()` are in free pages of the file.
+      for (let i = 0; i < 40; i++) srv.m("messages:send", { channel: "b", body: `latersecret ${i} ${"x".repeat(300)}` });
+      await s.applyPatch(upd("org:1", srv.q("messages:list", { channel: "b" }), 2));
+      await s.persistPending.put(mutation(o.waits ?? "org:1"));
+      if (o.then) {
+        await s.close();
+        s = make(o.then);
+        await s.load();
+      }
+      const be = (s as unknown as { backend: { shard(n: string): { driver: SqlDriver }; storedShards(): string[] } }).backend;
+      /** The files of the shard with such a word in their bytes, while the store is open. */
+      const told = () =>
+        readdirSync(dir)
+          .filter((x) => !x.startsWith("m.db"))
+          .flatMap((f) => WORDS.filter((w) => readFileSync(join(dir, f)).includes(w)).map((w) => `${w} in ${f.replace(/^m-\w+/, "")}`));
+      const mode = () => [be.shard("org:1").driver.exec("PRAGMA journal_mode").rows[0]!.journal_mode, modes.at(-1)];
+      const usable = async () => {
+        const list = srv.q("messages:list", { channel: "a" });
+        await s.applyPatch(upd("org:1", list, 3));
+        expect((await s.runQueryLocally(req("org:1")))!.value).toEqual(list);
+        const args = { q: "firstsecret" };
+        const found = await s.runQueryLocally({ shard: "org:1", fn: "messages:search", args, argsJson: JSON.stringify(args), identity: null });
+        expect((found!.value as unknown[]).length).toBeGreaterThan(0);
+        expect((await s.persistPending.load()).map((x) => x.mid)).toEqual(["x"]);
+        await s.close();
+      };
+      return { s, told, mode, usable, listed: () => be.storedShards(), left: () => files(dir).filter((f) => f !== "m.db").length };
+    };
+    const removeAll = (p: string) => ["", ...SQLITE_COMPANIONS].forEach((x) => rmSync(p + x, { force: true }));
+
+    const JOURNALS = ["WAL", "DELETE", "TRUNCATE", "PERSIST", "MEMORY", "DELETE EXCLUSIVE", "PERSIST EXCLUSIVE", "WAL EXCLUSIVE", "PERSIST, then MEMORY", "PERSIST, then WAL", "WAL, then PERSIST"];
+    const WHY = ["a mutation waits", "nothing deletes files", "the file cannot be deleted"] as const;
+    it.each(JOURNALS.flatMap((j) => WHY.map((why) => [j, why] as const)))("%s; %s", async (journals, why) => {
+      const [journal, then] = journals.split(", then ");
+      let stuck = why === "the file cannot be deleted";
+      const asked: string[] = [];
+      const remove = (p: string) => {
+        asked.push(p);
+        if (stuck) throw new Error("EPERM");
+        removeAll(p);
+      };
+      const { s, told, mode, left, listed, usable } = await device(journal!, {
+        ...(then ? { then } : {}),
+        ...(why === "nothing deletes files" ? {} : { remove }),
+        ...(why === "a mutation waits" ? {} : { waits: "org:9" }),
+      });
+      for (const w of WORDS) expect(told().join()).toContain(w);
+      await s.clear();
+      expect([told(), left(), listed()]).toEqual([[], 1, ["org:1"]]);
+      expect(asked).toHaveLength(stuck ? 1 : 0);
+      const [now, own] = mode();
+      expect(now).toBe(own);
+      stuck = false;
+      // It is in the list of shards still: the next one deletes it, if that works by then.
+      await s.clear();
+      expect(left()).toBe(why === "the file cannot be deleted" ? 0 : 1);
+      await usable();
+    });
+
+    it("expo-sqlite, which keeps its statements prepared and has the file in WAL mode", async () => {
+      const dir = tmp();
+      const s = expoSqliteStorage({ schema, queries: offlineQueries, name: "m", openDatabaseSync: (n) => new NodeExpoDatabase(join(dir, n)), deleteDatabaseSync: null });
+      await s.load();
+      const srv = engineServer();
+      for (let i = 0; i < 40; i++) srv.m("messages:send", { channel: "a", body: `firstsecret ${i} ${"x".repeat(300)}` });
+      await s.applyPatch(upd("org:1", srv.q("messages:list", { channel: "a" })));
+      const shard = () => readdirSync(dir).filter((f) => !f.startsWith("m.db"));
+      const told = () => shard().filter((f) => readFileSync(join(dir, f)).includes("firstsecret"));
+      expect(told()).not.toEqual([]);
+      await s.clear();
+      expect(told()).toEqual([]);
+      expect(shard().length).toBeGreaterThan(0);
+      await s.close();
+    });
+
+    it("another connection takes the file while it is written anew: clear() works, and the journal is in its own mode afterwards", async () => {
+      let other: SqlDriver & { close?(): void } | undefined;
+      const { s, mode, usable } = await device("PERSIST", {
+        onExec: (sql, path) => {
+          if (sql.startsWith("SELECT \"name\" FROM sqlite_master") && !other) (other = createNodeSqliteDriver(path)).exec("BEGIN EXCLUSIVE");
+        },
+      });
+      await s.clear();
+      expect(other).toBeDefined();
+      other!.exec("ROLLBACK");
+      other!.close?.();
+      expect(mode()).toEqual(["persist", "persist"]);
+      await usable();
+    });
+
+    it.each(["WAL", "DELETE", "PERSIST"])("a disk that is full by then: clear() works as it did, and the next one takes the rest (%s)", async (journal) => {
+      let full = false;
+      const { s, told, listed, usable } = await device(journal, {
+        onExec: (sql) => {
+          if (full && /^(VACUUM|PRAGMA|INSERT INTO "\w+__\w+")/.test(sql)) throw new Error("database or disk is full");
+        },
+      });
+      full = true;
+      await s.clear();
+      expect((await s.runQueryLocally(req("org:1")))!.value).toEqual([]);
+      expect([told().length > 0, listed()]).toEqual([true, ["org:1"]]);
+      full = false;
+      await s.clear();
+      expect(told()).toEqual([]);
+      await usable();
+    });
+
+    /** What 0.13.5 deletes and takes off the list, and when: its `removeIfEmpty`, check by check and in the same order, and nothing written anew. */
+    const asBefore = (be: any): void => {
+      be.scrub = () => undefined;
+      be.removeIfEmpty = (shard: string, s: any): boolean => {
+        const d = s.driver;
+        const close = d.close?.bind(d);
+        const dbName = be.known.get(shard);
+        if (!be.removeDb || !close || !dbName) return false;
+        try {
+          const hasRow = (sql: string) => d.exec(sql).rows.length > 0;
+          if (hasRow(`SELECT 1 FROM "_ember_local_queries" LIMIT 1`) || hasRow(`SELECT 1 FROM "_ember_local_log" LIMIT 1`)) return false;
+          for (const t of Object.keys(be.schema.manifest.tables)) if (hasRow(`SELECT 1 FROM "${t}" LIMIT 1`)) return false;
+          for (const r of be.db.exec(`SELECT "record" FROM "_ember_local_pending"`).rows) if (JSON.parse(String(r.record)).shard === shard) return false;
+        } catch {
+          return false;
+        }
+        try {
+          close();
+        } catch {
+          return false;
+        }
+        be.shards.delete(shard);
+        be.prepared.delete(shard);
+        try {
+          be.db.exec(`DELETE FROM "_ember_local_shards" WHERE "shard" = ?`, shard);
+        } catch {
+          return false;
+        }
+        be.known.delete(shard);
+        be.freed.delete(dbName);
+        try {
+          be.removeDb(dbName);
+        } catch {
+          /* left on disk */
+        }
+        return true;
+      };
+    };
+    /** Two tabs on one folder, each with a connection of its own. All that they do to files and to the list goes to `log`. */
+    const twoTabs = (journal: string, before: boolean) => {
+      const dir = tmp();
+      const log: string[] = [];
+      const open = (n: string) => {
+        const d = createNodeSqliteDriver(join(dir, `${n}.db`));
+        d.exec(`PRAGMA journal_mode = ${journal}`);
+        return d;
+      };
+      const make = async () => {
+        const o = { schema, queries: offlineQueries, name: "m" };
+        const be = new SqliteBackend(schema, open, "m", { remove: (n) => (log.push(`deleted ${n}`), removeAll(join(dir, `${n}.db`))) });
+        if (before) asBefore(be);
+        const s = createOfflineStorage(be, o);
+        await s.load();
+        return s;
+      };
+      /** The list of shards, the queue, and what each file on the disk holds, asked with a connection of its own. */
+      const state = () => {
+        const ask = (file: string, sql: string) => {
+          const d = createNodeSqliteDriver(file);
+          try {
+            return d.exec(sql).rows.map((r) => Object.values(r).join(" "));
+          } catch (e) {
+            return [String((e as Error).message)];
+          } finally {
+            d.close?.();
+          }
+        };
+        const main = join(dir, "m.db");
+        return [
+          ask(main, `SELECT "shard", "db" FROM "_ember_local_shards" ORDER BY "shard"`),
+          ask(main, `SELECT "mid" FROM "_ember_local_pending" ORDER BY "mid"`),
+          ...files(dir).filter((f) => f !== "m.db").map((f) => [f, ...ask(join(dir, f), `SELECT "body" FROM "messages" ORDER BY "_id"`), ...ask(join(dir, f), `SELECT "key" FROM "_ember_local_queries" ORDER BY "key"`)]),
+        ];
+      };
+      return { dir, log, make, state };
+    };
+    const value = (shard: string, n: number, version: number) => upd(shard, [{ _id: `messages_01HZY3Q8W5ABCDEFGHJKMNPQ0${n}`, _creationTime: n, channel: "a", body: `text of ${shard} ${version}` }], version);
+
+    it("two tabs that store, queue, clear, close and open again: the same files are deleted, and the same shards leave the list, as before", async () => {
+      const count = { deleted: 0, stays: 0 };
+      for (let seed = 1; seed <= 60; seed++) {
+        const run = async (before: boolean) => {
+          const r = prng(seed);
+          const t = twoTabs(seed % 2 ? "WAL" : "DELETE", before);
+          const tabs = [await t.make(), await t.make()];
+          for (let i = 1; i <= 25; i++) {
+            const at = Math.floor(r() * 2);
+            const [what, shard, n] = [r(), `org:${1 + Math.floor(r() * 2)}`, 1 + Math.floor(r() * 3)];
+            const tab = tabs[at]!;
+            const step = what < 0.4 ? "store" : what < 0.52 ? "queue" : what < 0.62 ? "sent" : what < 0.85 ? "clear" : "open again";
+            t.log.push(`${i}: tab ${at}, ${step} ${shard}`);
+            try {
+              if (step === "store") await tab.applyPatch(value(shard, n, i));
+              else if (step === "queue") await tab.persistPending.put(mutation(shard, `x${n}`));
+              else if (step === "sent") await tab.persistPending.remove(`x${n}`);
+              else if (step === "clear") await tab.clear();
+              else {
+                await tab.close();
+                tabs[at] = await t.make();
+              }
+            } catch (e) {
+              t.log.push(`failed: ${(e as Error).message}`);
+            }
+            t.log.push(JSON.stringify(t.state()));
+          }
+          for (const tab of tabs) await tab.close().catch(() => undefined);
+          const last = await t.make();
+          await last.clear();
+          await last.close();
+          t.log.push(JSON.stringify(t.state()));
+          return t.log;
+        };
+        const [now, before] = [await run(false), await run(true)];
+        expect(now, `seed ${seed}`).toEqual(before);
+        count.deleted += now.filter((x) => x.startsWith("deleted")).length;
+        count.stays += now.filter((x, i) => / clear /.test(x) && !now[i + 1]!.startsWith("deleted")).length;
+      }
+      expect(Math.min(count.deleted, count.stays)).toBeGreaterThan(50);
+    }, 60_000);
+
+    it.each(["WAL", "DELETE"])("a tab that knew the shard before another one cleared it, with a mutation that waits: what it stores then is in a listed shard, and the next clear() finds it (%s)", async (journal) => {
+      const t = twoTabs(journal, false);
+      const a = await t.make();
+      await a.applyPatch(value("org:1", 1, 1));
+      await a.persistPending.put(mutation("org:1"));
+      const b = await t.make();
+      await a.clear();
+      await a.close();
+      await b.applyPatch(value("org:1", 2, 2));
+      await b.close();
+      expect(readdirSync(t.dir).some((f) => readFileSync(join(t.dir, f)).includes("text of org:1 2"))).toBe(true);
+      const c = await t.make();
+      await c.clear();
+      expect((c as unknown as { backend: SqliteBackend }).backend.storedShards()).toEqual(["org:1"]);
+      expect(readdirSync(t.dir).filter((f) => readFileSync(join(t.dir, f)).includes("text of org:1"))).toEqual([]);
+      expect((await c.persistPending.load()).map((x) => x.mid)).toEqual(["x"]);
+      await c.close();
+      expect(t.log).toEqual([]);
+    });
+  });
+
+  it("a new version of the schema that resets a shard keeps the queue of a storage whose main database is in the same file", async () => {
+    const dir = tmp();
+    const make = async (name: string, s: LocalSchema = schema) => {
+      const store = sqliteStorage({ schema: s as typeof schema, queries: offlineQueries, name, open: (n) => createNodeSqliteDriver(join(dir, `${n}.db`)) });
+      await store.load();
+      return store;
+    };
+    const first = await make("m");
+    await first.applyPatch(upd("org:1", [{ _id: "messages_01HZY3Q8W5ABCDEFGHJKMNPQ01", _creationTime: 1, channel: "a", body: "x" }]));
+    await first.close();
+    const name = files(dir).find((f) => f !== "m.db")!.replace(/\.db$/, "");
+    const other = await make(name);
+    await other.persistPending.put({ mid: "x", shard: "org:1", fn: "messages:send", args: {}, createdAt: 1, identity: null } as never);
+    await other.close();
+    const later = await make("m", defineSchema({ tables: { ...schema.tables, messages: defineTable({ channel: v.number(), body: v.number() }) } }));
+    expect((later as unknown as { backend: SqliteBackend }).backend.openShard("org:1").queries).toEqual([]);
+    await later.close();
+    const again = await make(name);
+    expect((await again.persistPending.load()).map((x) => x.mid)).toEqual(["x"]);
+    await again.close();
   });
 
   it("new databases use auto_vacuum = INCREMENTAL; one created before keeps its mode", async () => {

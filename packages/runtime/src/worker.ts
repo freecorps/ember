@@ -24,7 +24,7 @@ import { isKnownShard, knownShardKinds } from "./shard-name.ts";
 import { refusedSocket, takeOffer, upgradeOffer, withoutOffer } from "./upgrade.ts";
 import { hasSystemBinding, shardStub, singletonStub } from "./stubs.ts";
 import type { RestoreJournalRow } from "./system.ts";
-import { heldBack } from "./token-checks.ts";
+import { heldBack, unreported } from "./token-checks.ts";
 import { CRON_HEARTBEAT_MINUTES, cronWakeDue } from "./cron.ts";
 import { BehindWait, callerVersion, codeVersionOf } from "./behind.ts";
 import { installModuleEnv, moduleEnv } from "./module-env.ts";
@@ -547,6 +547,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     // The hook holds this client's tokens back for now (#674): no failure, and as many as the client sends, so neither logged nor told to `onError`.
     const held = code === "auth_unavailable" ? heldBack(thrown) : null;
     if (held !== null) return retryLater(code, `too many session tokens from this address were refused: retry in ${held} s`, 429, held);
+    if (code === "auth_unavailable" && unreported(thrown)) return retryLater(code, "the session could not be checked: retry");
     const { silent, ...call }: PlatformCall = known ? known.call : { fn: `${labelOf(request.method, 16)} ${labelOf(pathOf(request))}`, kind: "http", shard: null };
     // Names a request chose (the function, the shard) escaped and bounded, as `reportFunctionError` reports them.
     console.error(`ember: ${call.kind} ${labelOf(call.fn)}${call.shard ? ` on ${labelOf(call.shard)}` : ""}: ${code}: ${labelOf(messageOf(thrown), 300)}`);

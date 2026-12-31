@@ -21,11 +21,13 @@
 // the target's mark); a resync older than one that began there after it is refused by its `at`.
 //
 // A batch that keeps being refused (`maxAttempts`) is parked (`dead = 1`, kept for inspection) and the target is resynced; a
-// resync that keeps being refused parks the target until an admin resync (`POST /api/_ember/replicas/resync`).
+// resync that keeps being refused parks the target: one more try an hour, until one passes (#854) or an admin asks for a
+// resync (`POST /api/_ember/replicas/resync`).
 
 import type { ReplicaApplyArgs, ReplicaApplyResult, ReplicaSnapshotRow } from "@freecorps/ember-server";
 import { guarded, GUARD_DDL, storageKey } from "@freecorps/ember-server/turn-guard";
 import { getEmberConfig, isValidShardName, type EmberEnv } from "./config.ts";
+import { PARKED_RETRY_MS } from "./replicated.ts";
 import type { Shard } from "./shard.ts";
 import { batchBytes, keepOpen, openUntil, roomFor, settled, within, type Late, type OpenSend, type SendKind } from "./slow-sends.ts";
 import { shardStub } from "./stubs.ts";
@@ -253,7 +255,7 @@ const kindOf = (t: { snapshot: number; attempts: number; silent: number }): Send
 export function nextReplicationAt(sql: SqlStorage, kind?: SendKind): number | null {
   const r = sql
     .exec(
-      `SELECT MIN(next_at) AS at FROM ${REPLICATION_TARGETS} t WHERE dead = 0 ${kind ? `AND ${OF_KIND[kind]}` : ""} AND (snapshot = 1 OR EXISTS (SELECT 1 FROM ${REPLICATION_TABLE} r WHERE r.target = t.target AND r.dead = 0))`,
+      `SELECT MIN(next_at) AS at FROM ${REPLICATION_TARGETS} t WHERE ${kind ? `${OF_KIND[kind]} AND` : ""} (snapshot = 1 OR EXISTS (SELECT 1 FROM ${REPLICATION_TABLE} r WHERE r.target = t.target AND r.dead = 0))`,
     )
     .toArray()[0];
   return r && r.at !== null ? Number(r.at) : null;
@@ -313,16 +315,16 @@ export async function drainReplication(storage: DurableObjectStorage, env: Ember
       return out.value as ReplicaApplyResult;
     });
   const now = Date.now();
-  type Target = { target: string; last_seq: number; snapshot: number; attempts: number; silent: number };
+  type Target = { target: string; last_seq: number; snapshot: number; attempts: number; silent: number; dead: number };
   const open: Late["open"] = opts.late?.open ?? new Set();
   const room = (kind: SendKind) => roomFor(open, kind);
   const concurrency = opts.concurrency ?? 8;
   const timeoutMs = opts.timeoutMs ?? 10_000;
   // Those that failed before come after the others, at most as many as are served at once: they hold a turn for one wait.
-  // One without room is not read, so it takes no other's place.
+  // One without room is not read, so it takes no other's place. The parked ones are the last of them.
   const due = (failed: boolean, limit: number) => sql
     .exec(
-      `SELECT target, last_seq, snapshot, attempts, silent FROM ${REPLICATION_TARGETS} t WHERE dead = 0 AND ${failed ? "(attempts > 0 OR silent > 0)" : "attempts = 0 AND silent = 0"} ${room("resync") ? "" : "AND snapshot = 0"} AND next_at <= ? AND (snapshot = 1 OR EXISTS (SELECT 1 FROM ${REPLICATION_TABLE} r WHERE r.target = t.target AND r.dead = 0)) ORDER BY next_at LIMIT ?`,
+      `SELECT target, last_seq, snapshot, attempts, silent, dead FROM ${REPLICATION_TARGETS} t WHERE ${failed ? "(attempts > 0 OR silent > 0)" : "attempts = 0 AND silent = 0"} ${room("resync") ? "" : "AND snapshot = 0"} AND next_at <= ? AND (snapshot = 1 OR EXISTS (SELECT 1 FROM ${REPLICATION_TABLE} r WHERE r.target = t.target AND r.dead = 0)) ORDER BY t.dead, next_at LIMIT ?`,
       now, limit,
     )
     .toArray() as Target[];
@@ -331,11 +333,13 @@ export async function drainReplication(storage: DurableObjectStorage, env: Ember
   const waits: Array<{ target: string; n: number; wait: string; of: readonly string[] }> = [];
   const runs = new Map<string, (key: string) => Promise<string>>();
 
+  /** Until the next try after `n` failures. A parked target keeps its hour, and stays parked. */
+  const pause = (t: Target, n: number) => (t.dead ? PARKED_RETRY_MS : Math.min(cap, base * 2 ** n));
   const retry = (t: Target, attempts: number, from: number, err: string) =>
-    sql.exec(`UPDATE ${REPLICATION_TARGETS} SET attempts = ?, silent = 0, next_at = ?, last_error = ? WHERE target = ?`, attempts, from + Math.min(cap, base * 2 ** (attempts - 1)), err, t.target);
+    sql.exec(`UPDATE ${REPLICATION_TARGETS} SET attempts = ?, silent = 0, next_at = ?, last_error = ? WHERE target = ?`, attempts, from + pause(t, attempts - 1), err, t.target);
   /** No answer is no refusal: it never parks and counts for no attempt, and its backoff grows by itself. */
   const silent = (t: Target, from: number, err: string) =>
-    sql.exec(`UPDATE ${REPLICATION_TARGETS} SET silent = ?, next_at = ?, last_error = ? WHERE target = ?`, t.silent + 1, from + Math.min(cap, base * 2 ** t.silent), err, t.target);
+    sql.exec(`UPDATE ${REPLICATION_TARGETS} SET silent = ?, next_at = ?, last_error = ? WHERE target = ?`, t.silent + 1, from + pause(t, t.silent), err, t.target);
   const fail = (t: Target, e: unknown, seqs: number[]) => {
     out.failed++;
     const err = e instanceof Error ? e.message : String(e);
@@ -344,7 +348,7 @@ export async function drainReplication(storage: DurableObjectStorage, env: Ember
     if (attempts < maxAttempts) return void retry(t, attempts, Date.now(), err);
     if (t.snapshot) {
       console.error(`ember: replication resync of ${t.target} (${opts.source}) failed ${attempts} times, parked: ${err}`);
-      sql.exec(`UPDATE ${REPLICATION_TARGETS} SET attempts = ?, dead = 1, last_error = ? WHERE target = ?`, attempts, err, t.target);
+      sql.exec(`UPDATE ${REPLICATION_TARGETS} SET attempts = ?, dead = 1, next_at = ?, last_error = ? WHERE target = ?`, attempts, Date.now() + PARKED_RETRY_MS, err, t.target);
       return;
     }
     // A batch the target keeps refusing: park it and rebuild the target from the source's current state instead.
@@ -389,7 +393,7 @@ export async function drainReplication(storage: DurableObjectStorage, env: Ember
     transaction(() => {
       sql.exec(`DELETE FROM ${REPLICATION_TABLE} WHERE target = ? AND seq <= ? AND dead = 0`, t.target, cut);
       sql.exec(
-        `UPDATE ${REPLICATION_TARGETS} SET snapshot = 0, last_seq = MAX(last_seq, ?), attempts = 0, silent = 0, last_error = NULL, delivered_at = ? WHERE target = ?`,
+        `UPDATE ${REPLICATION_TARGETS} SET snapshot = 0, dead = 0, last_seq = MAX(last_seq, ?), attempts = 0, silent = 0, last_error = NULL, delivered_at = ? WHERE target = ?`,
         cut, Date.now(), t.target,
       );
       if (hasWaits(sql)) sql.exec(`DELETE FROM ${REPLICATION_WAITS} WHERE target = ?`, t.target);
@@ -409,7 +413,7 @@ export async function drainReplication(storage: DurableObjectStorage, env: Ember
         fail(t, e, []);
         return false;
       }
-      t.snapshot = t.attempts = t.silent = 0;
+      t.snapshot = t.attempts = t.silent = t.dead = 0;
       t.last_seq = Number(sql.exec(`SELECT last_seq FROM ${REPLICATION_TARGETS} WHERE target = ?`, t.target).toArray()[0]?.last_seq ?? 0);
     }
     // A few batches per turn and target; whatever is left goes next turn (the alarm comes back at once).

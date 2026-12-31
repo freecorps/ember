@@ -25,6 +25,8 @@
 // there, and links `node_modules/@freecorps/<pkg>` to this workspace's packages (so the converted code resolves
 // `@freecorps/ember-*` with the sources, under the
 // "@freecorps/ember-source" condition). An app inside this repository is refused: nothing is written into the repo.
+//
+// Codegen evaluates the app's modules, so the child has none of this process's environment but what `childEnv` lists (#466).
 
 import { spawn } from "node:child_process";
 import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
@@ -91,6 +93,12 @@ export function parseMeasure(text: string): Measure {
 }
 
 // ------------------------------------------------------------------------------------------------ the child process
+
+/** What a process that runs an app's code gets of the environment: by name, so a token that a job has one day is not in it. */
+const CHILD_ENV = ["PATH", "HOME", "TMPDIR", "TMP", "TEMP", "SystemRoot", "CI", "LANG", "LC_ALL", "TZ", "NODE_OPTIONS", "NODE_EXTRA_CA_CERTS", "BUN_INSTALL", "BUN_RUNTIME_TRANSPILER_CACHE_PATH"];
+export function childEnv(env: Record<string, string | undefined> = process.env): Record<string, string> {
+  return Object.fromEntries(CHILD_ENV.flatMap((name) => (env[name] === undefined ? [] : [[name, env[name]]])));
+}
 
 interface ChildArgs {
   src: string;
@@ -226,7 +234,7 @@ function runChild(args: ChildArgs, cwd: string, timeoutMs: number): Promise<"don
   return new Promise((done, fail) => {
     const p = spawn(process.execPath, [...flags, SELF], {
       cwd,
-      env: { ...process.env, EMBER_CORPUS_CHILD: JSON.stringify(args), NO_COLOR: "1" },
+      env: { ...childEnv(), EMBER_CORPUS_CHILD: JSON.stringify(args), NO_COLOR: "1" },
       stdio: ["ignore", log ?? "ignore", log ?? "ignore"],
     });
     // Killed on timeout; settled on exit either way, so the cleanup never races a child still writing.
