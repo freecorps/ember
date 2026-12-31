@@ -102,6 +102,8 @@ export function normalizeBasePath(path: string | undefined): string | undefined 
 export interface StatusResponse {
   ok: true;
   expectedVersion: string;
+  /** Id of the Worker version that answered (`EMBER_VERSION`); each shard says its own. Absent without the binding. */
+  codeVersion?: string;
   shards: ShardStatus[];
   /**
    * Restores of these shards journaled in the System DO and not completed yet (restore.ts), with their undo bookmark
@@ -1074,7 +1076,8 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
           const asked = new Set(names);
           const journal = singletonStub(env, "system");
           const restores = journal ? (await journal.restores()).filter((r) => asked.has(r.shard)) : [];
-          const body: StatusResponse = { ok: true, expectedVersion: manifest.version, shards, restores };
+          const codeVersion = deployVersion(env);
+          const body: StatusResponse = { ok: true, expectedVersion: manifest.version, ...(codeVersion ? { codeVersion } : {}), shards, restores };
           return json(body);
         } catch (e) {
           // A shard that stopped at boot and only reads answers admin RPCs by throwing: the same 409 the data calls give.

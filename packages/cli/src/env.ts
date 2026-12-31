@@ -136,17 +136,20 @@ export interface DevVars {
   warnings: string[];
 }
 
-/** The one name of ember's that `.dev.vars` may set: the origin of file URLs, which a deployed environment sets in its `vars`. */
-const DEV_PUBLIC_URL = "EMBER_PUBLIC_URL";
+/**
+ * The names of ember's that `.dev.vars` may set, which a deployed environment sets in its `vars`: the origin of file URLs, and the address at
+ * which clients reach Better Auth (its callback URLs, the issuer of the tokens): the page's, when a dev server passes `/api` on (#1137).
+ */
+const DEV_URLS = ["EMBER_PUBLIC_URL", "EMBER_AUTH_URL"];
 
-/** `.dev.vars` of the project (or none). Warns when the file is not gitignored or sets EMBER_* names (but `EMBER_PUBLIC_URL`). */
+/** `.dev.vars` of the project (or none). Warns when the file is not gitignored or sets EMBER_* names (but `DEV_URLS`). */
 export function loadDevVars(project: Project): DevVars {
   const file = join(project.root, DEV_VARS_FILE);
   if (!existsSync(file)) return { vars: {}, file: null, warnings: [] };
   const vars = parseDevVars(readFileSync(file, "utf8"), file);
   const warnings: string[] = [];
   for (const k of Object.keys(vars)) {
-    if (k === DEV_PUBLIC_URL) {
+    if (DEV_URLS.includes(k)) {
       if (/^https?:$/.test(URL.canParse(vars[k]!) ? new URL(vars[k]!).protocol : "")) continue;
       warnings.push(`${DEV_VARS_FILE}: ${k} ignored (${JSON.stringify(vars[k])} is not an http(s) URL)`);
       delete vars[k];

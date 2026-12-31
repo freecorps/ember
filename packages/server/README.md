@@ -87,7 +87,7 @@ export const send = mutation({
   (kept out of the main entry so it stays free of Node-only APIs). Node 24 is what is supported and tested. It opens on
   Node 22.16 and later too, with known gaps: global indexes, external indexes and staged index backfills fail there with
   "column index out of range" (the others are in the JSDoc of the function). For app tests, prefer
-  `@freecorps/ember-testing`.
+  `@freecorps/ember-testing`, which needs Node 24.
 
 ## Context
 

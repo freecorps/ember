@@ -2,8 +2,23 @@
 // the lock that a run holds while it works.
 
 import { closeSync, fsyncSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { dirname } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
+
+/**
+ * Opens a database file. `node:sqlite` is loaded here and not by an `import`: Node has it from 22.13 on, and the published CLI is one file,
+ * whose imports run with every command (#978, test/startup.test.ts).
+ */
+export function openSqlite(path: string): DatabaseSync {
+  let sqlite: typeof import("node:sqlite");
+  try {
+    sqlite = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
+  } catch (e) {
+    throw new Error(`ember import keeps its state with node:sqlite, which this Node (${process.version}) does not have: use Node 22.13 or later (${(e as Error).message})`, { cause: e });
+  }
+  return new sqlite.DatabaseSync(path);
+}
 
 /** The names in a folder (a file made, or renamed) are on disk. */
 export function syncFolder(dir: string): void {
@@ -50,7 +65,7 @@ const LOOKED_MS = 600_000;
 export function onlyRun(path: string, what: string, { looks = false, log }: { looks?: boolean; log?: (l: string) => void } = {}): () => void {
   const lock = `${path}.lock`;
   const by = `${lock}.json`;
-  const db = new DatabaseSync(lock);
+  const db = openSqlite(lock);
   const last = Date.now() + LOOKED_MS;
   let until = Date.now() + (looks ? LOOKS_MS : 0);
   let said = false;
