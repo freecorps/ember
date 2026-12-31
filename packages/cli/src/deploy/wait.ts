@@ -45,10 +45,10 @@ export interface WaitOptions {
   expectedVersion: string;
   /**
    * The Worker version of this deploy (#1142): a deploy that changes no table has the schema of the one before it, whose code then looks
-   * ready. `active`: the version now in service when it came after that one, else null. Asked when another version answers: a secret
-   * written since (the deploy's own JWKS, `ember env set`) makes a version of its own with the same code.
+   * ready. Null: its id could not be read. `later`: the versions uploaded after it, which have its code or a newer one (a secret written
+   * since, such as the deploy's own JWKS, makes a version). Asked at most once a poll, when another version answers, and for `withinMs`.
    */
-  code?: { version: string; active: () => Promise<string | null> };
+  code?: { version: string | null; later: (withinMs: number) => Promise<ReadonlySet<string>> };
   timeoutMs?: number;
   intervalMs?: number;
   fetch?: typeof fetch;
@@ -64,6 +64,9 @@ const describe = (s: ShardStatus) =>
       ? `schema ${s.schemaVersion?.slice(0, 12) ?? "none"} → ${s.expectedVersion.slice(0, 12)}`
       : `backfilling ${s.staged.map((i) => `${i.table}.${i.index} (${Math.max(0, i.until - i.cursor)} rows left)`).join(", ")}`;
 
+/** How long one question about the versions may take, its retries included: the next poll asks again. */
+const LATER_MS = 15_000;
+
 export async function waitForShards(o: WaitOptions): Promise<ShardStatus[]> {
   const doFetch = directFetch(o.fetch);
   const sleep = o.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
@@ -73,17 +76,20 @@ export async function waitForShards(o: WaitOptions): Promise<ShardStatus[]> {
   const deadline = now() + (o.timeoutMs ?? 5 * 60_000);
   const qs = new URLSearchParams(shards.map((s) => ["shard", s]));
   const endpoint = apiUrl(checkCredentialUrl(o.url), `/api/_ember/status?${qs}`).href;
-  const current = new Set(o.code ? [o.code.version] : []);
+  const current = new Set(o.code?.version ? [o.code.version] : []);
+  let askedLater = false;
   const isCurrent = async (version: string) => {
-    if (current.has(version)) return true;
-    const active = await o.code!.active();
-    if (active) current.add(active);
+    if (!current.has(version) && !askedLater) {
+      askedLater = true;
+      for (const id of await o.code!.later(Math.max(1, Math.min(LATER_MS, deadline - now()))).catch(() => [])) current.add(id);
+    }
     return current.has(version);
   };
   let last = "";
   let lastShards = "";
   for (;;) {
     let line: string;
+    askedLater = false;
     try {
       const res = await doFetch(endpoint, { headers: { authorization: `Bearer ${o.adminToken}` } });
       const body = (await res.json().catch(() => null)) as (StatusResponse & { error?: { code: string; message: string } }) | null;

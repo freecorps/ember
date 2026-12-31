@@ -3,7 +3,7 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { afterAll, afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { projectFrom, type EmberConfigFile } from "../src/config.ts";
 import { CORS_RULES, deploy, EVENT_ACTIONS, LIFECYCLE_RULES, sameLifecycle, sameRules, type DeployOptions } from "../src/deploy/index.ts";
 import { CfClient } from "../src/deploy/cf.ts";
@@ -365,6 +365,15 @@ describe("ember deploy: files resources (mocked)", () => {
     // Back to direct mode: the kept one signs again, and an environment without one gets its own.
     expect(await deployed(project, KEYS)).toMatchObject({ files: ["s3", "kept"], tokens: [], sent: [] });
     expect(await deployed(project, [])).toMatchObject({ files: ["s3", "created"], tokens: ["GET", "POST"], sent: KEYS });
+    // The shell's pair goes up where it signs, and does not replace the Worker's own where nothing does.
+    try {
+      for (const k of KEYS) vi.stubEnv(k, "from-the-shell");
+      expect(await deployed(proxied, KEYS)).toMatchObject({ files: ["proxy", "kept"], tokens: [], sent: [] });
+      expect(await deployed(proxied, [])).toMatchObject({ files: ["proxy", "none"], tokens: [], sent: [] });
+      expect(await deployed(project, KEYS)).toMatchObject({ files: ["s3", "provided"], tokens: [], sent: KEYS });
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("dry run lists the files steps without API calls", async () => {

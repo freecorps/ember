@@ -3,7 +3,7 @@
 import { registryShards } from "../catalog.ts";
 import { armDeployed, armedBefore, dueBindingKeys, forgetArmed, parkedIn, parkedLines, stampDeployed, type DueArmOutcome } from "../due.ts";
 import type { AdminTarget } from "../shards.ts";
-import { deployments, deploymentsWith, directoryLosses, latestVersion, type OwnDeployments, putLive } from "../directory-losses.ts";
+import { type Deployment, deployments, deploymentsWith, directoryLosses, latestVersion, type OwnDeployments, putLive, uploadedVersions } from "../directory-losses.ts";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -560,12 +560,12 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
     // Any generation counts (`ember keys rotate --files` adds EMBER_STORAGE_SECRET_R<n> and may drop generation 0).
     if (!(current.secrets ?? []).some((n) => /^EMBER_STORAGE_SECRET(_R\d+)?$/.test(n))) secrets.EMBER_STORAGE_SECRET = randomBytes(32).toString("base64url");
     let credentials: FilesCreds = "none";
-    // `EMBER_FILES_MODE: "proxy"` in the environment's `vars`: the Worker signs with no credential, so none is made (#1076). One it already has
-    // stays, for a deploy without the variable; an environment that never had one gets it then.
+    // `EMBER_FILES_MODE: "proxy"` in the environment's `vars`: the Worker signs with no credential, so none is made, nor sent from the shell
+    // (#1076). One it already has stays as it is, for a deploy without the variable; an environment that never had one gets it then.
     const proxied = vars.EMBER_FILES_MODE === "proxy";
     const envKey = process.env.EMBER_R2_ACCESS_KEY_ID;
     const envSecret = process.env.EMBER_R2_SECRET_ACCESS_KEY;
-    let creds = opts.r2Credentials ?? (envKey && envSecret ? { accessKeyId: envKey, secretAccessKey: envSecret } : undefined);
+    let creds = proxied ? undefined : (opts.r2Credentials ?? (envKey && envSecret ? { accessKeyId: envKey, secretAccessKey: envSecret } : undefined));
     if (creds) credentials = "provided";
     else if (has("EMBER_R2_ACCESS_KEY_ID") && has("EMBER_R2_SECRET_ACCESS_KEY")) credentials = "kept";
     else if (client && !proxied) {
@@ -1031,6 +1031,8 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
   /** The call that puts a version in service. */
   const goLive = (method: string, path: string, body: unknown) => (idx ? idx.goLive((withinMs) => client.call(method, path, body, { withinMs })) : client.call(method, path, body));
   const record = (id: string | null) => registry.recordDeploy({ project: c.project, env: env.name, worker, url, versionId: id, schemaVersion, message, strategy: plan.strategy, bundleHash: build.sha256, replicated: schemaReplicated, ...(replicas.layout === "pull" ? { replicasLayout: "pull" as const } : {}) });
+  /** Versions from before a Script PUT, whose answer does not name the one it makes: the list of deployments may still have one of them on top. */
+  const beforePut = new Set<string>();
   // A migration's deploy (the directory's or the replicated tables'): the lock it runs under and the bundle it ships.
   const locked = opts.directory ?? opts.replicas;
   const verifyDir = () => (live ? dir?.verify() : undefined);
@@ -1099,12 +1101,18 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
         case "upload-script": {
           // A Script PUT resets the script's settings that it does not name (measured: `logpush`). Ember manages neither of these.
           const { logpush, tail_consumers } = current.settings ?? {};
+          if (current.exists) {
+            const uploaded = await uploadedVersions(client, worker).catch(() => new Map<string, number>());
+            for (const id of [...current.activeVersions.map((v) => v.version_id), ...uploaded.keys()]) beforePut.add(id);
+          }
           await goLive(step.method, step.path, workerForm({ ...metadata, ...(logpush ? { logpush } : {}), ...(tail_consumers ? { tail_consumers } : {}) }, build.code, build.map, build.modules));
           log(`  uploaded ${worker} (${plan.strategy === "settings-change" ? plan.settings.join(", ") : `created ${createdClasses.join(", ") || "no classes"}`})`);
           if (plan.strategy === "exports-change" || plan.strategy === "settings-change" || dueKeys.length || idx) {
             // The Script PUT already deployed it at 100%. Its version is the active one, recorded like a version
-            // upload's; best effort: a failed lookup leaves the id unknown, never fails a deploy that went out.
-            versionId = await activeVersion(client, worker).catch(() => null);
+            // upload's, once the list has one that was not there before; best effort: a failed lookup leaves the id unknown, never fails a
+            // deploy that went out.
+            const made = (all: readonly Deployment[]) => (all[0]?.versions.length === 1 && !beforePut.has(all[0].versions[0]!) ? all[0].versions[0]! : null);
+            versionId = await deploymentsWith(client, worker, (all) => made(all) !== null, opts.sleep).then(made, () => null);
             log(`  deployed ${versionId ? `${versionId.slice(0, 8)}@100%` : "at 100% (version id not read back)"}`);
           }
           // A Script PUT serves the new code at once (a new Worker, or new exported classes).
@@ -1341,17 +1349,20 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
     }
     return armed ? { dueArm: armed } : {};
   };
-  /** `id`, the version now in service, or null when it is one from before this deploy (the list of deployments lags behind). */
-  const laterVersion = (id: string | null) => (id && !current.activeVersions.some((v) => v.version_id === id) ? id : null);
+  /** The versions uploaded after this deploy's (where its id is not known: after those from before it). */
+  const laterVersions = async (withinMs: number) => {
+    const all = await uploadedVersions(client, worker, { withinMs });
+    const floor = Math.max(...(versionId ? [versionId] : [...beforePut]).flatMap((id) => all.get(id) ?? []));
+    return new Set(Number.isFinite(floor) ? [...all].flatMap(([id, n]) => (n > floor ? id : [])) : []);
+  };
   const waitShards = async () => {
     if (!wait) return undefined;
     const base = wait.url ?? url;
     if (!base) throw new Error("--wait: no deployment URL known (workers.dev disabled?); pass --url");
     log(`waiting for shards to migrate (schema ${schemaVersion.slice(0, 12)})...`);
     // A split keeps shards on the version before it, and a new Worker has none: nothing to compare.
-    const uploaded = splitDeploy() ? null : versionId;
     return waitForShards({
-      ...(uploaded ? { code: { version: uploaded, active: async () => laterVersion(await activeVersion(client, worker).catch(() => null)) } } : {}),
+      ...(!splitDeploy() && (versionId || beforePut.size) ? { code: { version: versionId, later: laterVersions } } : {}),
       url: base,
       adminToken: adminToken!,
       expectedVersion: schemaVersion,

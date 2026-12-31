@@ -16,7 +16,7 @@
 
 import { D1_NOW_MS, DirectoryLock, readDirectoryEnv, type DirectoryEnv, type RegistryExec } from "./directory-registry.ts";
 import { DirectoryMismatchError, directoryStatus, OCCUPANCY_CHECK_FEATURE, occupancyCheck, type MigrationStatus } from "./directory.ts";
-import { listed, type CfClient } from "./deploy/cf.ts";
+import { listed, type CfCallOptions, type CfClient } from "./deploy/cf.ts";
 import type { VersionDirectory } from "./deploy/directory.ts";
 import { adminRequest, type AdminTarget } from "./shards.ts";
 
@@ -573,11 +573,16 @@ async function occupancyFinding(admin: AdminTarget): Promise<OccupancyFinding> {
  */
 export async function cloudflareHistory(client: CfClient, worker: string): Promise<{ deployments: Array<{ at: number; versions: string[] }>; order: Map<string, number> } | null> {
   const d = await client.call<{ deployments?: Array<{ created_on?: string; versions?: Array<{ version_id?: string }> }> }>("GET", `/workers/scripts/${worker}/deployments`);
-  const v = await client.call<{ items?: Array<{ id?: string; number?: number }> }>("GET", `/workers/scripts/${worker}/versions?per_page=100`);
+  const order = await uploadedVersions(client, worker);
   const deployments = listed(d?.deployments, `GET /workers/scripts/${worker}/deployments`).map((x) => ({ at: Date.parse(x.created_on ?? ""), versions: (x.versions ?? []).map((y) => String(y.version_id)) }));
   if (!deployments.length || deployments.some((x) => !Number.isFinite(x.at))) return null;
-  const order = new Map(listed(v?.items, `GET /workers/scripts/${worker}/versions`).filter((x) => typeof x.id === "string" && Number.isSafeInteger(x.number)).map((x) => [x.id!, x.number!]));
   return { deployments, order };
+}
+
+/** The Worker's newest versions (one page of 100), each with its number, which goes up with every upload: a rollback brings back a lower one. */
+export async function uploadedVersions(client: CfClient, worker: string, o: CfCallOptions = {}): Promise<Map<string, number>> {
+  const v = await client.call<{ items?: Array<{ id?: string; number?: number }> }>("GET", `/workers/scripts/${worker}/versions?per_page=100`, undefined, o);
+  return new Map(listed(v?.items, `GET /workers/scripts/${worker}/versions`).filter((x) => typeof x.id === "string" && Number.isSafeInteger(x.number)).map((x) => [x.id!, x.number!]));
 }
 
 /** The versions serving traffic now (the newest deployment's). */
