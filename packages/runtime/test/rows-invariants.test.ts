@@ -6,7 +6,7 @@ import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import type { ServerMessage } from "../src/protocol.ts";
 import { DEDUP_RETENTION_MS, type Shard } from "../src/shard.ts";
-import { api, catalogued, type Client, connect, hello, is, shardStub, sleep } from "./helpers.ts";
+import { api, catalogued, type Client, connect, hello, is, shardStub, SOON } from "./helpers.ts";
 
 type MRes = Extract<ServerMessage, { t: "mres" }> & { value?: any };
 type Snap = Extract<ServerMessage, { t: "snap" }> & { value?: any; ik?: string };
@@ -194,8 +194,7 @@ describe("subscriptions in socket attachments", () => {
     // Unsubscribing removes from the attachment and from the table.
     a.send({ t: "unsub", qid: 1 });
     a.send({ t: "unsub", qid: 2 });
-    await sleep(50);
-    expect(await sqlOf(shard, "SELECT * FROM _ember_subs")).toEqual([]);
+    await expect.poll(() => sqlOf(shard, "SELECT * FROM _ember_subs"), SOON).toEqual([]);
     await evictDurableObject(stub);
     b.send({ t: "mut", mid: "w2", fn: "messages:send", args: { channel: "h", body: "again" } });
     await b.waitFor(is("mres"));
@@ -230,8 +229,7 @@ describe("subscriptions in socket attachments", () => {
     expect((await stub.inspect()).stats.rebuiltSubs).toBe(40);
     // Unsubscribing all of them in one frame leaves nothing behind.
     a.send(JSON.stringify(Array.from({ length: 40 }, (_, i) => ({ t: "unsub", qid: i }))));
-    await sleep(50);
-    expect(await sqlOf(shard, "SELECT * FROM _ember_subs")).toEqual([]);
+    await expect.poll(() => sqlOf(shard, "SELECT * FROM _ember_subs"), SOON).toEqual([]);
     await evictDurableObject(stub);
     b.send({ t: "mut", mid: "w3", fn: "messages:send", args: { channel: "x", body: "again" } });
     await b.waitFor(is("mres", (m) => m.mid === "w3"));
@@ -265,7 +263,7 @@ describe("subscriptions in socket attachments", () => {
     expect(patch.changes).toEqual([{ qid: "q", value: [expect.objectContaining({ body: "after wake" })] }]);
     expect((await stub.inspect()).stats.rebuiltSubs).toBe(1);
     a.send({ t: "unsub", qid: "q" });
-    await sleep(50);
+    await expect.poll(async () => (await stub.inspect()).subs, SOON).toBe(0);
     await evictDurableObject(stub);
     b.send({ t: "mut", mid: "w2", fn: "messages:send", args: { channel: "h", body: "again" } });
     await b.waitFor(is("mres"));
@@ -306,7 +304,7 @@ describe("subscriptions in socket attachments", () => {
     expect(await sqlOf(shard, "SELECT qid FROM _ember_subs")).toEqual([]);
     a.send({ t: "unsub", qid: "old" });
     a.send({ t: "unsub", qid: "both" });
-    await sleep(50);
+    await expect.poll(async () => (await stub.inspect()).subs, SOON).toBe(0);
     await evictDurableObject(stub);
     b.send({ t: "mut", mid: "w2", fn: "messages:send", args: { channel: "h", body: "two" } });
     await b.waitFor(is("mres", (m) => m.mid === "w2"));
