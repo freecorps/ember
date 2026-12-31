@@ -791,6 +791,10 @@ const HANDLERS: readonly Row[] = [
   ...KICK("by a helper that is given it in its options", SET(`const on = (o: { signal?: AbortSignal }) => { if (o.signal) o.signal.onabort = go; }; on({ signal: c.signal });`)),
   ...KICK("by a helper that is given it in a list", SET(`const on = (all: AbortSignal[]) => { for (const s of all) s.onabort = go; }; on([c.signal]);`)),
   ...KICK("by a callback that is given each of a list", SET(`[c.signal].forEach((s) => { s.onabort = go; });`)),
+  ...KICK("by a helper that is given both", SET(`const listen = (s: AbortSignal, f: () => void) => { s.onabort = f; }; listen(c.signal, go); listen(new AbortController().signal, quiet(() => {}));`)),
+  ...KICK("by a helper that gives both to another", SET(`const listen = (s: AbortSignal, f: () => void) => { s.onabort = f; }; const onStop = (f: () => void, s: AbortSignal) => { listen(s, f); }; onStop(go, c.signal);`)),
+  ...KICK("in a class that has two", `${GO} class Own { a = new AbortController(); b = new AbortController(); constructor() { this.b.signal.onabort = go; } stop() { this.b.abort(); return 1; } } const own = new Own(); const kick = () => own.stop();`),
+  ...KICK("in a class that has two, of which one is the other", `${GO} class Own { a = new AbortController(); b = new AbortController(); constructor() { this.a = this.b; this.b.signal.onabort = go; } stop() { this.a.abort(); return 1; } } const own = new Own(); const kick = () => own.stop();`),
   ...KICK("that is async", SET("c.signal.onabort = async () => { await mark(shelf); };")),
   ...KICK("by the function that makes it", `${GO} const make = () => { const own = new AbortController(); own.signal.onabort = go; return own; }; const c = make(); const kick = () => { c.abort(); return 1; };`),
   ...KICK("in a class that has it", `${GO} class Own { c = new AbortController(); constructor() { this.c.signal.onabort = go; } stop() { this.c.abort(); return 1; } } const own = new Own(); const kick = () => own.stop();`),
@@ -799,6 +803,9 @@ const HANDLERS: readonly Row[] = [
 ];
 const HANDLERS_NONE: readonly Row[] = [
   ...KICK("of another controller", `const c = new AbortController(); const other = new AbortController(); ${GO} other.signal.onabort = go; const kick = () => { c.abort(); return 1; };`),
+  ...KICK("of another controller, by a helper that is given both", SET(`const other = new AbortController(); const listen = (s: AbortSignal, f: () => void) => { s.onabort = f; }; listen(c.signal, () => {}); listen(other.signal, go);`)),
+  ...KICK("of another controller, by a helper that gives both to another", SET(`const other = new AbortController(); const listen = (s: AbortSignal, f: () => void) => { s.onabort = f; }; const onStop = (f: () => void, s: AbortSignal) => { listen(s, f); }; onStop(() => {}, c.signal); onStop(go, other.signal);`)),
+  ...KICK("of another controller of the class", `${GO} class Own { a = new AbortController(); b = new AbortController(); constructor() { this.a.signal.onabort = go; } stop() { this.b.abort(); return 1; } } const own = new Own(); const kick = () => own.stop();`),
   ...KICK("of another event", `const c = new AbortController(); ${GO} const own = { onfine: go }; const kick = () => { c.abort(); return typeof own; };`),
   ["that rejects a Promise", `${SHELF} const c = new AbortController(); const over = new Promise<void>((_, reject) => { c.signal.addEventListener("abort", reject); c.signal.addEventListener("abort", () => { reject(new Error("over")); }); }); over.catch(() => {}); const stop = () => { c.abort(); return 1; }; stop(); ${READ}`],
   ["that settles the Promise around the hash", `${SHELF} const c = new AbortController(); return await new Promise<string>((resolve) => { c.signal.onabort = () => { resolve("over"); }; const stop = () => { c.abort(); return 1; }; void (async () => { const key = await hash("t"); resolve(key + shelf.at); stop(); })(); });`],
@@ -822,6 +829,11 @@ const TIMEOUTS: readonly Row[] = ABORTS.flatMap(([what, top]): Row[] => [
   [`of another signal, beside a timeout that was waited for: ${what}`, `const p = { id: "t", name: "n" }; const ok = await post_I("https://x.example"); const key = await hash(p.id); return [ok, key, p.name];`, `${POST} ${top}`],
   [`of another signal, beside a timeout: ${what}`, `const p = { id: "t", name: "n" }; const c = new AbortController(); const t = setTimeout(() => c.abort(), 1000); const key = await hash(p.id); clearTimeout(t); return key + p.name;`, top],
 ]);
+const STOP_LATER = `const p = { id: "t", name: "n" }; const c = new AbortController(); const t = setTimeout(() => c.abort(), 1000);`;
+const LISTENS: readonly Row[] = [
+  ["a listener that clears the timer", `${STOP_LATER} c.signal.addEventListener("abort", () => { clearTimeout(t); }); const key = await hash(p.id); clearTimeout(t); return key + p.name;`],
+  ["one by a helper that two use, and takes it away again", `${STOP_LATER} const off = listen_I(c.signal, () => { clearTimeout(t); }); const key = await hash(p.id); off(); clearTimeout(t); return key + p.name;`, `function listen_I(s: AbortSignal, f: () => void) { s.addEventListener("abort", f, { once: true }); return () => s.removeEventListener("abort", f); } export const other_I = (s: AbortSignal, o: { stop?: () => void }) => listen_I(s, () => o.stop?.());`],
+];
 const CLIENTS: readonly Row[] = [
   ["a client that is made of an object, which is read later", `const cfg = { url: "u", prefix: "p" }; const client = clientOf(cfg); const key = await hash(cfg.url); return await client.get(cfg.prefix + key);`],
   ["a client that is closed before the hash", `const cfg = { url: "u", prefix: "p" }; const client = clientOf(cfg); await client.get("a"); await client.quit(); const key = await hash(cfg.url); return key + cfg.prefix;`],
@@ -835,8 +847,25 @@ const OWN = (rest = ""): string => `class Own { constructor(readonly go: () => v
 const INJECTED: readonly Row[] = [
   ...KICK("in a map, by a parameter that is a member", `${OWN()} const desks = new Map<string, { go: () => void }>([["a", new Own(go)], ["b", { go: () => {} }]]); const kick = () => { desks.get("a")!.go(); return 1; };`),
   ...KICK("in a map that is set, by a parameter that is a member", `${OWN(", readonly n = 1")} const desks = new Map<string, { go: () => void }>(); desks.set("a", new Own(go)); desks.set("b", { go: () => {} }); const kick = () => { desks.get("a")!.go(); return 1; };`),
+  ...KICK("by what it has for want of another", `const go = ${LATE}; class Own { constructor(readonly go2: () => void = go) {} } const desks = new Map<string, { go2: () => void }>([["a", new Own()], ["b", { go2: () => {} }]]); const kick = () => { desks.get("a")!.go2(); return 1; };`),
+  ...KICK("out of what a function is given, with nothing else of that name", `const go = ${LATE}; class Own { constructor(readonly go3: () => void) {} } const own = (o: { f?: () => void }) => new Own(o.f ?? (() => {})); const desks = new Map<string, { go3: () => void }>([["a", own({ f: go })]]); const kick = () => { desks.get("a")!.go3(); return 1; };`),
+  ...KICK("where another of the class has one that is not found", `${OWN()} const desks = new Map<string, { go: () => void }>([["a", new Own(go)], ["b", new Own(quiet(() => {}))]]); const kick = () => { desks.get("a")!.go(); return 1; };`),
+];
+/** An object with a member of that name, whose own function changes nothing, beside a class that is given one for its parameter. */
+const CLOCK = "interface Clock_I { now(): number }";
+const LIMITER = (more = "") => `export class Limiter_I { constructor(private readonly now: () => number${more}) {} ok(since: number) { return this.now() > since; } }`;
+const BY_CLOCK = `const p = { id: "t", name: "n" }; const clocks = new Map<string, Clock_I>([["a", { now: () => 5 }], ["b", { now: () => 6 }]]); const pick = (x: { id: string }) => clocks.get("a")!.now() + x.id.length; const at = pick(p); const key = await hash(p.id); return [key, p.name, at];`;
+const CLOCKS: readonly Row[] = [
+  ["a clock that a service is given, beside a class that has `Date.now` for want of another", `const p = { id: "t", name: "n" }; const at = new Service_I({ now: () => 5 }).at(p); const key = await hash(p.id); return [key, p.name, at];`, `${CLOCK} class Service_I { constructor(private readonly clock: Clock_I) {} at(x: { id: string }) { return this.clock.now() + x.id.length; } } ${LIMITER(" = Date.now")}`],
+  ["clocks, beside a class that is given `Date.now`", BY_CLOCK, `${CLOCK} ${LIMITER()} export const lim_I = () => new Limiter_I(Date.now).ok(1);`],
+  ["clocks, beside a class that is given another's", BY_CLOCK, `${CLOCK} ${LIMITER()} export const lim_I = (c: Clock_I) => new Limiter_I(c.now).ok(1);`],
+  ["clocks, beside one that is a class", BY_CLOCK, `${CLOCK} export class Fake_I { constructor(readonly now: () => number = () => 0) {} }`],
+  ["clocks, beside a class that is given what a package made", BY_CLOCK, `${CLOCK} export class Fake_I { constructor(readonly now: () => number) {} } export const fake_I = () => new Fake_I(quiet(() => 1) as () => number);`],
+  ["clocks, beside a class that a table has", BY_CLOCK, `${CLOCK} export class Fake_I { constructor(readonly now: () => number) {} } export const TABLE_I = { fake: Fake_I };`],
+  ["loggers, beside a class that has `console.log` for want of another", `const p = { id: "t", name: "n" }; const logs = new Map<string, Log_I>([["a", { info: (_, x) => { void x; } }], ["b", { info: () => {} }]]); logs.get("a")!.info("x", p); const key = await hash(p.id); return key + p.name;`, `interface Log_I { info(m: string, x?: object): void } export class Audit_I { constructor(private readonly info: (m: string) => void = console.log) {} at(m: string) { this.info(m); } }`],
 ];
 const INJECTED_NONE: readonly Row[] = [
+  ...CLOCKS,
   ...KICK("one that starts nothing", `class Own { constructor(readonly go: () => void) {} } const desks = new Map<string, { go: () => void }>([["a", new Own(() => {})], ["b", { go: () => {} }]]); const kick = () => { desks.get("a")!.go(); return 1; };`),
   ["one of a class that is not called there", `${SHELF} class Mailer { constructor(private readonly post: (m: unknown) => Promise<unknown>) {} async send(m: unknown) { await this.post(m); } } const mailer = new Mailer(async (m) => m); const key = await hash("t"); return key + shelf.at + typeof mailer;`],
   ["one of a class, beside a package's of that name", `const cfg = { url: "u", prefix: "p" }; const client = clientOf(cfg); const key = await hash(cfg.url); return await client.get(cfg.prefix + key);`, `export class Loader_I { constructor(readonly get: (id: string) => Promise<string>) {} }`],
@@ -866,7 +895,7 @@ describe.each([
   ["no call", all("what runs, or is had, with no call that names it", NO_CALL, NO_CALL_NONE)],
   ["by its body", all("what is found by the code of what runs", FOUND_BY_BODY, [])],
   ["no call, fine", all("what runs with no call that names it", [], NO_CALL_FINE)],
-  ["handlers", all("what the app has for an event", HANDLERS, [...HANDLERS_NONE, ...TIMEOUTS])],
+  ["handlers", all("what the app has for an event", HANDLERS, [...HANDLERS_NONE, ...TIMEOUTS, ...LISTENS])],
   ["clients", all("what a package made", [], CLIENTS)],
   ["given to `new`", all("a function that a class is given", INJECTED, INJECTED_NONE)],
   ["left running", all("a call that is waited for, or gives no Promise", LEAVES, LEAVES_NONE)],

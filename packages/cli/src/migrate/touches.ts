@@ -384,6 +384,8 @@ const FAILS = new Set(["reject", "throw", "abort"]);
 const READS_ALL = new Set("stringify assign entries values structuredClone fromEntries log warn error info debug".split(" "));
 /** Of these, what looks at the members of the members too. */
 const DEEP = new Set(["stringify", "structuredClone"]);
+/** They end a timer: what they are given has nothing that is read later. */
+const CLEARS = new Set(["clearTimeout", "clearInterval", "clearImmediate"]);
 /** These ask an object what it has, and read no member of it: a `Proxy` with a `get` alone is not asked. */
 const LOOKS = new Set(["keys", "hasOwn", "isArray"]);
 /** These too, and one of these may run what a `Proxy` answers by: `Reflect.has(o, key)`, `Object.getOwnPropertyDescriptor(o, key)`. */
@@ -1136,8 +1138,10 @@ export class Database {
     const own = this.placesOf(on);
     const fs = new Set<Runs>();
     let isOpen = false;
-    for (const { to, f } of name === "abort" ? this.listeners.aborts : this.listeners.all) {
-      if (![...this.placesOf(to)].some((d) => own.has(d))) continue;
+    const field = this.madeField(on);
+    for (const { to, f } of (name === "abort" ? this.listeners.aborts : this.listeners.all).flatMap((l) => this.byCall(l))) {
+      const other = field && this.madeField(to);
+      if ((other && other !== field) || ![...this.placesOf(to)].some((d) => own.has(d))) continue;
       const code = f && this.handlerAt(f);
       for (const g of code?.fs ?? []) fs.add(g);
       isOpen ||= !code || code.isOpen;
@@ -1145,6 +1149,28 @@ export class Database {
     // (Nobody waits for what an `async` one gives.)
     const isLate = [...fs].some((f) => isFnNode(f) && isAsync(f));
     return { fs: [...fs], by: [], ...(isOpen ? { isOpen } : {}), ...(isLate ? { isLate } : {}) };
+  }
+  /** A handler that a function sets on what it is given, `listen(signal, f)`: what each call gives for the two, together. */
+  private byCall(l: Listener, depth = 0): readonly Listener[] {
+    const paramAt = (e: Listener["f"]): ts.ParameterDeclaration | undefined => {
+      const x = e && !isFnNode(e) ? skipOuter(e) : undefined;
+      const d = x && ts.isIdentifier(x) ? this.a.declOf(x) : undefined;
+      return d && ts.isParameter(d) && !d.initializer ? d : undefined;
+    };
+    const [to, f] = [paramAt(l.to), paramAt(l.f)];
+    const [tos, fs] = to && f && to.parent === f.parent && depth < 4 ? [this.callsOf(to), this.callsOf(f)] : [];
+    if (!tos?.length || !fs) return [l];
+    return tos.flatMap(({ x }, i) => (x && fs[i]!.x ? this.byCall({ to: x, f: fs[i]!.x }, depth + 1) : []));
+  }
+  /** `a`, of `this.a.signal`: a field of a class of the app that keeps the object it was made with. Another field has another. */
+  private madeField(e: ts.Expression): ts.Declaration | undefined {
+    for (let x = skipOuter(e); ts.isPropertyAccessExpression(x); x = skipOuter(x.expression)) {
+      const d = this.a.declOf(x.name);
+      if (!d || !ts.isPropertyDeclaration(d)) continue;
+      const isSet = this.a.references.of(d).some((r) => writeOf(r) !== undefined || (isWrittenTo(r.parent) && writeOf(r.parent) !== undefined));
+      return d.initializer && ts.isNewExpression(skipOuter(d.initializer)) && !isSet ? d : undefined;
+    }
+    return undefined;
   }
   /** What a handler runs. */
   private handlerAt(e: ts.Expression | FnNode): { fs: ReadonlySet<Runs>; isOpen: boolean } {
@@ -4155,6 +4181,8 @@ export class Database {
   /** The functions that the app writes as the member `name` of what may be a `t`, but for `f`. Undefined: one of them is not seen. */
   private writtenAs(name: string, t: ts.Type, isItself: boolean, f?: FnNode, isConvexs?: (e: ts.Expression) => boolean): FnNode[] | undefined {
     const out: FnNode[] = [];
+    // (Of a class that is not given only what is found. By themselves they are not all: nothing is found then.)
+    const partly: FnNode[] = [];
     let ok = true;
     for (const m of [...(this.written.members.get(name) ?? []), ...(this.written.members.get(ANY_NAME) ?? [])]) {
       if (f && (m === f || (f.parent as ts.Node) === m || outerOf(f).parent === m)) continue;
@@ -4167,7 +4195,7 @@ export class Database {
       const to = isWrittenTo(m) ? setTo(m) : undefined;
       const given = ts.isParameter(m) ? this.injectedAs(m) : undefined;
       if (g) out.push(g);
-      else if (given) out.push(...given);
+      else if (given) (given.isOpen ? partly : out).push(...given.fs);
       else if (isConvexs && ts.isPropertyAssignment(m) && isConvexs(m.initializer)) continue;
       else if (to === "value") continue;
       else if (to === "other" || ts.isAccessor(m) || (this.mayBeCode(to ?? (ts.isPropertyAssignment(m) ? m.initializer : m)) && !isSetByTrap(this.a, m))) ok = false;
@@ -4179,27 +4207,31 @@ export class Database {
         if (code.isOpen || code.ds.size) return undefined;
         out.push(...[...code.fs].filter((g) => g !== f && !out.includes(g)));
       }
-    return ok ? out : undefined;
+    return ok ? (out.length ? [...out, ...partly] : out) : undefined;
   }
-  /** What a parameter of a constructor that is a member too, `constructor(readonly go: () => void) {}`, has: what each `new` of the class gives. Undefined: not all of it is seen. */
-  private injectedAs(p: ts.ParameterDeclaration): readonly FnNode[] | undefined {
-    const { a } = this;
+  /**
+   * What a parameter of a constructor that is a member too, `constructor(readonly go: () => void = stay) {}`, has of the app: what each
+   * `new` of the class gives, and what it is by itself. One that is not found counts for nothing: such a class is no reason to doubt
+   * another object that has a `now()`.
+   */
+  private injectedAs(p: ts.ParameterDeclaration): { fs: readonly FnNode[]; isOpen: boolean } {
     const c = p.parent.parent;
     const i = p.parent.parameters.indexOf(p);
-    if (!ts.isClassDeclaration(c) || p.initializer || p.dotDotDotToken || a.references.exposed(c)) return undefined;
-    const out = new Set<FnNode>();
-    for (const r of a.references.of(c)) {
+    const given = p.initializer ? [p.initializer] : [];
+    for (const r of ts.isClassDeclaration(c) ? this.a.references.of(c) : []) {
       const by = outerOf(r).parent;
-      if (r === c.name || inType(r) || ts.isImportSpecifier(by) || ts.isExportSpecifier(by)) continue;
-      const args = ts.isNewExpression(by) && by.expression === outerOf(r) ? [...(by.arguments ?? [])] : undefined;
-      if (!args || args.slice(0, i + 1).some(ts.isSpreadElement)) return undefined;
-      if (!args[i]) continue;
-      const code = this.codeOnce(args[i]);
-      const more = [...code.ds].map((d) => this.handedOver(d as ts.Declaration));
-      if (code.isOpen || more.some((fs) => !fs)) return undefined;
-      for (const f of [...code.fs, ...more.flatMap((fs) => fs!)]) if (isFnNode(f)) out.add(f);
+      const args = ts.isNewExpression(by) && by.expression === outerOf(r) ? (by.arguments ?? []) : [];
+      if (args[i] && !args.slice(0, i + 1).some(ts.isSpreadElement)) given.push(args[i]);
     }
-    return [...out];
+    const out = new Set<Runs>();
+    let isOpen = false;
+    for (const e of given) {
+      const code = this.codeOnce(e);
+      const more = [...code.ds].map((d) => this.handedOver(d as ts.Declaration));
+      isOpen ||= code.isOpen || more.includes(undefined);
+      for (const f of [...code.fs, ...more.flatMap((fs) => fs ?? [])]) out.add(f);
+    }
+    return { fs: [...out].filter((f) => isFnNode(f)), isOpen };
   }
   /** `functionsIn`, of one that may be asked again on the way: `if (k === "put") return desk.put;`, where `desk` may be that `Proxy`. That is one not found. */
   private codeOnce(e: ts.Expression): Code {
@@ -4450,7 +4482,7 @@ export class Database {
       // (`text.match(re)`, `text.replace(re, "b")`: with a `y` the next one goes on from where this one ended.)
       const re = name === "match" || name === "replace" ? x.arguments?.[0] : undefined;
       if (re && !ts.isSpreadElement(re) && !this.isRestarted(re)) this.changes(re, undefined, "", own, n);
-      if (isPure(name) || isStatic && !on || ts.isNewExpression(x) || this.isLeftBy(x)) return;
+      if (isPure(name) || (!of && CLEARS.has(name)) || isStatic && !on || ts.isNewExpression(x) || this.isLeftBy(x)) return;
       if (!on) {
         own.unknown ??= x;
         return void own.changes.set("any", "");
