@@ -9779,7 +9779,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       });
     }
     for (const h of all) {
-      clearTimeout(h.timer);
+      if (h.timer !== undefined) clearTimeout(h.timer);
       this.heldBehind.delete(h);
       if (there(h)) this.send(h.ws, h.frame);
     }
@@ -9789,7 +9789,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private dropDenied(sid: string, qid?: Id): void {
     for (const h of this.heldBehind) {
       if (h.sid !== sid || (qid === undefined ? h.dedup : !(h.frame.t === "err" && h.frame.qid === qid))) continue;
-      clearTimeout(h.timer);
+      if (h.timer !== undefined) clearTimeout(h.timer);
       this.heldBehind.delete(h);
     }
   }
