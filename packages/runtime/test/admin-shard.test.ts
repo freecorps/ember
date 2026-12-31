@@ -269,8 +269,11 @@ it("a restore of global:main to before a shard registered keeps nobody out of it
   const main = (sql: string, ...v: string[]) => runInDurableObject(shardStub("global:main"), (_, st) => void st.storage.sql.exec(sql, ...v));
   await main("DELETE FROM _ember_shard_directory WHERE shard = ?", shard);
   expect((await get("bookmarks")(shard)).status).toBe(400);
-  await main("INSERT INTO _ember_rt_meta (k, v) VALUES ('restore:test', '{}')");
+  // A restore that never applied took no row.
+  await main("INSERT INTO _ember_rt_meta (k, v) VALUES ('restore:test', ?)", JSON.stringify({ stage: "failed", at: 1 }));
   try {
+    expect((await get("bookmarks")(shard)).status).toBe(400);
+    await main("UPDATE _ember_rt_meta SET v = ? WHERE k = 'restore:test'", JSON.stringify({ stage: "done", at: 1, bookmark: "b", undo: null, label: "test" }));
     expect((await call(`shards/exists?shard=${shard}`)).body).toMatchObject({ exists: null });
     for (const route of ["status", "inspect", "data", "bookmarks"]) expect([route, (await get(route)(shard)).status]).toEqual([route, 200]);
   } finally {

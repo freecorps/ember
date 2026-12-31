@@ -3984,7 +3984,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.assertNotAhead();
     if (this.catalogMoved) return { moved: true };
     ensureBroadcastTables(this.driver);
-    return { shards: this.driver.exec(`SELECT shard FROM ${DIRECTORY_TABLE} WHERE shard IN (SELECT value FROM json_each(?)) ORDER BY shard`, JSON.stringify(shards)).rows.map((r) => String(r.shard)), ...(this.restoreTraces() ? { restored: true as const } : {}) };
+    return { shards: this.driver.exec(`SELECT shard FROM ${DIRECTORY_TABLE} WHERE shard IN (SELECT value FROM json_each(?)) ORDER BY shard`, JSON.stringify(shards)).rows.map((r) => String(r.shard)), ...(this.restoreTraces(true) ? { restored: true as const } : {}) };
   }
 
   /**
@@ -4244,10 +4244,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return r;
   }
 
-  /** `global:main`'s own restore traces (F7): an outcome row of a restore, or an `undo:` bookmark one left behind. */
-  private restoreTraces(): boolean {
+  /**
+   * `global:main`'s own restore traces (F7): an outcome row of a restore, or an `undo:` bookmark one left behind. `applied`: without the
+   * restores that never applied (outcome `failed`), which took no row.
+   */
+  private restoreTraces(applied = false): boolean {
     return (
-      this.driver.exec("SELECT 1 AS x FROM _ember_rt_meta WHERE k LIKE 'restore:%' LIMIT 1").rows.length > 0 ||
+      this.driver.exec(`SELECT 1 AS x FROM _ember_rt_meta WHERE k LIKE 'restore:%'${applied ? " AND json_extract(v, '$.stage') IS NOT 'failed'" : ""} LIMIT 1`).rows.length > 0 ||
       this.driver.exec("SELECT 1 AS x FROM _ember_bookmarks WHERE reason LIKE 'undo:%' LIMIT 1").rows.length > 0
     );
   }
