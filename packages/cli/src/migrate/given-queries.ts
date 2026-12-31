@@ -114,7 +114,7 @@ export class GivenQueries {
     const values = d && ts.isVariableDeclaration(d) ? a.assignedValues(d) : undefined;
     if (values) return !seen.has(d!) && values.length > 0 && values.every((v) => this.isQuery(v, new Set([...seen, d!])));
     const f = ts.isCallExpression(x) ? a.functionOf(x.expression) : undefined;
-    if (!f || seen.has(f) || !a.candidates.has(f) || isAsync(f) || (f as ts.FunctionDeclaration).asteriskToken) return false;
+    if (!f || seen.has(f) || !a.candidates.has(f)) return false;
     const all = a.returnsOf(f);
     return all.length > 0 && all.every((r) => !!r && this.isQuery(r, new Set([...seen, f])));
   }

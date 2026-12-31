@@ -430,11 +430,20 @@ The loop may have a condition on the name, and may register by itself, which bec
 
 ```ts
 for (const table of STOCK) { if (table !== "bills") index(table); }          // no trigger for "bills"
+for (const table of STOCK) { if (table === "bills") continue; index(table); } // the same
 for (const table of ["stamps", "parts"] as const) triggers.register(table, async (_ctx, change) => { if (change.oldDoc) throw new Error(`${table} never changes`); });
 
 const triggerOn = (table: "stamps" | "parts") => (_ctx: TriggerCtx, change: Change<"stamps" | "parts">) => { ... };
 export const stampsTrigger = triggerOn("stamps");
 export const partsTrigger = triggerOn("parts");
+```
+
+`forEach` is a loop too, with a function that has only the name, or with the function that registers by its own name. There a `return` does what `continue` does:
+
+```ts
+STOCK.forEach((table) => index(table));
+STOCK.forEach(index);
+STOCK.forEach((table) => { if (SKIP.includes(table)) return; index(table); });
 ```
 
 A table may be in several loops and have a `register` of its own: its triggers run in the order of the loops and calls in the file, as in Convex.
@@ -460,7 +469,7 @@ export const STOCK = Array.from(new Set(KINDS.map((kind) => DEFS[kind].table))) 
 - The names are written out, so **a table that is added to the list later has no trigger in Ember**. An item to review names the list and its file, and the constants that the condition asks.
 - Comments of the loop, and of what is around the function in `register(...)`, go before what becomes of it. `@ts-expect-error` there becomes `@ts-ignore`, since the error may be gone. In a file of JavaScript the output has no types, a `/** … */` on what is written anew becomes `/* … */`, and `// @ts-check` becomes `// @ts-nocheck`, with an item to review.
 
-Any other loop, `forEach`, or a loop or a function that does more keeps the whole `Triggers` manual: which tables have a trigger would be a guess.
+Any other loop (`map`, a `forEach` whose function has the place too, one with a `break`), or a loop or a function that does more keeps the whole `Triggers` manual: which tables have a trigger would be a guess.
 
 ### What still refuses, and why
 

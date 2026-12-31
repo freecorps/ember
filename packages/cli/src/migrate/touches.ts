@@ -1130,8 +1130,7 @@ export class Database {
     return { fs: [...new Set([...made, ...all.flatMap((y) => y.fs ?? []), ...acts])], by, isLate, isHanded };
   }
   /**
-   * `label.call(null, 1)`, `label.apply(null, [1])`: it runs `label`, which is known where that is over once it gave its result, has no `this`,
-   * and is given values that are no objects. (What an object goes by there is not followed: each parameter has the argument after its own.)
+   * `label.call(null, 1)`, `label.apply(null, [1])`: it runs `label`, which is known where that has no `this`, and is given values that are no objects. (What an object goes by there is not followed: each parameter has the argument after its own.)
    */
   private runnerBy(x: ts.CallExpression, on: ts.Expression, how: "call" | "apply"): Runner {
     const [self, ...rest] = x.arguments;
@@ -1140,7 +1139,7 @@ export class Database {
     const given = !list ? rest : ts.isArrayLiteralExpression(list) ? list.elements : undefined;
     const fs = given?.every((e) => !ts.isSpreadElement(e) && isPlain(e)) ? this.runBy(on) : undefined;
     const hasThis = (f: FnNode): boolean => !ts.isArrowFunction(f) && !(self && isPlain(self));
-    return fs?.length && fs.every((f) => !hasThis(f) && this.isOverWith(f)) ? { fs, by: [] } : { fs: [], by: [], isOpen: true };
+    return fs?.length && !fs.some(hasThis) ? { fs, by: [] } : { fs: [], by: [], isOpen: true };
   }
   /**
    * `controller.abort()`, `target.dispatchEvent(event)`: what the app has for an event of that object, `signal.onabort = f`,
