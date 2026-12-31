@@ -4,7 +4,7 @@ import { act, cleanup, render, screen } from "@testing-library/react";
 import { createAuthClient } from "better-auth/react";
 import { Component, Fragment, StrictMode, useEffect, useLayoutEffect, useSyncExternalStore, type FunctionComponent, type ReactNode } from "react";
 import { renderToString } from "react-dom/server";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import * as theirs from "@convex-dev/better-auth/react";
 import { convexClient as theirPlugin } from "@convex-dev/better-auth/client/plugins";
 import { EmberAuthProvider } from "@freecorps/ember-auth/react";
@@ -14,7 +14,7 @@ import * as ours from "../src/better-auth/react.ts";
 import { convexClient } from "../src/better-auth/client/plugins.ts";
 import { Authenticated, useConvexAuth, useMutation, useQuery } from "../src/react.ts";
 import type { FunctionReference } from "../src/server.ts";
-import { api, HOME, makeClient, makeServer, ref, subjectOf, tick, until } from "./helpers.tsx";
+import { api, authClientOf, authClientsLeft, HOME, makeClient, makeServer, ref, subjectOf, tick, until } from "./helpers.tsx";
 
 vi.mock("convex/react", () => import("../src/react.ts"));
 
@@ -76,6 +76,7 @@ function Me(): ReactNode {
 const shown = () => screen.getByTestId("me").textContent;
 
 afterEach(cleanup);
+afterAll(authClientsLeft);
 const leave = async (client: { close(): Promise<void> }) => (cleanup(), await client.close());
 
 describe.each([
@@ -213,7 +214,7 @@ function realAuth(plugin: typeof convexClient) {
     if (path.endsWith("/update-user")) on.user = { ...on.user, ...(JSON.parse(String(init!.body)) as object) };
     return Response.json(path.endsWith("/get-session") ? { session: on.session, user: on.user } : { status: true });
   };
-  const client = createAuthClient({ baseURL: "https://app.test", fetchOptions: { customFetchImpl, retry: 0 }, plugins: [plugin()] });
+  const client = authClientOf(createAuthClient({ baseURL: "https://app.test", fetchOptions: { customFetchImpl, retry: 0 }, plugins: [plugin()] }));
   const changed = () => client.$store.notify("$sessionSignal");
   return { on, client, changed };
 }

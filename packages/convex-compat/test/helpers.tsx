@@ -76,5 +76,20 @@ export const until = (is: () => unknown, timeout = 3000) =>
     },
     { timeout, interval: 5 },
   );
+const authClients = new Set<object>();
+/**
+ * A Better Auth client of a test. Its session is left a second after the last component that shows it (a timer of nanostores),
+ * and then takes its listeners off `window`: `authClientsLeft`, in an `afterAll`, waits for that. Without it the timer may
+ * find the test file's `window` gone already, and the run fails with "removeEventListener is not a function".
+ */
+export const authClientOf = <C extends object>(client: C): C => (authClients.add(client), client);
+export const authClientsLeft = () =>
+  vi.waitFor(
+    () => {
+      const shown = [...authClients].some((c) => (c as { $store: { atoms: { session: { active?: boolean } } } }).$store.atoms.session.active);
+      if (shown) throw new Error("a Better Auth session is still shown: a component, a listener or an `EmberClient` was left open");
+    },
+    { timeout: 3000, interval: 5 },
+  );
 export const jwt = (sub: string, exp = 4_000_000_000, n = 0) => `x.${Buffer.from(JSON.stringify({ sub, exp, n })).toString("base64url")}.y`;
 export const subjectOf = (token: string) => (JSON.parse(Buffer.from(token.split(".")[1]!, "base64url").toString()) as { sub: string; exp: number });

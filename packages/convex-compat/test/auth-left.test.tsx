@@ -3,10 +3,10 @@
 import { act, cleanup, render } from "@testing-library/react";
 import { createAuthClient } from "better-auth/react";
 import { Activity, StrictMode, useEffect, useLayoutEffect, useState, type ReactNode } from "react";
-import { afterEach, expect, test, vi } from "vitest";
+import { afterAll, afterEach, expect, test, vi } from "vitest";
 import { EmberAuthProvider } from "@freecorps/ember-auth/react";
 import { EmberClient, unsafeRef } from "@freecorps/ember-client";
-import { HOME, makeServer, subjectOf, tick, until } from "./helpers.tsx";
+import { authClientOf, authClientsLeft, HOME, makeServer, subjectOf, tick, until } from "./helpers.tsx";
 
 let made = 0;
 type Who = { user: string; session: string; name?: string; sub?: string } | null;
@@ -21,6 +21,7 @@ afterEach(() => {
   for (const f of open.splice(0)) f();
   localStorage.clear();
 });
+afterAll(authClientsLeft);
 
 /** A page of the app: `on` providers on it. The auth server answers for `who`, unless `answers` has something else for a path. */
 async function page({ who = ANA as Who, on = 1, strict = false, leaveOnError = false, initialToken = undefined as string | undefined, answers = {} as Record<string, () => Response | Promise<Response>> } = {}) {
@@ -37,7 +38,7 @@ async function page({ who = ANA as Who, on = 1, strict = false, leaveOnError = f
     if (path === "/token") return at.who ? Response.json({ token: jwt(at.who) }) : new Response(null, { status: 401 });
     return Response.json({ status: true, success: true });
   };
-  const newAuth = (customFetchImpl: (input: RequestInfo | URL) => Promise<Response>) => createAuthClient({ baseURL: "https://app.test", fetchOptions: { customFetchImpl, retry: 0 } });
+  const newAuth = (customFetchImpl: (input: RequestInfo | URL) => Promise<Response>) => authClientOf(createAuthClient({ baseURL: "https://app.test", fetchOptions: { customFetchImpl, retry: 0 } }));
   const authClient = newAuth(customFetchImpl);
   const s = makeServer({ verify: (t) => ({ subject: subjectOf(t).sub }), mutations: { "notes:add": (db, _args, ctx) => db.insert("notes", { by: ctx.identity?.subject ?? null }) } });
   const newClient = () => {
