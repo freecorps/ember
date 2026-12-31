@@ -40,8 +40,11 @@ What else changes, whatever the way:
   bring the users with their ids, or map the ids in `transform` of `import.config.ts`.
 - Users, accounts and sessions are not in a data import. The `Auth` object has the RPC methods `importUsers` and
   `importAuthTables` (types in `node_modules/@freecorps/ember-auth/dist/worker.d.ts`), and there is no command for them.
-  They skip a row whose id is there already. With integer ids, look at `maybeTaken` in the answer: ids that another
-  person may have by now.
+  They skip a row whose id is there already. For a first import, or one made again after a restore, give
+  `existing: "refuse"` (`importAuthTables({ tables, existing: "refuse" })`): then nothing of the call is written if an id
+  is there on another row, and the error names the ids. A call made again with the same rows still passes. Without it,
+  with integer ids, look at `maybeTaken` in the answer (ids that another person may have by now) and at `dependents` (the
+  imported rows that went to them).
 - Queries trust the token, which lives for 5 minutes, so a ban or a sign-out shows after that. A mutation or an action
   with `sensitive: true` checks the session at each call.
 - A cron, a job and a due handler have no identity, as in Convex.

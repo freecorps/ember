@@ -229,6 +229,11 @@ describe("imported rows, which bring ids of their own", () => {
     expect(await load([old(taken), mine, old(taken + 12)])).toEqual({ ok: true, imported: { user: 1 }, skipped: 2, maybeTaken: { user: [String(taken)] } });
     expect(warned.mock.calls.map(([m]) => String(m)).filter((m) => /an import skipped/.test(m))).toEqual([expect.stringMatching(new RegExp(`: user "${taken}"\\. Each may be the same one`))]);
     expect(await (stub() as unknown as AuthRpc).importUsers({ users: [old(taken)] })).toEqual({ ok: true, users: 0, accounts: 0, skipped: 1, maybeTaken: { user: [String(taken)] } });
+    // The accounts of that user that this call wrote are named too: they are the other person's now.
+    const account = (id: number, userId: number) => ({ id, userId, accountId: String(userId), providerId: "credential", createdAt: "2020-01-01T00:00:00.000Z", updatedAt: "2020-01-01T00:00:00.000Z" });
+    const rows = { users: [old(taken), mine], accounts: [account(taken + 500, taken), account(taken + 501, mine.id)] };
+    expect(await (stub() as unknown as AuthRpc).importUsers(rows)).toEqual({ ok: true, users: 0, accounts: 2, skipped: 2, maybeTaken: { user: [String(taken)] }, dependents: { account: [String(taken + 500)] } });
+    expect(warned.mock.calls.map(([m]) => String(m)).at(-1)).toMatch(new RegExp(`theirs now: account "${taken + 500}"$`));
   });
 });
 

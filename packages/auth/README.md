@@ -764,12 +764,47 @@ export default defineConfig({ test: { server: { deps: { inline: [/better-auth/, 
   imported person had. Imported rows keep their ids, so one row can be further away than any gap (it is the distance
   between the ids that counts, not how many rows there are), and the restored object cannot know of it. **So before
   sign-ups open again, import again**, or import into each table one row with an id above every id that table had: new
-  ids go on above it, also once you delete it. If somebody signed up before that and has an imported person's id, the
-  import skips that person, as any row whose id is there, and **their accounts and memberships go to the one who has the
-  id now**, who can then be signed in to with the old password. The answer names such ids in `maybeTaken`, by table, and
-  so does a warning in the log (users, accounts, sessions, organizations and members; a team, an invitation or a
+  ids go on above it, also once you delete it. **Make that import, and any first one, with `existing: "refuse"`**
+  (`importAuthTables({ tables, existing: "refuse" })`, and the same in `importUsers`): if a row of the call has an id that
+  is there already on another row, nothing of the call is written, and the error names the tables and ids.
+  - A row that is there with the same values, in every column you give, is the same row and is skipped. So a call whose
+    answer was lost can be made again as it was. Values are compared as they are read back, so it does not matter that
+    Better Auth stores some in another form (a username in lower case, a date as text). One kind of column can never be the
+    same: your own with a `transform.input` that gives another value each time and no `transform.output` that undoes it,
+    such as a salted hash. Leave that column out when you call again.
+  - A row that changed here since (a new email, a renewed session) is refused too, as nothing tells it from another
+    person's. Look at the ones named, leave out those that are the same, and call again.
+  - A number that an earlier version stored in a text column is there as `12345.0` (below), and is named too.
+  - Each call stands alone: what earlier calls wrote stays. Send users and organizations first, and stop at the first
+    refusal: a later call with only accounts cannot know that their user was refused.
+
+  Without the option, if somebody signed up before that and has an imported person's id, the import skips that person, as
+  any row whose id is there, and **their accounts and memberships go to the one who has the id now**, who can then be
+  signed in to with the old password. The answer names such ids in `maybeTaken`, by table, and the rows of the same call
+  that went to them in `dependents`, and so does a warning in the log (users, accounts, sessions, organizations and members; a team, an invitation or a
   verification has no key to tell it by). An id there can also be the same person, with an email changed since. Read it
   before you let anybody in.
+  **Numbers in text columns:** a number that an import gives for a text column, such as the `accountId` of a GitHub
+  account, is stored as that text. Before, it was stored as `12345.0`, and that person's sign-in did not find the account.
+  An id above 2^53 has to come as text: as a number it is refused, since JavaScript has rounded it. This finds the rows
+  of an earlier import, in the `Auth` object's SQLite:
+
+  ```sql
+  SELECT "id", "userId", "providerId", "accountId" FROM "account"
+  WHERE "accountId" GLOB '[0-9]*.0' OR "accountId" GLOB '[0-9]*e+[0-9]*';
+  ```
+
+  This corrects those that end in `.0`, but for the ones whose person has signed in since and got a second account:
+
+  ```sql
+  UPDATE "account" SET "accountId" = substr("accountId", 1, length("accountId") - 2)
+  WHERE "accountId" GLOB '[0-9]*.0' AND "accountId" NOT GLOB '*[^0-9.]*' AND NOT EXISTS (
+    SELECT 1 FROM "account" AS other WHERE other."providerId" = "account"."providerId"
+      AND other."accountId" = substr("account"."accountId", 1, length("account"."accountId") - 2));
+  ```
+
+  What the first query still finds needs you: with an `e+` the last digits are lost, so take the id from the old database;
+  with a second account, decide which of the two users stays, and delete the other account's row.
   **Before the upgrade of an app with integer ids** from a version without this rule, check the columns and the code that
   keep one in 32 bits: at the first start after it, the ids can go up by a large number at once (a bookmark's field above
   100 is some 2 billion).
