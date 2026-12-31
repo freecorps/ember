@@ -1727,7 +1727,8 @@ export class ModuleState {
     if (hit !== undefined) return hit;
     this.onlyAtLoad.set(f, false);
     const calls = this.a.runsInCall(f) ? undefined : this.callsOf(f);
-    const is = !!calls?.length && calls.every((c) => this.isAtLoad(c, {}));
+    // (`TABLES.forEach(watch);`: that is the one use of it.)
+    const is = this.a.triggerRegistrations.some((r) => r.loop?.make === f) || (!!calls?.length && calls.every((c) => this.isAtLoad(c, {})));
     this.onlyAtLoad.set(f, is);
     return is;
   }
