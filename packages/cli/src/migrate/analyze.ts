@@ -3584,7 +3584,10 @@ export class Analysis {
    */
   hashStays(f: FnNode): HashStays | undefined {
     // (Asked anew each time: the answer changes with what is synchronous so far.)
-    if (!this.asked.size) this.settled.clear();
+    if (!this.asked.size) {
+      this.settled.clear();
+      this.circle = { met: new Set(), isWhole: true };
+    }
     const { known } = this;
     this.known = new Map();
     const out = this.hashStaysIn(f);
@@ -3592,42 +3595,49 @@ export class Analysis {
     return out;
   }
   /**
-   * The same, for what one that is looked at awaits or returns, each of which is looked at once, however many ways lead to it. The answer of one that is
-   * in no circle is right on every way (`settled`). In a circle, one that is open counts as `undefined`, so what is said there depends on the way: it is
-   * kept only among functions that wait for each other (`known`), where one `undefined` is that of all that wait for it, on each way.
+   * The same, for what one that is looked at awaits or returns. One that is looked at now, above it or itself, counts as `undefined`: in a circle, what is
+   * said depends on the way there. So an answer is taken again only where asking again would go the same steps:
+   * - `settled`: it met none of those above it, and none of those it asked is looked at now. Then each of them is asked the same and says the same. (It
+   *   keeps those that a circle leads through, `met`. One that met nothing is not in it: what asks that one is not among those that it asks.)
+   * - `known`, only among functions that await each other: one `undefined` is that of all that wait for it. One that is looked at on one way and not on
+   *   the other leads here, where this one is looked at, so it says `undefined` on both. But what was asked on the way there is not what would be
+   *   asked now, so nothing that takes such an answer is `settled` (`isWhole`).
    */
   private hashStaysIn(f: FnNode): HashStays | undefined {
-    const open = this.asked.get(f);
-    if (open !== undefined) {
-      this.lowest = Math.min(this.lowest, open);
+    const above = this.circle;
+    if (this.asked.has(f)) {
+      above.met.add(f);
       return undefined;
     }
-    if (this.settled.has(f)) return this.settled.get(f);
-    const before = this.known.get(f);
-    if (before) {
-      this.lowest = Math.min(this.lowest, before.lowest);
+    const isOpen = (g: FnNode): boolean => this.asked.has(g);
+    const before = this.settled.get(f);
+    if (before && ![...before.met].some(isOpen)) {
+      for (const g of before.met) above.met.add(g);
       return before.out;
     }
-    const above = this.lowest;
-    const depth = this.asked.size;
-    this.lowest = Infinity;
-    this.asked.set(f, depth);
+    if (this.known.has(f)) {
+      above.isWhole = false;
+      return this.known.get(f);
+    }
+    const own = { met: new Set<FnNode>(), isWhole: true };
+    this.circle = own;
+    this.asked.add(f);
     const out = this.stays(f);
     this.asked.delete(f);
-    // (Only functions below it were met again, not itself.)
-    if (this.lowest > depth) this.settled.set(f, out);
-    // (What only met itself has met none of those above.)
-    const lowest = this.lowest < depth ? this.lowest : Infinity;
-    this.known.set(f, { out, lowest });
-    this.lowest = Math.min(lowest, above);
+    this.circle = above;
+    if (own.met.size) own.met.add(f);
+    if (own.isWhole && ![...own.met].some(isOpen)) this.settled.set(f, { out, met: own.met });
+    this.known.set(f, out);
+    for (const g of own.met) above.met.add(g);
+    above.isWhole &&= own.isWhole;
     return out;
   }
-  /** The functions that are looked at now, each with how many are above it. */
-  private readonly asked = new Map<FnNode, number>();
-  /** The place in `asked` of the highest one that was met again since the function looked at was opened. */
-  private lowest = Infinity;
-  private readonly settled = new Map<FnNode, HashStays | undefined>();
-  private known = new Map<FnNode, { out: HashStays | undefined; lowest: number }>();
+  /** The functions that are looked at now. */
+  private readonly asked = new Set<FnNode>();
+  /** Of the one looked at last: which it asked that are in a circle or lead into one, and whether they are all known. */
+  private circle = { met: new Set<FnNode>(), isWhole: true };
+  private readonly settled = new Map<FnNode, { out: HashStays | undefined; met: ReadonlySet<FnNode> }>();
+  private known = new Map<FnNode, HashStays | undefined>();
   private stays(f: FnNode): HashStays | undefined {
     const c = this.candidates.get(f);
     if (!(isAsync(f) || this.givesBack.has(f)) || this.takesAction(f)) return undefined;

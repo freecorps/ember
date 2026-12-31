@@ -3,7 +3,7 @@
 // the nodes visited, the names resolved and the types asked for, on an app and on one four times as large.
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import type tsTypes from "typescript";
+import ts, { type default as tsTypes } from "typescript";
 import { describe, expect, it, vi } from "vitest";
 import { migrateConvex } from "../src/migrate/index.ts";
 import { TMP } from "./helpers.ts";
@@ -264,6 +264,15 @@ const encoder = new TextEncoder();
 async function f0(x: string): Promise<string> { ${HASHES} await fetch(x); return x; }
 ${Array.from({ length: n }, (_, i) => `const f${i + 1} = (x: string) => f${i}(x);\n`).join("")}export const q = query({ args: {}, handler: async () => await f${n}("a") });
 `;
+/** Layers of a plain function that gives back one of two helpers, each of which awaits the next layer: `n` functions, the last ones in a circle. */
+const layered = (n: number) => `import { query } from "./_generated/server";
+const encoder = new TextEncoder();
+${Array.from({ length: n / 3 }, (_, l) => {
+  const [k, next] = [l * 3, l * 3 + 3];
+  const helper = (i: number) => `async function f${i}(x: string): Promise<string> { ${HASHES} ${next < n ? `return await f${next}(x);` : `await f${k}(x);${WAITS} return x;`} }\n`;
+  return `function f${k}(x: string): Promise<string> { if (x) return f${k + 1}(x); return f${k + 2}(x); }\n${helper(k + 1)}${helper(k + 2)}`;
+}).join("")}export const q = query({ args: {}, handler: async () => await f0("a") });
+`;
 const PICK = {
   "../node_modules/pick-kit/package.json": '{ "name": "pick-kit", "version": "0.0.0", "types": "index.d.ts" }',
   "../node_modules/pick-kit/index.d.ts": "export declare function pick<T>(db: unknown, f: (id: any) => Promise<T>): Promise<T[]>;\nexport declare function tally(n: number): number;\n",
@@ -381,6 +390,7 @@ const limiter = new RateLimiter(components.rateLimiter, { ask: { kind: "token bu
     ["await each other in a circle", (n) => circle(n, () => ""), "awaits `f0` (a.ts:3), an async function that is not a database helper"],
     ["hash and await each other in a circle, one of them something real too", (n) => circle(n, (i) => HASHES + (i === 3 ? WAITS : "")), "awaits `fetch`"],
     ["give back each other's Promise", passed, "awaits `fetch`"],
+    ["lead into a circle, two ways at each step", (n) => layered(n - (n % 3)), "query q stays async because it awaits `f0`"],
   ])("grows with the helpers that %s, not with the ways through them", (_, code, why) => {
     const [small, large] = [50, 200].map((n) => workOf({ "a.ts": code(n) }, 4_000_000)) as [Work, Work];
     for (const w of [small, large]) expect(w.manual).toEqual([expect.stringContaining(why)]);
@@ -415,18 +425,58 @@ const limiter = new RateLimiter(components.rateLimiter, { ask: { kind: "token bu
     ];
     for (const by of ORDERS) for (const i of by) expect(a.hashStays(helpers[i]!)?.why).toBe(says[i]);
   });
-  // (`f3` looks at `f0` first, and `f2` with `f0` open says less than it does by itself, which is what `f3` gives back.)
-  it("does not take what one of a circle says there for what it says outside of it", () => {
-    const { manual } = workOf({ "a.ts": `import { query } from "./_generated/server";
-const encoder = new TextEncoder();
-async function f0(x: string): Promise<string> { ${HASHES} const p = f1(x); await p; }
-async function f1(x: string): Promise<string> { return await f2(x); }
-function f2(x: string) { return x ? f0(x) : f0(x); }
-function f3(x: string) { return f0(x); return f1(x); }
-export const q = query({ args: {}, handler: async () => { return f3("a"); } });
-` });
-    const [f0, f1, f2, f3] = [0, 1, 2, 3].map((i) => `\`f${i}\` (a.ts:${3 + i})`);
-    expect(manual).toEqual([expect.stringContaining(`it returns ${f3}, which stays as it is because it returns ${f1}, which awaits ${f2}, which stays as it is because it returns ${f0}, which stays async because it awaits ${f1}, an async function that is not a database helper`)]);
+  // What each helper of a small app says by itself, and what the item says, as when no answer was kept. `…`: one of which no reason is known.
+  const HASH = (i: number, body: string) => `async function f${i}(x: string): Promise<string> { ${HASHES} ${body} return x; }`;
+  const uses = (...of: number[]) => of.map((i) => `export function use${i}(x: string) { keep(f${i}(x)); }`);
+  const asks = (...of: number[]) => of.map((i) => `export const q${i} = query({ args: {}, handler: async () => await f${i}("a") });`);
+  const UNKNOWN = "`f1(x)`, of no known type (unresolved import?)";
+  it.each<[string, string[], Array<string | undefined>, Record<number, string>]>([
+    // (On the way to `f0`, `f1` is asked with `f0` open, and says less than by itself, which is what `f3` gives back.)
+    ["a helper that is asked on two ways, one of them out of the circle", [
+      `async function f0(x: string): Promise<string> { ${HASHES} const p = f1(x); await p; }`, `async function f1(x: string): Promise<string> { return await f2(x); }`,
+      "function f2(x: string) { return x ? f0(x) : f0(x); }", "function f3(x: string) { return f0(x); return f1(x); }", ...asks(3),
+    ], [
+      "stays async because it awaits `f1`, which awaits `f2`, which stays as it is because it returns `f0` …",
+      "awaits `f2`, which stays as it is because it returns `f0`, which stays async because it awaits `f1` …",
+      "stays as it is because it returns `f0`, which stays async because it awaits `f1` …",
+      "stays as it is because it returns `f1`, which awaits `f2`, which stays as it is because it returns `f0`, which stays async because it awaits `f1` …",
+    ], { 3: "awaits `f3`, which stays as it is because it returns `f1`, which awaits `f2`, which stays as it is because it returns `f0`, which stays async because it awaits `f1` …" }],
+    // (`f4` takes the answer of `f0`, which met only itself, for `f1`: `f1` is in the circle all the same, and is open when `f3` asks for `f0`.)
+    ["a helper that takes the answer of the first one of a circle", [
+      HASH(0, "await f1(x);"), "function f1(x: string): any { return f0(x); }", ...uses(3), HASH(3, "await f0(x);"),
+      'function f2(x: string) { if (x === "1") return f4(x); if (x === "2") return f3(x); return f0(x); }', HASH(4, "await f0(x); await f1(x);"), ...uses(4), ...asks(2),
+    ], [
+      `stays async because it awaits ${UNKNOWN}`, `returns \`f0\`, which stays async because it awaits ${UNKNOWN}`,
+      `stays as it is because it returns \`f3\`, which awaits \`f0\`, which stays async because it awaits ${UNKNOWN}`,
+      `awaits \`f0\`, which stays async because it awaits ${UNKNOWN}`, `awaits \`f0\`, which stays async because it awaits ${UNKNOWN}`,
+    ], { 2: `awaits \`f2\`, which stays as it is because it returns \`f3\`, which awaits \`f0\`, which stays async because it awaits ${UNKNOWN}` }],
+    // (`f4` gives back a Promise that its type hides: `q4` was converted with no item when what a kept answer had met was forgotten.)
+    ["helpers of two circles, whose types hide the Promise", [
+      ...uses(2, 3), HASH(0, "await f6(x);"), "function f1(x: string): Promise<string> { return f4(x); }", "function f2(x: string): Promise<string> { return f0(x); }",
+      HASH(3, "await f0(x); await f2(x);"), "function f4(x: string): object { return f5(x); return f2(x); }", HASH(5, "await f3(x); await f1(x);"), "function f6(x: string): object { return f5(x); }", ...uses(0), ...asks(4, 6),
+    ], [
+      "awaits `f6`, which returns `f5`, which stays async because it awaits `f3` …", undefined, "returns `f0`, which awaits `f6`, which returns `f5`, which stays async because it awaits `f3` …",
+      "awaits `f0`, which awaits `f6`, which returns `f5`, which stays async because it awaits `f3` …", "returns `f5`, which stays async because it awaits `f3` …", "stays async because it awaits `f3` …", "returns `f5`, which stays async because it awaits `f3` …",
+    ], { 4: "awaits `f4`, which returns `f5`, which stays async because it awaits `f3` …", 6: "awaits `f6`, which returns `f5`, which stays async because it awaits `f3` …" }],
+    // (What is said while the reason of `f1` is looked for is not what `f2` says to `f0`.)
+    ["a circle that is met again while the reason of one of it is looked for", [
+      "async function f0(x: string) { await f1(x); await f2(x); return x; }", HASH(1, "await f2(x);"), "async function f2(x: string) { await f1(x); return x; }", ...uses(0, 2), ...asks(0),
+    ], ["awaits `f1`, which stays async because it awaits `f2` …", "stays async because it awaits `f2` …", "awaits `f1`, which stays async because it awaits `f2` …"], { 0: "awaits `f0`, which awaits `f2`, which only hashes, and has a use that is not known to do the same with its value as with its Promise: `f2(x)`" }],
+    ["plain functions that give each other back, before a circle", [
+      'function f0(x: string): Promise<string> { if (x === "1") return f1(x); return f2(x); }', 'function f1(x: string) { if (x === "0") return f0(x); return f3(x); }', "function f2(x: string) { return f4(x); }",
+      HASH(3, "await f4(x);"), "async function f4(x: string) { await f3(x); return x; }", ...uses(4), ...asks(0),
+    ], [
+      "stays as it is because it returns `f1`, which stays as it is because it returns `f0` …",
+      "stays as it is because it is given back as a Promise by `f0`, which returns `f1`, which stays as it is because it returns `f3`, which stays async because it awaits `f4` …",
+      "returns `f4`, which awaits `f3`, which stays async because it awaits `f4` …", "stays async because it awaits `f4` …", "awaits `f3`, which stays async because it awaits `f4` …",
+    ], { 0: "awaits `f0`, which stays as it is because it returns `f1`, which stays as it is because it returns `f0` …" }],
+  ])("says of a circle what each helper says by itself: %s", (_, code, says, items) => {
+    const short = (why: string | undefined) => why?.replace(/ \(a\.ts:\d+\)/g, "").replaceAll(", an async function that is not a database helper", " …");
+    const { r, a } = analysisOf(() => workOf({ "a.ts": `import { query } from "./_generated/server";\nconst encoder = new TextEncoder();\nfunction keep(x: unknown) { return !!x; }\n${code.join("\n")}\n` }));
+    const helpers = a.program.getSourceFiles().flatMap((sf) => (sf.fileName.endsWith("/convex/a.ts") ? sf.statements.filter(ts.isFunctionDeclaration) : []));
+    expect(says.map((_x, i) => short(a.hashStays(helpers.find((f) => f.name!.text === `f${i}`)!)?.why))).toEqual(says);
+    expect(r.manual.map(short)).toEqual(Object.entries(items).map(([i, why]) => expect.stringContaining(`query q${i} stays async because it ${why}`)));
+    expect(r.out).not.toContain("handler: () =>");
   });
   it("grows with the objects that hold each other, however many ways lead from one to another", () => {
     const [small, large] = [6, 24].map((n) => workOf({ "_generated/server.d.ts": SERVER, "a.ts": linked(n) }, 2_000_000)) as [Work, Work];
