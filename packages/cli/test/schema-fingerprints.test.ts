@@ -27,6 +27,8 @@
 // and `messages` is as it was in 0.11.2, so that a shard opens there again (`component-rollback.test.ts`).
 // #1079 re-recorded `email` (hash and DDL) on purpose: the table `sensitive` and its three indexes are new, one `createTable`,
 // and every other table is as it was, so that a shard opens in a release before it (`component-rollback.test.ts`).
+// #261 re-recorded `components/audit` (hash and DDL) on purpose: the table `held` (one row, no index) is new, one `createTable`,
+// and every other table is as it was, so that a shard opens in a release before it (`component-rollback.test.ts`).
 import { readFileSync, writeFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { fingerprint, schemas, type Fingerprint } from "./schema-fingerprints.ts";

@@ -683,7 +683,7 @@ describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", (
         list: b.list.bind(b),
         // What the batch rows say at the moment R2 is changed.
         put: async (k: string, body: Uint8Array, opts: never) => {
-          if (watch) seen.push({ op: "put", rows: await batchCounts() });
+          if (watch && k.startsWith("audit/")) seen.push({ op: "put", rows: await batchCounts() });
           return b.put(k, body, opts);
         },
         delete: async (k: string) => {
@@ -915,6 +915,7 @@ describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", (
         head: b.head.bind(b),
         get: async (k: string) => {
           const o = await b.get(k);
+          if (!k.startsWith("audit/")) return o; // the scrub marks (#261)
           // Right after this scrub read the marked archive, a scrub from another shard purges a row of it.
           const run = concurrent;
           concurrent = null;
@@ -956,6 +957,7 @@ describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", (
         // The scrub on org:acme pauses after each of its reads while a scrub from global:main purges another table.
         get: async (k: string) => {
           const o = await b.get(k);
+          if (!k.startsWith("audit/")) return o; // the scrub marks (#261)
           const run = pauses.shift();
           if (o && run) await run();
           return o;
