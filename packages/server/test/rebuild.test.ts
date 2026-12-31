@@ -10,7 +10,10 @@ import { FileStore } from "../src/files.ts";
 import { forgetReplicas, readReplicaStatus, replicaApplyFunction, withReplicas, type ReplicaTableSpec } from "../src/replica.ts";
 import { rebuildDerived } from "../src/rebuild.ts";
 import { markerOfSql } from "../src/storage.ts";
-import { createEngine, defineSchema, defineShard, defineTable, makeConvexId, mutationGeneric, queryGeneric, seededRandom, v, type CreateEngineOptions, type SqlDriver } from "../src/index.ts";
+import { docKey } from "../src/ddl.ts";
+import { fieldOf } from "../src/layout.ts";
+import { compareBytes } from "@freecorps/ember-values";
+import { createEngine, defineSchema, defineShard, defineTable, makeConvexId, mutationGeneric, queryGeneric, seededRandom, v, type CreateEngineOptions, type Doc, type SqlDriver } from "../src/index.ts";
 
 type Driver = ReturnType<typeof createNodeSqliteDriver>;
 type Engine = ReturnType<typeof createEngine>;
@@ -65,7 +68,8 @@ const objects = (d: Driver, schema: { manifest: { tables: object } }) => ({
     .exec(`SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE '\\_ember%' ESCAPE '\\' ORDER BY name`)
     // A table the schema no longer has keeps its rows; its indexes are made again when it comes back.
     .rows.filter((r) => /^_/.test(String(r.name)) || Object.hasOwn(schema.manifest.tables, String(r.name).split("__")[0]!))
-    .map((r) => `${String(r.name)}: ${/^CREATE TABLE/.test(String(r.sql)) ? table(String(r.sql)) : String(r.sql)}`.replaceAll('"_t_', '"_k_')),
+    .map((r) => [String(r.name), String(r.sql).replaceAll('"_t_', '"_k_')] as const)
+    .map(([name, sql]) => `${name}: ${/^CREATE TABLE/.test(sql) ? table(sql) : sql}`),
   meta: d.exec(`SELECT key, value FROM _ember_meta WHERE key IN ('version', 'manifest', 'storage', 'classic_tables') ORDER BY key`).rows,
   staged: d.exec(`SELECT * FROM _ember_indexes`).rows,
 });
@@ -82,6 +86,9 @@ const next = defineSchema({
 });
 /** Indexes that keep their name and get other fields, with and without gaps (`sparse`). */
 const keyed = (n: ["n"] | ["title", "n"], file: ["file"] | ["file", "n"]) => defineSchema({ tables: { docs: defineTable(doc).index("by_n", n as ["n"]).index("by_file", file as ["file"], { sparse: true }), other: defineTable({ at: v.number() }) } });
+const BUILT = { indexBuildBudget: { rows: 10_000, bytes: 10_000_000 } };
+/** A sparse index that loses a field gets documents that it had not. */
+const gaps = (by: ["n"] | ["n", "title"], file: ["file"] | ["file", "more.name"]) => defineSchema({ tables: { docs: defineTable(doc).index("by_n", by as ["n"]).index("by_file", file as ["file"], { sparse: true }), other: defineTable({ at: v.number() }) } });
 const keyed1 = keyed(["n"], ["file"]);
 const keyed2 = keyed(["title", "n"], ["file", "n"]);
 /** Fields no document has, with every use a field can have, and then without them. */
@@ -148,6 +155,9 @@ const fillTied = (e: Engine, d: Driver) => {
 const scenarios: Record<string, Scenario> = {
   "indexes, a column and a table added, a field removed, a search index and an aggregate changed": { from: base, to: next },
   "indexes that keep their name and get other fields": { from: keyed1, to: keyed2 },
+  "the same, and the migration fills them itself": { from: keyed1, to: keyed2, end: BUILT },
+  "indexes that lose a field, which the migration fills itself": { from: gaps(["n", "title"], ["file", "more.name"]), to: gaps(["n"], ["file"]), end: BUILT },
+  "everything at once, and the migration fills the indexes itself": { from: base, to: next, end: BUILT },
   "fields that no document has are removed, with their indexes and a file": { from: unused, to: used },
   "an empty table's field gets another type, and the table is made again": { from: typed(v.number()), to: typed(v.string()), fill: (e) => void write(e, (ctx) => ctx.db.insert("docs", { title: "text", n: 1 })), refused: 1 },
   "the first migration of a new shard": { from: null, to: base, fill: () => undefined },
@@ -188,8 +198,10 @@ function answers(e: Engine, d: Driver): unknown {
     for (const x of all) expect(read(e, (ctx) => ctx.db.get(x._id)), `${table} by id`).toEqual(x);
     for (const i of t.indexes) {
       if (i.kind !== "db") continue;
-      const has = i.sparse ? all.filter((x) => i.fields.every((f) => x[f] !== undefined)) : all;
-      expect(sorted(read(e, (ctx) => ctx.db.query(table).withIndex(i.name).collect())), `${table}.${i.name}`).toEqual(sorted(has));
+      const has = i.sparse ? all.filter((x) => i.fields.every((f) => fieldOf(x, f) !== undefined)) : all;
+      // In the order of their keys, too: an index filled for other fields has every document.
+      const inOrder = has.map((x) => [docKey(x as Doc, [...i.fields, "_creationTime", "_id"]), x._id] as const).sort((a, b) => compareBytes(a[0], b[0])).map(([, id]) => id);
+      expect((read(e, (ctx) => ctx.db.query(table).withIndex(i.name).collect()) as typeof all).map((x) => x._id), `${table}.${i.name}`).toEqual(inOrder);
     }
     if (t.indexes.some((i) => i.name === "search")) expect(sorted(read(e, (ctx) => ctx.db.query(table).withSearchIndex("search", (q: any) => q.search("title", "text")).collect())), "search").toEqual(sorted(all));
     if (t.indexes.some((i) => i.name === "per_n")) for (const n of [0, 1, 2]) expect(read(e, (ctx) => ctx.db.aggregate(table, "per_n").get([n]))?.count ?? 0, "aggregate").toBe(all.filter((x) => x.n === n).length);
@@ -270,7 +282,7 @@ describe("a migration saved halfway, accepted", () => {
         turn(which)(d);
         return [[which, { answers: answers(engine(d, which), d), objects: objects(d, versions[which].schema) }]];
       }),
-    ) as Record<Which, { answers: unknown; objects: unknown }>;
+    ) as Record<Which, { answers: unknown; objects: ReturnType<typeof objects> }>;
     /** An accepted shard on `which` works with everything it had. */
     const works = (d: Driver, which: Which, at: string) => {
       // What was stopped runs again, as it would on the live shard (an import begun is begun again).
@@ -286,7 +298,9 @@ describe("a migration saved halfway, accepted", () => {
         expect(times(got), at).toEqual(times(want[which].answers));
       }
       // A storage conversion is not taken back by a rollback, and may be what the cut left whole.
-      if (which === "next") expect(objects(d, s.to), at).toEqual(want.next.objects);
+      // (A new shard has the format that its tables were made in, an older one if the cut left something: below, its marker is that of its tables.)
+      const alike = (o: ReturnType<typeof objects>) => (s.from ? o : { ...o, meta: o.meta.filter((r) => r.key !== "storage") });
+      if (which === "next") expect(alike(objects(d, s.to)), at).toEqual(alike(want.next.objects));
       else expect(objects(d, s.from).staged, at).toEqual([]);
       const tables = versions[which].schema.manifest.tables;
       // An older runtime must refuse a shard with a table of a format that it does not know.
@@ -303,8 +317,9 @@ describe("a migration saved halfway, accepted", () => {
     test(name, () => {
       let cuts = 0;
       let refused = 0;
-      /** Accepted states already looked at: two cuts often leave the same file. */
+      /** Accepted states already looked at: two cuts often leave the same file. One that a second cut left still has to be cut again when a first cut leaves it. */
       const seen = new Set<string>();
+      const begun = new Set<string>();
       for (let k = 0; ; k++) {
         const d = reopen(start);
         if (!cutAt(d, k, turn("next"))) break;
@@ -316,9 +331,10 @@ describe("a migration saved halfway, accepted", () => {
         }
         const bytes = d.db.serialize();
         const state = content(d);
-        if (seen.has(state)) continue;
+        if (begun.has(state)) continue;
+        begun.add(state);
+        if (!seen.has(state)) for (const which of both) works(reopen(bytes), which, `${at}, then the ${which} version`);
         seen.add(state);
-        for (const which of both) works(reopen(bytes), which, `${at}, then the ${which} version`);
         // The migration that repairs, on either version, is stopped too.
         for (const second of both) {
           for (let k2 = 0; ; k2++) {
