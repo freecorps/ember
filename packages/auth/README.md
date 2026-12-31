@@ -152,10 +152,11 @@ const getAuth = createServerFn({ method: "GET" }).handler(async () => (await get
   fails (`auth_failed` in `onError`), and the client asks again. When the session says something new (another active
   organization, a new name), what is on the screen stays: calls wait for the new token, and only what its claims change
   starts over.
-  It need not be on every page: after the last one for a client has left, the client still follows who is signed in to
-  this `authClient`, in another tab too. A sign-out ends what the client shows, and a new name keeps it. Only a sign-in
-  after that sign-out waits for a provider to be on the page again. Call `close()` on a client that you drop: one that is
-  still followed stays in memory while the user is signed in.
+  It need not be on every page: after the last one for a client has left, a sign-out still ends what the client shows, and
+  somebody else's sign-in makes it theirs, from another tab too. A sign-in after that sign-out waits for a
+  provider to be on the page again, and something new in the session (another active organization) for that or for the
+  next token. Call `close()` on a client that you drop: one that is still followed stays in memory while the user is
+  signed in.
 
 **Redirects.** `/token`, as `EmberAuthProvider` asks for it, follows none. The rest of Better Auth's client is yours, and it
 does: a 307 or a 308 in front of your auth address would take a sign-in's password to where it points. Turn that off for
