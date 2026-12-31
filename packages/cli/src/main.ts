@@ -7,7 +7,7 @@ import { parseArgs } from "node:util";
 import { limitWarnings, queryFunctionStats } from "@freecorps/ember-dashboard/metrics-sql";
 import { refuseAuthTodos } from "./auth-todo.ts";
 import { codegen } from "./codegen/index.ts";
-import { adminTokenOf, authSettings, envConfig, findProjectRoot, loadProject, previewEnvName, resolveDirectory, resolveEnv, targetEnv, workerName, workersDevAdminOnly, type Project } from "./config.ts";
+import { adminTokenOf, authSettings, envConfig, findProjectRoot, loadProject, previewEnvName, resolveDirectory, resolveEnv, targetEnv, tokenEnv, workerName, workersDevAdminOnly, type Project } from "./config.ts";
 import { migrateCommand, readMigrateRecord } from "./directory-migrate.ts";
 import { replicasMigrateCommand } from "./replicas-migrate.ts";
 import { dueArmCommand, dueArmOne, dueLs, dueLsLines, dueParked, dueParkedLines, dueRetry, dueTime, type DueOne, environmentShards } from "./due.ts";
@@ -1463,7 +1463,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       });
       const project = loadProject();
       const env = values.list ? resolveEnv(project, values.env) : targetEnv(project, values.env, "restore");
-      const adminToken = adminTokenOf(env.name, values["admin-token"]);
+      const adminToken = adminTokenOf(tokenEnv(values, env), values["admin-token"]);
       if (!adminToken) throw new Error("restore needs the project's admin token: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
       const url = resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), env: env.name });
       let reg: Promise<D1Registry> | null = null;
@@ -1977,7 +1977,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       const project = loadProject();
       // `--all` asks the registry which shards there are, so it is of a deployed environment. Without it: the local `ember dev`.
       const env = values.all ? targetEnv(project, values.env, "export --all") : values.env ? resolveEnv(project, values.env) : null;
-      const adminToken = adminTokenOf(env?.name, values["admin-token"]);
+      const adminToken = adminTokenOf(env ? tokenEnv(values, env) : undefined, values["admin-token"]);
       if (!adminToken) throw new Error("ember export needs the project's admin token: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
       const url = resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(env ? { env: env.name } : {}) });
       let shards = values.shard ?? [];
@@ -2051,7 +2051,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         }
         case "get": {
           if (!name) throw new Error("usage: ember env get <NAME> [--env name] [--reveal]");
-          const adminToken = values.reveal ? adminTokenOf(env.name, values["admin-token"]) : undefined;
+          const adminToken = values.reveal ? adminTokenOf(tokenEnv(values, env), values["admin-token"]) : undefined;
           const r = await envGet(t, name, {
             ...(adminToken ? { adminToken } : {}),
             ...(values.reveal ? { reveal: true, url: resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), env: env.name }) } : {}),
@@ -2104,7 +2104,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       const env = positionals[0] === "status" ? resolveEnv(project, values.env) : targetEnv(project, values.env, "keys rotate");
       // `--tokens` alone only writes Worker secrets: it asks the deployment nothing.
       const tokensOnly = positionals[0] === "rotate" && values.tokens === true && !values.jwt && !values.files && !values["auth-secret"];
-      const adminToken = adminTokenOf(env.name, values["admin-token"]) ?? "";
+      const adminToken = adminTokenOf(tokenEnv(values, env), values["admin-token"]) ?? "";
       if (!adminToken && !tokensOnly) throw new Error(`keys ${positionals[0]} needs the project's admin token: set EMBER_ADMIN_TOKEN (or pass --admin-token)`);
       const target = { env: env.name, ...(values.url ? { url: values.url } : {}) };
       if (positionals[0] === "status") {

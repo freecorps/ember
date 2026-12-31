@@ -88,7 +88,7 @@ every rule of a deployed dashboard (Origin, CSRF token, audit).
 **A token for each environment.** `EMBER_ADMIN_TOKEN__<ENV>` wins over `EMBER_ADMIN_TOKEN` in every command that acts on that environment, the deploy
 that uploads it too, so the token of one never goes to another. `<ENV>` is the name in capitals with `-` as `_`: `EMBER_ADMIN_TOKEN__PROD`,
 `EMBER_ADMIN_TOKEN__EU_WEST` for `eu-west`. `--admin-token` wins over both, and a variable that is set and empty stops the command. `ember dev`, and
-`--url` without `--env`, use `EMBER_ADMIN_TOKEN`.
+`--url` without `--env`, use `EMBER_ADMIN_TOKEN` (`ember deploy --url` is still about its environment).
 
 ## `ember.json`: Worker limits and placement
 
@@ -127,7 +127,7 @@ through a custom domain (`ember domains add`) or a server of yours with a servic
 - Another project that signs in with this one (SSO) must have `auth.from` as a URL: by name it is resolved to the `workers.dev` address. The deploy
   stops, and says which, when one in service was.
 - Files served by the Worker (no R2 credentials) get relative URLs, which the client joins to its own. If you need them absolute, set the var `EMBER_PUBLIC_URL`.
-  The var `EMBER_FILES_MODE: "proxy"` serves them so though the deploy could make R2 credentials: it makes none then, and leaves those that are there.
+  The var `EMBER_FILES_MODE: "proxy"` serves them so though the deploy could make R2 credentials: it makes none then, sends none from the shell, and leaves those that are there.
 - A preview environment has only its `workers.dev` address: give `environments.preview` its own `"workersDev": "public"`.
 - It needs a runtime of the same release. A version from before the setting answers everything: during a `--gradual` deploy, or put back in
   service outside `ember deploy`. So does the Worker after you rename the account's `workers.dev` subdomain, until the next deploy.

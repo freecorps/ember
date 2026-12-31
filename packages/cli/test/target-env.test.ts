@@ -112,10 +112,28 @@ it("the variable with the environment's name wins over EMBER_ADMIN_TOKEN, in eve
     expect(await tokens([...argv, "--env", "eu-west", "--url", APP, "--admin-token", "given"]), said).toEqual(["Bearer given"]);
     expect(await tokens([...argv, "--env", "prod", "--url", APP]), said).toEqual(["Bearer admin"]);
   }
-  // An address alone names no environment. One that is taken because none was named does.
-  expect(await tokens(["shards", "inspect", "org:a", "--url", APP])).toEqual(["Bearer admin"]);
+  // An address alone names no environment, whichever one the command takes for the rest of its work.
   vi.stubEnv("EMBER_ADMIN_TOKEN__PROD", "live");
-  expect(await tokens(["keys", "status", "--url", APP])).toEqual(["Bearer live"]);
+  for (const argv of ASKS_THE_APP) expect(await tokens([...argv, "--url", APP]), argv.join(" ")).toEqual(["Bearer admin"]);
+  environments("prod");
+  expect(await tokens(["restore", "--shard", "org:a", "--to=-2h", "--yes", "--url", APP])).toEqual(["Bearer admin"]);
+  expect(await tokens(["restore", "--shard", "org:a", "--to=-2h", "--yes", "--env", "prod", "--url", APP])).toEqual(["Bearer live"]);
+});
+
+it("a name that no environment can have takes no other's variable: eu_west is not eu-west", async () => {
+  environments("prod", "eu-west");
+  vi.stubEnv("EMBER_ADMIN_TOKEN__EU_WEST", "eu");
+  vi.stubEnv("EMBER_SENTRY_UPLOAD_TOKEN", undefined);
+  mkdirSync(join(dir, "maps"));
+  writeFileSync(join(dir, "maps", "a.js.map"), "{}");
+  writeFileSync(join(dir, "x.zip"), "");
+  for (const env of ["eu_west", "EU-WEST", "Eu-west"]) {
+    for (const argv of [["sentry", "sourcemaps", "upload", "--project", "p", "--release", "r", "maps"], ["import", "ember", "x.zip"], ["shards", "inspect", "org:a"]]) {
+      expect(await stopped([...argv, "--env", env, "--url", APP]), argv.join(" ")).toContain(`"${env}"`);
+    }
+    expect(() => adminTokenVar(env)).toThrow(/is no name of an environment/);
+  }
+  expect(asked).toEqual([]);
 });
 
 it("an environment's token: its variable, and an empty one is an error, never another's token", () => {
@@ -131,4 +149,7 @@ it("nothing else in the CLI reads EMBER_ADMIN_TOKEN from the shell, but what has
   const reads = readdirSync(src, { recursive: true, encoding: "utf8" }).filter((f) => f.endsWith(".ts") && /process\.env(\.|\[")EMBER_ADMIN_TOKEN\b/.test(readFileSync(join(src, f), "utf8")));
   // `ember dev`, and the dashboard's token for the projects that gave it none.
   expect(reads.sort()).toEqual(["config.ts", "dashboard.ts", "local.ts"]);
+  // A command that takes an environment by itself asks `tokenEnv`, which knows that `--url` alone names none. `shards ls` has no --url.
+  const own = readFileSync(join(src, "main.ts"), "utf8").split("\n").filter((l) => l.includes("adminTokenOf(env.name"));
+  expect(own).toHaveLength(1);
 });

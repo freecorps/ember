@@ -424,10 +424,16 @@ export function targetEnv(project: Project, env: string | undefined, command: st
 
 /**
  * The shell variable with the admin token of one environment: `EMBER_ADMIN_TOKEN__` + its name upper-cased, `-` as `_` (`preview-feat-x`:
- * `EMBER_ADMIN_TOKEN__PREVIEW_FEAT_X`), as the dashboard names its token of a Worker (`adminTokenKey`). A name has no `_` of its own
- * (`NAME`), so no two environments share a variable.
+ * `EMBER_ADMIN_TOKEN__PREVIEW_FEAT_X`), as the dashboard names its token of a Worker (`adminTokenKey`). A name has no `_` and no capital of
+ * its own (`NAME`), so no two environments share a variable. Asked here, since a command with `--url` may look the name up nowhere else.
  */
-export const adminTokenVar = (env: string): string => `EMBER_ADMIN_TOKEN__${env.toUpperCase().replaceAll("-", "_")}`;
+export function adminTokenVar(env: string): string {
+  if (!NAME.test(env)) throw new ConfigError(`"${env}" is no name of an environment (${NAME}): no admin token is taken for it`);
+  return `EMBER_ADMIN_TOKEN__${env.toUpperCase().replaceAll("-", "_")}`;
+}
+
+/** The environment whose token goes to where a command asks: `--url` without `--env` names none, whichever one the command takes for the rest. */
+export const tokenEnv = (flags: { env?: string | undefined; url?: string | undefined }, env: { name: string }): string | undefined => (flags.url && !flags.env ? undefined : env.name);
 
 /**
  * The admin token of a command: the one given (`--admin-token`), else the environment's own variable, else EMBER_ADMIN_TOKEN. `env`: the
