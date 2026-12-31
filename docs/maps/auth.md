@@ -32,6 +32,7 @@ The walks over every order of a protocol's steps (`test/node/shard-refs-*orders.
 - **The end of a membership** clears the active organization on the person's sessions, and keeps for the organization's shard which they were (`_ember_active_org_ended`, read by `command-authority.ts`): `active-org.ts` (`test/plugins/active-org.test.ts`).
 - **An integer id is never given twice**: `id-floor.ts` (`test/node/id-floor.test.ts`, `test/plugins/id-floor.test.ts`). `canonicalInteger` of server `ids.ts` is the one rule for how one is written.
 - **Session events** ([auth-commands.md](../design/auth-commands.md) §9): the option and the hook in `session-events.ts`, the triggers in `session-journal.ts` (`test/app-sync/session-events.test.ts`, a random walk over both sides; `test/plugins/session-events.test.ts`).
+- **The rate limiter**: its options and the app's rules in `options.ts`, the check before a password hash in `rate-limit-check.ts` (a port of Better Auth's) and `rate-limit-precheck.ts` (the Worker's side), the storage in `shards/rate-limit.ts`, and one bucket per route with path parameters (`patternKey`, over the table of `routes.ts`; #291, `test/node/rate-limit-pattern.test.ts`). `test/rate-limit.test.ts`, `test/node/rate-limit-*.test.ts`, `test/node/lazy-rate-limit.test.ts`.
 - **Origins**: `defineApp({ origins })` joins `trustedOrigins` in `options.ts` (`test/node/origins.test.ts`).
 
 ## Auth commands (#235)

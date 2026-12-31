@@ -470,8 +470,10 @@ export default defineAuth({
       Ember sets them as `customRules: { <path>: false }`, and a `customRules` key of yours that matches the path wins:
       a `/**` rule of yours also covers `/token`, `/get-session` and `/ok`, so name them `false` before it if they
       should stay exempt. Requests no endpoint serves (unknown paths, CORS preflights) never reach the limiter: they
-      answer 404 and write nothing. The exception is a route with a path parameter (`/callback/:id`): any value is
-      served, so each value gets a bucket of its own (#291). Server-side calls (`auth.api`) are never limited.
+      answer 404 and write nothing. A route with a path parameter (`/callback/:id`) has one
+      bucket per address, whatever the value. A rule of yours still matches the path itself: `/callback/github` has a
+      bucket of its own then, and what `/callback/g*` matches is counted apart from the rest. (With
+      `storage: "memory"` each value has a bucket of its own.) Server-side calls (`auth.api`) are never limited.
     - **The client IP** is Cloudflare's `cf-connecting-ip`, never the client-chosen `x-forwarded-for`.
       `advanced.ipAddress.ipAddressHeaders` replaces it (an empty list counts as unset here, where Better Auth would
       fall back to `x-forwarded-for`). The same option decides `session.ipAddress` and the api-key plugin's request

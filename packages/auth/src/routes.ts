@@ -13,6 +13,14 @@ type Endpoint = { path?: unknown; options?: { method?: unknown; metadata?: { SER
 
 export type AuthRoutes = (request: Request, basePath: string, skipTrailingSlashes: boolean) => boolean;
 
+/** What the Auth DO asks both tables with, read once from Better Auth's context. */
+export interface RouteTable {
+  routes: AuthRoutes;
+  pattern: ReturnType<typeof authRoutePatterns>;
+  basePath: string;
+  skipTrailingSlashes: boolean;
+}
+
 /**
  * The base path Better Auth's router strips: `new URL(ctx.baseURL).pathname` (`router()` in `api/index.mjs`). Without a
  * configured base URL, the handler derives it from the request with `options.basePath || "/api/auth"` (`auth/base.mjs`):
@@ -22,16 +30,33 @@ export function routerBasePath(baseURL: string | undefined, basePath: string | u
   return baseURL ? new URL(baseURL).pathname : authBasePath(basePath);
 }
 
-/** From `auth.api` (Better Auth copies each endpoint's `path` and `options` onto it: `toAuthEndpoints`). */
-export function authRoutes(api: Record<string, unknown>): AuthRoutes {
-  const router = createRouter<{ path: string }>();
+/** The endpoints the router serves, from `auth.api` (Better Auth copies each endpoint's `path` and `options` onto it: `toAuthEndpoints`). */
+function* served(api: Record<string, unknown>): Generator<{ path: string; methods: unknown[] }> {
   for (const value of Object.values(api)) {
     const endpoint = value as Endpoint | undefined;
     if (!endpoint?.options || typeof endpoint.path !== "string" || !endpoint.path) continue;
     if (endpoint.options.metadata?.SERVER_ONLY) continue;
-    const methods = Array.isArray(endpoint.options.method) ? endpoint.options.method : [endpoint.options.method];
-    for (const method of methods) addRoute(router, method as string, endpoint.path, { path: endpoint.path });
+    yield { path: endpoint.path, methods: Array.isArray(endpoint.options.method) ? endpoint.options.method : [endpoint.options.method] };
   }
+}
+
+/**
+ * The pattern (`/callback/:id`) of the route with parameters that serves a path below the base path, whatever the method
+ * (the rate limiter's key has none); undefined for a path that an endpoint names as it is, or that none serves.
+ */
+export function authRoutePatterns(api: Record<string, unknown>): (path: string) => string | undefined {
+  const router = createRouter<{ path: string }>();
+  for (const { path } of served(api)) addRoute(router, "", path, { path });
+  return (path) => {
+    const pattern = findRoute(router, "", path)?.data?.path;
+    return pattern === path ? undefined : pattern;
+  };
+}
+
+/** From `auth.api`. */
+export function authRoutes(api: Record<string, unknown>): AuthRoutes {
+  const router = createRouter<{ path: string }>();
+  for (const { path, methods } of served(api)) for (const method of methods) addRoute(router, method as string, path, { path });
   return (request, basePath, skipTrailingSlashes) => {
     let pathname: string;
     try {

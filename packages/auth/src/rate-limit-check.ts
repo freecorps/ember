@@ -97,6 +97,27 @@ export function wildcardMatch(pattern: string, sample: string): boolean {
   return re.test(sample);
 }
 
+/** The key of `customRules` that Better Auth applies to `path`: the first that matches it, a glob or the path itself. */
+const customRuleOf = (rules: Record<string, unknown>, path: string): string | undefined =>
+  Object.keys(rules).find((p) => (p.includes("*") ? wildcardMatch(p, path) : p === path));
+
+/**
+ * The bucket of a request to a route with path parameters (#291). Better Auth's key is `<ip>|<path>`, the path as it came: each
+ * value of a parameter would be a bucket of its own, which writes a row and is never full. Here it is the route's pattern
+ * (`<ip>|/callback/:id`), one bucket for all values. The app's rules still match the path: one that names a single path
+ * (`/callback/github`) keeps that path's own bucket, and what a glob of the app's matches is counted apart from the rest of
+ * the route, so requests under one rule never fill the bucket of another.
+ */
+export async function patternKey(key: string, patternOf: (path: string) => Promise<string | undefined>, customRules: Record<string, unknown> | undefined): Promise<string> {
+  const at = key.indexOf("|");
+  const path = key.slice(at + 1);
+  const pattern = await patternOf(path);
+  if (pattern === undefined) return key;
+  const rule = customRuleOf(customRules ?? {}, path);
+  if (rule !== undefined && !rule.includes("*")) return key;
+  return `${key.slice(0, at)}|${pattern}${rule === undefined ? "" : ` ${rule}`}`;
+}
+
 type CustomRuleEntry =
   | false
   | RateLimitRule
@@ -179,7 +200,7 @@ export async function earlyRateLimitCheck(
     }
   }
   if (ctx.rateLimit.customRules) {
-    const matchedKey = Object.keys(ctx.rateLimit.customRules).find((p) => (p.includes("*") ? wildcardMatch(p, path) : p === path));
+    const matchedKey = customRuleOf(ctx.rateLimit.customRules, path);
     if (matchedKey) {
       const customRule = ctx.rateLimit.customRules[matchedKey];
       const resolved = typeof customRule === "function" ? await customRule(req, { window: currentWindow, max: currentMax }) : customRule;
