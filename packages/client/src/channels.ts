@@ -292,14 +292,19 @@ export class Channels {
 
   /** Not in, for `error`. */
   private refuse(e: Entry, error: EmberError, tokenRefused = false): void {
-    if (e.status === "refused" && e.error === error) return;
+    if (this.out(e, error, tokenRefused)) this.notify(e);
+  }
+
+  /** The same, but its listeners are to be told. False when it is so already. */
+  private out(e: Entry, error: EmberError, tokenRefused: boolean): boolean {
+    if (e.status === "refused" && e.error === error) return false;
     e.status = "refused";
     e.error = error;
     e.tokenRefused = tokenRefused;
     e.self = null;
     e.byId.clear();
     e.members = EMPTY;
-    this.notify(e);
+    return true;
   }
 
   /**
@@ -307,11 +312,14 @@ export class Channels {
    * it takes another one (`onAuth`). The shard has the member in its rooms yet: it leaves them.
    */
   keepOut(shard: string, error: EmberError): void {
-    for (const e of [...(this.byShard.get(shard) ?? [])]) {
-      if (e.status === "closed" || e.status === "unsupported") continue; // (left by who was told of another one)
+    const told: Entry[] = [];
+    for (const e of this.byShard.get(shard) ?? []) {
+      if (e.status === "unsupported") continue;
       this.host.send(shard, { t: "leave", ch: e.name });
-      this.refuse(e, error, true);
+      if (this.out(e, error, true)) told.push(e);
     }
+    // (All of them are out by now: who is told may replace the source, and this refusal is over then for the others too.)
+    for (const e of told) this.notify(e);
   }
 
   /** Another token, or another socket, is tried: what the shard said of the one before is over. True if it had said so. */

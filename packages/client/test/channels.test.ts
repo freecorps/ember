@@ -615,6 +615,27 @@ describe("client.channel()", () => {
         }
       });
 
+      it("a listener that replaces the source as it hears of the refusal: it is over for the other channels too", async () => {
+        const { a, ch } = await inOrg(new Set(["a", "c"]));
+        const late = a.channel("room:2");
+        await until(() => late.status() === "joined");
+        const seen: unknown[] = [];
+        let answer: ((t: string) => void) | undefined;
+        for (const c of [ch, late])
+          c.onChange(() => {
+            seen.push([c.name, c.status(), c.error()?.code]);
+            if (c.status() === "refused" && !answer) a.setAuth(() => new Promise<string>((r) => (answer = r)));
+          });
+        a.setAuth(() => sub("b"));
+        await until(() => answer !== undefined);
+        await tick(5);
+        expect([ch, late].map((c) => [c.status(), c.error(), c.publish("x")])).toEqual([["connecting", null, false], ["connecting", null, false]]);
+        // Told of the refusal once: the one that acted on it.
+        expect(seen.filter((x) => (x as string[])[1] === "refused")).toHaveLength(1);
+        answer!(sub("c"));
+        await until(() => ch.status() === "joined" && late.status() === "joined");
+      });
+
       it("the refusal goes as another token is tried, and the listeners hear of it", async () => {
         for (const how of ["another source", "the same source", "another socket"]) {
           const takes = new Set(["a", "c"]);
