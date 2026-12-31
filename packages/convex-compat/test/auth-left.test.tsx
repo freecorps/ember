@@ -2,7 +2,7 @@
 // socket and Better Auth's own React client, whose server is faked.
 import { act, cleanup, render } from "@testing-library/react";
 import { createAuthClient } from "better-auth/react";
-import { Activity, StrictMode, useEffect, useState, type ReactNode } from "react";
+import { Activity, StrictMode, useEffect, useLayoutEffect, useState, type ReactNode } from "react";
 import { afterEach, expect, test, vi } from "vitest";
 import { EmberAuthProvider } from "@freecorps/ember-auth/react";
 import { EmberClient, unsafeRef } from "@freecorps/ember-client";
@@ -26,9 +26,11 @@ afterEach(() => {
 async function page({ who = ANA as Who, on = 1, strict = false, leaveOnError = false, initialToken = undefined as string | undefined, answers = {} as Record<string, () => Response | Promise<Response>> } = {}) {
   const at = { who };
   const asked: string[] = [];
+  const urls: string[] = [];
   const customFetchImpl = async (input: RequestInfo | URL) => {
     const path = new URL(input instanceof Request ? input.url : String(input)).pathname.replace("/api/auth", "");
     asked.push(path);
+    urls.push(String(input instanceof Request ? input.url : input));
     if (answers[path]) return answers[path]();
     if (path === "/get-session") return Response.json(at.who && { session: { id: at.who.session, userId: at.who.user }, user: { id: at.who.user, name: at.who.name } });
     if (path === "/token") return at.who ? Response.json({ token: jwt(at.who) }) : new Response(null, { status: 401 });
@@ -69,7 +71,12 @@ async function page({ who = ANA as Who, on = 1, strict = false, leaveOnError = f
     session: authClient.$store.atoms.session as unknown as { get(): { data: unknown; isRefetching: boolean; error?: { status?: number } | null; refetch(): Promise<void> }; listen(cb: () => void): () => void },
     /** The one provider, hidden and shown again: it is the same one, with the same source. */
     hide: (hidden: boolean) => act(async () => (rerender(<Activity mode={hidden ? "hidden" : "visible"}><EmberAuthProvider client={client} authClient={authClient} /></Activity>), tick(10))),
-    at, asked, answers, authClient, client, other, s, seen, reads, show,
+    /** One provider, and `between` what is rendered and its effects. */
+    showWith: (between: () => void) => {
+      const Between = () => (useLayoutEffect(between, []), null);
+      return act(async () => (rerender(<><EmberAuthProvider client={client} authClient={authClient} /><Between /></>), tick(10)));
+    },
+    at, asked, urls, answers, authClient, client, other, s, seen, reads, show,
     writes: () => s.rows(HOME, "notes").map((r) => r.by),
     write: () => client.mutation(unsafeRef<"mutation">("notes:add"), {}).then(() => "ran", (e: { code?: string }) => e.code),
     signOut: () => act(async () => ((at.who = null), void (await authClient.signOut()))),
@@ -571,6 +578,216 @@ test("the provider leaves before anything is known, and somebody else signs in w
   await until(() => p.session.get().data);
   answer!(Response.json({ token: jwt(ANA) }));
   await until(() => p.seen.at(-1) === "bob");
+});
+
+/** A `/token` that is held: `release` answers the oldest question with what it was asked for, or with `as`. */
+const holdTokens = (p: Awaited<ReturnType<typeof page>>) => {
+  const held: Array<(as?: Response) => void> = [];
+  p.answers["/token"] = () => {
+    const now = p.at.who ? Response.json({ token: jwt(p.at.who) }) : new Response(null, { status: 401 });
+    return new Promise((resolve) => held.push((as) => resolve(as ?? now)));
+  };
+  return { held, release: () => act(async () => (held.shift()!(), tick(5))) };
+};
+const never = () => new Promise<Response>(() => undefined);
+const userOf = (p: Awaited<ReturnType<typeof page>>) => (p.session.get().data as { user: { id: string } } | null)?.user.id;
+
+test("older answers: a token held for the one before does not undo a session that Better Auth has confirmed", async () => {
+  const p = await page();
+  await isAna(p);
+  await p.show(0);
+  p.answers["/token"] = down;
+  await p.otherTab(BOB);
+  await until(() => userOf(p) === "bob" && p.seen.at(-1) === "loading");
+  p.seen.length = 0;
+  p.answers["/get-session"] = down;
+  p.asked.length = 0;
+  await act(() => p.session.get().refetch());
+  await until(() => p.asked.includes("/token"));
+  delete p.answers["/token"];
+  await p.show(1);
+  await until(() => p.seen.at(-1) === "bob");
+  expect([p.seen.includes("ana"), await p.write(), p.writes()]).toEqual([false, "ran", ["bob"]]);
+});
+
+test.each([["nobody", null], ["the one before", ANA]] as const)("older answers: the first `/token`, asked before a sign-in that Better Auth has confirmed, says %s: theirs", async (_, was) => {
+  const p = await page({ who: was, answers: { "/get-session": never } });
+  const tokens = holdTokens(p);
+  await p.show(0);
+  await until(() => tokens.held.length === 1);
+  delete p.answers["/get-session"];
+  await p.signIn(BOB);
+  await until(() => userOf(p) === "bob");
+  // Also when a later question fails.
+  p.answers["/get-session"] = down;
+  await act(() => p.session.get().refetch());
+  delete p.answers["/token"];
+  await tokens.release();
+  await until(() => p.seen.at(-1) === "bob");
+  expect(p.seen).not.toContain("ana");
+});
+
+test("older answers: a sign-out that Better Auth has confirmed, and a later question that fails, before the first `/token` names the one before: nobody", async () => {
+  const p = await page({ answers: { "/get-session": never } });
+  const tokens = holdTokens(p);
+  await p.show(0);
+  await until(() => tokens.held.length === 1);
+  delete p.answers["/get-session"];
+  await p.otherTab(null);
+  await until(() => !p.session.get().isRefetching && p.session.get().data === null);
+  p.answers["/get-session"] = down;
+  await act(() => p.session.get().refetch());
+  delete p.answers["/token"];
+  await tokens.release();
+  await until(() => p.seen.at(-1) === null);
+  expect(p.seen).not.toContain("ana");
+});
+
+test("older answers: `/token` names somebody else after Better Auth's last answer, and a provider comes back with that one: theirs", async () => {
+  const p = await page({ answers: { "/get-session": never, "/token": down } });
+  await p.show(0);
+  p.answers["/get-session"] = () => Response.json({ session: { id: "s-ana", userId: "ana" }, user: { id: "ana" } });
+  await p.otherTab(ANA);
+  await until(() => userOf(p) === "ana");
+  // (Another tab's sign-in, of which this one has not heard.)
+  p.at.who = BOB;
+  p.asked.length = 0;
+  delete p.answers["/token"];
+  await until(() => p.seen.at(-1) === "bob");
+  p.seen.length = p.asked.length = 0;
+  p.answers["/get-session"] = never;
+  await p.show(1);
+  await p.write();
+  expect([p.seen, p.asked.filter((x) => x === "/token"), p.writes()]).toEqual([[], [], ["bob"]]);
+});
+
+test("older answers: a provider that was rendered before Better Auth confirmed somebody else, and comes on the page after it: theirs", async () => {
+  const p = await page();
+  await isAna(p);
+  await p.show(0);
+  const said = watching(p.client);
+  p.answers["/token"] = down;
+  const atom = p.session as unknown as { set(said: object): void };
+  await p.showWith(() => atom.set({ ...p.session.get(), data: { session: { id: "s-bob", userId: "bob" }, user: { id: "bob" } } }));
+  p.at.who = BOB;
+  expect(said).toEqual([{ otherPerson: true }, { samePerson: true }]);
+  delete p.answers["/token"];
+  await until(() => p.seen.at(-1) === "bob");
+});
+
+test("older answers: a sign-in that Better Auth could not confirm, before the first `/token` names the one before: `/token` is asked again", async () => {
+  const p = await page({ answers: { "/get-session": never } });
+  const tokens = holdTokens(p);
+  await p.show(0);
+  await until(() => tokens.held.length === 1);
+  p.answers["/get-session"] = down;
+  await p.signIn(BOB);
+  await until(() => p.session.get().error);
+  delete p.answers["/token"];
+  await tokens.release();
+  await until(() => p.seen.at(-1) === "bob");
+});
+
+test("older answers: when Better Auth cannot say it, `/token` is asked anew, past every cache and any question that is under way", async () => {
+  const p = await page();
+  await isAna(p);
+  await p.show(0);
+  let old: ((r: Response) => void) | undefined;
+  p.answers["/token"] = () => new Promise((resolve) => (old = resolve));
+  const { authFetcher } = p.client as unknown as { authFetcher(): Promise<string | null> };
+  // (The token that the provider holds is near its end.)
+  const now = vi.spyOn(Date, "now").mockReturnValue(4e12);
+  void authFetcher().catch(() => undefined);
+  await until(() => old);
+  delete p.answers["/token"];
+  p.answers["/get-session"] = down;
+  p.urls.length = 0;
+  await p.otherTab(BOB);
+  await until(() => p.urls.some((u) => u.includes("/token")));
+  now.mockRestore();
+  expect(p.urls.find((u) => u.includes("/token"))).toContain("disableCookieCache=true");
+  await until(() => p.seen.at(-1) === "bob");
+});
+
+/**
+ * The order of the answers: Better Auth's and `/token`'s come late, fail or never come, and people sign in here and in
+ * another tab. Each is somebody new, so an older answer that wins over a newer one shows as somebody from before the last
+ * one whom Better Auth has confirmed.
+ */
+test.each(Array.from({ length: 40 }, (_, i) => i + 1))("a walk through the order of answers, %i: nobody from before comes back", async (seed) => {
+  let x = seed;
+  const draw = (n: number) => (((x = (x * 48271) % 2147483647) >> 8) % n);
+  const people: Array<string | null> = ["p0"];
+  const person = (n: number) => ({ user: `p${n}`, session: `s${n}` });
+  let ends: Array<(r?: Response) => void> = [];
+  let tokens: Array<() => void> = [];
+  let mode: "up" | "down" | "late" = "up";
+  const p = await page({
+    who: person(0),
+    answers: {
+      // (What it says is of when it answers; a `/token` is of when it was asked.)
+      "/get-session": () => new Promise((resolve) => ends.push((r) => resolve(r ?? Response.json(p.at.who && { session: { id: p.at.who.session, userId: p.at.who.user }, user: { id: p.at.who.user } })))),
+      "/token": () => {
+        const now = p.at.who ? Response.json({ token: jwt(p.at.who) }) : new Response(null, { status: 401 });
+        return mode === "up" ? now : mode === "down" ? down() : new Promise((resolve) => tokens.push(() => resolve(now)));
+      },
+    },
+  });
+  // (Not before a question that is held has its turn: seconds, in the client.)
+  Object.assign(p.client, { refreshBackoff: () => 15 });
+  const log: string[] = [];
+  /** From each answer of Better Auth on: how much was seen by then, and the first person who may be seen after it. */
+  const confirmed: Array<{ seen: number; from: number; step: number }> = [];
+  open.push(p.session.listen(() => {
+    const { error, isRefetching } = p.session.get();
+    const user = userOf(p);
+    if (!error && !isRefetching) confirmed.push({ seen: p.seen.length, from: user ? people.indexOf(user) : people.length, step: log.length });
+  }));
+  let on = 1;
+  const signIn = () => ((p.at.who = person(people.length)), people.push(p.at.who.user));
+  const finish = (r?: Response) => {
+    for (const end of ends) end(r);
+    ends = [];
+  };
+  const does: Record<string, () => unknown> = {
+    route: () => p.show((on = 1 - on)),
+    here: () => (signIn(), p.authClient.$store.notify("$sessionSignal")),
+    "other tab": () => p.otherTab((signIn(), p.at.who)),
+    out: () => ((p.at.who = null), p.authClient.$store.notify("$sessionSignal")),
+    ask: () => void p.session.get().refetch(),
+    answer: () => finish(),
+    fail: () => finish(down()),
+    // (A question and its end, with nothing in between.)
+    confirm: async () => (does.ask!(), await tick(1), finish()),
+    "cannot say": async () => (does.ask!(), await tick(1), finish(down())),
+    up: () => (mode = "up"),
+    down: () => (mode = "down"),
+    late: () => (mode = "late"),
+    release: () => tokens.shift()?.(),
+  };
+  const ops = ["route", "here", "other tab", "other tab", "out", "ask", "answer", "fail", "confirm", "confirm", "confirm", "cannot say", "cannot say", "cannot say", "up", "up", "down", "down", "late", "late", "release", "release"];
+  const step = async (what: string) => {
+    log.push(what);
+    await act(async () => void (await does[what]!()));
+    await act(() => tick(3));
+  };
+  // Half of them leave before anything is known.
+  if (draw(2)) await step("answer");
+  else await step("late");
+  await step("route");
+  for (let i = 0; i < 12; i++) await step(ops[draw(ops.length)]!);
+  // In the end each can answer, the oldest question last.
+  await step("up");
+  tokens = tokens.reverse();
+  while (tokens.length) await step("release");
+  if (!on) await step("route");
+  await step("ask");
+  await vi.waitFor(() => {
+    finish();
+    expect([log.join(), p.seen.at(-1)]).toEqual([log.join(), p.at.who?.user ?? null]);
+  }, { timeout: 3000, interval: 5 });
+  const back = confirmed.filter(({ seen, from }) => p.seen.slice(seen).some((who) => typeof who === "string" && who !== "loading" && people.indexOf(who) < from));
+  expect([log.join(), p.seen.join(), back]).toEqual([log.join(), p.seen.join(), []]);
 });
 
 test("a provider that is hidden and shown again (`<Activity>`) is the only one that follows", async () => {
