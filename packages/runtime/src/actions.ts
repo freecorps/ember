@@ -57,17 +57,18 @@ import { singletonScopesReady } from "./singletons.ts";
 import { tokenKeysOf } from "./tokens.ts";
 import { stringify } from "./wire.ts";
 import { dirLayoutOf, type LegacyDirectoryPage } from "./directory.ts";
+import { BehindWait, callerVersion } from "./behind.ts";
 import type { RpcBudget } from "./directory-merge.ts";
 import { invocationBudget, readCatalogPage, readerLimits } from "./directory-reader.ts";
 import { refusedCommit } from "./turn-guard.ts";
 
 /** What an action needs from a shard: the Shard DO's RPC surface (a stub, or the DO itself). */
 export interface ShardApi extends FileRpc, ExternalIndexRpc {
-  query(shard: string, fn: string, args: unknown, identity: Identity | null, internal?: boolean, opts?: { caller?: boolean; system?: boolean }): Promise<MutationOutcome>;
-  mutation(shard: string, fn: string, args: unknown, identity: Identity | null, internal?: boolean, opts?: { caller?: boolean; system?: boolean; dedupKey?: string }): Promise<MutationOutcome>;
+  query(shard: string, fn: string, args: unknown, identity: Identity | null, internal?: boolean, opts?: { caller?: boolean; system?: boolean; codeVersion?: string }): Promise<MutationOutcome>;
+  mutation(shard: string, fn: string, args: unknown, identity: Identity | null, internal?: boolean, opts?: { caller?: boolean; system?: boolean; dedupKey?: string; codeVersion?: string }): Promise<MutationOutcome>;
   /** Whether the shard holds anything of the app's (`Engine.occupied`): asked before an operator's action. */
   holdsRows(shard: string): Promise<boolean>;
-  enqueueJob(shard: string, job: JobInput): Promise<{ id: string | null }>;
+  enqueueJob(shard: string, job: JobInput, codeVersion?: string): Promise<{ id: string | null; behind?: WireError }>;
   cancelJob(shard: string, id: string): Promise<boolean>;
   getScheduled(shard: string, id: string): Promise<ScheduledFunction | null>;
   listScheduled(shard: string, o?: ListScheduledOptions): Promise<ScheduledFunction[]>;
@@ -246,6 +247,8 @@ export class ActionRunner {
    */
   private readonly budget: RpcBudget;
   private readonly shardApi: (shard: string) => ShardApi;
+  /** Of the calls to shards on another version of the app: together they wait no longer than one would (behind.ts). */
+  private readonly behind = new BehindWait();
 
   constructor(
     private readonly config: EmberConfig,
@@ -622,7 +625,9 @@ export class ActionRunner {
       if (bad && !bad.ok) throw callError(bad.error);
       if (!Number.isFinite(runAt)) throw new ActionCallError("ValidationError", "Scheduled time must be a finite number");
       const jobId = makeId("job", Date.now(), Math.random);
-      const r = await api().enqueueJob(shard, { fn: name, args: own(args ?? {}), kind: f.type as "mutation" | "action", runAt, jobId });
+      const job = { fn: name, args: own(args ?? {}), kind: f.type as "mutation" | "action", runAt, jobId };
+      const r = await this.behind.ask(() => api().enqueueJob(shard, job, callerVersion(this.env).codeVersion), (x) => x.behind !== undefined);
+      if (r.behind) throw callError(r.behind);
       return r.id ?? jobId;
     };
     const scheduler: ActionScheduler = {
@@ -636,7 +641,11 @@ export class ActionRunner {
     const call = async (kind: "query" | "mutation", ref: unknown, args: unknown, asGiven = false) => {
       const { name: fn } = this.resolve(scope, ref, kind);
       const t0 = performance.now();
-      const out = await api()[kind](shard, fn, own(args ?? {}), identity, true, { caller: true, ...(system ? { system } : {}), ...(asGiven ? { asGiven } : {}), ...(key !== undefined ? { dedupKey: `outside:${fn}:${key}` } : {}) });
+      const given = own(args ?? {});
+      const out = await this.behind.ask(
+        () => api()[kind](shard, fn, given, identity, true, { caller: true, ...callerVersion(this.env), ...(system ? { system } : {}), ...(asGiven ? { asGiven } : {}), ...(key !== undefined ? { dedupKey: `outside:${fn}:${key}` } : {}) }),
+        (o) => o.behind === true,
+      );
       recordCall(this.env, kind, fn, shard, out, performance.now() - t0);
       return unwrap(answered(out));
     };

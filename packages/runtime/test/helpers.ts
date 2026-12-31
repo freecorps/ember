@@ -103,10 +103,11 @@ export interface Client {
   close(): void;
 }
 
-export async function connect(shard: string, opts: { token?: string; headers?: Record<string, string> } = {}): Promise<Client> {
+/** `opts.worker`: another Worker than the suite's own. */
+export async function connect(shard: string, opts: { token?: string; headers?: Record<string, string>; worker?: (request: Request) => Promise<Response> } = {}): Promise<Client> {
   const qs = new URLSearchParams({ shard });
   if (opts.token) qs.set("token", opts.token);
-  const res = await SELF.fetch(`http://ember/ws?${qs}`, { headers: { ...opts.headers, Upgrade: "websocket" } });
+  const res = await (opts.worker ?? ((r) => SELF.fetch(r)))(new Request(`http://ember/ws?${qs}`, { headers: { ...opts.headers, Upgrade: "websocket" } }));
   if (!res.webSocket) throw new Error(`upgrade failed: ${res.status} ${await res.text()}`);
   const ws = res.webSocket;
   ws.accept();

@@ -6,6 +6,7 @@ import { NOT_APPLIED, NOT_SCHEDULED, type BookmarkRow, type RestoreFinishInfo } 
 import type { JobInput } from "./shard.ts";
 import { alarmTime } from "./alarm-time.ts";
 import { shardStub } from "./stubs.ts";
+import { callerVersion } from "./behind.ts";
 
 const MINUTE = 60_000;
 /** Missed minutes (e.g. a skipped Cron Trigger) are caught up to this far back, coalesced into one run. */
@@ -246,7 +247,9 @@ export class System extends DurableObject<EmberEnv> {
             if (due !== null) {
               const shard = shardStub(this.env, getEmberConfig().schema.manifest, c.shard);
               const job: JobInput = { fn: c.fn, args: c.args ?? {}, kind: c.kind, runAt: due * MINUTE, dedupKey: `cron:${c.name}:${due}`, cron: { name: c.name, minute: due } };
-              await shard.enqueueJob(c.shard, job);
+              // A shard that this deploy has not reached yet (behind.ts): like any failure, asked again in a minute.
+              const { behind } = await shard.enqueueJob(c.shard, job, callerVersion(this.env).codeVersion);
+              if (behind) throw new Error(behind.message);
             }
             return { name: c.name, first: !row || row.last_error !== null, due, last };
           } catch (err) {

@@ -143,7 +143,12 @@ export type UnavailableReason =
    * `ctx.auth.user()`: the first copy of Better Auth's users is on its way to this shard, as in the moments after its
    * organization was created. A live query runs again when it arrives. `onError` is not told (#1100).
    */
-  | "copying";
+  | "copying"
+  /**
+   * The shard runs another version of the app than its caller, one without the function: a deploy has not reached it yet, or two
+   * versions are in service (a gradual deployment). Nothing ran, and it was tried for some seconds already (#1142).
+   */
+  | "deploying";
 
 /** The `data` of an `Unavailable` error raised by the runtime. */
 export interface UnavailableData {

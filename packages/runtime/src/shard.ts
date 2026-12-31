@@ -207,15 +207,10 @@ import { SESSION_ASK_PAGE, SESSION_GAP_MS, SESSION_INBOX_DDL, sessionApplied, se
 import { ACCEPT_TRIAL, acceptedOf, acceptedUnusable, acceptHalfSaved, TRIAL_DUE, TRIAL_RUNNING, UPGRADE, VERIFY_SCHEMA, type AcceptAnswer, type AcceptResult, type PartialWriteAccepted } from "./accept.ts";
 import { AHEAD_MARKER_KEY, aheadFinishDecision, isAheadMarker, type AheadMarker, type BookmarkRow, type RestoreCopies, type RestoreFinishInfo, type RestoreOutcome, type RestorePrepared, type RestoreRpc } from "./restore.ts";
 import { settled, within } from "./slow-sends.ts";
+import { BEHIND_JOB_MS, BEHIND_MS, behindError, codeVersionOf } from "./behind.ts";
 
 // The module-level `env` of the app's `./_generated/server` reads this isolate's env (module-env.ts).
 installModuleEnv();
-
-/** Id of the running Worker version (`version_metadata` binding EMBER_VERSION, set by `ember deploy`). */
-function deployVersionId(env: EmberEnv): string | null {
-  const v = env.EMBER_VERSION as { id?: unknown } | undefined;
-  return v && typeof v.id === "string" && v.id ? v.id : null;
-}
 
 const HOUR = 3_600_000;
 /** An alarm this old has no retry left: the platform makes 6, the last under 3 minutes after the first try (R20). */
@@ -691,6 +686,8 @@ export interface Attachment {
    * only): a boot that finds it lost them to an eviction, so it cuts the socket and closes it at the period's end.
    */
   hold?: number;
+  /** The version of the Worker that opened it, when it is not the shard's (behind.ts). */
+  code?: string;
   /**
    * The identity's `exp` only says how long the token's answer holds (`EmberAuthHook.renews`): the shard asks about
    * `token` again from this time on (ms), when the socket has traffic. 0: it ended, and frames or patches wait for the
@@ -715,6 +712,8 @@ export interface MutationCallOptions {
    * registration gate carries `outcome.gate`, which the Worker answers with 503 + `Retry-After` and strips.
    */
   gate?: boolean;
+  /** The version of the caller's code (behind.ts): of another version than the shard's, a function that is not here is `outcome.behind`. */
+  codeVersion?: string;
 }
 
 /** A reply's metrics with the singleton RPCs counted in this call's scope (singletons.ts), when there were any. */
@@ -742,6 +741,8 @@ export type MutationOutcome = (
   metrics?: CallMetrics;
   /** With `{ gate: true }`: the refusal is the registration gate's (catalog §5 step 4); internal, never sent to a client. */
   gate?: { retryAfterMs: number };
+  /** The shard runs another version of the app than the caller, without this function (behind.ts): nothing ran. Internal, as `gate`. */
+  behind?: true;
 };
 
 export interface JobInput {
@@ -1102,6 +1103,12 @@ interface Pending {
 }
 
 const qidKey = (qid: Id) => JSON.stringify(qid);
+/** Frames held at once by `holdBehind`; one more is answered at once. */
+const MAX_HELD_BEHIND = 1_000;
+/** Of `checkCallable`'s refusals, `behindError`'s. */
+const isBehind = (denied: WireError) => (denied.data as Partial<UnavailableData> | undefined)?.reason === "deploying";
+/** The answer to an RPC that `checkCallable` or a revocation refused. */
+const notRun = (error: WireError): MutationOutcome => ({ ok: false, error, ...(isBehind(error) ? { behind: true as const } : {}) });
 /** `{t:"mres", mid, ...outcome}` from the outcome's JSON (`{"ok":…}`), equal to encoding the object form. */
 const mresFrame = (mid: Id, outcome: string): string => `{"t":"mres","mid":${stringify(mid)},${outcome.slice(1)}`;
 /** Key of a mutation outcome: identity key, client id, qidKey(mid). */
@@ -1756,7 +1763,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const idKey = this.ctx.id.toString();
     const verify = stored?.has(VERIFY_SCHEMA) === true;
     // Only while the storage says the same version: another isolate may have restored it to a time before this deploy.
-    const deployId = deployVersionId(this.env);
+    const deployId = codeVersionOf(this.env);
     const cached = !verify && verifiedInIsolate.get(idKey) === schemaVersion && (deployId === null || stored?.get("deploy_version") === deployId);
     // This boot stores the running version: a mark that it did not take would count again at the next one, whatever this one found.
     if (!cached) verifiedInIsolate.delete(idKey);
@@ -1891,7 +1898,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // empty): `--to deploy:<v>` must roll back what it wrote under v. If the bookmark cannot be taken, a
     // `deploy-missed:<v>` row (no bookmark) says so, and deploy targets refuse this shard instead of silently resolving
     // past the writes made under v.
-    const deployId = deployVersionId(this.env);
+    const deployId = codeVersionOf(this.env);
     let deployMark: string | null | undefined;
     let deployInbox: InboxMarks | null = null;
     this.probeInbox();
@@ -2208,7 +2215,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       driver: this.driver,
       projections: this.isReplicatedSource ? (this.cfg.app?.projections ?? []) : [],
       epoch: () => this.epoch,
-      deploy: deployVersionId(this.env) ?? "",
+      deploy: codeVersionOf(this.env) ?? "",
       free: () => this.sendsAs() !== null,
       layout: () => this.openLayout(),
       ask: (b, a) => (gidxStub(this.env, b) as unknown as Shard).projPull(a),
@@ -2975,7 +2982,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const failures = (this.pullFailures = bucket
       ? new PullFailures({
           shard: this.shardName,
-          code: `${deployVersionId(this.env) ?? ""}:${this.cfg.schema.manifest.version}`,
+          code: `${codeVersionOf(this.env) ?? ""}:${this.cfg.schema.manifest.version}`,
           bucket: t.pullBucket ? t.pullBucket(bucket) : bucket,
           read: () => this.getMeta(PULL_FAIL_META),
           write: (v) => (v === null ? this.deleteMeta(PULL_FAIL_META) : this.setMeta(PULL_FAIL_META, v)),
@@ -8945,7 +8952,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const pair = new WebSocketPair();
     const server = pair[1];
     const sid = crypto.randomUUID();
-    if (!this.saveAttachment(server, { sid, identity, clientId: null, hello: false, ...(token ? { token } : {}), ...this.renewOf(token, identity) })) return new Response(IDENTITY_TOO_LARGE.message, { status: 401 });
+    const opener = request.headers.get("x-ember-version");
+    if (!this.saveAttachment(server, { sid, identity, clientId: null, hello: false, ...(opener && opener !== codeVersionOf(this.env) ? { code: opener } : {}), ...(token ? { token } : {}), ...this.renewOf(token, identity) })) return new Response(IDENTITY_TOO_LARGE.message, { status: 401 });
     this.ctx.acceptWebSocket(server, [`sid:${sid}`, ...(from ? [`ip:${from}`] : [])]);
     this.sockets.set(sid, server);
     if (this.refused) this.send(server, { t: "err", code: this.refused.code, message: this.refused.message });
@@ -8988,7 +8996,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /**
    * Stores a socket's attachment. What does not fit is left out, the least needed first: its subscriptions (they go to
-   * `_ember_subs`), its acknowledged mids (a hibernation then forgets them, which only keeps those outcomes longer), its
+   * `_ember_subs`), the version that opened it (`code`), its acknowledged mids (a hibernation then forgets them, which only keeps those outcomes longer), its
    * token (`sensitive` mutations are refused: `checkSensitive`). Never a part of its identity: a check that denies on a
    * claim would pass without it (#541). When the rest does not fit either, nothing is stored and the answer is false: the
    * caller refuses the identity, or closes the socket.
@@ -9007,7 +9015,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
     if (!whole) {
       let stored = this.putAttachment(ws, a, size);
-      for (const k of ["acks", "token"] as const) {
+      for (const k of ["code", "acks", "token"] as const) {
         if (stored || !a[k]) continue;
         const { [k]: _drop, ...rest } = a;
         a = rest;
@@ -9255,7 +9263,14 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         // of the first try, else the mutation runs twice. Only its own client can name it (`clientId`, `mid`).
         const dedup = { identity: identityKey(att.identity), clientId: att.clientId ?? "", mid: qidKey(mid) };
         const answer = (o: MutationOutcome) => this.send(ws, o.ok ? { t: "mres", mid, ok: true, value: o.value, version: o.version } : { t: "mres", mid, ok: false, error: o.error });
-        const live = this.checkCallable(msg.fn, "mutation") ?? (await this.checkSensitive(msg.fn, att));
+        const denied = this.checkCallable(msg.fn, "mutation", false, att.code);
+        if (denied && isBehind(denied)) {
+          // (Sent before, it may have run while the shard had it: then its outcome is here.)
+          const saved = this.dedupLookup(dedup.identity, dedup.clientId, dedup.mid);
+          if (saved !== null) return answer(parse(saved) as MutationOutcome);
+          return this.holdBehind(ws, att.sid, () => answer({ ok: false, error: denied }));
+        }
+        const live = denied ?? (await this.checkSensitive(msg.fn, att));
         if ("code" in live) return answer("revoked" in live ? this.refusal(dedup) : { ok: false, error: live });
         // A cut socket (catalog §5, BB1): its held mutations were removed, so nothing it sent after them may commit
         // before the client resends them, whatever the gate state now. No `mres`, nothing queued.
@@ -9295,8 +9310,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /** A one-shot query over the socket. It throws `ColdMiss` alone. */
   private answerQuery(ws: WebSocket, att: Attachment, msg: Extract<ClientMessage, { t: "q" }>): void {
-    const denied = this.checkCallable(msg.fn, "query");
-    if (denied) return this.send(ws, { t: "qres", qid: msg.qid, ok: false, error: denied });
+    const denied = this.checkCallable(msg.fn, "query", false, att.code);
+    if (denied) {
+      const answer = () => this.send(ws, { t: "qres", qid: msg.qid, ok: false, error: denied });
+      return isBehind(denied) ? this.holdBehind(ws, att.sid, answer) : answer();
+    }
     const p = this.probe();
     try {
       const ctx: AuthCtx = { identity: att.identity };
@@ -9649,13 +9667,31 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return this.isRevoked(identity) ? { t: "authExpired", revoked: true } : { t: "authExpired" };
   }
 
-  /** Clients may only call public functions of the right type (internal ones are for the scheduler and crons). */
-  private checkCallable(fn: string, type: "query" | "mutation", internal = false): { code: string; message: string } | null {
+  /**
+   * Clients may only call public functions of the right type (internal ones are for the scheduler and crons). `caller`: the version of
+   * the caller's code, when it is known: one that is not the shard's gets `behindError` for a function that is not here.
+   */
+  private checkCallable(fn: string, type: "query" | "mutation", internal = false, caller?: string): WireError | null {
     if (this.refused) return this.refused;
     const info = this.engine.functionInfo(fn);
-    if (!info || (info.visibility !== "public" && !internal)) return { code: "FunctionNotFound", message: `Function ${fn} not found` };
+    if (!info || (info.visibility !== "public" && !internal)) return behindError(this.env, caller, fn) ?? { code: "FunctionNotFound", message: `Function ${fn} not found` };
     if (info.type !== type) return { code: "InvalidFunction", message: `${fn} is a ${info.type}, not a ${type}` };
     return null;
+  }
+
+  private heldBehind = 0;
+
+  /**
+   * A socket's frame for a function that only its Worker's version of the app may have (`isBehind`): the answer waits for `BEHIND_MS`.
+   * The deploy that brings the function resets this object, mostly sooner, and the client sends again on its next socket what had none.
+   */
+  private holdBehind(ws: WebSocket, sid: string, answer: () => void): void {
+    if (this.heldBehind >= MAX_HELD_BEHIND) return answer();
+    this.heldBehind++;
+    setTimeout(() => {
+      this.heldBehind--;
+      if (this.sockets.get(sid) === ws && !this.cut.has(ws)) answer();
+    }, BEHIND_MS);
   }
 
   /** Full snapshot (or error) of one subscription; remembers the identity it was computed under for `resume`. */
@@ -9772,10 +9808,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       }
       this.detach(att.sid, msg.qid);
     }
-    const denied = this.checkCallable(msg.fn, "query");
+    const denied = this.checkCallable(msg.fn, "query", false, att.code);
     if (denied) {
-      this.send(ws, { t: "err", ...denied, qid: msg.qid });
-      return;
+      const answer = () => this.send(ws, { t: "err", ...denied, qid: msg.qid });
+      return isBehind(denied) ? this.holdBehind(ws, att.sid, answer) : answer();
     }
     // A failing query stays subscribed (errored) and is re-run after matching commits or on re-sub.
     let bound: ReturnType<Shard["bind"]>;
@@ -9955,7 +9991,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     args: unknown,
     identity: Identity | null,
     internal = false,
-    opts: { caller?: boolean; system?: boolean; resume?: { version: number; epoch: string; ik: string }; warm?: boolean; asGiven?: boolean } = {},
+    opts: { caller?: boolean; system?: boolean; resume?: { version: number; epoch: string; ik: string }; warm?: boolean; asGiven?: boolean; codeVersion?: string } = {},
   ): Promise<MutationOutcome> {
     this.setShardName(shard);
     const pulling = this.pullGate();
@@ -9979,12 +10015,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * `authorize` and argument checks) with its own outcome: one failing never fails the others. All run in one turn, so
    * every outcome is at the same shard version, but for those that waited for old rows (`.retain()`).
    */
-  async queryBatch(shard: string, items: QueryBatchItem[], identity: Identity | null): Promise<MutationOutcome[]> {
+  async queryBatch(shard: string, items: QueryBatchItem[], identity: Identity | null, codeVersion?: string): Promise<MutationOutcome[]> {
     this.setShardName(shard);
     const pulling = this.pullGate();
     if (pulling) await pulling;
     if (!Array.isArray(items) || items.length > MAX_QUERY_BATCH) throw Object.assign(new Error(`at most ${MAX_QUERY_BATCH} queries per batch`), { code: "InvalidArgument" });
-    return Promise.all(items.map((q) => this.withOldRows(() => this.queryNow(q.fn, q.args, identity, false, { caller: true, ...(q.resume ? { resume: q.resume } : {}), ...(q.warm === true ? { warm: true } : {}) }))));
+    return Promise.all(items.map((q) => this.withOldRows(() => this.queryNow(q.fn, q.args, identity, false, { caller: true, ...(q.resume ? { resume: q.resume } : {}), ...(q.warm === true ? { warm: true } : {}), ...(codeVersion ? { codeVersion } : {}) }))));
   }
 
   private queryNow(
@@ -9992,10 +10028,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     args: unknown,
     identity: Identity | null,
     internal: boolean,
-    opts: { caller?: boolean; system?: boolean; resume?: { version: number; epoch: string; ik: string }; warm?: boolean; asGiven?: boolean },
+    opts: { caller?: boolean; system?: boolean; resume?: { version: number; epoch: string; ik: string }; warm?: boolean; asGiven?: boolean; codeVersion?: string },
   ): MutationOutcome {
-    const denied = this.checkCallable(fn, "query", internal) ?? this.checkRevoked(identity);
-    if (denied) return { ok: false, error: denied };
+    const denied = this.checkCallable(fn, "query", internal, opts.codeVersion) ?? this.checkRevoked(identity);
+    if (denied) return notRun(denied);
     // An action gets the answer, or the error, as RPC carries it: a `Date` too. For anyone else it becomes JSON.
     const toAction = internal && opts.caller === true;
     const p = opts.caller ? { t: 0, r: this.driver.rowsRead, w: this.driver.rowsWritten } : this.probe();
@@ -10053,10 +10089,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const pulling = this.pullGate();
     const revoked = pulling ? await this.revokedWhile(identity, pulling) : null;
     const dedup = opts.dedupKey ? { dedup: { identity: identityKey(identity), clientId: "\u0000rpc", mid: opts.dedupKey, okOnly: true } } : {};
-    const refused = this.checkCallable(fn, "mutation", internal);
+    const refused = this.checkCallable(fn, "mutation", internal, opts.codeVersion);
     if (!refused && revoked) return this.refusal(dedup.dedup);
     const denied = refused ?? this.checkRevoked(identity);
-    if (denied) return { ok: false, error: denied };
+    if (denied) return notRun(denied);
     return new Promise((resolve) => this.enqueue({ fn, args, ctx: callerCtx(identity, internal && opts.system === true), resolve, at: Date.now(), ...(opts.caller ? { caller: true } : {}), ...(opts.gate ? { gate: true as const } : {}), ...dedup }));
   }
 
@@ -10230,11 +10266,16 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return this.isRevoked(identity) ? revokedError() : null;
   }
 
-  /** `id`: the job id, or null when its dedup key / id is already taken. */
-  async enqueueJob(shard: string, job: JobInput): Promise<{ id: string | null }> {
+  /**
+   * `id`: the job id, or null when its dedup key / id is already taken. `behind`: nothing was scheduled, since the job is due within
+   * a minute and this shard, on another version of the app than the caller (`codeVersion`), does not have its function.
+   */
+  async enqueueJob(shard: string, job: JobInput, codeVersion?: string): Promise<{ id: string | null; behind?: WireError }> {
     this.setShardName(shard);
     if (this.refused) throw Object.assign(new Error(this.refused.message), { code: this.refused.code });
     const runAt = job.runAt ?? Date.now();
+    const behind = runAt < Date.now() + BEHIND_JOB_MS && !this.engine.functionInfo(job.fn) ? behindError(this.env, codeVersion, job.fn) : null;
+    if (behind) return { id: null, behind };
     this.armFirst(runAt);
     const id = this.insertJob({ ...job, runAt });
     this.armAlarm(undefined, true);
@@ -10323,7 +10364,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   private statusNow(shard: string): ShardStatus {
     const expectedVersion = this.cfg.schema.manifest.version;
-    const codeVersion = deployVersionId(this.env);
+    const codeVersion = codeVersionOf(this.env);
     const schemaVersion = this.getMeta("schema_version");
     // A shard that only reads (`readOnlyStop`): neither `_ember_indexes` nor `_ember_migrations` is read.
     const hasIndexes = !this.readOnlyStop && this.driver.exec("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = '_ember_indexes'").rows.length > 0;
