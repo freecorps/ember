@@ -2,7 +2,7 @@
 // socket and Better Auth's own React client, whose server is faked.
 import { act, cleanup, render } from "@testing-library/react";
 import { createAuthClient } from "better-auth/react";
-import { StrictMode, type ReactNode } from "react";
+import { StrictMode, useEffect, useState, type ReactNode } from "react";
 import { afterEach, expect, test, vi } from "vitest";
 import { EmberAuthProvider } from "@freecorps/ember-auth/react";
 import { EmberClient, unsafeRef } from "@freecorps/ember-client";
@@ -23,7 +23,7 @@ afterEach(() => {
 });
 
 /** A page of the app: `on` providers on it. The auth server answers for `who`, unless `answers` has something else for a path. */
-async function page({ who = ANA as Who, on = 1, strict = false, answers = {} as Record<string, () => Response | Promise<Response>> } = {}) {
+async function page({ who = ANA as Who, on = 1, strict = false, leaveOnError = false, answers = {} as Record<string, () => Response | Promise<Response>> } = {}) {
   const at = { who };
   const asked: string[] = [];
   const customFetchImpl = async (input: RequestInfo | URL) => {
@@ -40,9 +40,16 @@ async function page({ who = ANA as Who, on = 1, strict = false, answers = {} as 
   open.push(() => client.close());
   // (Seconds, else, before a source that failed is asked again.)
   Object.assign(client, { refreshBackoff: () => 5 });
+  /** An app that shows another page when it hears of an error. */
+  const App = ({ children }: { children: ReactNode }) => {
+    const { error } = authClient.useSession();
+    const [left, leave] = useState(false);
+    useEffect(() => (error && leaveOnError ? leave(true) : undefined), [error]);
+    return left ? null : children;
+  };
   const tree = (n: number): ReactNode => {
     const all = Array.from({ length: n }, (_, i) => <EmberAuthProvider key={i} client={client} authClient={authClient} />);
-    return strict ? <StrictMode>{all}</StrictMode> : <>{all}</>;
+    return strict ? <StrictMode>{all}</StrictMode> : leaveOnError ? <App>{all}</App> : <>{all}</>;
   };
   const { rerender } = render(tree(on));
   /** Every value that a new subscriber is given. */
@@ -54,6 +61,7 @@ async function page({ who = ANA as Who, on = 1, strict = false, answers = {} as 
   const show = (n: number) => act(async () => (rerender(tree(n)), tick(10)));
   const seen = reads();
   return {
+    session: authClient.$store.atoms.session as unknown as { get(): { data: unknown; isRefetching: boolean; error?: { status?: number } | null; refetch(): Promise<void> }; listen(cb: () => void): () => void },
     at, asked, answers, authClient, client, s, seen, reads, show,
     writes: () => s.rows(HOME, "notes").map((r) => r.by),
     write: () => client.mutation(unsafeRef<"mutation">("notes:add"), {}).then(() => "ran", (e: { code?: string }) => e.code),
@@ -139,6 +147,106 @@ test("a sign-out whose answer comes after the provider has left, and is none: no
   const said = watching(p.client);
   await until(() => p.seen.at(-1) === null);
   expect(said).toEqual([{ otherPerson: true }]);
+});
+
+/** Better Auth's question after a signal is under way, and the provider has rendered it. */
+const underWay = async (p: { asked: string[] }) => {
+  await until(() => p.asked.includes("/get-session"));
+  await act(() => tick(10));
+};
+
+test.each(["no answer", "nobody"])("the provider renders while the question after a sign-out is under way, then leaves; the answer: %s", async (answer) => {
+  const p = await page();
+  await isAna(p);
+  p.answers["/get-session"] = () => tick(80).then(answer === "nobody" ? () => Response.json(null) : down);
+  p.asked.length = 0;
+  await p.signOut();
+  await underWay(p);
+  await p.show(0);
+  await until(() => p.seen.at(-1) === null);
+  expect([await p.write(), p.writes()]).toEqual(["ran", [null]]);
+});
+
+test("a provider that comes back while that question is under way, and leaves again before it fails: not the one before", async () => {
+  const p = await page();
+  await isAna(p);
+  await p.show(0);
+  p.answers["/get-session"] = () => tick(80).then(down);
+  p.answers["/token"] = down;
+  p.asked.length = 0;
+  await p.signOut();
+  await underWay(p);
+  await p.show(1);
+  await p.show(0);
+  // (With `/token` down too, nothing but the failed question says that it may be somebody else.)
+  await until(() => p.seen.at(-1) === "loading");
+  delete p.answers["/token"];
+  await until(() => p.seen.at(-1) === null);
+});
+
+test("the first provider comes while that question is under way, and leaves before it fails: not the one before", async () => {
+  const p = await page({ on: 0 });
+  // (The app itself uses the session, with no provider yet.)
+  open.push(p.session.listen(() => undefined));
+  await until(() => p.session.get().data);
+  p.answers["/get-session"] = () => tick(80).then(down);
+  p.asked.length = 0;
+  await p.signOut();
+  await underWay(p);
+  await p.show(1);
+  await p.show(0);
+  await until(() => p.asked.includes("/token"));
+  await until(() => p.seen.at(-1) === null);
+});
+
+test("the app takes the provider out because the question after a sign-out failed: not the one before", async () => {
+  const p = await page({ leaveOnError: true });
+  await isAna(p);
+  p.answers["/get-session"] = down;
+  await p.signOut();
+  await until(() => p.seen.at(-1) === null);
+});
+
+test("a question after a sign-out that never ends: as with a provider on the page, until the next token is due", async () => {
+  const p = await page();
+  await isAna(p);
+  p.answers["/get-session"] = () => new Promise(() => undefined);
+  p.asked.length = 0;
+  await p.signOut();
+  await underWay(p);
+  await p.show(0);
+  expect([p.session.get().isRefetching, p.seen.at(-1)]).toEqual([true, "ana"]);
+  // (What the client does before its token ends.)
+  await (p.client as unknown as { fetchToken(fresh: boolean): Promise<unknown> }).fetchToken(true);
+  await until(() => p.seen.at(-1) === null);
+});
+
+test("the provider heard of the failure itself and gave a source for whomever `/token` names: its leaving empties nothing more", async () => {
+  const p = await page();
+  await isAna(p);
+  p.answers["/get-session"] = down;
+  const said = watching(p.client);
+  await p.rename();
+  await until(() => said.length === 1 && p.seen.at(-1) === "ana");
+  p.seen.length = 0;
+  await p.show(0);
+  await act(() => tick(30));
+  expect([said.length, p.seen]).toEqual([1, []]);
+});
+
+test.each(["while it is under way", "before it is asked"])("an ordinary question that fails (the window has the focus again) empties nothing: the provider leaves %s", async (when) => {
+  const p = await page();
+  await isAna(p);
+  p.answers["/get-session"] = () => tick(30).then(down);
+  const said = watching(p.client);
+  p.seen.length = 0;
+  if (when === "before it is asked") await p.show(0);
+  const asked = p.session.get().refetch();
+  await act(() => tick(10));
+  await p.show(0);
+  await act(() => asked);
+  await act(() => tick(30));
+  expect([p.session.get().error?.status, said, p.seen]).toEqual([503, [], []]);
 });
 
 test("a token whose subject is not the user's id (`jwt.getSubject`): a new name keeps what the client holds", async () => {

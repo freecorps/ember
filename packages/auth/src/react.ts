@@ -61,8 +61,8 @@ const madeOf = (data: object) => JSON.stringify(data, (key, value: unknown) => (
 
 /** Auth clients whose page's token was taken: a provider mounted later does not start from it again. */
 const started = new WeakSet<object>();
-/** What auth clients last said of who is signed in, or that nobody is; `over`: a signal came after it. */
-const told = new WeakMap<object, { answer: object | undefined; over: boolean }>();
+/** What auth clients last said of who is signed in, or that nobody is; `at`: how many `signals` there were by then. */
+const told = new WeakMap<object, { answer: object; at: number }>();
 /** Of those that could not say yet: how often they were asked again, the next time, and how many components wait for it. */
 const retries = new WeakMap<object, { n: number; users: number; timer?: ReturnType<typeof setTimeout> | undefined }>();
 /**
@@ -75,10 +75,16 @@ const signals = new WeakMap<object, number>();
  * from before this page's own write may be in the Worker's cache (docs/design/auth-refresh.md §5.1).
  */
 const renewed = new WeakMap<object, number>();
+/** Whether a signal came after what an auth client last said; undefined: it has said nothing, and there was none. */
+const isOver = (authClient: object): boolean | undefined => {
+  const said = told.get(authClient);
+  const n = signals.get(authClient) ?? 0;
+  return said ? said.at < n : n > 0 || undefined;
+};
 /** Those whose last `none` was answered with a 5xx: the next question goes without the header, as a second try does. */
 const failed = new WeakSet<object>();
-/** The `fetchToken`s made because a signal's question had no answer: whoever was there may have signed out. */
-const doubted = new WeakSet<object>();
+/** The `fetchToken`s made because a signal's question had no answer (whoever was there may have signed out), and how many `signals` there were by then. */
+const doubted = new WeakMap<object, number>();
 /** What the session of a `fetchToken` was made of (`madeOf`): undefined for a page's token's. */
 const madeBy = new WeakMap<object, string | undefined>();
 /** Only to the page's own origin: another one's CORS may refuse the header, and the call with it. */
@@ -103,16 +109,18 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
   // Auth is as pending as at the start whenever it asks (the window has the focus again). A 5xx or no network says nothing.
   const known = !!session || (!isPending && (!error || statusOf(error) === 401));
   if (first && known) setFirst(undefined);
-  // (Rendered again after a signal, before Better Auth asks: still the answer from before it.)
-  if (known && told.get(authClient)?.answer !== answer) {
-    told.set(authClient, { answer, over: false });
+  // (Rendered again after a signal, before Better Auth asks: still the answer from before it. So is the session that it
+  // keeps while it asks, and when it could not say.)
+  if (known && !isRefetching && (!error || statusOf(error) === 401) && told.get(authClient)?.answer !== answer) {
+    told.set(authClient, { answer, at: signals.get(authClient) ?? 0 });
     // The next one that fails is a first one again.
     const tried = retries.get(authClient);
     if (tried) tried.n = 0;
   }
   // A question that failed says nothing: what was known before it still is, and with nothing known it is asked again.
   // (A page rendered for nobody is known to be nobody's, until a signal.)
-  const unknown = !known && told.get(authClient)?.over !== false && (initialToken !== null || told.get(authClient)?.over === true);
+  const over = isOver(authClient);
+  const unknown = !known && over !== false && (initialToken !== null || over === true);
   useEffect(() => {
     if (!unknown || isPending) return;
     const tried = retries.get(authClient) ?? { n: 0, users: 0 };
@@ -150,7 +158,6 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
     }
     return signal?.listen(() => {
       doubt.current = true;
-      told.set(authClient, { answer: told.get(authClient)?.answer, over: true });
       setFirst(undefined);
     });
   }, [authClient]);
@@ -158,7 +165,7 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
   const sid = session ? session.id : isAuthenticated ? first!.sid : undefined;
   const uid = session ? ((data!.user as { id?: unknown } | null | undefined)?.id ?? session.userId) : isAuthenticated ? first!.sub : undefined;
   const made = session ? madeOf(data!) : undefined;
-  const [now, setNow] = useState<{ sid: unknown; made: string | undefined; turn: number; doubted?: boolean }>({ sid, made, turn: 0 });
+  const [now, setNow] = useState<{ sid: unknown; made: string | undefined; turn: number; doubted?: number }>({ sid, made, turn: 0 });
   if (made !== undefined && now.made !== made) {
     // The session that the page's token is of, loaded: nothing new.
     const same = now.sid === sid && now.made === undefined;
@@ -170,8 +177,8 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
   useEffect(() => {
     if (!doubt.current || isRefetching) return;
     doubt.current = false;
-    if (session && error && statusOf(error) !== 401) setNow((n) => ({ ...n, turn: n.turn + 1, doubted: true }));
-  }, [data, error, isRefetching]);
+    if (session && error && statusOf(error) !== 401) setNow((n) => ({ ...n, turn: n.turn + 1, doubted: signals.get(authClient) ?? 0 }));
+  }, [authClient, data, error, isRefetching]);
 
   const fetchToken = useCallback(
     async ({ fresh = false, as = now }: { fresh?: boolean; as?: Session } = {}): Promise<string | null> => {
@@ -259,7 +266,7 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
     },
     [authClient, now.turn, now.sid],
   );
-  if (now.doubted) doubted.add(fetchToken);
+  if (now.doubted !== undefined) doubted.set(fetchToken, now.doubted);
   madeBy.set(fetchToken, now.made);
   // (`now.sid`, not `sid`: in the pass that React drops for `setNow`, `fetchToken` is still the last session's.)
   return { isLoading: (isPending || unknown) && !isAuthenticated, isAuthenticated, sessionId: isAuthenticated && typeof now.sid === "string" ? now.sid : undefined, userId: typeof uid === "string" ? uid : undefined, fetchToken };
@@ -340,8 +347,8 @@ function watch(client: TokenClient, authClient: BetterAuthReactClient, ask: Ask,
   const ours = () => !host.closed && host.authFetcher === is.held;
   if (!session || !ours()) return false;
   let made = madeBy.get(is.source!);
-  // A signal whose answer the provider has not shown yet.
-  let doubt = told.get(authClient)?.over;
+  // A signal that Better Auth has not answered, unless the source is one that was made for having no answer to it.
+  let doubt = isOver(authClient) && doubted.get(is.source!) !== signals.get(authClient);
   let turn = 0;
   const give = (sid?: unknown, userId?: unknown) => {
     const as = { sid, turn: `left ${++turn}` };
