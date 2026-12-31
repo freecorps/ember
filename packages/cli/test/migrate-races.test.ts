@@ -244,6 +244,7 @@ export const ask${i} = action({ args: { id: v.id("docs") }, handler: async (ctx:
  */
 describe("a race of a helper that becomes synchronous itself", () => {
   const SHARED = `type Plan = { at: string; n: number };
+type Kept = { all: string[] };
 const late = async (p: Plan) => { for (let i = 0; i < 3; i++) await turn(); p.at = "z"; };
 const looks = async (p: Plan, to: string[]) => { for (let i = 0; i < 3; i++) await turn(); to.push(p.at); };\n`;
   const TAG = `const tag$ = async (p: Plan) => { const key = await hash$("a"); return p.at + key; };`;
@@ -271,6 +272,16 @@ const looks = async (p: Plan, to: string[]) => { for (let i = 0; i < 3; i++) awa
     ["a method that reads what its object has", TAGGER, "const t = new Tagger$(plan); void late(plan); return await t.tag();", "`return this.p.at + key;`", "`late(plan)`"],
     ["a method that another of the class calls", TAGGER, "const t = new Tagger$(plan); void late(plan); return await t.twice();", "`return this.p.at + key;`", "`late(plan)`"],
     ["another run of it, given what the first one sets", `const bump$ = async (n: number, st: Plan) => { const key = await hash$("a"); st.n = n + 1; return key; };`, "await Promise.all([1, 2].map(async () => await bump$(plan.n, plan))); return plan.n;", "`st.n = n + 1`", "`plan.n`"],
+    ...([
+      ["a pattern takes out of it a number", `({ n }: Plan, st: Plan) => { await hash$("a"); st.n = n + 1; }`, "plan, plan", "`st.n = n + 1`", "`plan`"],
+      ["a pattern takes out what is in it", `({ st: { n }, put }: { st: Plan; put: (n: number) => void }) => { await hash$("a"); put(n + 1); }`, "{ st: plan, put: (n) => { plan.n = n; } }", "`put(n + 1)`", "`plan`"],
+      ["a pattern copies", `({ at, ...more }: Plan, st: Plan) => { await hash$("a"); st.n = more.n + at.length; }`, "plan, plan", "`st.n = more.n + at.length`", "`plan`"],
+      ["a parameter reads where it is given none", `(st: Plan, was = st.n) => { await hash$("a"); st.n = was + 1; }`, "plan", "`st.n = was + 1`", "`st.n`"],
+      ["a pattern reads where it is given none", `(st: Plan, { was = st.n }: { was?: number }) => { await hash$("a"); st.n = was + 1; }`, "plan, {}", "`st.n = was + 1`", "`st.n`"],
+    ] as const).map(([what, f, given, at, by]) => [`another run of it, where ${what}`, `const next$ = async ${f};`, `await Promise.all([1, 2].map(async () => await next$(${given}))); return plan.n;`, at, by] as const),
+    ["another run of it, where a pattern takes out a list that is replaced", `const next$ = async ({ all }: Kept, st: Kept) => { await hash$("a"); st.all = [...all, "x"]; };`, `const st: Kept = { all: [] }; await Promise.all([1, 2].map(async () => await next$(st, st))); return st.all.length;`, '`st.all = [...all, "x"]`', "`st`"],
+    ["another run of it, given what a getter makes", `class Shot$ { n = 0; get snap() { return { n: this.n }; } } const next$ = async (was: { n: number }, st: Shot$) => { await hash$("a"); st.n = was.n + 1; };`, "const st = new Shot$(); await Promise.all([1, 2].map(async () => await next$(st.snap, st))); return st.n;", "`st.n = was.n + 1`", "`st.snap`"],
+    ["another run of it, given what the first one sets, by a helper that waits first", `const bump$ = async (n: number, st: Plan) => { const key = await hash$("a"); st.n = n + 1; return key; }; const one$ = async (n: number, st: Plan) => { await turn(); return await bump$(n, st); };`, "await Promise.all([1, 2].map(async (n) => { for (let i = 0; i < n * 2; i++) await turn(); await one$(plan.n, plan); })); return plan.n;", "`st.n = n + 1`", "`plan.n`"],
   ];
   const AS_IT_WAS: readonly Row[] = [
     ["another object of the class", TAGGER, `const t = new Tagger$(plan); void late({ at: "q", n: 0 }); return await t.tag();`],
@@ -283,6 +294,10 @@ const looks = async (p: Plan, to: string[]) => { for (let i = 0; i < 3; i++) awa
     ["one that asks which it has seen", `const once$ = async (c: string, seen: Set<string>) => { const h = await hash$(c); if (seen.has(h)) return null; seen.add(h); return h; };`, `const seen = new Set<string>(); const all = await Promise.all(["a", "a"].map((c) => once$(c, seen))); return all.filter((h) => h !== null);`],
     ["one that is given it in an object", `const in$ = async (c: string, to: { out: string[] }) => { const h = await hash$(c); to.out.push(h); };`, `const kept = { out: [] as string[] }; await Promise.all(["a", "b"].map((c) => in$(c, { out: kept.out }))); return kept.out.sort();`],
     ["one that is given a function that keeps it", `const each$ = async (c: string, put: (h: string) => void) => { const h = await hash$(c); put(h); };`, `const out: string[] = []; await Promise.all(["a", "b"].map((c) => each$(c, (h) => out.push(h)))); return out.sort();`],
+    ["one below a helper that waits first", `const row$ = async (r: string, o: string[]) => { const h = await hash$(r); o.push(h); }; const one$ = async (r: string, o: string[]) => { await turn(); await row$(r, o); };`, `const o: string[] = []; await Promise.all(["a", "b"].map(async (u) => { await turn(); await one$(u, o); })); return o.sort();`],
+    ["one that takes out of an object what it fills", `const fill$ = async (c: string, { out, seen }: { out: string[]; seen: Set<string> }) => { const h = await hash$(c); if (!seen.has(h)) out.push(h); seen.add(h); };`, `const out: string[] = []; const seen = new Set<string>(); await Promise.all(["a", "b"].map((c) => fill$(c, { out, seen }))); return out.sort();`],
+    ["one that takes out what it fills, of an object that has a name", `const fill$ = async (c: string, { list }: { list: string[] }) => { const h = await hash$(c); list.push(h); };`, `const to = { list: [] as string[] }; await Promise.all(["a", "b"].map((c) => fill$(c, to))); return to.list.sort();`],
+    ["one that has a list where it is given none", `const own$ = async (c: string, out: string[] = []) => { const h = await hash$(c); out.push(h); return out; };`, `const out: string[] = []; await Promise.all(["a", "b"].map((c) => own$(c, out))); return out.sort();`],
     ["the other is given another object", TAG, `void late({ at: "q", n: 0 }); return await tag$(plan);`],
     ["the other is over", TAG, "await late(plan); return await tag$(plan);"],
     ["the other comes after it", TAG, "const t = await tag$(plan); await late(plan); return t;"],

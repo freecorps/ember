@@ -21,7 +21,7 @@
 import ts from "typescript";
 import { ActionCalls } from "./action-calls.ts";
 import { type Analysis, type FnNode, forEachDirect, isAsync, isFnNode, isSettle, LOGICAL, outerOf, paramsOf, skipOuter, writeOf } from "./analyze.ts";
-import type { Database, Left } from "./touches.ts";
+import { type Database, defaultsIn, type Left } from "./touches.ts";
 
 /** Where a variable is used: in `n`, by the name `d`, which the caller of that function may give another. */
 interface Use {
@@ -46,6 +46,8 @@ interface Run {
   early: () => Early;
   /** Nothing is waited for from its start on: it is of a function that becomes synchronous whole. So one is over before the next starts. */
   isAtOnce?: boolean | undefined;
+  /** The hash is in a helper that becomes synchronous: what a call above it only names is asked in what is called (`argsAtOnce`). */
+  isBelow?: boolean | undefined;
 }
 /** A call of a function, or one that it is given to. */
 interface Around {
@@ -188,7 +190,7 @@ export class Races {
       home?.body &&
       this.named(
         first(this.waitsOf(n), (at) => {
-          const run = { ...this.runAt(n, at, home), isAtOnce: true };
+          const run = { ...this.runAt(n, at, home), isAtOnce: true, isBelow: true };
           return this.held(run, this.startedBefore(at, home)) ?? this.higher(home, run);
         }),
       )
@@ -377,13 +379,13 @@ export class Races {
       if (found) return found;
       const early = once((): Early => {
         const { start, mid } = this.beforeOf(c, home);
-        const args = isCallee ? [run.isAtOnce ? this.argsAtOnce(c) : this.argsOf(c)] : [];
+        const args = isCallee ? [run.isBelow ? this.argsAtOnce(c, f) : this.argsOf(c)] : [];
         const own = given.early();
         // (What it does at its start comes after a wait, when its call does.)
         return isLate ? { mid: [...own.mid, ...own.start, mid, ...args], start: [start] } : { mid: own.mid, start: [...own.start, start, ...args] };
       });
       // (Of a run that waited before the call: what comes before that wait, all of them do first.)
-      const up = this.above(home, { late: given.late, early, isAtOnce: run.isAtOnce && !isLate }, seen);
+      const up = this.above(home, { late: given.late, early, isAtOnce: run.isAtOnce && !isLate, isBelow: run.isBelow }, seen);
       if (up) return up;
     }
     return undefined;
@@ -599,6 +601,8 @@ export class Races {
     const out = { mid: does(), start: does() };
     const wait = this.firstWait(at, home);
     for (let x = at; x !== home.body; x = x.parent) ts.forEachChild(x.parent, (y) => void (y.end <= x.pos && this.put(y, wait && y.end >= wait.end ? out.mid : out.start)));
+    // (`(st: St, was = st.n)`: it reads that as it is called. `{ n }` alone is asked of what the call has for it: `argsAtOnce`.)
+    for (const p of home.parameters) for (const e of [...(p.initializer ? [p.initializer] : []), ...defaultsIn(p.name)]) if (!this.isNaming(e)) this.put(e, out.start);
     return out;
   });
   /** What the call `c` is given, which runs before it. */
@@ -607,19 +611,46 @@ export class Races {
     for (const x of c.arguments) this.put(x, out);
     return out;
   });
-  /** The same, but for what only names an object: `out`, of `hashInto(chunk, i, out)`, is read and changed in there. */
-  private readonly argsAtOnce = kept((c: ts.CallExpression): Does => {
+  /** The same of a call of `f`, but for what only names an object: `out`, of `hashInto(chunk, i, out)`, is read and changed in there. */
+  private argsAtOnce(c: ts.CallExpression, f: FnNode): Does {
     const out = does();
-    for (const x of c.arguments) if (!this.isNaming(x)) this.put(x, out);
+    const params = paramsOf(f);
+    for (const [i, x] of c.arguments.entries()) {
+      const p = c.arguments.slice(0, i + 1).some(ts.isSpreadElement) ? undefined : params[i];
+      if (!this.isNaming(x) || (p && !p.dotDotDotToken && this.takesOut(p.name, x))) this.put(x, out);
+    }
     return out;
-  });
+  }
+  /**
+   * Whether the pattern `p` reads, of what it is given, something that may be another later: a text (`{ n }`), a member that is replaced
+   * (`{ all }`, with `st.all = [...]`), or a copy (`{ ...rest }`). `e`: what is given, where it is written in the call, `{ out, n: st.n }`: that is asked by `isNaming`.
+   */
+  private takesOut(p: ts.BindingName, e: ts.Expression | undefined): boolean {
+    if (ts.isIdentifier(p)) return false;
+    const x = e && skipOuter(e);
+    const { checker } = this.a;
+    const of = checker.getTypeAtLocation(x ?? p);
+    return p.elements.some((y, i) => {
+      if (ts.isOmittedExpression(y)) return false;
+      if (y.dotDotDotToken) return true;
+      if (ts.isArrayBindingPattern(p)) return !(x && ts.isArrayLiteralExpression(x)) || this.takesOut(y.name, x.elements[i]);
+      const key = y.propertyName ?? (y.name as ts.Identifier);
+      if (ts.isComputedPropertyName(key)) return true;
+      if (x && ts.isObjectLiteralExpression(x)) {
+        const m = x.properties.find((q) => q.name && ts.isPropertyName(q.name) && !ts.isComputedPropertyName(q.name) && q.name.text === key.text);
+        return !!m && this.takesOut(y.name, ts.isPropertyAssignment(m) ? m.initializer : ts.isShorthandPropertyAssignment(m) ? m.name : undefined);
+      }
+      const t = checker.getTypeAtLocation(y);
+      return (this.db.isPlainValue(y) && !t.getCallSignatures().length) || this.db.isSetSomewhere(key.text, of, t) || this.takesOut(y.name, undefined);
+    });
+  }
   private isNaming(e: ts.Expression): boolean {
     const x = skipOuter(ts.isSpreadElement(e) ? e.expression : e);
     if (isFnNode(x) || x.kind === ts.SyntaxKind.ThisKeyword) return true;
     if (this.db.isPlainValue(x) && !ts.isIdentifier(x)) return ts.isLiteralExpression(x);
     if (ts.isSpreadElement(e)) return false;
     if (ts.isIdentifier(x)) return !((d) => d && this.a.reassigned(d))(this.a.declOf(x));
-    if (ts.isPropertyAccessExpression(x)) return this.isNaming(x.expression) && !this.db.isSetSomewhere(x);
+    if (ts.isPropertyAccessExpression(x)) return this.isNaming(x.expression) && !this.db.isSetSomewhere(x.name.text, this.a.checker.getTypeAtLocation(x.expression), this.a.checker.getTypeAtLocation(x));
     if (ts.isArrayLiteralExpression(x)) return x.elements.every((y) => this.isNaming(y));
     return ts.isObjectLiteralExpression(x) && x.properties.every((p) => (ts.isPropertyAssignment(p) ? !ts.isComputedPropertyName(p.name) && this.isNaming(p.initializer) : ts.isShorthandPropertyAssignment(p) ? this.isNaming(p.name) : isFnNode(p)));
   }

@@ -996,14 +996,13 @@ export class Database {
     const t = checker.getTypeAtLocation(x);
     return this.isLibrary(checker.getResolvedSignature(x)?.declaration) && !partsOf(t).some((y) => isOpen(y) || !!checker.getPropertyOfType(checker.getApparentType(y), "then")) && !x.arguments?.some((e) => ts.isSpreadElement(e) || checker.getTypeAtLocation(e).getCallSignatures().length > 0);
   }
-  /** Whether some code of the app may give the member `x` another value: `desk.rows = rows`, `desk[key] = rows`. */
-  isSetSomewhere(x: ts.PropertyAccessExpression): boolean {
+  /** Whether some code of the app may give the member `name`, a `t`, of an `of` another value: `desk.rows = rows`, `desk[key] = rows`, or `get rows() { ... }`. */
+  isSetSomewhere(name: string, of: ts.Type, t: ts.Type): boolean {
     const { members, defined } = this.written;
     const { checker } = this.a;
-    const [of, t] = [checker.getTypeAtLocation(x.expression), checker.getTypeAtLocation(x)];
     // (`out[id] = hash`, of a text, sets no list.)
-    const isSet = (m: ts.Node): boolean => defined.get(m)?.some((y) => this.isAlike(y, of)) || (isWrittenTo(m) && this.isAlike(checker.getTypeAtLocation(m.expression), of) && this.isAlike(checker.getTypeAtLocation(m), t));
-    return [x.name.text, ANY_NAME].some((k) => members.get(k)?.some(isSet));
+    const isSet = (m: ts.Node): boolean => (ts.isGetAccessor(m) && this.mayBe(m.parent, of)) || defined.get(m)?.some((y) => this.isAlike(y, of)) || (isWrittenTo(m) && this.isAlike(checker.getTypeAtLocation(m.expression), of) && this.isAlike(checker.getTypeAtLocation(m), t));
+    return [name, ANY_NAME].some((k) => members.get(k)?.some(isSet));
   }
   /** By its type: a text, a number, a function. Nobody changes it. */
   isPlainValue(n: ts.Node): boolean {
@@ -6149,7 +6148,7 @@ const isObjectMade = (e: ts.Expression): boolean => ts.isObjectLiteralExpression
 /** `hooks.note = ...`, among the members of a name. */
 const isWrittenTo = (m: ts.Node): m is ts.PropertyAccessExpression | ts.ElementAccessExpression => ts.isPropertyAccessExpression(m) || ts.isElementAccessExpression(m);
 /** The values that a pattern gives where there is none: `{ at = next() }`. */
-function defaultsIn(n: ts.BindingName): ts.Expression[] {
+export function defaultsIn(n: ts.BindingName): ts.Expression[] {
   return ts.isIdentifier(n) ? [] : n.elements.flatMap((x) => (ts.isBindingElement(x) ? [...(x.initializer ? [x.initializer] : []), ...defaultsIn(x.name)] : []));
 }
 /** Whether `d` is a parameter of the function of which `n` is the body. */
