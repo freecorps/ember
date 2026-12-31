@@ -249,6 +249,24 @@ describe("a rate limited token source", () => {
     s.c.close();
   });
 
+  it("a revoked token is asked for again after the wait also in a client that renews none ahead of time", async () => {
+    let revoked = false;
+    const s = start(() => mint("ana", 900), { refreshAuthBeforeExpiryMs: false }, { revoked: () => revoked });
+    s.open();
+    await pass(S);
+    s.asked.length = 0;
+    s.answer = limited(70);
+    revoked = true;
+    s.server.revokeSockets();
+    // (Longer than a revoked socket goes on trying.)
+    await pass(69 * S);
+    expect(s.asked).toEqual([1]);
+    s.answer = () => null;
+    await pass(5 * S);
+    expect([s.asked.length, s.auth.getSnapshot().status, s.value]).toEqual([2, "unauthenticated", null]);
+    s.c.close();
+  });
+
   it("a socket that waited with the source opens as soon as another one answers, not after its own backoff", async () => {
     const s = start(limited(600), { backoff: { initialMs: 20 * S, maxMs: 20 * S }, random: () => 1 });
     s.open();

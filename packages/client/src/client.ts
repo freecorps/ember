@@ -2075,14 +2075,15 @@ export class EmberClient {
     if (this.refreshTimer) clearTimeout(this.refreshTimer);
     this.refreshTimer = null;
     const before = this.options.refreshAuthBeforeExpiryMs ?? 30_000;
-    if (before === false || !token || this.closed) return;
-    const end = this.endOf(token);
-    // Rate limited: whoever asked wanted another one than this, so the source is asked again as soon as it may be.
+    if (!token || this.closed) return;
+    const end = before === false ? null : this.endOf(token);
+    // Rate limited: whoever asked wanted another one than this, so the source is asked again as soon as it may be (also
+    // where no token is renewed ahead of time).
     const waits = this.sourceWait() > 0;
     if (end === null && !waits) return;
     // Same token again from a due refresh (a fetcher caching it until closer to `exp`): 2 s, 4 s, ... up to 30 s,
     // instead of asking every second; a new token resets it.
-    this.askLater(Math.max(1_000, this.refreshBackoff(), waits ? 0 : end! - Date.now() - before));
+    this.askLater(Math.max(1_000, this.refreshBackoff(), waits ? 0 : end! - Date.now() - (before || 0)));
   }
 
   private refreshBackoff(): number {
