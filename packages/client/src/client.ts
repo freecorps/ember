@@ -605,6 +605,12 @@ interface Conn {
   lastToken?: string | null | undefined;
   /** The server refused `lastToken` and the source had nothing newer: any other token goes out as soon as it is known. */
   tokenRefused?: boolean;
+  /**
+   * From an `auth` of the same user with other claims until the shard takes a token that grants what the last one does:
+   * each `auth` that is out, with the marker behind it (none before a channel wants to know, or another `auth` goes). Refused,
+   * the shard goes on with the claims before (#807): no channel is in on those. `error`: the refusal of the last one.
+   */
+  claims?: { asks: Array<{ mark: string | undefined; grants: string; refused?: EmberError }>; error?: EmberError | undefined } | undefined;
   /** The last token refused here, how often in a row, and until when it is not tried again (`accepted`). */
   bad?: { token: string; times: number; until: number } | undefined;
   /** `authGen` when the current attempt to connect began: whose source its token was asked of. */
@@ -1063,9 +1069,11 @@ export class EmberClient {
     release: (shard) => this.release(shard),
     ready: (shard) => {
       const c = this.conns.get(shard);
-      return c?.ready && c.ws ? { ephemeral: c.ephemeral === true, foreign: this.foreign(c) } : null;
+      return c?.ready && c.ws ? { ephemeral: c.ephemeral === true, foreign: this.foreign(c) || !!c.claims, refused: this.foreign(c) ? undefined : c.claims?.error } : null;
     },
-    ask: () => {
+    ask: (shard) => {
+      const c = this.conns.get(shard);
+      if (c && !this.foreign(c)) return this.markClaims(c);
       // (Not ahead of a retry that waits: `setState` may come at every move.)
       const retries = this.refreshMisses > 0 && (this.refreshTimer !== null || this.refreshOwed);
       if (!retries && this.authFetcher && !this.tokenKnown && !this.tokenInFlight) void this.reauthAll();
@@ -2225,16 +2233,25 @@ export class EmberClient {
     const first = renewal ? this.pending.filter((p) => p.record.shard === conn.shard && (p.out || conn.first?.has(p))) : [];
     conn.first = new Set(first);
     const { gen } = conn;
+    const claims = renewal && (other || conn.claims) ? (conn.claims ?? { asks: [] }) : undefined;
+    // (So that a refusal is told apart from one of the next.)
+    if (claims) this.markClaims(conn);
     if (out) this.send(conn, { t: "auth", token: null });
     this.send(conn, { t: "auth", token });
     // (Whether a renewed token is good, nothing else says: no write waits for it.)
     const proof = renewal && this.options.retryRefusedAuth;
-    const mark = proof || first.some((p) => p.out) ? this.marker(conn) : undefined;
+    const mark = proof || (claims && (conn.claims || this.chans.has(conn.shard))) || first.some((p) => p.out) ? this.marker(conn) : undefined;
     conn.past = mark;
     conn.proof = proof ? [mark!, token] : undefined;
     // (A tab's socket through its leader closes itself instead, for another user's.)
     if (gen !== conn.gen) return;
-    // Channels join again after it, as who the socket runs as now (a renewed token: those the shard refused).
+    if (claims) {
+      claims.asks.push({ mark, grants: accessKey(token) });
+      claims.error = undefined;
+    }
+    conn.claims = claims;
+    // Channels join again after it, as who the socket runs as now (a renewed token: those the shard refused; one with other
+    // claims: once the shard has taken it, `claimsAnswered`).
     this.chans.onAuth(conn.shard, other);
     for (const sub of subs) this.sendSub(conn, sub);
     if (kept) this.askAgain(conn);
@@ -2328,7 +2345,7 @@ export class EmberClient {
       for (const p of conn.first ?? []) if (p.out) conn.first!.delete(p);
       this.sendHeld(conn);
     }
-    if (id === proof?.[0] || id === past) return true;
+    if (this.claimsAnswered(conn, id) || id === proof?.[0] || id === past) return true;
     if (id === fence) conn.fence = undefined;
     else if (next) {
       const sub = conn.qids.get(id);
@@ -2339,10 +2356,34 @@ export class EmberClient {
     return id === fence || id === next?.mark;
   }
 
+  /** Asks the shard whether it has taken the last `auth` with other claims, if nothing does yet. */
+  private markClaims(conn: Conn): void {
+    const last = conn.claims?.asks.at(-1);
+    if (last) last.mark ??= this.marker(conn);
+  }
+
+  /** The marker behind an `auth` with other claims (`Conn.claims`): the shard has taken that one by now, or refused it. */
+  private claimsAnswered(conn: Conn, id: string): boolean {
+    const { claims } = conn;
+    const at = claims?.asks.findIndex((a) => a.mark === id) ?? -1;
+    if (!claims || at < 0) return false;
+    const { refused, grants } = claims.asks.splice(0, at + 1)[at]!;
+    if (!refused && grants === accessKey(conn.lastToken ?? null)) {
+      conn.claims = undefined;
+      this.chans.onAuth(conn.shard, true);
+    } else if (refused && !claims.asks.length) this.chans.keepOut(conn.shard, (claims.error = refused));
+    return true;
+  }
+
   /** The shard refused the token of an `auth`. */
   private authRefusal(conn: Conn, m: Extract<ServerMessage, { t: "err" }>, err: EmberError): void {
     // One replaced since: nobody waits for it.
     if (conn.fence !== undefined || conn.lastToken === null) return;
+    // (In order: the answers to the ones before it are here.)
+    const { claims } = conn;
+    const ask = claims?.asks[0];
+    if (ask) ask.refused = err;
+    if (claims && ask && !ask.mark) claims.error = claims.asks.pop()!.refused;
     const asked = conn.next;
     conn.next = conn.proof = undefined;
     if (asked) conn.unsure = false;
@@ -4379,7 +4420,7 @@ export class EmberClient {
     conn.authRefused = undefined; // the next socket subscribes everything again
     conn.batchPipelined = undefined;
     conn.lastToken = undefined;
-    conn.as = conn.next = conn.fence = conn.doubt = undefined;
+    conn.as = conn.next = conn.fence = conn.doubt = conn.claims = undefined;
     conn.unsure = false;
     conn.tokenRefused = false;
     if (conn.revokedTimer) clearTimeout(conn.revokedTimer);

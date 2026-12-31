@@ -79,11 +79,15 @@ export interface ChannelHost {
   release(shard: string): void;
   /**
    * `ready` (with whether the shard speaks "ephemeral"), or null while there is no ready socket. `foreign`: the token
-   * source was replaced, and the socket does not run with the new one's token yet.
+   * source was replaced, and the socket does not run with the new one's token yet; or the current token has other claims
+   * than the one that the shard took last. `refused`: the shard did not take that token.
    */
-  ready(shard: string): { ephemeral: boolean; foreign: boolean } | null;
-  /** A channel waits for the token of the source given to `setAuth`: it is asked for, if nothing is about to do that. */
-  ask(): void;
+  ready(shard: string): { ephemeral: boolean; foreign: boolean; refused?: EmberError | undefined } | null;
+  /**
+   * A channel of the shard waits for the token of the source given to `setAuth`, or for the shard to take the current one:
+   * the source or the shard is asked, if nothing is about to do that.
+   */
+  ask(shard: string): void;
   /** Whom the shard's socket runs as, for `mine`. */
   as(shard: string): unknown;
   /** Whether that is who the client is signed in as now (or signed out). */
@@ -260,8 +264,9 @@ export class Channels {
     const r = this.host.ready(e.shard);
     if (!r) return;
     if (!r.ephemeral) return this.unsupported(e);
+    if (r.refused) return this.refuse(e, r.refused);
     // It would go out as the user before: `onAuth` sends it.
-    if (r.foreign) return this.host.ask();
+    if (r.foreign) return this.host.ask(e.shard);
     const ref = this.nextRef++;
     this.host.send(e.shard, e.state ? { t: "join", ch: e.name, state: e.state.v, ref } : { t: "join", ch: e.name, ref });
     e.asked = { ref, state: e.state };
@@ -281,6 +286,29 @@ export class Channels {
     if (!STATE_REFUSALS.has(code) || !asked.state || e.state !== asked.state) return false;
     e.state = e.accepted;
     return true;
+  }
+
+  /** Not in, for `error`. */
+  private refuse(e: Entry, error: EmberError): void {
+    if (e.status === "refused" && e.error === error) return;
+    e.status = "refused";
+    e.error = error;
+    e.self = null;
+    e.byId.clear();
+    e.members = EMPTY;
+    this.notify(e);
+  }
+
+  /**
+   * The shard refused the current token and goes on with the claims before it (#807): no channel is in under those, until
+   * it takes another one (`onAuth`). The shard has the member in its rooms yet: it leaves them.
+   */
+  keepOut(shard: string, error: EmberError): void {
+    for (const e of [...(this.byShard.get(shard) ?? [])]) {
+      if (e.status === "closed" || e.status === "unsupported") continue; // (left by who was told of another one)
+      this.host.send(shard, { t: "leave", ch: e.name });
+      this.refuse(e, error);
+    }
   }
 
   /** Too many joins at once: again a second later (and then every second until the shard's socket is ready again). */
@@ -377,7 +405,7 @@ export class Channels {
   }
 
   /**
-   * The socket runs with the token of now: an `auth` went out, or the one it had is the new source's too. Refused channels
+   * The socket runs with the token of now: an `auth` went out (one with other claims of the same user: and the shard took it), or the one it had is the new source's too. Refused channels
    * try again, those that waited for it (`pause`) join, and a refusal of a join still waiting for its answer is tried
    * again when it comes. `other`: it runs as someone else (or nobody) from this `auth` on. Every channel joins again, and
    * what the shard sent before it ran the `auth` is not taken: it may be for the user before only.
@@ -475,12 +503,7 @@ export class Channels {
         }
         e.sentGen = null;
         const reverted = this.refused(e, m.ref, m.code);
-        e.status = "refused";
-        e.error = new EmberError(m.code, m.message);
-        e.self = null;
-        e.byId.clear();
-        e.members = EMPTY;
-        this.notify(e);
+        this.refuse(e, new EmberError(m.code, m.message));
         // Its state refused (an update made offline, say): in again with the one the shard last accepted.
         if (reverted) this.sendJoin(e);
         else if (m.code === "rate_limited") this.retryLater(e);
