@@ -9,7 +9,7 @@ import { api, ApiError, path } from "../api.ts";
 import { TimeChart } from "../chart.tsx";
 import { ago, fmtBytes, fmtNum, fmtPct, fmtTime, windowLabel, windows } from "../format.ts";
 import { href, useApi, useSession } from "../hooks.ts";
-import { askShard, markOpened, type ShardState } from "../shard-gate.tsx";
+import { askShard, markOpened, type ShardState, ShardUnlisted, unlistedTitle } from "../shard-gate.tsx";
 import { Badge, ConfirmDialog, Dialog, Empty, JsonView, Loading, Mono, Problem, Section, Table } from "../ui.tsx";
 import { limitWarnings, seriesPeaks } from "../../metrics-sql.ts";
 import type { FunctionRow, Project } from "./types.ts";
@@ -339,12 +339,12 @@ function Runner({ project, env, info, url }: { project: string; env: string; inf
       setPending(null);
     }
   };
-  /** Runs now, or after a confirmation: a write on a protected environment, and a shard that the run would create. */
+  /** Runs now, or after a confirmation: a write on a protected environment, and a shard that the run may create. */
   const start = async (input: RunInput) => {
     setBusy(true);
     const state = await askShard({ project, env, shard: input.shard });
     setBusy(false);
-    if ((writes && s.isProtected(env)) || state === "new" || state === "unknown") {
+    if ((writes && s.isProtected(env)) || state !== "open") {
       setPending({ ...input, state });
       setConfirming(true);
     } else void run(input);
@@ -484,8 +484,8 @@ function Runner({ project, env, info, url }: { project: string; env: string; inf
       {/* Outside the form: the dialog has its own form, and forms do not nest. */}
       <ConfirmDialog open={confirming} title={`Run ${info.name} on ${env}?`} confirmLabel={`Run ${info.type}`} busy={busy} onCancel={() => (setConfirming(false), setPending(null))} onConfirm={() => {
         if (!pending) return;
-        const { state: _, ...input } = pending;
-        markOpened({ project, env, shard: input.shard });
+        const { state, ...input } = pending;
+        if (state !== "open") markOpened({ project, env, shard: input.shard });
         void run(input);
       }}>
         <p>
@@ -493,12 +493,12 @@ function Runner({ project, env, info, url }: { project: string; env: string; inf
           {s.isProtected(env) ? " in a protected environment" : ""}
           {pending?.as ? <> as <Mono>{pending.as.subject}</Mono></> : null}. It is recorded in the audit log.
         </p>
-        {pending?.state === "new" && (
-          <p>
-            <strong>That shard does not exist yet:</strong> the run creates it, with an entry in the shard catalog that stays.
-          </p>
+        {pending && pending.state !== "open" && (
+          <>
+            <strong>{unlistedTitle(pending.shard, pending.state)}</strong>
+            <ShardUnlisted shard={pending.shard} state={pending.state} />
+          </>
         )}
-        {pending?.state === "unknown" && <p>The shard catalog did not say whether that shard exists: if it does not, the run creates it.</p>}
       </ConfirmDialog>
       <Dialog open={!!snippet} onClose={() => setSnippet(null)} title={`${info.name} as ${snippet?.title ?? ""}`} wide>
         <div className="dialog-body">

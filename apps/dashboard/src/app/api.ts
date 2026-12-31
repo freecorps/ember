@@ -30,9 +30,22 @@ export const session = {
 
 type Json = Record<string, unknown>;
 
+/** The shards that a user of this tab said to open though the project does not declare their kind and its catalog does not list them, and those that the registry lists. */
+const unlisted = new Set<string>();
+const shardId = (project: unknown, env: unknown, shard: unknown) => `${String(project)}/${String(env)}/${String(shard)}`;
+export const openUnlisted = (s: { project: string; env: string; shard: string }) => void unlisted.add(shardId(s.project, s.env, s.shard));
+/** The header that says so (the Worker's `UNLISTED_HEADER`), when it is true of every shard that the request names, in its query or its body. */
+function unlistedHeader(path: string, body?: unknown): Record<string, string> {
+  if (!unlisted.size) return {};
+  const q = new URL(path, "http://x").searchParams;
+  const b = body && typeof body === "object" ? (body as Json) : {};
+  const shards = [...q.getAll("shard"), ...(typeof b.shard === "string" ? [b.shard] : [])];
+  return shards.length && shards.every((s) => unlisted.has(shardId(b.project ?? q.get("project"), b.env ?? q.get("env"), s))) ? { "x-ember-unlisted": "1" } : {};
+}
+
 /** Every request of the page. It follows no redirect: the token, and what is written, would go to another address. */
-async function send(path: string, init: RequestInit): Promise<Response> {
-  const res = await fetch(path, { ...init, credentials: "same-origin", redirect: "manual" });
+async function send(path: string, init: Omit<RequestInit, "headers"> & { headers: Record<string, string> }, body?: unknown): Promise<Response> {
+  const res = await fetch(path, { ...init, headers: { ...init.headers, ...unlistedHeader(path, body) }, credentials: "same-origin", redirect: "manual" });
   if (res.type === "opaqueredirect") throw new Error("it answered with a redirect: reload the page to sign in again");
   return res;
 }
@@ -46,7 +59,7 @@ async function call<T>(method: "GET" | "POST", path: string, body?: unknown): Pr
   }
   let res: Response;
   try {
-    res = await send(path, { method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+    res = await send(path, { method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) }, body);
   } catch (e) {
     throw new ApiError(0, "network", `could not reach the dashboard (${(e as Error).message})`);
   }

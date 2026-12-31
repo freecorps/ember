@@ -218,6 +218,10 @@ export function sqlForAudit(sql: string): string {
   return `${sql.slice(0, end)}…`;
 }
 
+/** The header of a page that was told to open a shard which the project's catalog does not list (`src/app/api.ts`). */
+const UNLISTED_HEADER = "x-ember-unlisted";
+const unlisted = (c: Ctx) => (c.request.headers.get(UNLISTED_HEADER) === "1" ? { unlisted: true } : {});
+
 async function targetOf(c: Ctx, feature: string): Promise<{ target: Target } | Response> {
   const s = scope(c.q);
   if (s instanceof Response) return s;
@@ -225,7 +229,7 @@ async function targetOf(c: Ctx, feature: string): Promise<{ target: Target } | R
   const target = await environment(c.env.REGISTRY, s.project, s.env);
   if (!target) return err(404, "not_found", `${s.project}/${s.env} is not in the registry`);
   const old = await requireFeature(c.env, target, feature, c.fetch);
-  return old ?? { target };
+  return old ?? { target: { ...target, ...unlisted(c) } };
 }
 
 /** GET passthrough to a runtime admin endpoint, forwarding only the listed query parameters. */
@@ -465,7 +469,8 @@ export const ROUTES: Route[] = [
         if (target) {
           const qs = new URLSearchParams();
           for (const r of shards.slice(0, 50)) qs.append("shard", r.shard);
-          const res = await projectAdmin(c.env, target, `/api/_ember/status?${qs}`, c.fetch);
+          // (The registry lists them.)
+          const res = await projectAdmin(c.env, { ...target, unlisted: true }, `/api/_ember/status?${qs}`, c.fetch);
           status = res.ok ? await res.json() : { ok: false, status: res.status, error: (await res.text()).slice(0, 500) };
         }
       }
@@ -1310,8 +1315,9 @@ async function write(route: WriteRoute, c: Ctx): Promise<Response> {
   if (body instanceof Response) return body;
   const plan = route.plan(body);
   if (plan instanceof Response) return plan;
-  const target = await environment(db, plan.project, plan.env);
-  if (!target) return err(404, "not_found", `${plan.project}/${plan.env} is not in the registry`);
+  const found = await environment(db, plan.project, plan.env);
+  if (!found) return err(404, "not_found", `${plan.project}/${plan.env} is not in the registry`);
+  const target = { ...found, ...unlisted(c) };
   const old = await requireFeature(c.env, target, route.feature, c.fetch);
   if (old) return old;
   let destructive = route.destructive;

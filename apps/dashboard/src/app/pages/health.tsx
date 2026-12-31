@@ -3,7 +3,7 @@
 // older schema, and their live migration status is asked for only on demand ("Check live status").
 
 import { useState, type ReactNode } from "react";
-import { path } from "../api.ts";
+import { openUnlisted, path } from "../api.ts";
 import { blobBacklogText, fmtNum, fmtPct, short, windowLabel, windows } from "../format.ts";
 import { href, useApi, useSession } from "../hooks.ts";
 import { Badge, Empty, Loading, Meter, Mono, Problem, Section, Stat, Table } from "../ui.tsx";
@@ -26,7 +26,11 @@ export function migrationState(st: StatusBody["shards"][number] | undefined): { 
 /** `/api/status` for several shards (one request; the project wakes each one it names). */
 export function statusPath(project: string, env: string, shards: string[]): string {
   const q = new URLSearchParams({ project, env });
-  for (const s of shards) q.append("shard", s);
+  for (const shard of shards) {
+    q.append("shard", shard);
+    // (They come from the registry: each exists, whatever the project's own catalog says.)
+    openUnlisted({ project, env, shard });
+  }
   return `/api/status?${q}`;
 }
 
