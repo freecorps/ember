@@ -71,6 +71,7 @@ const RUNTIME_WEIGHTS: Record<string, number> = {
   "test/due-model/due-bugs.test.ts": 11,
   "test/files.test.ts": 11,
   "test/file-changes.test.ts": 14,
+  "test/signed-urls.test.ts": 12,
   "test/scheduler.test.ts": 11,
   "test/auth-session-events.test.ts": 10,
   "test/directory-root-loss.test.ts": 10,

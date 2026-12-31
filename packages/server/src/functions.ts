@@ -691,7 +691,8 @@ type DispatchDef = { dispatch?: "queue" | "shard"; leaseMs?: number; atMostOnce?
 type RetainDef = { retainMs?: 0 };
 /**
  * Edge cache of a public query's anonymous `GET /api/query/<fn>` (see `RegisteredFunction.cache`): fresh for `maxAge`
- * seconds (1 to 1 year), then served stale for `swr` seconds more (default 0) while it is refreshed.
+ * seconds (1 to 1 year), then served stale for `swr` seconds more (default 0) while it is refreshed. An answer with a signed URL
+ * (`getUrl`) is kept no longer than that is good.
  */
 export type QueryCache = { readonly maxAge: number; readonly swr?: number };
 /** `cache` only on public queries (an internal one throws at definition too, for JavaScript callers). */

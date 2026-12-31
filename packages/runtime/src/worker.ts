@@ -814,11 +814,11 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     const run = async (identity: Identity | null) => {
       reached(shard);
       const t0 = performance.now();
-      const out = await rpc<MutationOutcome | null>(call, () => ask(fnName, "query", identity, () => stub(env, shard).query(shard, fnName, args, identity, false, { caller: true, ...callerVersion(env) })));
+      const out = await rpc<MutationOutcome | null>(call, () => ask(fnName, "query", identity, () => stub(env, shard).query(shard, fnName, args, identity, false, { caller: true, until: true, ...callerVersion(env) })));
       if (!out) return null;
       recordCall(env, "query", fnName, shard, out, performance.now() - t0);
-      const { metrics: _m, behind, ...reply } = out;
-      return { ok: out.ok, body: stringify(reply), again: behind ? retryAfterOf(out) : null };
+      const { metrics: _m, behind, until, ...reply } = out;
+      return { ok: out.ok, body: stringify(reply), again: behind ? retryAfterOf(out) : null, cache: until === undefined ? cache : cacheUntil(cache, until - Date.now()) };
     };
     const send = (body: string, ok: boolean, headers: Record<string, string>, again: string | null = null) =>
       new Response(body, { status: ok ? 200 : again ? 503 : 400, headers: { "content-type": "application/json", ...(again ? { "retry-after": again } : {}), ...headers } });
@@ -843,21 +843,23 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     // key of this isolate, so no copy written by other code is ever served (fewer hits, never stale code).
     const version = codeVersionOf(env) ?? (isolateVersion ??= `isolate-${manifest.version}-${crypto.randomUUID()}`);
     const key = new Request(`${url.origin}/__ember/query-cache/${encodeURIComponent(fnName)}?shard=${encodeURIComponent(shard)}&args=${encodeURIComponent(stringify(canonical(args)))}&v=${encodeURIComponent(version)}`);
-    const swr = cache.swr ?? 0;
-    /** Writes the copy; the promise settles (never rejects) once the cache has it (or refused it). */
-    const store = (body: string): Promise<void> => {
-      if (!edge) return Promise.resolve();
-      const copy = new Response(body, { headers: { "content-type": "application/json", "cache-control": `public, max-age=${cache.maxAge + swr}`, [CACHED_AT]: String(Date.now()) } });
+    /** Writes the copy, for the time that it is good for (`of`); the promise settles (never rejects) once the cache has it (or refused it). */
+    const store = (body: string, of: QueryCache): Promise<void> => {
+      const seconds = of.maxAge + (of.swr ?? 0);
+      if (!edge || !seconds) return Promise.resolve();
+      const copy = new Response(body, { headers: { "content-type": "application/json", "cache-control": `public, max-age=${seconds}`, [CACHED_AT]: String(Date.now()), ...(of === cache ? {} : { [CACHED_FOR]: String(seconds) }) } });
       return edge.put(key, copy).catch(() => undefined);
     };
-    const answer = (body: string, state: "HIT" | "STALE" | "MISS", ageS: number) =>
-      send(body, true, { "cache-control": publicCacheControl(cache), vary: QUERY_CACHE_VARY, "x-ember-cache": state, age: String(Math.max(0, Math.floor(ageS))) });
+    const answer = (body: string, state: "HIT" | "STALE" | "MISS", ageS: number, of: QueryCache) =>
+      send(body, true, { "cache-control": publicCacheControl(of), vary: QUERY_CACHE_VARY, "x-ember-cache": state, age: String(Math.max(0, Math.floor(ageS))) });
     if (edge) {
       const hit = await edge.match(key).catch(() => undefined);
       if (hit) {
         const age = (Date.now() - Number(hit.headers.get(CACHED_AT) ?? 0)) / 1000;
-        if (age < cache.maxAge) return answer(await hit.text(), "HIT", age);
-        if (age < cache.maxAge + swr) {
+        const seconds = hit.headers.get(CACHED_FOR);
+        const of = seconds === null ? cache : cacheUntil(cache, Number(seconds) * 1000);
+        if (age < of.maxAge) return answer(await hit.text(), "HIT", age, of);
+        if (age < of.maxAge + (of.swr ?? 0)) {
           if (!refreshing.has(key.url)) {
             refreshing.add(key.url);
             // The mark stays until the new copy is in the cache (a stale hit meanwhile starts no second refresh), and
@@ -870,7 +872,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
                     // (Too many asked: the copy stays for the next one to refresh.)
                     if (no) return void (no.code === "shard_refused" && (await edge.delete(key)));
                     const r = (await run(null))!;
-                    if (r.ok) await store(r.body);
+                    if (r.ok) await store(r.body, r.cache);
                   },
                   // (The app's own function threw: told, though this caller has an answer. The shard's failures stay silent.)
                   (e: unknown) => void failed(request, env, ctx, e),
@@ -879,7 +881,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
                 .finally(() => refreshing.delete(key.url)),
             );
           }
-          return answer(await hit.text(), "STALE", age);
+          return answer(await hit.text(), "STALE", age, of);
         }
       }
     }
@@ -888,8 +890,8 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     if (no) return no;
     const r = (await run(null))!;
     if (!r.ok) return send(r.body, false, { "cache-control": "no-store" }, r.again);
-    ctx.waitUntil(store(r.body));
-    return answer(r.body, "MISS", 0);
+    ctx.waitUntil(store(r.body, r.cache));
+    return answer(r.body, "MISS", 0, r.cache);
   };
 
   const worker: EmberWorker = {
@@ -1603,6 +1605,16 @@ const QUERY_CACHE_VARY = "authorization, cookie, x-ember-shard";
 const publicCacheControl = (c: QueryCache) => `public, max-age=${c.maxAge}${c.swr ? `, stale-while-revalidate=${c.swr}` : ""}`;
 /** Header of the edge copy: when it was computed (ms), for its age (the Cache API keeps it `maxAge + swr`). */
 const CACHED_AT = "x-ember-cached-at";
+/** Header of an edge copy with signed URLs that end before `maxAge + swr`: for how many seconds it is good. */
+const CACHED_FOR = "x-ember-cached-for";
+/** `c`, for a value that is good for `ms` more: no copy is fresh or stale for longer (#1155). */
+function cacheUntil(c: QueryCache, ms: number): QueryCache {
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  if (c.maxAge + (c.swr ?? 0) <= seconds) return c;
+  const maxAge = Math.min(c.maxAge, seconds);
+  const swr = seconds - maxAge;
+  return { maxAge, ...(swr ? { swr } : {}) };
+}
 
 /** `resume` of a `POST /api/query` body (the value the caller holds): `{ version, epoch, ik }`, else ignored. */
 function resumeOf(r: unknown): { resume: { version: number; epoch: string; ik: string } } | undefined {

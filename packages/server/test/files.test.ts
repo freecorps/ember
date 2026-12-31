@@ -27,7 +27,7 @@ import {
   type UnreferencedFiles,
   type UploadTicket,
 } from "../src/index.ts";
-import { DEFAULT_URL_TTL_S, FILES_DDL, GC_RETRY_MS, ORPHAN_CLAIM_MS, signedCacheControl, signedWindow, URL_TIME_WINDOW_MS } from "../src/files.ts";
+import { DEFAULT_URL_TTL_S, FILES_DDL, GC_RETRY_MS, ORPHAN_CLAIM_MS, signedCacheControl, signedRead, signedWindow, URL_TIME_WINDOW_MS } from "../src/files.ts";
 
 const SHA = "a".repeat(64);
 const SHA2 = "b".repeat(64);
@@ -782,6 +782,25 @@ describe("signedWindow: how long one file has one URL (#1040)", () => {
   test("a presigned R2 URL lasts 7 days at most, so one of 7 days is short by the window", () => {
     expect(signedWindow(at, 7 * 86_400, true).seconds).toBe(7 * 86_400);
     expect(window(7 * 86_400, true)).toEqual({ same: 14, least: 7 * 86_400 - 14 * 3600 });
+  });
+
+  test("when a value with it is made again: before it ends, never in the window that it is from, and with those that are due soon (#1155)", () => {
+    for (const s3 of [false, true]) {
+      for (const ttl of [0.5, 1, 59, 60, 600, 3600, 5000, 86_400, 6 * 86_400, 7 * 86_400, 8 * 86_400]) {
+        const w = signedWindow(at, ttl, s3);
+        for (const now of [w.from, w.from + 1, w.from + w.window * 500, w.from + w.window * 1000 - 1]) {
+          const r = signedRead(now, ttl, s3);
+          const end = w.from + w.seconds * 1000;
+          expect([r.at, r.from]).toEqual([now, w.from]);
+          expect(r.due, `${ttl}`).toBeLessThan(end);
+          expect(r.due - r.early).toBe(end - r.due);
+          expect(r.due).toBeGreaterThan(now);
+          // Another URL by then, so nothing is made again for the same one.
+          for (const again of [r.early, r.due]) expect(signedWindow(again, ttl, s3).from).toBeGreaterThan(w.from);
+        }
+      }
+    }
+    expect(signedRead(at, 3600)).toMatchObject({ due: signedWindow(at).from + 3_600_000 });
   });
 
   test("the cache may keep the answer for the whole hours that the URL has left, and for one at least", () => {

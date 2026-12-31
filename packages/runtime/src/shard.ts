@@ -191,6 +191,7 @@ import { forgetLineage, GROUP_MAX_BYTES, GROUP_MAX_ROWS, layoutCommitted, layout
 import { cacheApiLayer, headSourceFor, Puller, type HeadCacheLayer, type PullApplyOutcome } from "./replicated-pull.ts";
 import { DUE_TEST_FLAG, dueFallbackMs, DueIndexes, dueTest, type DueInspection, type DueItem, type DueListed, type DueParkedPage } from "./due.ts";
 import { FileChanges } from "./file-changes.ts";
+import { leastOf, sameUrls, SocketUrls, UNKNOWN, type UrlTimes, urlTimesOf } from "./signed-urls.ts";
 import { BEGAN_ONCE, beganOnce, fitsInvocation, JOB_KILLED, JOB_LOST, JOB_TEST_FLAG, JobKills, jobKey, jobKillTest, KILLED_NO_ROOM, KILLED_SQL, LATE_JOB_MS, SUBSCRIBER_KILLED, SubscriberKills, subscriberKilled, SUSPECTS_TURN_MS, wasKilled, type JobKey, type JobTurn, type SubscriberMark } from "./killed-jobs.ts";
 import { ADMIN_EDITS } from "./admin-data.ts";
 import { messageOf, reportFunctionError } from "./on-error.ts";
@@ -695,6 +696,8 @@ export interface Attachment {
    * answer; a boot that finds it lost them, so it closes the socket.
    */
   renew?: number;
+  /** When the signed URLs in its values end (signed-urls.ts). Missing: it holds none, or there was no room for it. */
+  urls?: UrlTimes;
 }
 
 /** Options of the `mutation` RPC. */
@@ -744,6 +747,8 @@ export type MutationOutcome = (
   gate?: { retryAfterMs: number };
   /** The shard runs another version of the app than the caller, without this function (behind.ts): nothing ran. Internal, as `gate`. */
   behind?: true;
+  /** With `{ until: true }`: a signed URL in the value has to be another one from then on (ms). Internal, as `gate`. */
+  until?: number;
 };
 
 export interface JobInput {
@@ -844,6 +849,8 @@ export interface ShardInspection {
     reruns: number;
     /** Debounced re-runs (search rank drift). */
     debouncedReruns: number;
+    /** Queries that ran again because a signed URL in their value was about to end (#1155). */
+    signedAgain: number;
     /** Query runs that read the identity (their result cannot be shared between identities). */
     identityRuns: number;
     /** Shared entries split back into per-identity entries (a re-run started reading the identity). */
@@ -976,6 +983,8 @@ interface QueryEntry {
    * became ready): a client holding a value "as of" that version may hold the one before, so it cannot resume.
    */
   unbumpedAt?: number;
+  /** When the signed URLs in the value end, if it has any (signed-urls.ts). */
+  urls?: UrlTimes | undefined;
   error: WireError | null;
   /** `${sid}\n${qidKey}` -> the subscriber (its current `Sub` is still looked up in `subs` before a delivery). */
   subs: Map<string, Sub>;
@@ -1059,6 +1068,8 @@ interface Sub {
   key: string;
   /** Its gate (queries with `authorize`). */
   gate?: string;
+  /** Its client holds other signed URLs than its entry's value has, from before a hibernation: their times. The next value it gets is a whole one. */
+  held?: UrlTimes | undefined;
 }
 
 /** A subscription that has not run (`Shard.dormant`): what to run. */
@@ -1474,7 +1485,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private armedInside: { stored: number | null } | null = null;
   /** Last commit with changes (shard catalog `lastWrite`; persisted at report time). */
   private lastWrite: number | null = null;
-  private readonly stats = { batches: 0, batchSizes: [] as number[], booted: 0, migrated: 0, rebuiltSubs: 0, backfillSteps: 0, reruns: 0, debouncedReruns: 0, filesCollected: 0, blobsCopied: 0, blobsCollected: 0, coldRows: 0, coldFiles: 0, coldGets: 0, outboxSent: 0, outboxFailed: 0, identityRuns: 0, splits: 0, gateRuns: 0, warmed: 0, prewarms: 0, nestedReused: 0, authRenewals: 0, volatileOutcomes: 0, prefetchHits: 0, changeLogOversized: 0, zframes: 0, zframeBytesIn: 0, zframeBytesOut: 0 };
+  private readonly stats = { batches: 0, batchSizes: [] as number[], booted: 0, migrated: 0, rebuiltSubs: 0, backfillSteps: 0, reruns: 0, debouncedReruns: 0, signedAgain: 0, filesCollected: 0, blobsCopied: 0, blobsCollected: 0, coldRows: 0, coldFiles: 0, coldGets: 0, outboxSent: 0, outboxFailed: 0, identityRuns: 0, splits: 0, gateRuns: 0, warmed: 0, prewarms: 0, nestedReused: 0, authRenewals: 0, volatileOutcomes: 0, prefetchHits: 0, changeLogOversized: 0, zframes: 0, zframeBytesIn: 0, zframeBytesOut: 0 };
   /** The schema has external indexes (Vectorize / AI Search): commits feed the outbox. */
   private readonly hasExternal: boolean;
   /** Tables with an external index (Vectorize, AI Search): only a commit touching one may have written the outbox. */
@@ -2455,6 +2466,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.sockets.set(sid, ws);
       this.attachments.set(sid, att);
       if (att.acks?.length) this.ackedSockets.add(sid);
+      if (att.urls && !this.refused) this.urls.set(sid, att.urls);
       if (att.batch) this.batching.add(ws);
       if (att.zframe) this.zframes.add(ws);
       // Channel memberships (feature "ephemeral"): the rooms come back from the attachments.
@@ -2518,14 +2530,14 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private readonly dormant = new Map<string, Dormant>();
 
   /**
-   * Runs dormant subscriptions (at most `limit`; only `sid`'s when given), each joining its entry as a new one would. `cold`: those that wait
+   * Runs dormant subscriptions (at most `limit`; only `sid`'s, or those sockets', when given), each joining its entry as a new one would. `cold`: those that wait
    * for the same files, and no other; it throws `ColdMiss` when one needs more of them.
    */
-  private warmDormant(limit = Infinity, sid?: string, cold?: string): void {
+  private warmDormant(limit = Infinity, sid?: string | ReadonlySet<string>, cold?: string): void {
     const due: Array<[string, Dormant]> = [];
     for (const x of this.dormant) {
       if (due.length >= limit) break;
-      if (x[1].cold?.key !== cold || (sid !== undefined && x[1].sid !== sid)) continue;
+      if (x[1].cold?.key !== cold || (sid !== undefined && (typeof sid === "string" ? x[1].sid !== sid : !sid.has(x[1].sid)))) continue;
       // It sends a value: never one that a transaction may still undo (a mutation that schedules a job warms all too).
       if (x[1].told && this.driver.depth > 0) continue;
       due.push(x);
@@ -2548,6 +2560,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         const news = d.told || (d.cold && (gate?.error || entry.json !== d.cold.json));
         const ws = news && !this.expiredSocket(d.sid) && this.sockets.get(d.sid);
         if (ws) this.sendSnap(ws, this.attachmentOf(ws), d.qid, entry, gate);
+        else if (entry.urls) this.holds(d.sid, d.qid, entry.readSet!);
       } catch (e) {
         failed.set(as(), e);
         if (e instanceof ColdMiss && cold !== undefined) {
@@ -4903,7 +4916,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // A run the server started is not a signed-out caller, though neither has an identity: `fromAuth` checks no claim.
     const own = ctx.system ? undefined : this.ownOf(this.queries, base, fn, ctx.identity);
     const shared = this.queries.get(`${base}*`);
-    const hit = own && !own.error ? own : shared && !shared.error ? shared : undefined;
+    const hit = own && this.shares(own) ? own : shared && this.shares(shared) ? shared : undefined;
     if (!hit) return undefined;
     if (this.hasAuthorize(fn)) {
       const gate = ctx.system ? undefined : this.ownOf(this.gates, `\u0002${base}`, fn, ctx.identity);
@@ -4951,13 +4964,18 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return this.subs.get(held.sid)?.get(held.qk);
   }
 
-  /** The entry a caller reads: shared, else its own; a missing or errored one is run for it now. */
+  /** Whether somebody new may have the value of `entry`: not an error, nor one with a signed URL that is about to end (`signAgain` is on its way). */
+  private shares(entry: QueryEntry): boolean {
+    return !entry.error && !(entry.urls && entry.urls[2] <= Date.now());
+  }
+
+  /** The entry a caller reads: shared, else its own; one that is missing, or has nothing to share (`shares`), is run for it now. */
   private entryFor(fn: string, args: unknown, ctx: AuthCtx): QueryEntry {
     const base = this.entryBase(fn, args);
     const shared = this.queries.get(`${base}*`);
-    if (shared && !shared.error) return shared;
+    if (shared && this.shares(shared)) return shared;
     const own = this.ownOf(this.queries, base, fn, ctx.identity);
-    if (own && !own.error) return own;
+    if (own && this.shares(own)) return own;
     const r = this.takePrefetched(fn, args, ctx) ?? this.run(fn, args, ctx);
     const out = this.delivery();
     // Whom the result is for is known only now, from what this run read (an errored entry is updated, and its
@@ -4993,9 +5011,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (gated) this.engine.runQuery(fn, args, ctx, { phase: "authorize", cold: this.oldRows.reader });
     const touched = new Set<string>();
     const r = this.engine.runQuery(fn, args, ctx, { touched, identity: track, ...(gated ? { phase: "handler" as const } : {}), nested: this.nestedMemo(), cold: this.oldRows.reader });
-    // Only what a later commit can be checked against (`logged`), and no signed URL that may end before its `sub` comes. A file that changes
-    // ends the memo generation.
-    if (this.logged(r.readSet) && !r.readSet.some((e) => e.signed !== undefined && e.signed * 1000 <= PREFETCH_TTL_MS)) {
+    // Only what a later commit can be checked against (`logged`). A file that changes ends the memo generation.
+    if (this.logged(r.readSet)) {
       const now = Date.now();
       for (const [k, p] of this.prefetched) {
         if (this.prefetched.size < PREFETCH_MAX && now - p.at <= PREFETCH_TTL_MS) break;
@@ -5010,8 +5027,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /**
    * The run an HTTP query of this caller left (`prefetchRun`), once, if it is still current: same epoch and memo
-   * generation, under `PREFETCH_TTL_MS` old, and nothing it read changed since its version (the change log covers
-   * them all). Undefined otherwise (the `sub` runs the query).
+   * generation, under `PREFETCH_TTL_MS` old, no signed URL in it is about to end, and nothing it read changed since its version (the change
+   * log covers them all). Undefined otherwise (the `sub` runs the query).
    */
   private takePrefetched(fn: string, args: unknown, ctx: AuthCtx): RunOutcome | undefined {
     if (!this.prefetched.size || ctx.system) return undefined;
@@ -5020,6 +5037,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (!p) return undefined;
     this.prefetched.delete(key);
     if (p.epoch !== this.epoch || p.gen !== this.memoGen || Date.now() - p.at > PREFETCH_TTL_MS || p.version > this.version) return undefined;
+    if (p.readSet.some((e) => e.signed && e.signed.due <= Date.now())) return undefined;
     if (p.version !== this.version) {
       const changes = this.changesSince(p.version);
       if (changes === null || (changes.length && this.engine.matches(p.readSet, changes))) return undefined;
@@ -5210,6 +5228,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // A new read set (a debounced re-run moves none of the versions): its resume answers are recomputed.
     this.resumeMemo.byEntry.delete(entry);
     entry.error = r.error;
+    entry.urls = r.readSet ? urlTimesOf(r.readSet) : undefined;
     if (r.readSet) {
       for (const e of r.readSet) known.add(e.table);
       this.index.set(entry.key, r.readSet);
@@ -5469,6 +5488,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (!m || !sub) return false;
     m.delete(qk);
     if (!m.size) this.subs.delete(sid);
+    if (this.urls.get(sid)) this.urlsMoved(sid);
     const s = `${sid}\n${qk}`;
     const waited = this.dormant.get(s);
     if (waited) {
@@ -5495,7 +5515,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.debounced.delete(key);
   }
 
-  private dropSocket(sid: string): void {
+  /** `held`: the times in its attachment, for one that this instance never had, since its close woke the shard. */
+  private dropSocket(sid: string, held: UrlTimes | undefined = this.urls.get(sid)): void {
     // `tableSubs` mirrors the socket's `_ember_subs` rows (rebuilt from them at boot): none, no DELETE.
     const hadRows = this.tableSubs.has(sid);
     for (const sub of [...(this.subs.get(sid)?.values() ?? [])]) this.detach(sid, sub.qid);
@@ -5510,9 +5531,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.eph.drop(sid);
     // A shard that only reads (`readOnlyStop`) rebuilt no subscription: nothing of this socket is in `_ember_subs`.
     if (!this.readOnlyStop && hadRows) this.driver.exec("DELETE FROM _ember_subs WHERE sock = ?", sid);
+    this.urls.set(sid, undefined);
     // D-55: the last live subscription to replicated data gone (closed, broken or cut by the server), the pull alarm
-    // goes with it (review A6).
-    if (this.pullerMemo) this.armAlarm();
+    // goes with it (review A6). So does the one for the signed URLs that it alone held.
+    if (this.pullerMemo || (held && (this.urls.due() ?? Infinity) > held[2])) this.armAlarm();
   }
 
   /**
@@ -5638,7 +5660,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         rx.changed++;
         // (Not once it was split, when some of its subscribers had another value, nor for one whom its gate shut out.)
         const json = this.queries.get(entry.key) === entry && !entry.error ? entry.json : undefined;
-        const held = (s: string, sub: Sub) => (out.skip.has(s) || (sub.gate && this.gates.get(sub.gate)?.error) ? undefined : json);
+        const held = (s: string, sub: Sub) => (out.skip.has(s) || sub.held || (sub.gate && this.gates.get(sub.gate)?.error) ? undefined : json);
         this.forget(entry.key);
         this.close(entry, entry.subs.values(), e, (s, sub) => this.queries.get(sub.key)?.subs.has(s), held);
       }
@@ -5745,7 +5767,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (!list) out.perSocket.set(sid, (list = []));
     // Row diffs are computed from the value the subscriber last received (only when that was a success); a value
     // diff likewise, for an object holding arrays of documents (feature "vdiff"). Each once per entry and base.
-    if (!full && before && before.error === null) {
+    if (!full && !sub.held && before && before.error === null) {
       const att = this.attachments.get(sid);
       const rows = before.docs && entry.docs && att?.rowdiff;
       if (rows || (before.fields && entry.fields && att?.vdiff)) {
@@ -5758,11 +5780,14 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           (out.diffs ??= new Map()).set(entry, cached);
         }
         if (cached.json !== null) {
+          if (entry.urls) this.urlsMoved(sid);
           list.push(`{"qid":${sub.qidJson},"${rows ? "diff" : "vdiff"}":${cached.json}}`);
           return;
         }
       }
     }
+    sub.held = undefined;
+    if (entry.urls) this.urlsMoved(sid);
     // Keep the old object encoder's omission of undefined properties; all other values splice cached wire JSON.
     list.push(entry.value === undefined ? `{"qid":${sub.qidJson}}` : `{"qid":${sub.qidJson},"value":${entry.json}}`);
   }
@@ -6567,6 +6592,98 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.rerun(stale, this.version, undefined, true, gates);
   }
 
+  // ------------------------------------------------------------------ signed URLs that end (signed-urls.ts, #1155)
+
+  private readonly urls = new SocketUrls();
+  /** Sockets whose `urls` may be others now (`saveUrls`). */
+  private readonly movedUrls = new Set<string>();
+
+  /** What the client of `sid` holds may end at another time than before: it got a value with a signed URL, or one went. */
+  private urlsMoved(sid: string): void {
+    if (!this.movedUrls.size) queueMicrotask(() => this.saveUrls());
+    this.movedUrls.add(sid);
+  }
+
+  /** The subscription ran again after a hibernation, and its client was sent nothing: it holds the URLs of the value before, unless they are the same. */
+  private holds(sid: string, qid: Id, readSet: ReadSet): void {
+    const sub = this.subs.get(sid)?.get(qidKey(qid));
+    const was = this.urls.get(sid) ?? UNKNOWN;
+    if (sub && !sameUrls(readSet, was)) sub.held = was;
+    this.urlsMoved(sid);
+  }
+
+  /** The times of what the client of `sid` holds. None for an identity that ended: it gets every value again with the next one (`takeIdentity`). */
+  private urlsOf(sid: string): UrlTimes | undefined {
+    const att = this.attachments.get(sid);
+    if (!att || isExpired(att.identity) || this.isRevoked(att.identity)) return undefined;
+    let t: UrlTimes | undefined;
+    for (const sub of this.subs.get(sid)?.values() ?? []) {
+      const waits = this.dormant.get(`${sid}\n${sub.qk}`);
+      const entry = this.queries.get(sub.key);
+      // (One that waits with an error, or for old rows, gets a whole value in the end.)
+      if (waits) t = leastOf(t, waits.told || waits.cold ? undefined : this.urls.get(sid));
+      else if (entry && !entry.error && !(sub.gate && this.gates.get(sub.gate)?.error)) t = leastOf(t, sub.held ?? entry.urls);
+    }
+    return t;
+  }
+
+  /** Keeps the times of the sockets that moved, in their attachments too, and moves the alarm when the first is another. */
+  private saveUrls(): void {
+    if (!this.movedUrls.size) return;
+    const sids = [...this.movedUrls];
+    this.movedUrls.clear();
+    if (this.readOnlyStop) return;
+    const due = this.urls.due();
+    for (const sid of sids) {
+      const ws = this.sockets.get(sid);
+      const was = this.urls.get(sid);
+      const now = ws && this.urlsOf(sid);
+      // (Signed later in the same window, they are the same URLs: nothing to write.)
+      if (now?.[2] === was?.[2] && now?.[1] === was?.[1] && !(now && was && now[0] < was[0])) continue;
+      this.urls.set(sid, now);
+      if (!ws || this.cut.has(ws)) continue;
+      const { urls: _was, ...rest } = this.attachmentOf(ws);
+      const att: Attachment = now ? { ...rest, urls: now } : rest;
+      if (!this.unflushed.has(ws)) this.saveAttachment(ws, att);
+      else {
+        // It is written at the end of the frame, with the subscriptions that came in it (`flushSubs`).
+        this.wsAttachment.set(ws, att);
+        this.attachments.set(sid, att);
+      }
+    }
+    if (this.urls.due() !== due) this.armAlarm();
+  }
+
+  /**
+   * The alarm's part: values with a signed URL that is about to end are made again, and sent. The first to need it takes along what would soon
+   * (`UrlTimes`), so the subscriptions of a shard come to share their turns. After it nothing is due: a value has new URLs, or an error, or a
+   * socket that gets every value again once its identity is renewed (`urlsOf`).
+   */
+  private signAgain(now: number): void {
+    const due = this.urls.due();
+    if (due === null || due > now) return;
+    // Nested results have the URLs of before.
+    this.memoGen++;
+    const sids = this.urls.early(now);
+    for (const sid of sids) this.urlsMoved(sid);
+    this.warmDormant(Infinity, new Set(sids.filter((sid) => !this.expiredSocket(sid))));
+    const stale = [...this.queries.values()].filter((e) => e.urls && e.urls[1] <= now);
+    this.stats.signedAgain += stale.length;
+    this.rerun(stale, this.version, undefined, true);
+    // Those whose entry ran just now, or for another one: they still hold what they had.
+    const out = this.delivery();
+    for (const sid of sids) {
+      for (const sub of this.subs.get(sid)?.values() ?? []) {
+        if (!sub.held || sub.held[1] > now) continue;
+        sub.held = undefined;
+        const entry = this.queries.get(sub.key);
+        if (entry) this.deliverOne(out, sub, entry, null, true);
+      }
+    }
+    this.deliverFlush(out, this.version);
+    this.saveUrls();
+  }
+
   /** Replica sources whose copy this shard has seen complete (`replicaStatus` `ready`): no read per delivery after that. */
   private readonly readyReplicas = new Set<string>();
 
@@ -6822,6 +6939,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (this.due.active || this.gidx.active || this.proj.active || this.pulls.active) candidates.push(now + REFUSED_ALARM_MS);
       return candidates;
     }
+    // The signed URLs that clients hold (signed-urls.ts). Nobody holds one: nothing.
+    read("urls", () => {
+      const at = this.urls.due();
+      if (at !== null) want("urls", Math.max(at, now));
+    });
     read("due", () => {
       for (const at of this.due.candidates(now)) want("due", Math.max(at, now));
     });
@@ -8351,6 +8473,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (JOB_TEST_FLAG && jobKillTest.afterJobs?.(this.shardName ?? "", kind)) this.ctx.abort("test: the isolate died in a task");
       await parts.run("due", () => (this.due.active ? this.dueTurn(jobs.gateFailed) : undefined));
       if (kind === "normal") await parts.run("authEvents", () => this.authEventsTurn(retry, started));
+      if (kind === "normal") await parts.run("urls", () => this.signAgain(Date.now()));
       // #235: started here, awaited once the turn's own work is done: an Auth DO that does not answer (10 s) delays
       // neither maintenance nor the outbox nor publishing. It records in its own transactions.
       commands = parts.run("authCommands", () => (this.hasAuthCommands() ? this.authCommandsTurn() : undefined));
@@ -9065,7 +9188,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /**
    * Stores a socket's attachment. What does not fit is left out, the least needed first: its subscriptions (they go to
-   * `_ember_subs`), the version that opened it (`code`), its acknowledged mids (a hibernation then forgets them, which only keeps those outcomes longer), its
+   * `_ember_subs`), when its signed URLs end (`urls`; a hibernation then forgets it), the version that opened it (`code`), its acknowledged mids (a hibernation then forgets them, which only keeps those outcomes longer), its
    * token (`sensitive` mutations are refused: `checkSensitive`). Never a part of its identity: a check that denies on a
    * claim would pass without it (#541). When the rest does not fit either, nothing is stored and the answer is false: the
    * caller refuses the identity, or closes the socket.
@@ -9084,7 +9207,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
     if (!whole) {
       let stored = this.putAttachment(ws, a, size);
-      for (const k of ["code", "acks", "token"] as const) {
+      for (const k of ["urls", "code", "acks", "token"] as const) {
         if (stored || !a[k]) continue;
         const { [k]: _drop, ...rest } = a;
         a = rest;
@@ -9632,7 +9755,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         continue;
       }
       if (reads(entry.who, identity) && (!gate || reads(gate.who, identity))) continue;
-      const held = [entry.json, stringify(gate?.error ?? null)];
+      const held = [sub.held ? undefined : entry.json, stringify(gate?.error ?? null)];
       const { fn, args } = entry;
       try {
         this.detach(sid, sub.qid);
@@ -9805,6 +9928,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.send(ws, { t: "err", ...error, qid });
       return;
     }
+    if (entry.urls) this.urlsMoved(att.sid);
+    const sub = this.subs.get(att.sid)?.get(qidKey(qid));
+    if (sub?.held) sub.held = undefined;
     const valueField = entry.value === undefined ? "" : `,"value":${entry.json}`;
     if (att.ident) {
       this.send(ws, `{"t":"snap","qid":${stringify(qid)},"version":${this.version}${valueField},"ik":${stringify(identTag(att.identity, entry.who))}}`);
@@ -9855,6 +9981,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * in it while it fits (oldest first), the rest go to `_ember_subs`; each qid ends in exactly one store.
    */
   private flushSubs(ws: WebSocket): void {
+    this.saveUrls();
     const pending = this.unflushed.get(ws);
     if (!pending) return;
     this.unflushed.delete(ws);
@@ -10046,7 +10173,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const att = ws.deserializeAttachment() as Attachment | null;
     this.waitingOf(ws).gone = true;
     if (att?.sid) this.dropHeld(ws, att.sid);
-    if (att?.sid) this.dropSocket(att.sid);
+    if (att?.sid) this.dropSocket(att.sid, att.urls);
     this.outbox.delete(ws);
     this.unflushed.delete(ws);
     this.zsending.delete(ws);
@@ -10063,7 +10190,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const att = ws.deserializeAttachment() as Attachment | null;
     this.waitingOf(ws).gone = true;
     if (att?.sid) this.dropHeld(ws, att.sid);
-    if (att?.sid) this.dropSocket(att.sid);
+    if (att?.sid) this.dropSocket(att.sid, att.urls);
     // Frames queued for a broken socket are never sent: as on close, nothing of it is kept.
     this.outbox.delete(ws);
     this.unflushed.delete(ws);
@@ -10092,7 +10219,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     args: unknown,
     identity: Identity | null,
     internal = false,
-    opts: { caller?: boolean; system?: boolean; resume?: { version: number; epoch: string; ik: string }; warm?: boolean; asGiven?: boolean; codeVersion?: string } = {},
+    opts: { caller?: boolean; system?: boolean; resume?: { version: number; epoch: string; ik: string }; warm?: boolean; asGiven?: boolean; until?: boolean; codeVersion?: string } = {},
   ): Promise<MutationOutcome> {
     this.setShardName(shard);
     const pulling = this.pullGate();
@@ -10129,7 +10256,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     args: unknown,
     identity: Identity | null,
     internal: boolean,
-    opts: { caller?: boolean; system?: boolean; resume?: { version: number; epoch: string; ik: string }; warm?: boolean; asGiven?: boolean; codeVersion?: string },
+    opts: { caller?: boolean; system?: boolean; resume?: { version: number; epoch: string; ik: string }; warm?: boolean; asGiven?: boolean; until?: boolean; codeVersion?: string },
   ): MutationOutcome {
     const denied = this.checkCallable(fn, "query", internal, opts.codeVersion) ?? this.checkRevoked(identity);
     if (denied) return notRun(denied);
@@ -10162,7 +10289,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         }
       }
       // The result's size only when metrics are on (serializing it again costs as much as the reply itself).
-      if (opts.caller) return { ok: true, value, ...at, metrics: metrics(metricsEnabled(this.env) ? stringify(value ?? null).length : 0) };
+      const until = opts.until && r.readSet ? urlTimesOf(r.readSet)?.[2] : undefined;
+      if (opts.caller) return { ok: true, value, ...at, ...(until === undefined ? {} : { until }), metrics: metrics(metricsEnabled(this.env) ? stringify(value ?? null).length : 0) };
       // Synchronous inside the DO: in production the clock does not move here (0 ms, timing "none").
       this.emit(p, "query", fn, null, () => stringify(value ?? null).length, "none", usage);
       return { ok: true, value, ...at };

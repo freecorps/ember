@@ -16,6 +16,7 @@ const NEEDS = {
   jobs: ["kills", "pull"],
   due: ["pull"],
   authEvents: ["kills", "pull"],
+  urls: ["kills", "pull"],
   authCommands: [],
   maintenance: [],
   files: [],
