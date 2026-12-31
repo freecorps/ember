@@ -497,6 +497,10 @@ describe(".replicated() source (global:main)", () => {
       expect(broadcastStatus(driver).targets).toEqual([]);
       expect(syncBroadcastTargets(driver, next.manifest)).toBe(20);
       expect(broadcastStatus(driver).targets.every((x) => x.snapshot === 1)).toBe(true);
+      // A bucketed catalog has emptied the legacy table: the targets are the list.
+      expect(await drainBroadcast(driver, next.manifest, opts(t))).toMatchObject({ snapshots: 20 });
+      state.storage.sql.exec("DELETE FROM _ember_shard_directory");
+      expect(syncBroadcastTargets(driver, schema.manifest)).toBe(20);
     });
     // global:main of an app that never had `.replicated()` tables runs the same check at every boot: it creates nothing.
     await runInDurableObject(box(), async (_i, state) => {

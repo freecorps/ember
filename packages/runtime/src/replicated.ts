@@ -146,7 +146,8 @@ export function syncBroadcastTargets(db: Db, m: Pick<SchemaManifest, "tables">, 
     for (const t of rows(db, `SELECT target, kind FROM ${BROADCAST_TARGETS}`)) {
       if (!kindReceivesReplicated(m, String(t.kind))) db.exec(`DELETE FROM ${BROADCAST_TARGETS} WHERE target = ?`, t.target as string);
     }
-    for (const r of rows(db, `SELECT shard, kind FROM ${DIRECTORY_TABLE}`)) {
+    // The targets too: a bucketed catalog empties the legacy table.
+    for (const r of rows(db, `SELECT shard, kind FROM ${DIRECTORY_TABLE} UNION SELECT target, kind FROM ${BROADCAST_TARGETS}`)) {
       if (!kindReceivesReplicated(m, String(r.kind))) continue;
       requestSnapshot(db, String(r.shard), now);
       n++;
