@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { stableStringify } from "@freecorps/ember-client";
-import type { SqlDriver } from "@freecorps/ember-server";
+import { defineSchema, defineTable, v, type LocalSchema, type SqlDriver } from "@freecorps/ember-server";
 import { createNodeSqliteDriver } from "@freecorps/ember-server/testing";
 import { engineServer, offlineQueries, schema } from "./app.ts";
 import { NodeExpoDatabase } from "./backends.ts";
@@ -428,6 +428,28 @@ describe("empty shard databases go; new ones vacuum incrementally", () => {
       expect((await next.runQueryLocally(req("org:1")))!.value).toEqual(list);
       await next.close();
     });
+  });
+
+  it("a new version of the schema that resets a shard keeps the queue of a storage whose main database is in the same file", async () => {
+    const dir = tmp();
+    const make = async (name: string, s: LocalSchema = schema) => {
+      const store = sqliteStorage({ schema: s as typeof schema, queries: offlineQueries, name, open: (n) => createNodeSqliteDriver(join(dir, `${n}.db`)) });
+      await store.load();
+      return store;
+    };
+    const first = await make("m");
+    await first.applyPatch(upd("org:1", [{ _id: "messages_01HZY3Q8W5ABCDEFGHJKMNPQ01", _creationTime: 1, channel: "a", body: "x" }]));
+    await first.close();
+    const name = files(dir).find((f) => f !== "m.db")!.replace(/\.db$/, "");
+    const other = await make(name);
+    await other.persistPending.put({ mid: "x", shard: "org:1", fn: "messages:send", args: {}, createdAt: 1, identity: null } as never);
+    await other.close();
+    const later = await make("m", defineSchema({ tables: { ...schema.tables, messages: defineTable({ channel: v.number(), body: v.number() }) } }));
+    expect((later as unknown as { backend: SqliteBackend }).backend.openShard("org:1").queries).toEqual([]);
+    await later.close();
+    const again = await make(name);
+    expect((await again.persistPending.load()).map((x) => x.mid)).toEqual(["x"]);
+    await again.close();
   });
 
   it("new databases use auto_vacuum = INCREMENTAL; one created before keeps its mode", async () => {
