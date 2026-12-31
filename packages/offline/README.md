@@ -103,7 +103,12 @@ Common options: `schema`, `queries` (functions that run locally, by name), `sync
   one uses; the rest stays on the disk. `clear()` on the storage removes all of them at once, also what another tab
   stored, and keeps the mutations that wait: call it at sign-out on a shared device. In SQLite it deletes the file of a
   shard that is damaged (expo-sqlite, OPFS, and `sqliteStorage` with `remove`); without `remove` it rejects each time. A `remove` of
-  your own deletes the `-wal`, `-shm` and `-journal` files too, and is not for files that other connections have open. Another tab that is open and does
+  your own deletes the `-wal`, `-shm` and `-journal` files too, and is not for files that other connections have open. Where
+  the file of a shard stays (a mutation waits for the shard, or nothing can delete the file), `clear()` also writes it
+  anew, so that the text of the deleted rows is not in its bytes. What somebody who has the files can still read: that
+  text when the disk was full or another connection had the file open (the next `clear()` tries again); rows of a table
+  that is no longer in your schema; in the main database, the mutations that wait, and what SQLite left of those already
+  sent; and what the file system or the flash keeps of a deleted file. Another tab that is open and does
   not share the storage (`coordinateTabs`) can store more after it.
 - An app that reads the TinyBase tables itself reads what is in them, whoever stored it: it must call `clear()` at
   sign-out. That also removes rows that the app itself wrote to those tables (see `tinybaseStorage` above).

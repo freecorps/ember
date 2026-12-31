@@ -548,7 +548,7 @@ describe.each(["sqlite", "indexeddb"] as const)("the shard goes from one person 
       // (A visitor's too: row 5 is in none of his.)
       await put(his, "latest", { channel: "a", n: 1 }, [row(5, "of visitor 5")], null);
       await put(his, "list", list, [row(1, "of bob 1"), row(2, "of bob 2")], bob);
-      const cut = { at: Infinity };
+      const cut: Break = { at: Infinity };
       const s = await open(cut);
       if (what.startsWith("she")) await s.setIdentity(ana);
       // What tab 2 does not know of when it takes the shard.
@@ -557,7 +557,8 @@ describe.each(["sqlite", "indexeddb"] as const)("the shard goes from one person 
       const failed = await act(s).then(() => false, () => true);
       if (!failed && cut.at >= 0) break;
       cuts++;
-      expect(failed).toBe(true);
+      // (Once the rows are gone, `clear()` rewrites the file as far as the disk lets it.)
+      expect([at, failed]).toEqual([at, !cut.sql?.includes("'rebuild'")]);
       await s.close().catch(() => undefined);
       for (const step of ["after the cut", "done again"]) {
         const t = await open();
