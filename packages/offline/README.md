@@ -79,7 +79,7 @@ const client = new EmberClient({
 | `@freecorps/ember-offline/opfs` | `opfsStorage({ worker })`: the page side of the OPFS storage |
 | `@freecorps/ember-offline/opfs-worker` | `serveOpfsStorage`, `openOpfsStore`: SQLite-Wasm on OPFS inside a module Worker |
 | `@freecorps/ember-offline/sqlite-wasm` | `sqliteWasmStorage`, `wasmSqliteDriver` (SQLite-Wasm without OPFS) |
-| `@freecorps/ember-offline/sqlite` | `sqliteStorage` over any `SqlDriver` |
+| `@freecorps/ember-offline/sqlite` | `sqliteStorage` over any `SqlDriver`. A driver of your own: its `transaction` must leave no transaction open when the commit fails (roll the whole one back when `RELEASE` or `COMMIT` throws), or what is stored after it is lost |
 | `@freecorps/ember-offline/expo-sqlite` | `expoSqliteStorage` (React Native / Expo; pass it as `storage` to `createEmberClient`) |
 | `@freecorps/ember-offline/tinybase` | `tinybaseStorage`, for apps already on TinyBase. **`clear()` empties the tables of your Ember schema in that store, with the rows that your app itself wrote there** (from 0.12.4 on; only while Ember has stored nothing yet does it leave them): keep rows of your own in tables that the schema does not name |
 
