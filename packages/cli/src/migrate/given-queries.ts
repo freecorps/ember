@@ -8,6 +8,9 @@
 // the parameter is a query like the `const` it could have been, for all that asks (`Analysis.isQueryValue`): the function is a
 // database helper, and what it reads is what the calls give it.
 //
+// The query may be made by another function of the app, which does no more than give it: `bounded(newest(ctx), 10)`, of
+// `const newest = (ctx: QueryCtx) => ctx.db.query("loans").order("desc")` (#898).
+//
 // The same for one that goes over it, once: `async function matching<T>(rows: AsyncIterable<T>, …) { for await (const row of rows) … }`.
 import ts from "typescript";
 import { type Analysis, type FnNode, isAsync, isFnNode, outerOf, paramsOf, skipOuter, usesArguments } from "./analyze.ts";
@@ -18,6 +21,9 @@ import { testsGiveQuery } from "./tested.ts";
 type Member = ts.FunctionTypeNode | ts.MethodSignature;
 /** Convex's own, by its types: not a stream of convex-helpers, nor an object of the app's that has a `take`. */
 const QUERIES = new Set(["Query", "OrderedQuery", "QueryInitializer"]);
+
+/** What makes a query of a query. */
+const BUILDS = new Set(["withIndex", "withSearchIndex", "fullTableScan", "order", "filter"]);
 
 /** The functions in a type of an object that has only those a query is read by; undefined for any other type. */
 function membersOf(t: ts.TypeNode | undefined): Map<string, Member> | undefined {
@@ -88,12 +94,29 @@ export class GivenQueries {
     const args = calls?.map((c) => (c.arguments.slice(0, i + 1).some(ts.isSpreadElement) ? undefined : c.arguments[i]));
     return args?.length && args.every((e): e is ts.Expression => !!e && this.isQuery(e)) && this.isOnlyCalled(f) && testsGiveQuery(a, f, i) ? args : undefined;
   }
-  private isQuery(e: ts.Expression): boolean {
-    if (ts.isParenthesizedExpression(e)) return this.isQuery(e.expression);
-    if (ts.isConditionalExpression(e)) return this.isQuery(e.whenTrue) && this.isQuery(e.whenFalse);
+  private isQuery(e: ts.Expression, seen: ReadonlySet<ts.Node> = new Set()): boolean {
+    if (ts.isParenthesizedExpression(e)) return this.isQuery(e.expression, seen);
+    if (ts.isConditionalExpression(e)) return this.isQuery(e.whenTrue, seen) && this.isQuery(e.whenFalse, seen);
     // (`q as AsyncIterable<Loan>`, `q satisfies Rows`: the type that is named there would not fit any more.)
     if (ts.isAsExpression(e) || ts.isSatisfiesExpression(e) || ts.isTypeAssertionExpression(e)) return false;
-    return this.isOfQuery(e) && this.a.isQueryValue(e);
+    return this.isOfQuery(e) && (this.a.isQueryValue(e) || this.isMadeQuery(e, seen));
+  }
+  /**
+   * Whether it is what a function of the app gives, and that gives a query wherever it returns: `newest(ctx)`, `newest(ctx).filter(…)`, or a
+   * `const` that has it. (That it becomes synchronous is not known yet here: `isQueryValue` asks it of the parameter, and where it does not, what
+   * the parameter gives is awaited as before.)
+   */
+  private isMadeQuery(e: ts.Expression, seen: ReadonlySet<ts.Node>): boolean {
+    const { a } = this;
+    let x = skipOuter(e);
+    for (let on = x; ts.isCallExpression(on) && ts.isPropertyAccessExpression(on.expression) && BUILDS.has(on.expression.name.text) && !a.functionOf(on.expression); ) x = on = skipOuter(on.expression.expression);
+    const d = ts.isIdentifier(x) ? a.declOf(x) : undefined;
+    const values = d && ts.isVariableDeclaration(d) ? a.assignedValues(d) : undefined;
+    if (values) return !seen.has(d!) && values.length > 0 && values.every((v) => this.isQuery(v, new Set([...seen, d!])));
+    const f = ts.isCallExpression(x) ? a.functionOf(x.expression) : undefined;
+    if (!f || seen.has(f) || !a.candidates.has(f) || isAsync(f) || (f as ts.FunctionDeclaration).asteriskToken) return false;
+    const all = a.returnsOf(f);
+    return all.length > 0 && all.every((r) => !!r && this.isQuery(r, new Set([...seen, f])));
   }
   /** Whether it is a query of Convex's own by its type. */
   private isOfQuery(e: ts.Expression): boolean {

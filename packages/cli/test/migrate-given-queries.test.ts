@@ -18,6 +18,11 @@ const firstOr = async <T, U>(q: { first: () => Promise<T | null>; unique: () => 
 async function pageOf<T>(q: { paginate: (o: { numItems: number; cursor: string | null }) => Promise<{ page: T[]; isDone: boolean }> }) { const { page, isDone } = await q.paginate({ numItems: 1, cursor: null }); return [page.length, isDone]; }
 async function docsIn<T>(q: { collect(): Promise<T[]> }) { return (await q.collect()).length; }
 async function withOwn(ctx: QueryCtx, id: Id<"docs">, q: { take(n: number): Promise<Doc<"audit">[]> }) { const doc = await ctx.db.get(id); return [doc?.body, (await q.take(1)).length]; }
+const newest = (ctx: QueryCtx) => ctx.db.query("audit").order("desc");
+function ofWho(ctx: QueryCtx, by: string) { const all = ctx.db.query("audit"); if (!by) return all; return all.withIndex("by_creation_time", (q) => q.gt("_creationTime", by.length - 1)).order("desc"); }
+const anyOf = (ctx: QueryCtx, by: string) => (by === "new" ? newest(ctx) : ofWho(ctx, by));
+const allOf = (ctx: QueryCtx) => ctx.db.query("audit");
+const docsOf = (ctx: QueryCtx) => ctx.db.query("docs");
 async function deep(ctx: QueryCtx, by: string) { const { db } = ctx; return await bounded(db.query("audit").order("desc"), 5, { left: by.length }); }
 `;
 const mutations = (all: Record<string, string>) => Object.entries(all).map(([k, body]) => `export const ${k} = mutation({ args: { id: v.id("docs") }, handler: async (ctx, { id }) => { ${body} } });\n`).join("");
@@ -36,6 +41,15 @@ const TURNS: Record<string, string> = {
   readsBeside: `${TWO}const [a, b] = await Promise.all([sizeOf(ctx.db.query("audit")), sizeOf(ctx.db.query("docs"))]); return [a, b];`,
   otherTable: `const [n] = await Promise.all([docsIn(ctx.db.query("docs")), ctx.db.insert("audit", { by: "z" })]); return n;`,
 };
+/** Of a query that another function makes. */
+const MADE: Record<string, string> = {
+  made: `${TWO}return (await firstOr(newest(ctx), false, null))?.by;`,
+  madeBy: `${TWO}return [await sizeOf(ofWho(ctx, "a")), await sizeOf(ofWho(ctx, ""))];`,
+  madeFurther: `${TWO}return [(await firstOr(anyOf(ctx, "new"), false, null))?.by, (await firstOr(anyOf(ctx, "a"), false, null))?.by];`,
+  madeAndBuilt: `${TWO}return await firstOr(allOf(ctx).order("desc"), false, null);`,
+  madeNamed: `${TWO}const q = newest(ctx); return await sizeOf(q);`,
+  madeOther: `const [n] = await Promise.all([docsIn(docsOf(ctx)), ctx.db.insert("audit", { by: "z" })]); return n;`,
+};
 /** What goes on by turns with it in Convex. */
 const BESIDE: Record<string, string> = {
   written: `const [n] = await Promise.all([sizeOf(ctx.db.query("audit")), ctx.db.insert("audit", { by: "z" })]); return n;`,
@@ -44,6 +58,8 @@ const BESIDE: Record<string, string> = {
   counted: `const budget = { left: 5 }; const all = await Promise.all([bounded(ctx.db.query("audit"), 5, budget), bounded(ctx.db.query("docs"), 5, budget)]); return [all.length, budget.left];`,
   // (What a helper reads is what all of its calls give it.)
   writtenForAnother: `const [n] = await Promise.all([sizeOf(ctx.db.query("docs")), ctx.db.insert("audit", { by: "z" })]); return n;`,
+  writtenForMade: `const [n] = await Promise.all([sizeOf(newest(ctx)), ctx.db.insert("audit", { by: "z" })]); return n;`,
+  writtenForMadeNamed: `const q = newest(ctx); const [n] = await Promise.all([sizeOf(q), ctx.db.insert("audit", { by: "z" })]); return n;`,
   late: `const p = sizeOf(ctx.db.query("audit")); await ctx.db.insert("audit", { by: "z" }); return await p;`,
 };
 
@@ -58,14 +74,14 @@ const NAMED_EACH: Record<string, string> = {
 
 describe("a helper that is given a query", () => {
   let a: App;
-  beforeAll(async () => void (a = await app("given-queries", HELPERS + mutations({ ...TURNS, ...BESIDE, each: EACH, ...NAMED_EACH }), {})), 120_000);
+  beforeAll(async () => void (a = await app("given-queries", HELPERS + mutations({ ...TURNS, ...MADE, ...BESIDE, each: EACH, ...NAMED_EACH }), {})), 120_000);
 
   it("converts with the type it is given it by, and answers and writes the same", async () => {
-    for (const name of Object.keys(TURNS)) expect([name, isAsync(a, name)]).toEqual([name, false]);
+    for (const name of Object.keys({ ...TURNS, ...MADE })) expect([name, isAsync(a, name)]).toEqual([name, false]);
     expect(a.text).toContain("function bounded<T>(q: { take: (n: number) => T[] }, limit");
     expect(a.text).toContain("function sizeOf<T>(q: { collect(): T[] }): number {");
     expect(a.text).toContain("(q: { first: () => T | null; unique: () => T | null }, isOne");
-    expect(holes(await compare(a, Object.keys(TURNS).map((fn) => ({ fn, kind: "mutation" as const })), ["ana"]))).toEqual({});
+    expect(holes(await compare(a, Object.keys({ ...TURNS, ...MADE }).map((fn) => ({ fn, kind: "mutation" as const })), ["ana"]))).toEqual({});
   });
   it("needs no check of what it reads: it is Ember's own", () => {
     expect(a.text).not.toMatch(/syncValue\(q\.\w+\([^()]*\)\)/);
@@ -82,7 +98,7 @@ describe("a helper that is given a query", () => {
     expect(a.r.findings.filter((f) => f.code === "parallel-writes").map((f) => f.message)).toEqual(names.map((name) => expect.stringMatching(new RegExp(`^${name}: .* reads \`audit\`, which .* also writes for each item`))));
   });
   it("type-checks as converted", async () => {
-    const b = await app("given-queries-types", HELPERS + mutations({ ...TURNS, each: EACH }), {}, true);
+    const b = await app("given-queries-types", HELPERS + mutations({ ...TURNS, ...MADE, each: EACH }), {}, true);
     const { diagnostics } = await verifyMigration(b.r.outDir, { compilerOptions: { customConditions: ["@freecorps/ember-source"] } });
     expect(diagnostics).toEqual([]);
   }, 60_000);
@@ -92,7 +108,10 @@ const ONE = "export const one = mutation({ args: { id: v.id('docs') }, handler: 
 const SIZE = "async function sizeOf<T>(q: { collect(): Promise<T[]> }): Promise<number> { return (await q.collect()).length; }";
 const OTHER: Record<string, [string, string?]> = {
   "a call gives it something else": ["export const two = mutation({ args: {}, handler: async () => await sizeOf({ collect: async () => [1] }) });"],
-  "a call gives it a query that another function makes": ["const newest = (ctx: MutationCtx) => ctx.db.query('audit').order('desc');\nexport const two = mutation({ args: {}, handler: async (ctx) => await sizeOf(newest(ctx)) });"],
+  "a call gives it what another function makes, which awaits first": ["const newest = async (ctx: MutationCtx) => { const { subject } = (await ctx.auth.getUserIdentity())!; return [subject]; };\nexport const two = mutation({ args: {}, handler: async (ctx) => { const all = await newest(ctx); return await sizeOf({ collect: async () => all }); } });"],
+  "a call gives it a query that another function makes, or something else": ["const newest = (ctx: MutationCtx, by: string) => (by ? ctx.db.query('audit') : { collect: async () => [1] });\nexport const two = mutation({ args: { by: v.string() }, handler: async (ctx, { by }) => await sizeOf<unknown>(newest(ctx, by)) });"],
+  "a call gives it a query that another function makes, by a cast": ["const newest = (ctx: MutationCtx, by: string) => (by ? ctx.db.query('audit') : ({ collect: async () => [1] } as unknown as ReturnType<typeof ctx.db.query<'audit'>>));\nexport const two = mutation({ args: { by: v.string() }, handler: async (ctx, { by }) => await sizeOf(newest(ctx, by)) });"],
+  "a call gives it a query that a function given to it makes": ["const by = (make: (ctx: MutationCtx) => ReturnType<typeof make2>) => async (ctx: MutationCtx) => await sizeOf(make(ctx));\nconst make2 = (ctx: MutationCtx) => ctx.db.query('audit');\nexport const two = mutation({ args: {}, handler: async (ctx) => await by(make2)(ctx) });"],
   "a call gives it what is not known": ["export const two = mutation({ args: {}, handler: async (ctx) => await sizeOf((ctx as any).db.query('audit')) });"],
   "a call gives it what has other members too": ["const lazy = { collect: async () => [1], more: 1 };\nexport const two = mutation({ args: {}, handler: async () => await sizeOf(lazy) });"],
   "it is given away as a value": ["export const sizes = { of: sizeOf };"],
