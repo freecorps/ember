@@ -79,6 +79,26 @@ describe("invalidation: insert / update / delete", () => {
     expect(s.commit(() => s.del(id)).changed).toEqual(["A"]);
   });
 
+  test("a text with half a surrogate pair: its key is not that of the document that is read, and the change is seen", () => {
+    const s = setup();
+    const by = (name: string, build: (q: any) => any) => s.subscribe(name, Q((db: DB) => db.query("messages").withIndex("by_channel_likes", build).collect()));
+    by("eq", (q) => q.eq("channel", "a\ud800"));
+    by("eq likes", (q) => q.eq("channel", "a\ud800").gt("likes", 1));
+    by("range", (q) => q.gte("channel", "a\ud700").lt("channel", "a\ue000"));
+    by("elsewhere", (q) => q.eq("channel", "b"));
+    let id = "";
+    const inserted = s.commit(() => {
+      const r = s.tx((db) => db.insert("messages", { channel: "a\ud800", author: s.author as any, body: "x", likes: 2 }));
+      id = r.value;
+      return r;
+    });
+    expect(inserted.changed).toEqual(["eq", "eq likes", "range"]);
+    expect(s.commit(() => s.patch(id, { likes: 3 })).changed).toEqual(["eq", "eq likes", "range"]);
+    const left = s.commit(() => s.patch(id, { channel: "c" }));
+    expect(left.changed).toEqual(["eq", "eq likes", "range"]);
+    expect(left.inv).not.toContain("elsewhere");
+  });
+
   test("take(n) records only the covered prefix: writes past the last row do not invalidate", () => {
     const s = setup();
     s.msg("a", 1);

@@ -10,7 +10,7 @@
 //   `debounceTableWrites` (search: bm25 order drifts with any write); the runtime re-runs those debounced (PLAN §4).
 
 import { compareBytes } from "@freecorps/ember-values";
-import { indexKey, readSetFields, readSetSparse } from "./ddl.ts";
+import { keySpan, readSetFields, readSetSparse, spanMeets, type KeySpan } from "./ddl.ts";
 import { passes } from "./filter.ts";
 import type { IndexKind, MatchHelpers } from "./indexKinds.ts";
 import { fieldOf } from "./layout.ts";
@@ -139,6 +139,12 @@ export class IntervalSet<K> {
       stack[top++] = l;
       stack[top++] = m;
     }
+  }
+
+  /** Calls `visit` for every live interval that a key of `span` may be in. One without an exact key is rare: it looks at them all. */
+  meet(span: KeySpan, visit: (r: Rec<K>) => void): void {
+    if (!span.hi) return this.stab(span.lo, visit);
+    for (const all of [this.buffer, this.sorted]) for (const r of all) if (!r.dead && spanMeets(span, r.lo, r.hi)) visit(r);
   }
   /** Reused by `stab` (it never re-enters: `visit` does not stab the same set). */
   private readonly stack: number[] = [];
@@ -305,19 +311,19 @@ class MatchIndexImpl<K> implements MatchIndex<K> {
           // An update that leaves the index fields as they were: one key for both versions.
           const same = before && after && sameKeyFields(before, after, fields);
           // A sparse index: a version missing one of its fields is not in it (null: in no range).
-          const kb = before ? indexKey(before, fields, sparse) : null;
-          const ka = same ? kb : after ? indexKey(after, fields, sparse) : null;
-          if (kb && ka && (same || compareBytes(kb, ka) === 0)) {
+          const kb = before ? keySpan(before, fields, sparse) : null;
+          const ka = same ? kb : after ? keySpan(after, fields, sparse) : null;
+          if (kb && ka && (same || (!kb.hi && !ka.hi && compareBytes(kb.lo, ka.lo) === 0))) {
             // The index key did not move (an update of other fields): one stab for both versions.
-            set.stab(kb, (r) => {
+            set.meet(kb, (r) => {
               if (!exact.has(r.key) && (passes(r.entry.filter, before!) || passes(r.entry.filter, after!))) exact.add(r.key);
             });
             continue;
           }
-          if (kb) set.stab(kb, (r) => {
+          if (kb) set.meet(kb, (r) => {
             if (!exact.has(r.key) && passes(r.entry.filter, before!)) exact.add(r.key);
           });
-          if (ka) set.stab(ka, (r) => {
+          if (ka) set.meet(ka, (r) => {
             if (!exact.has(r.key) && passes(r.entry.filter, after!)) exact.add(r.key);
           });
         }
