@@ -126,6 +126,10 @@ loses what no `sync()` made durable. Take a new stub afterwards. A test for a `s
 3. A real race: fix the order as in section 2, and look in the same file for its siblings. A product fault: fix it, and keep the test that found it.
 4. Cannot fix it now: open an issue with the log and what you know. No `retry`, no `skip`, no longer limit without a cause.
 
+One kind of `skip` is allowed: the test needs something of the machine that is not there just now, and says so itself. It has to **measure** that, in the same process, beside
+the product and without it: `packages/cli/test/dev.test.ts` skips its test on the system's file watchers when a plain `fs.watch` hears nothing either. It does so
+only outside CI, where the same thing is a failure, it says why with `console.warn`, and it never skips because the product did not do its part.
+
 ## When the suite is slow again
 
 CI warns when a job takes more than 6 minutes, and each run's summary lists its longest jobs. Look first at three things, in this order: which **job** is the longest (`gh run view <id>`), which **file** in it (the reporter prints each one's time), and whether that file

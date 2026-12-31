@@ -124,6 +124,7 @@ const CLI_WEIGHTS: Record<string, number> = {
   "test/codegen-operator.test.ts": 9,
   "test/codegen-triggers.test.ts": 9,
   "test/deploy-global-indexes.test.ts": 9,
+  "test/dev-events.test.ts": 21,
   "test/import-partition.test.ts": 13,
   "test/import-model.test.ts": 11,
   "test/import-convex-delta-stops.test.ts": 9,

@@ -1,6 +1,7 @@
 // `ember dev`: codegen + bundle + Miniflare, one recursive watcher on ember/ with a debounce, and one on the project
-// root for ember.json (config reloaded, full rebuild) and .dev.vars (vars reloaded, no rebuild). The Worker bundle is
-// incremental: one esbuild context for the session, disposed on close.
+// root for ember.json (config reloaded, full rebuild) and .dev.vars (vars reloaded, no rebuild). An event only makes the session
+// look: it reloads when the files differ from those of the version that runs (dev-changes.ts). The Worker bundle is incremental: one esbuild
+// context for the session, disposed on close.
 
 import { mkdirSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -8,6 +9,7 @@ import { buildWorker, createWorkerBuildContext, dueRuntimeProblem, globalRuntime
 import { codegen, type CodegenResult } from "./codegen/index.ts";
 import { authTodosLeftWarning } from "./auth-todo.ts";
 import { CONFIG_FILE, DirectoryLayoutError, loadProject, SESSION_LOOKUP_SECRET_DEFAULT, type Project } from "./config.ts";
+import { TakenUp, type ChangeKind } from "./dev-changes.ts";
 import { devDirectory, devDirectoryMismatch, type DevDirectory } from "./dev-directory.ts";
 import { DevIndexes } from "./dev-indexes.ts";
 import { lockDev, type DevLock } from "./dev-lock.ts";
@@ -44,11 +46,11 @@ export interface DevSession {
   /**
    * Settles once the reloads already triggered (by the watchers or `reload`) are done, one still in the watchers' debounce
    * included (tests). A reload restarts the runtime, which cuts the requests on their way: after writing a file, call this
-   * before the next request, also after `reload`, since the watcher reloads for the same write on its own.
+   * before the next request, also after `reload`, since the watcher may have seen the write first and reload for it too.
    */
   idle(): Promise<void>;
-  /** What a change of `kind` would do, without waiting for the watcher (tests; the watchers call it). */
-  reload(kind: "code" | "config" | "vars"): Promise<void>;
+  /** What a change of `kind` would do, without waiting for the watcher, and whether or not a file changed (tests). */
+  reload(kind: ChangeKind): Promise<void>;
   /** Builds of the session and the esbuild contexts they used (one, until ember.json changes the build options). */
   readonly stats: { builds: number; contexts: number };
   /** `dashboard` option: where the local dashboard answers. */
@@ -59,6 +61,8 @@ export interface DevSession {
 
 export async function dev(project: Project, opts: DevOptions = {}): Promise<DevSession> {
   const log = opts.log ?? ((l: string) => console.log(l));
+  const taken = new TakenUp();
+  taken.take("config", project); // (Its caller has just read it.)
   // The app's type errors are only warnings: they are looked for and told once its new version runs, or once it failed to.
   let find: (() => string[]) | undefined;
   const typeErrors: TypeErrors = {
@@ -76,7 +80,7 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
   // Before anything is written: the state may be another session's (#1038). Without persistence there is none to share.
   const lock = (opts.persist ?? true) ? await lockDev(project) : null;
   try {
-    return await devSession(project, opts, log, typeErrors, lock);
+    return await devSession(project, opts, log, typeErrors, lock, taken);
   } catch (e) {
     lock?.release();
     typeErrors.tell();
@@ -86,7 +90,7 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
 
 type TypeErrors = { of(gen: CodegenResult): void; tell(): void };
 
-async function devSession(project: Project, opts: DevOptions, log: (line: string) => void, typeErrors: TypeErrors, lock: DevLock | null): Promise<DevSession> {
+async function devSession(project: Project, opts: DevOptions, log: (line: string) => void, typeErrors: TypeErrors, lock: DevLock | null, taken: TakenUp): Promise<DevSession> {
   // One TypeScript program for the whole session: each save re-checks incrementally.
   const oracle = new (await import("./codegen/returnTypes.ts")).TypeOracle();
   const outDir = join(project.stateDir, "build", "dev");
@@ -100,6 +104,7 @@ async function devSession(project: Project, opts: DevOptions, log: (line: string
   type Built = { build: WorkerBuild; schema: SchemaManifestLike; projections: ProjectionManifest[]; schemaVersion: string | null; env: typeof declaredEnv; components: LocalOptions["components"]; origins: AppOrigins | undefined };
   const rebuild = async (p: Project): Promise<Built> => {
     const t = Date.now();
+    taken.take("code", p);
     const gen = await codegen(p, { oracle, typeErrorsLater: true });
     typeErrors.of(gen);
     for (const w of gen.warnings) log(`warning: ${w}`);
@@ -135,6 +140,7 @@ async function devSession(project: Project, opts: DevOptions, log: (line: string
   let origins: AppOrigins | undefined;
   // Local secrets and vars: `.dev.vars` (gitignored), re-read on every rebuild.
   const devVars = (p: Project = project) => {
+    taken.take("vars", p);
     const d = loadDevVars(p);
     for (const w of d.warnings) log(`warning: ${w}`);
     return d;
@@ -224,16 +230,24 @@ async function devSession(project: Project, opts: DevOptions, log: (line: string
   let dashboard: DevDashboard | null = null;
   // `current` is the running build and `project` the config it was built from: `.dev.vars` reloads apply both.
   let current = first;
+  let currentVars = dv.vars;
   const apply = async (p: Project, build: WorkerBuild, vars: Record<string, string>, comps: LocalOptions["components"]) => {
-    await local.mf.setOptions(miniflareOptions(p, build, { port: Number(url.port), persist: opts.persist ?? true, vars: sessionVars(vars), ...(remote ? { remote: remote.bindings } : {}), ...(comps ? { components: comps } : {}), ...(dashToken ? { registry: true } : {}), ...directory }));
+    try {
+      await local.mf.setOptions(miniflareOptions(p, build, { port: Number(url.port), persist: opts.persist ?? true, vars: sessionVars(vars), ...(remote ? { remote: remote.bindings } : {}), ...(comps ? { components: comps } : {}), ...(dashToken ? { registry: true } : {}), ...directory }));
+    } catch (e) {
+      taken.forget(); // Nothing may be running now. (And a restart for an index fails without failing its reload.)
+      throw e;
+    }
     current = build;
+    currentVars = vars;
     // setOptions() invalidates what getD1Database() returned: the local dashboard gets the new handle.
     if (dashboard) dashboard.setRegistry((await local.mf.getD1Database("EMBER_REGISTRY")) as unknown as DevRegistry);
   };
   // Global indexes and projections: the builds this version needs, as a deploy's last step. A new one restarts the runtime once more, so its
   // build begins before the session says where it answers (#1047), and only the walk over the shards goes on after that.
   const admin = { url: url.origin, adminToken: sessionToken };
-  const restart = () => apply(project, current, devVars().vars, components);
+  // The same version: a .dev.vars saved meanwhile is not read here, but by the reload that checks it.
+  const restart = () => apply(project, current, currentVars, components);
   const settleIndexes = () => indexes.settle(admin, restart, log);
   const begun = await indexes.begin(admin, restart, log);
   lock?.at(url);
@@ -268,7 +282,8 @@ async function devSession(project: Project, opts: DevOptions, log: (line: string
    * the session takes the new config only once that build runs, so a failed one leaves the running pair as it was.
    * `vars`: .dev.vars changed: the Worker gets the new values, nothing is rebuilt (but a build that they had kept out).
    */
-  const reloadNow = async (kind: "code" | "config" | "vars") => {
+  const reloadNow = async (kind: ChangeKind) => {
+    taken.begin();
     try {
       if (kind === "vars" && !refused) {
         const dv = devVars();
@@ -279,6 +294,7 @@ async function devSession(project: Project, opts: DevOptions, log: (line: string
         return;
       }
       if (kind === "config") {
+        taken.take("config", project);
         const next = loadProject(project.root);
         if (next.config.project !== project.config.project) log(`warning: ${CONFIG_FILE}: the project name changed (${project.config.project} → ${next.config.project}); restart \`ember dev\` to use the new local state`);
         if (JSON.stringify(next.config.resources ?? null) !== JSON.stringify(project.config.resources ?? null) && remote) log(`warning: ${CONFIG_FILE}: resources changed; restart \`ember dev --remote\` to bind them remotely`);
@@ -303,6 +319,7 @@ async function devSession(project: Project, opts: DevOptions, log: (line: string
       if (remote && remoteKeys() !== boundKeys) log("warning: the schema's external indexes changed (added, removed or now a different index): restart `ember dev --remote` to bind (and create) them remotely");
       log(kind === "config" ? `${CONFIG_FILE}: reloaded` : "reloaded");
     } catch (e) {
+      taken.failed();
       log(`error: ${(e as Error).message}`);
     } finally {
       typeErrors.tell();
@@ -318,15 +335,17 @@ async function devSession(project: Project, opts: DevOptions, log: (line: string
     if (added) await armLocal({ url: url.origin, adminToken: sessionToken }, keys, log);
   };
   let running: Promise<void> = armDue().then(() => (begun ? indexes.finish(admin, log) : undefined)).finally(typeErrors.tell);
-  const reload = (kind: "code" | "config" | "vars") => (running = running.then(() => reloadNow(kind)));
+  const reload = (kind: ChangeKind) => (running = running.then(() => reloadNow(kind)));
+  const changed = (kind: ChangeKind) => taken.changed(kind, pending ?? project);
 
-  // Debounced per kind (a save often fires several events); a code change wins over a vars one in the same burst.
-  const timers = new Map<"code" | "config" | "vars", NodeJS.Timeout>();
-  const schedule = (kind: "code" | "config" | "vars") => {
+  // Debounced per kind (a save often fires several events); a code change wins over a vars one in the same burst. Whether there is
+  // a change is asked when its turn comes: a reload before it may have read the files already.
+  const timers = new Map<ChangeKind, NodeJS.Timeout>();
+  const schedule = (kind: ChangeKind) => {
     clearTimeout(timers.get(kind));
     timers.set(kind, setTimeout(() => {
       timers.delete(kind);
-      void reload(kind);
+      running = running.then(() => (changed(kind) ? reloadNow(kind) : undefined));
     }, 150));
   };
   // ember/ (the config's `functionsDir`), recursive; changes in _generated are ours and ignored. Replaced when a
@@ -340,6 +359,7 @@ async function devSession(project: Project, opts: DevOptions, log: (line: string
     const w = watch(dir, { recursive: true }, (_event, file) => {
       const f = String(file ?? "");
       if (f.split(/[\\/]/).some((part) => part === "_generated" || part.startsWith("."))) return;
+      if (f.split(/[\\/]/).includes("node_modules")) taken.forget("code"); // (Not among the files that are compared.)
       schedule("code");
     });
     watcher?.close();
@@ -353,6 +373,8 @@ async function devSession(project: Project, opts: DevOptions, log: (line: string
     if (f === CONFIG_FILE) schedule("config");
     else if (f === DEV_VARS_FILE) schedule("vars");
   });
+  // A save after the first build had read the file, and before there was a watcher: no event has to come for it.
+  for (const kind of ["config", "code", "vars"] as const) if (changed(kind)) schedule(kind);
 
   return {
     url,
