@@ -103,21 +103,29 @@ describe("the deploy reaches the shard while its caller tries again", () => {
     expect(await post("action", { fn: "next:call", args: { body: "a" }, shard }, { reach: true })).toMatchObject({ status: 200, body: { ok: true, value: 1 } });
   });
 
-  it("a caller whose token ends meanwhile: 401, and nothing ran", async () => {
-    const shard = await old("org:behind-expired");
+  it.each(["mutation", "query", "GET"])("a caller whose token ends meanwhile (%s): 401, and nothing ran", async (way) => {
+    const shard = await old(`org:behind-expired-${way}`);
     const seen: Seen = [];
     const now = Date.now.bind(Date);
     const e = envOf({ seen, reach: true });
+    const headers = { authorization: "Bearer soon:ann:30000" };
+    const get = `http://ember/api/query/next:count?shard=${shard}`;
+    const request = way === "GET" ? new Request(get, { headers }) : new Request(`http://ember/api/${way}`, { method: "POST", headers, body: JSON.stringify(way === "query" ? { fn: "next:count", args: {}, shard } : { fn: "next:add", args: { body: "a" }, shard }) });
     // The minute goes by as the shard gives its first answer.
     const clock = vi.spyOn(Date, "now").mockImplementation(() => now() + (seen.length ? 60_000 : 0));
     try {
-      const res = await next.fetch(new Request("http://ember/api/mutation", { method: "POST", headers: { authorization: "Bearer soon:ann:30000" }, body: JSON.stringify({ fn: "next:add", args: { body: "a" }, shard }) }), e, createExecutionContext());
+      const res = await next.fetch(request, e, createExecutionContext());
       expect([res.status, await res.json()]).toMatchObject([401, { ok: false, error: { code: "unauthenticated" } }]);
       expect(seen).toHaveLength(1);
+      if (way === "GET") expect(res.headers.get("cache-control")).toBe("private, no-store");
     } finally {
       clock.mockRestore();
     }
     expect(await rows(shard)).toBe(0);
+    if (way !== "GET") return;
+    // The next one, who is not signed in, gets no copy of it.
+    const anyone = await next.fetch(new Request(get), envOf(), createExecutionContext());
+    expect([anyone.status, anyone.headers.get("x-ember-cache"), await anyone.json()]).toMatchObject([200, "MISS", { ok: true, value: 0 }]);
   });
 
   it("an operator's run", async () => {
@@ -235,6 +243,88 @@ describe("a socket", () => {
     expect(answered).toMatchObject([{ mid: 1, ok: false, error: deploying }]);
   });
 
+  /** The client is back after the deploy, and sends again what it has no answer to: these, in their order. */
+  const again = async (shard: string, clientId: string, muts: ReadonlyArray<Parameters<Awaited<ReturnType<typeof socket>>["send"]>[0] & { mid: number }>, features?: string[]) => {
+    await evicted(shardStub(shard));
+    const c = await socket(shard);
+    await hello(c, clientId, "good:ann", features);
+    for (const m of muts) c.send(m);
+    const answers = [];
+    for (const m of muts) answers.push(await c.waitFor((x) => x.t === "mres" && x.mid === m.mid));
+    c.close();
+    return answers;
+  };
+  const bodies = (shard: string) => runInDurableObject(shardStub(shard), (_i, s) => s.storage.sql.exec("SELECT * FROM messages ORDER BY rowid").toArray().map((r) => /first|second/.exec(JSON.stringify(r))?.[0] ?? "other"));
+  const first = { t: "mut", mid: 1, fn: "next:add", args: { body: "first" } } as const;
+  const second = { t: "mut", mid: 2, fn: "messages:send", args: { channel: "x", body: "second" } } as const;
+
+  // As many commits as the change log has versions: what was only in its rows is gone then.
+  it.each([["a client that acknowledges", ["ack"], 0], ["one that does not", [], 0], ["a client that comes back late", ["ack"], 6]] as const)("%s and lost every answer: the one that was refused stays refused after the deploy", async (_who, features, commits) => {
+    const shard = await old(`org:behind-lost-${features.length}-${commits}`);
+    const c = await socket(shard);
+    await hello(c, "lost", "good:ann", [...features]);
+    for (const m of [first, second]) c.send(m);
+    await c.waitFor((m) => m.t === "mres" && m.mid === 2);
+    c.close();
+    for (let i = 0; i < commits; i++) expect(await shardStub(shard).mutation(shard, "messages:send", { channel: "x", body: "other" }, null)).toMatchObject({ ok: true });
+    expect(await again(shard, "lost", [first, second], [...features])).toMatchObject([{ ok: false, error: deploying }, { ok: true }]);
+    expect((await bodies(shard)).filter((b) => b !== "other")).toEqual(["second"]);
+  });
+
+  it("one whose socket closed before a later one of it had its turn: refused after the deploy, since that one ran", async () => {
+    const shard = await old("org:behind-gone");
+    type Checks = { verifyToken(...a: unknown[]): Promise<unknown>; sockets: Map<string, unknown> };
+    const proto = await runInDurableObject(shardStub(shard), (i) => Object.getPrototypeOf(i) as Checks);
+    const c = await socket(shard);
+    await hello(c, "gone", "good:ann");
+    let go!: () => void;
+    const check = proto.verifyToken;
+    const spy = vi.spyOn(proto, "verifyToken").mockImplementation(async function (this: Checks, ...a) {
+      await new Promise<void>((r) => (go = r));
+      return check.apply(this, a);
+    });
+    try {
+      c.send(first);
+      c.send({ t: "auth", token: "good:ann" });
+      c.send(second);
+      await vi.waitFor(() => expect(spy).toHaveBeenCalled(), SOON);
+      c.close();
+      await vi.waitFor(async () => expect(await runInDurableObject(shardStub(shard), (i) => (i as unknown as Checks).sockets.size)).toBe(0), SOON);
+      await runInDurableObject(shardStub(shard), () => go());
+      await vi.waitFor(async () => expect(await bodies(shard)).toEqual(["second"]), SOON);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await again(shard, "gone", [first, second])).toMatchObject([{ ok: false, error: deploying }, { ok: true }]);
+    expect(await bodies(shard)).toEqual(["second"]);
+  });
+
+  it("one more than the shard holds is refused at once, and stays refused", async () => {
+    const shard = await old("org:behind-full");
+    await runInDurableObject(shardStub(shard), (i) => {
+      for (let n = 0; n < 1_000; n++) (i as unknown as { heldBehind: Set<object> }).heldBehind.add({ sid: "another", frame: { t: "err" } });
+    });
+    const c = await socket(shard);
+    await hello(c, "full", "good:ann");
+    c.send(first);
+    expect(await c.waitFor(is("mres"))).toMatchObject({ mid: 1, ok: false, error: deploying });
+    c.close();
+    expect(await again(shard, "full", [first])).toMatchObject([{ ok: false, error: deploying }]);
+  });
+
+  it("one alone that had no answer runs once after the deploy, and once only", async () => {
+    const shard = await old("org:behind-alone");
+    const c = await socket(shard);
+    await hello(c, "alone", "good:ann", ["query"]);
+    c.send(first);
+    c.send({ t: "q", qid: 9, fn: "messages:list", args: { channel: "x" } });
+    await c.waitFor(is("qres"));
+    c.close();
+    expect(await again(shard, "alone", [first])).toMatchObject([{ ok: true }]);
+    expect(await again(shard, "alone", [first])).toMatchObject([{ ok: true }]);
+    expect(await bodies(shard)).toEqual(["first"]);
+  });
+
   it("a subscription's error that waits goes with it: `unsub`, another `sub` of its qid, a socket that closed", async () => {
     const shard = await old("org:behind-replaced");
     const held = () => runInDurableObject(shardStub(shard), (i) => (i as unknown as { heldBehind: Set<object> }).heldBehind.size);
@@ -269,7 +359,7 @@ describe("a socket", () => {
 
 // The one wait on the real clock (about 10 s), of all side by side: nothing ends it but the time.
 describe.concurrent("two versions side by side for longer than that: a clear error", () => {
-  const shards = ["org:behind-long-http", "org:behind-long-fan", "org:behind-long-socket"];
+  const shards = ["org:behind-long-http", "org:behind-long-fan", "org:behind-long-socket", "org:behind-long-order"];
   beforeAll(async () => {
     for (const s of shards) await old(s);
   });
@@ -298,6 +388,27 @@ describe.concurrent("two versions side by side for longer than that: a clear err
     };
     expect([await tries(), await tries()]).toEqual([1, 1]);
     expect(await rows(shards[1]!)).toBe(0);
+  });
+
+  it("over a socket: a mutation refused after the 10 s stays refused, for a later one may follow it", async () => {
+    const shard = shards[3]!;
+    const open = async () => {
+      const c = await connect(shard, { worker: (r) => next.fetch(r, envOf(), createExecutionContext()) });
+      await hello(c, "long", undefined, ["ack"]);
+      return c;
+    };
+    const mut = { t: "mut", mid: 1, fn: "next:add", args: { body: "first" } } as const;
+    const c = await open();
+    c.send(mut);
+    expect(await c.waitFor(is("mres"), BEHIND_MS + 8_000)).toMatchObject({ mid: 1, ok: false, error: deploying });
+    c.send({ t: "mut", mid: 2, fn: "messages:send", args: { channel: "x", body: "second" } });
+    expect(await c.waitFor(is("mres"))).toMatchObject({ mid: 2, ok: true });
+    c.close();
+    await evicted(shardStub(shard));
+    const again = await open();
+    again.send(mut);
+    expect(await again.waitFor(is("mres"))).toMatchObject({ mid: 1, ok: false, error: deploying });
+    expect(await rows(shard)).toBe(1);
   });
 
   it("over a socket: a query's frame is held, the ones after it are not, and then it is refused", async () => {

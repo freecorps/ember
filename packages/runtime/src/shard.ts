@@ -1110,8 +1110,10 @@ const MAX_HELD_BEHIND = 1_000;
 interface HeldAnswer {
   ws: WebSocket;
   sid: string;
+  /** Of a mutation: what its client names it by when it sends it again. */
+  dedup?: NonNullable<Pending["dedup"]>;
   frame: WireError & { t: "err"; qid: Id } | { t: "mres"; mid: Id; ok: false; error: WireError } | { t: "qres"; qid: Id; ok: false; error: WireError };
-  timer: ReturnType<typeof setTimeout>;
+  timer: ReturnType<typeof setTimeout> | undefined;
 }
 /** Of `checkCallable`'s refusals, `behindError`'s. */
 const isBehind = (denied: WireError) => (denied.data as Partial<UnavailableData> | undefined)?.reason === "deploying";
@@ -9333,7 +9335,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           // (Sent before, it may have run while the shard had it: then its outcome is here.)
           const saved = this.dedupLookup(dedup.identity, dedup.clientId, dedup.mid);
           if (saved !== null) return answer(parse(saved) as MutationOutcome);
-          return this.denyFrame(ws, att.sid, { t: "mres", mid, ok: false, error: denied });
+          return this.denyFrame(ws, att.sid, { t: "mres", mid, ok: false, error: denied }, dedup);
         }
         const live = denied ?? (await this.checkSensitive(msg.fn, att));
         if ("code" in live) return answer("revoked" in live ? this.refusal(dedup) : { ok: false, error: live });
@@ -9341,7 +9343,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         // before the client resends them, whatever the gate state now. No `mres`, nothing queued.
         if (this.cut.has(ws)) return;
         // Those that wait for a deploy came before it, and their client would send them again after it: refused now, in order.
-        for (const h of this.heldBehind) if (h.sid === att.sid && h.frame.t === "mres") this.answerHeld(h);
+        if (this.heldBehind.size) this.answerHeld([...this.heldBehind].filter((h) => h.sid === att.sid && h.dedup), true);
         this.enqueue({
           fn: msg.fn,
           args: msg.args,
@@ -9753,22 +9755,40 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * `BEHIND_MS`: the deploy that brings the function resets this object, mostly sooner, and the client sends again on its next socket
    * what had no answer. Of the frame only what the answer needs is kept.
    */
-  private denyFrame(ws: WebSocket, sid: string, frame: HeldAnswer["frame"]): void {
-    if (!isBehind(frame.t === "err" ? frame : frame.error) || this.heldBehind.size >= MAX_HELD_BEHIND) return this.send(ws, frame);
-    const held: HeldAnswer = { ws, sid, frame, timer: setTimeout(() => this.answerHeld(held), BEHIND_MS) };
-    this.heldBehind.add(held);
+  private denyFrame(ws: WebSocket, sid: string, frame: HeldAnswer["frame"], dedup?: HeldAnswer["dedup"]): void {
+    if (!isBehind(frame.t === "err" ? frame : frame.error)) return this.send(ws, frame);
+    const full = this.heldBehind.size >= MAX_HELD_BEHIND;
+    const held: HeldAnswer = { ws, sid, frame, ...(dedup && { dedup }), timer: full ? undefined : setTimeout(() => this.answerHeld([held]), BEHIND_MS) };
+    if (full) this.answerHeld([held]);
+    else this.heldBehind.add(held);
   }
 
-  private answerHeld(h: HeldAnswer): void {
-    clearTimeout(h.timer);
-    this.heldBehind.delete(h);
-    if (this.sockets.get(h.sid) === h.ws && !this.cut.has(h.ws)) this.send(h.ws, h.frame);
+  /**
+   * The answers that waited go out. A mutation's is its outcome from here on, stored before it is sent and before a later mutation of its
+   * socket runs: the client that lost it sends the mutation again, and after the deploy it would run on top of that one. In the dedup
+   * table, whatever the client: an outcome that wrote nothing leaves the change log's ring for good (`OutcomeEntry`), the later one's does not.
+   * One whose socket is gone gets no answer and may run, unless `later`: one of its socket is about to.
+   */
+  private answerHeld(all: HeldAnswer[], later = false): void {
+    const there = (h: HeldAnswer) => this.sockets.get(h.sid) === h.ws && !this.cut.has(h.ws);
+    const refused = all.filter((h) => h.dedup && (later || there(h)));
+    if (refused.length) {
+      this.driver.transaction(() => {
+        if (refused.length === 1) this.driver.guard.loneWrite();
+        for (const { dedup: d, frame } of refused) this.spill([d!.identity, d!.clientId, d!.mid, stringify({ ok: false, error: (frame as { error: WireError }).error })], Date.now());
+      });
+    }
+    for (const h of all) {
+      clearTimeout(h.timer);
+      this.heldBehind.delete(h);
+      if (there(h)) this.send(h.ws, h.frame);
+    }
   }
 
-  /** Forgets a socket's answers that wait: that of the subscription `qid`, or all. */
+  /** Forgets answers that wait: that of the subscription `qid`, or all of a socket that closed but its mutations' (one of its frames may still have its turn). */
   private dropDenied(sid: string, qid?: Id): void {
     for (const h of this.heldBehind) {
-      if (h.sid !== sid || (qid !== undefined && !(h.frame.t === "err" && h.frame.qid === qid))) continue;
+      if (h.sid !== sid || (qid === undefined ? h.dedup : !(h.frame.t === "err" && h.frame.qid === qid))) continue;
       clearTimeout(h.timer);
       this.heldBehind.delete(h);
     }

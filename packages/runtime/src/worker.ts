@@ -672,9 +672,18 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     const { behind: _b, ...rest } = out;
     return { ...rest, ok: false, error: { code: "FunctionNotFound", message: `Function ${fn} not found` } };
   };
-  /** A client's call, asked again while its shard runs another version of the app, without the function (behind.ts). */
-  const ask = (fn: string, kind: "query" | "mutation", call: () => Promise<MutationOutcome>) =>
-    new BehindWait().ask(async () => settledBehind(fn, kind, await call()), (o) => o.behind === true);
+  /**
+   * A client's call, asked again while its shard runs another version of the app, without the function (behind.ts). Null: the token of
+   * `identity`, which was checked before, ended meanwhile, and nothing ran (401).
+   */
+  const ask = (fn: string, kind: "query" | "mutation", identity: Identity | null | undefined, call: () => Promise<MutationOutcome>): Promise<MutationOutcome | null> => {
+    let asked = false;
+    return new BehindWait().ask(async () => {
+      if (asked && identity?.exp !== undefined && identity.exp * 1000 <= Date.now()) return null;
+      asked = true;
+      return settledBehind(fn, kind, await call());
+    }, (o) => o?.behind === true);
+  };
 
   /**
    * `POST /api/query/batch` with `{shard, queries: [{fn, args, resume?, warm?}]}` (at most `MAX_QUERY_BATCH`, the body
@@ -802,7 +811,8 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     const run = async (identity: Identity | null) => {
       reached(shard);
       const t0 = performance.now();
-      const out = await rpc<MutationOutcome>(call, () => ask(fnName, "query", () => stub(env, shard).query(shard, fnName, args, identity, false, { caller: true, ...callerVersion(env) })));
+      const out = await rpc<MutationOutcome | null>(call, () => ask(fnName, "query", identity, () => stub(env, shard).query(shard, fnName, args, identity, false, { caller: true, ...callerVersion(env) })));
+      if (!out) return null;
       recordCall(env, "query", fnName, shard, out, performance.now() - t0);
       const { metrics: _m, behind, ...reply } = out;
       return { ok: out.ok, body: stringify(reply), again: behind ? retryAfterOf(out) : null };
@@ -816,10 +826,12 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
       // session cookie or another scheme only takes the call off the cache: the identity comes from a bearer token.
       prewarm(env, ctx, shard, tok, false);
       const identity = await verify(addressOf(request), tok, false, ctx, call);
-      if (identity === null) return new Response(stringify({ ok: false, error: { code: "unauthenticated", message: "invalid token" } }), { status: 401, headers: { "content-type": "application/json", "cache-control": "private, no-store" } });
+      const unauthenticated = () => new Response(stringify({ ok: false, error: { code: "unauthenticated", message: "invalid token" } }), { status: 401, headers: { "content-type": "application/json", "cache-control": "private, no-store" } });
+      if (identity === null) return unauthenticated();
       const no = await refusal({ request, env, ctx }, identity, shard, "http", call);
       if (no) return no;
       const r = await run(identity ?? null);
+      if (!r) return unauthenticated();
       return send(r.body, r.ok, { "cache-control": "private, no-store" }, r.again);
     }
 
@@ -854,7 +866,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
                   async (no) => {
                     // (Too many asked: the copy stays for the next one to refresh.)
                     if (no) return void (no.code === "shard_refused" && (await edge.delete(key)));
-                    const r = await run(null);
+                    const r = (await run(null))!;
                     if (r.ok) await store(r.body);
                   },
                   // (The app's own function threw: told, though this caller has an answer. The shard's failures stay silent.)
@@ -871,7 +883,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     // (A copy that the cache has is of a shard that was admitted: asked again when it is refreshed.)
     const no = await refusal({ request, env, ctx }, null, shard, "http", call);
     if (no) return no;
-    const r = await run(null);
+    const r = (await run(null))!;
     if (!r.ok) return send(r.body, false, { "cache-control": "no-store" }, r.again);
     ctx.waitUntil(store(r.body));
     return answer(r.body, "MISS", 0);
@@ -1209,20 +1221,15 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
         // Wall time around the RPC (the DO's own clock does not advance during synchronous SQLite work): metrics.ts.
         const kind = kindPath === "/api/query" ? "query" : "mutation";
         const t0 = performance.now();
-        let [asked, ended] = [false, false];
-        const out = await rpc<MutationOutcome>(call, () =>
-          ask(fnName, kind, async () => {
-            // Never tried again for a token that ended while a deploy was waited for.
-            ended = asked && identity?.exp !== undefined && identity.exp * 1000 <= Date.now();
-            asked = true;
-            if (ended) return { ok: false, error: { code: "unauthenticated", message: "invalid token" } };
+        const out = await rpc<MutationOutcome | null>(call, () =>
+          ask(fnName, kind, identity, () => {
             const s = stub(env, shard);
             return kind === "query"
               ? s.query(shard, fnName, args, identity ?? null, false, { caller: true, ...callerVersion(env), ...(resumeOf(body.resume) ?? {}), ...(body.warm === true ? { warm: true } : {}) })
               : s.mutation(shard, fnName, args, identity ?? null, false, { caller: true, gate: true, ...callerVersion(env) });
           }),
         );
-        if (ended) return error(401, "unauthenticated", "invalid token");
+        if (!out) return error(401, "unauthenticated", "invalid token");
         recordCall(env, kind, fnName, shard, out, performance.now() - t0);
         // `gate` (catalog §5 step 4, BB4): the `buckets` layout's registration gate refused it; asked for only here, and
         // stripped here like `metrics`. 503 + `Retry-After` (the remaining period, whole seconds, at least 1).
