@@ -157,9 +157,10 @@ describe("#299: the pass that moves them to the newest generation", () => {
     resolveAuthOptions(defineAuth(config), { project: "acme", ...secrets, baseURL: ORIGIN, local: true, database: doSqliteAdapter(store.executor) });
   const configOf = (...gens: number[]) => secretConfigOf(bound(...gens)) as Exclude<SecretConfig, string>;
   /** What a boot of the Auth object with these generations starts. */
-  const boot = (store: Store, gens: number[], now: number, transaction = store.transaction) => {
-    const r = new Reencryption({ sql: store.sql, transaction, options: optionsOf(store, bound(...gens)), c: configOf(...gens), now });
-    r.count(now);
+  const boot = (store: Store, gens: number[], now: number, secrets = bound(...gens)) => start({ sql: store.sql, transaction: store.transaction, options: optionsOf(store, secrets), c: secretConfigOf(secrets) as Exclude<SecretConfig, string>, now });
+  const start = async (o: ConstructorParameters<typeof Reencryption>[0]) => {
+    const r = new Reencryption(o);
+    await r.count(o.now);
     return r;
   };
   /** Its turns, as the alarm runs them, until none is due at `now`. */
@@ -202,10 +203,10 @@ describe("#299: the pass that moves them to the newest generation", () => {
     expect((await c("/two-factor/verify-totp", { code: await otp.totp() })).status).toBe(200);
     store.sql.exec(`UPDATE "account" SET "accessToken" = ?, "refreshToken" = 'stored-before-the-option-was-on'`, await setTokenUtil("an-access-token", await g1.auth.$context));
 
-    const r = boot(store, [1, 2, 3], T0);
-    expect(r.status()).toEqual({ newest: 3, under: { 1: 3 }, state: "waiting", movesAt: T0 + SETTLE_MS });
+    const r = await boot(store, [1, 2, 3], T0);
+    expect(r.status()).toEqual({ newest: 3, under: { 1: 3 }, state: "waiting", movesAt: T0 + SETTLE_MS, countedAt: T0 });
     await finish(r, T0 + SETTLE_MS);
-    expect(r.status()).toEqual({ newest: 3, under: {}, state: "done" });
+    expect(r.status()).toEqual({ newest: 3, under: {}, state: "done", countedAt: T0 + SETTLE_MS });
 
     const only3 = authAt(store, bound(3));
     for (const [path, code] of [["/two-factor/verify-totp", await otp.totp()], ["/two-factor/verify-backup-code", (en.json!.backupCodes as string[])[0]]]) {
@@ -221,16 +222,16 @@ describe("#299: the pass that moves them to the newest generation", () => {
     const store = await seeded(1, 1);
     const [before] = values(store);
     for (const at of [0, 1000, SETTLE_MS - 1]) {
-      const r = boot(store, [1, 2], T0 + at);
+      const r = await boot(store, [1, 2], T0 + at);
       expect(r.next(T0 + at)).toBe(T0 + SETTLE_MS);
       expect(await finish(r, T0 + at)).toBe(0);
     }
     // The version before the rotation, for a while: it reads everything, and the one after it waits again.
-    expect(boot(store, [1], T0 + SETTLE_MS - 1).status()).toEqual({ newest: 1, under: {}, state: "done" });
+    expect((await boot(store, [1], T0 + SETTLE_MS - 1)).status()).toMatchObject({ newest: 1, under: {}, state: "done" });
     const again = T0 + SETTLE_MS + 5;
-    expect(boot(store, [1, 2], again).next(again)).toBe(again + SETTLE_MS);
+    expect((await boot(store, [1, 2], again)).next(again)).toBe(again + SETTLE_MS);
     expect(values(store)).toEqual([before]);
-    const r = boot(store, [1, 2], again + SETTLE_MS);
+    const r = await boot(store, [1, 2], again + SETTLE_MS);
     await finish(r, again + SETTLE_MS);
     expect(await unwrap(configOf(2), values(store)[0]!)).toBe("s0");
   });
@@ -244,7 +245,7 @@ describe("#299: the pass that moves them to the newest generation", () => {
       for (let i = 0; i < LOOK + 5; i++) store.sql.exec(`INSERT INTO "twoFactor" ("id", "secret", "backupCodes", "userId") VALUES (?, ?, ?, 'u')`, `n${i}`, done, done);
     });
     store.sql.exec(`INSERT INTO "_ember_auth_meta" ("key", "value") VALUES (?, ?)`, GENERATION_META, JSON.stringify({ gen: 2, at: 0 }));
-    const first = boot(store, [1, 2], T0);
+    const first = await boot(store, [1, 2], T0);
     expect(first.status()).toEqual({ newest: 2, under: { 1: n }, state: "counting" }); // a whole turn, in the first column
     const left = () => values(store).filter((v) => generationOf(v!) === 1).length;
     for (let turn = 0; turn < 10 && left() === n; turn++) await first.turn(T0);
@@ -257,16 +258,16 @@ describe("#299: the pass that moves them to the newest generation", () => {
     const cut = new Reencryption({ sql, transaction: store.transaction, options: optionsOf(store, bound(1, 2)), c: configOf(1, 2), now: T0 });
     await expect(finish(cut, T0)).rejects.toThrow("killed");
     expect(left()).toBe(n - MOVE);
-    const second = boot(store, [1, 2], T0);
+    const second = await boot(store, [1, 2], T0);
     await finish(second, T0);
-    expect(second.status()).toEqual({ newest: 2, under: {}, state: "done" });
+    expect(second.status()).toMatchObject({ newest: 2, under: {}, state: "done" });
     const plain = await Promise.all(values(store).slice(0, n).map((v) => unwrap(configOf(2), v!)));
     expect(plain).toEqual(Array.from({ length: n }, (_, i) => `s${i}`));
   });
 
   it("what the app writes while a value is encrypted again stays", async () => {
     const store = await seeded(2, 1);
-    const r = boot(store, [1, 2], T0);
+    const r = await boot(store, [1, 2], T0);
     const app = await wrap(configOf(2), "written meanwhile");
     const turn = r.turn(T0 + SETTLE_MS); // it has read the first row, and waits for its key
     store.sql.exec(`UPDATE "twoFactor" SET "secret" = ? WHERE "id" = 't0'`, app);
@@ -274,7 +275,7 @@ describe("#299: the pass that moves them to the newest generation", () => {
     await finish(r, T0 + SETTLE_MS);
     expect(values(store)[0]).toBe(app);
     expect(await unwrap(configOf(2), values(store)[1]!)).toBe("s1");
-    expect(r.status()).toEqual({ newest: 2, under: {}, state: "done" });
+    expect(r.status()).toMatchObject({ newest: 2, under: {}, state: "done" });
   });
 
   it("what no bound secret decrypts stays as it is and is counted; what an older package wrote is found by the next day's look", async () => {
@@ -284,21 +285,21 @@ describe("#299: the pass that moves them to the newest generation", () => {
     await enroll(store, 1, 9, 3); // newer than this version of the Worker has
     const before = values(store);
     const gens = [1, 3];
-    const r = boot(store, gens, T0);
-    expect(r.status().under).toEqual({ 0: 2, 1: 2, 2: 2, 9: 2 });
+    const r = await boot(store, gens, T0);
+    expect(r.status()).toMatchObject({ under: { 0: 2, 1: 2, 2: 2, 9: 2 }, unreadable: [2, 9], state: "waiting" });
     await finish(r, T0 + SETTLE_MS);
-    expect(r.status()).toEqual({ newest: 3, under: { 2: 2, 9: 2 }, state: "done" });
+    expect(r.status()).toEqual({ newest: 3, under: { 2: 2, 9: 2 }, unreadable: [2, 9], state: "done", countedAt: T0 + SETTLE_MS });
     const after = values(store);
     expect(after.slice(2)).toEqual(before.slice(2));
     expect([await unwrap(configOf(3), after[0]!), await unwrap(configOf(3), after[1]!)]).toEqual(["s0", "s1"]);
 
     await enroll(store, 1, 1, 4);
     const day = T0 + SETTLE_MS + LOOK_AGAIN_MS;
-    expect(boot(store, gens, day - 1).status()).toEqual({ newest: 3, under: { 2: 2, 9: 2 }, state: "done" });
-    const next = boot(store, gens, day);
+    expect((await boot(store, gens, day - 1)).status()).toMatchObject({ under: { 2: 2, 9: 2 }, unreadable: [2, 9], state: "done" });
+    const next = await boot(store, gens, day);
     expect(next.status()).toMatchObject({ under: { 1: 2, 2: 2, 9: 2 }, state: "waiting" });
     await finish(next, day);
-    expect(next.status()).toEqual({ newest: 3, under: { 2: 2, 9: 2 }, state: "done" });
+    expect(next.status()).toMatchObject({ under: { 2: 2, 9: 2 }, unreadable: [2, 9], state: "done" });
   });
 
   /** `n` accounts, each with an access token under `gen`. */
@@ -323,7 +324,7 @@ describe("#299: the pass that moves them to the newest generation", () => {
     const [seen, watched] = reads(store);
     const rows = async (gens: number[], at: number) => {
       seen.rows = 0;
-      const r = boot(watched, gens, at);
+      const r = await boot(watched, gens, at);
       const turns = await finish(r, at);
       return [seen.rows, turns, r.status().state];
     };
@@ -335,12 +336,12 @@ describe("#299: the pass that moves them to the newest generation", () => {
     // A clock that went back, a generation deleted, one more, and columns that another version of the app encrypts.
     expect((await rows([1, 2], day - 1))[0]).toBe(whole);
     expect((await rows([2], day))[0]).toBe(whole);
-    expect((await rows([1, 2, 3], day))[0]).toBe(whole);
+    expect((await rows([1, 2, 3], day))[0]).toBe(whole + 1); // (one value decrypted, to see that it can be)
     const less = new Reencryption({ sql: watched.sql, transaction: store.transaction, options: optionsOf(store, bound(1, 2, 3), {}), c: configOf(1, 2, 3), now: day });
     expect(less.status().state).toBe("counting");
     // A look cut before its end keeps nothing.
     const cut = new Reencryption({ sql: watched.sql, transaction: store.transaction, options: optionsOf(store, bound(1, 2)), c: configOf(1, 2), now: day });
-    cut.count(day);
+    await cut.count(day);
     expect((await rows([1, 2], day))[0]).toBe(whole);
   });
 
@@ -349,11 +350,11 @@ describe("#299: the pass that moves them to the newest generation", () => {
     const store = await seeded(0, 1);
     await link(store, n, 1);
     const [seen, watched] = reads(store);
-    const r = boot(watched, [1, 2], T0);
+    const r = await boot(watched, [1, 2], T0);
     seen.rows = 0;
     await finish(r, T0 + SETTLE_MS);
-    expect(r.status()).toEqual({ newest: 2, under: {}, state: "done" });
-    expect(seen.rows).toBe(2 * n + n); // the look (two columns), and each value once more to encrypt it
+    expect(r.status()).toMatchObject({ newest: 2, under: {}, state: "done" });
+    expect(seen.rows).toBe(2 * n + n); // the pass (two columns), and each value once more to encrypt it
   });
 
   it("a refresh that writes back the token it had read before its row moved: the next day's look finds it, and so does the one of a rotation", async () => {
@@ -361,21 +362,56 @@ describe("#299: the pass that moves them to the newest generation", () => {
       const store = await seeded(0, 1);
       await link(store, 1, 1);
       const [read] = values(store, "account", "accessToken");
-      await finish(boot(store, [1, 2], T0), T0 + SETTLE_MS);
+      await finish(await boot(store, [1, 2], T0), T0 + SETTLE_MS);
       expect(generationOf(values(store, "account", "accessToken")[0]!)).toBe(2);
       store.sql.exec(`UPDATE "account" SET "accessToken" = ?`, read);
-      expect(boot(store, [1, 2], T0 + SETTLE_MS + 1).status().under).toEqual({});
-      expect(boot(store, [...gens], T0 + at).status().under).toEqual({ 1: 1 });
+      expect((await boot(store, [1, 2], T0 + SETTLE_MS + 1)).status().under).toEqual({});
+      expect((await boot(store, [...gens], T0 + at)).status().under).toEqual({ 1: 1 });
     }
+  });
+
+  it("a secret overwritten and bound again within the day is another secret: the values it opens are needed again", async () => {
+    const store = await seeded(4, 1);
+    const wrong = bound(1, 2);
+    wrong.secrets.find((s) => s.version === 1)!.value = gen(7);
+    await boot(store, [1, 2], T0, wrong);
+    const day = T0 + 60_000;
+    const lost = (await boot(store, [1, 2], day, wrong)).status();
+    expect(lost).toEqual({ newest: 2, under: { 1: 8 }, unreadable: [1], state: "done", countedAt: T0 });
+    // Bound again before the preflight, which then refuses.
+    const back = await boot(store, [1, 2], day);
+    expect(back.status()).toEqual({ newest: 2, under: { 1: 8 }, state: "waiting", movesAt: T0 + SETTLE_MS, countedAt: day });
+    // Or only after it: the look of the rotation that would delete it says so.
+    const next = (await boot(store, [1, 2, 3], day)).status();
+    expect([next.under, next.unreadable, next.state]).toEqual([{ 1: 8 }, undefined, "waiting"]);
+    await finish(back, T0 + SETTLE_MS);
+    expect(back.status().under).toEqual({});
+    const kept = String(store.sql.exec(`SELECT "value" FROM "_ember_auth_meta"`).toArray()[0]!.value);
+    for (const secret of [BASE, gen(1), gen(2)]) expect(kept).not.toContain(secret);
+  });
+
+  it("a look tells what can be decrypted from what cannot, value by value where it has to, a few on each turn", async () => {
+    const store = await seeded(2 * MOVE, 2); // nothing opens these: 2 is not bound
+    await enroll(store, 1, 4, 2 * MOVE); // one more under a generation that is
+    const r = await boot(store, [4, 5], T0);
+    expect(r.status()).toEqual({ newest: 5, under: { 2: MOVE }, state: "counting" });
+    expect(await finish(r, T0)).toBeGreaterThan(2);
+    expect(r.status()).toMatchObject({ under: { 2: 4 * MOVE, 4: 2 }, unreadable: [2], state: "waiting" });
+    // Some of a generation's values are lost and the last one is not.
+    await enroll(store, 1, 4, 2 * MOVE + 1);
+    store.sql.exec(`UPDATE "twoFactor" SET "secret" = '$ba$4$00', "backupCodes" = '$ba$4$00' WHERE "id" = ?`, `t${2 * MOVE}`);
+    const some = await boot(store, [4, 5], T0 + LOOK_AGAIN_MS);
+    await finish(some, T0 + LOOK_AGAIN_MS);
+    expect(some.status()).toMatchObject({ under: { 2: 4 * MOVE, 4: 4 }, unreadable: [2] });
   });
 
   it("a rollback past the first rotation starts the week again, and keeps no look from before it", async () => {
     const store = await seeded(1, 0);
-    boot(store, [1], T0);
+    await boot(store, [1], T0);
     forgetGeneration(store.sql); // a boot with only `EMBER_AUTH_SECRET` (`worker.ts`)
     await enroll(store, 1, 0, 1);
     const again = T0 + SETTLE_MS - 1;
-    expect(boot(store, [1], again).status()).toEqual({ newest: 1, under: { 0: 4 }, state: "waiting", movesAt: again + SETTLE_MS });
+    expect((await boot(store, [1], again)).status()).toEqual({ newest: 1, under: { 0: 4 }, state: "waiting", movesAt: again + SETTLE_MS, countedAt: again });
   });
 
   it("OAuth tokens that a plugin's `init` encrypts are counted and moved; without the option, a token that is only hex is not", async () => {
@@ -383,13 +419,9 @@ describe("#299: the pass that moves them to the newest generation", () => {
     await link(store, 1, 1);
     const hex = "ab".repeat(60);
     store.sql.exec(`UPDATE "account" SET "refreshToken" = ?`, hex);
-    const start = (config: Parameters<typeof defineAuth>[0]) => {
-      const r = new Reencryption({ sql: store.sql, transaction: store.transaction, options: optionsOf(store, bound(1, 2), config), c: configOf(1, 2), now: T0 });
-      r.count(T0);
-      return r;
-    };
-    expect(start({ account: { encryptOAuthTokens: true } }).status().under).toEqual({ 0: 1, 1: 1 });
-    const r = start({});
+    const by = (config: Parameters<typeof defineAuth>[0]) => start({ sql: store.sql, transaction: store.transaction, options: optionsOf(store, bound(1, 2), config), c: configOf(1, 2), now: T0 });
+    expect((await by({ account: { encryptOAuthTokens: true } })).status().under).toEqual({ 0: 1, 1: 1 });
+    const r = await by({});
     expect(r.status().under).toEqual({ 1: 1 });
     await finish(r, T0 + SETTLE_MS);
     expect(await unwrap(configOf(2), values(store, "account", "accessToken")[0]!)).toBe("token");
@@ -400,7 +432,7 @@ describe("#299: the pass that moves them to the newest generation", () => {
     const store = await seeded(0, 1);
     await link(store, 1, 1);
     store.sql.exec(`UPDATE "account" SET "refreshToken" = ?`, "ab".repeat(40) + "no hex from here on");
-    expect(boot(store, [1, 2], T0).status().under).toEqual({ 0: 1, 1: 1 }); // (read whole, it would be no ciphertext)
+    expect((await boot(store, [1, 2], T0)).status().under).toEqual({ 0: 1, 1: 1 }); // (read whole, it would be no ciphertext)
   });
 
   it("the status says when browsers have encrypted tokens too", async () => {

@@ -1721,7 +1721,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         if (typeof c === "string") return forgetGeneration(sql);
         const now = Date.now();
         const r = new Reencryption({ sql, transaction, options: this.options, c, now });
-        r.count(now);
+        await r.count(now);
         this.#reencryption = r;
         const next = r.next(Date.now());
         if (next !== null) await this.#armAt(next);

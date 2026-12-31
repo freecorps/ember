@@ -245,7 +245,7 @@ export interface RestoreCommandOptions extends RestoreClientOptions {
 }
 
 const iso = (ms: number) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
-const ago = (ms: number) => {
+export const ago = (ms: number): string => {
   const s = Math.round(ms / 1000);
   if (s < 120) return `${s}s ago`;
   if (s < 7200) return `${Math.round(s / 60)}m ago`;

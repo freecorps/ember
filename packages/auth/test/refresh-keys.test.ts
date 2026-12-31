@@ -40,7 +40,7 @@ const refreshStatus = (grantKey: "ok" | "unreadable", wrappedUnder: number | nul
   getSession: { on: false },
 });
 /** With a second secret bound, what else is encrypted under the first (#299): nothing in these objects. */
-const NOTHING_ELSE = { encrypted: { newest: 1, under: {}, state: "done" } };
+const NOTHING_ELSE = { encrypted: { newest: 1, under: {}, state: "done", countedAt: expect.any(Number) } };
 const grantRow = async (stub: DurableObjectStub) =>
   runInDurableObject(stub, (_i, state) => {
     const row = state.storage.sql.exec(`SELECT "value" FROM "_ember_auth_meta" WHERE "key" = 'grant_keys'`).toArray()[0];

@@ -63,7 +63,7 @@ describe.each([["one Auth object", false], ["an Auth shard", true]] as const)("%
         await due.alarm!();
         if ((await due.authStatus()).encrypted!.state !== "done") expect(await s.storage.getAlarm()).toBeLessThanOrEqual(Date.now() + 1);
       }
-      expect((await due.authStatus()).encrypted).toEqual({ newest: 1, under: {}, state: "done" });
+      expect((await due.authStatus()).encrypted).toEqual({ newest: 1, under: {}, state: "done", countedAt: expect.any(Number) });
       expect(generationOf(secret())).toBe(1);
       expect(await unwrap(secrets, secret())).toBe("a TOTP secret");
       await s.storage.deleteAlarm();

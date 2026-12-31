@@ -52,6 +52,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { embeddedJwksNote, embeddedJwksOf, publicJwk } from "./auth-jwks.ts";
 import type { CfClient } from "./deploy/cf.ts";
 import { emberCommand, type CommandTarget } from "./ember-command.ts";
+import { ago } from "./restore.ts";
 import { apiUrl, checkCredentialUrl } from "./secure-url.ts";
 import { checkRotateTokens, rotateTokens } from "./token-keys.ts";
 import { halfwayLine, isSavedHalfway, type SavedHalfway } from "./halfway.ts";
@@ -117,13 +118,21 @@ export const PRUNE_LOSS =
   "and a restore of the Auth object to before that move brings back values that need the deleted generation";
 
 /** What else Better Auth encrypted, by generation (`EncryptedStatus` of `@freecorps/ember-auth`, #299). */
-type EncryptedStatus = { newest: number; under: Record<string, number>; state: "counting" | "waiting" | "moving" | "done"; movesAt?: number; inCookies?: true };
+type EncryptedStatus = { newest: number; under: Record<string, number>; state: "counting" | "waiting" | "moving" | "done"; unreadable?: number[]; movesAt?: number; countedAt?: number; inCookies?: true };
 
 function encryptedOf(v: unknown): EncryptedStatus | undefined {
   const e = v as Partial<EncryptedStatus> | null | undefined;
   if (typeof e !== "object" || e === null || typeof e.newest !== "number" || typeof e.under !== "object" || e.under === null) return undefined;
   if (e.state !== "counting" && e.state !== "waiting" && e.state !== "moving" && e.state !== "done") return undefined;
-  return { newest: e.newest, under: Object.fromEntries(Object.entries(e.under).map(([g, n]) => [g, Number(n)])), state: e.state, ...(typeof e.movesAt === "number" ? { movesAt: e.movesAt } : {}), ...(e.inCookies === true ? { inCookies: true } : {}) };
+  return {
+    newest: e.newest,
+    under: Object.fromEntries(Object.entries(e.under).map(([g, n]) => [g, Number(n)])),
+    state: e.state,
+    ...(Array.isArray(e.unreadable) ? { unreadable: e.unreadable.map(Number) } : {}),
+    ...(typeof e.movesAt === "number" ? { movesAt: e.movesAt } : {}),
+    ...(typeof e.countedAt === "number" ? { countedAt: e.countedAt } : {}),
+    ...(e.inCookies === true ? { inCookies: true } : {}),
+  };
 }
 const day = (ms: number) => `${new Date(ms).toISOString().slice(0, 16)}Z`;
 
@@ -143,25 +152,31 @@ function checkPrune(names: string[], e: EncryptedStatus | undefined, status: str
   }
   if (e.newest !== newest) throw no(`the Auth object runs with generation ${e.newest} as its newest, not ${newest}: wait for the last version of the Worker to serve, and check ${status}`);
   if (e.state === "counting") throw no(`the Auth object is still counting what is encrypted under them: look again with ${status}`);
-  const held = gens.filter((g) => remove.includes(g.name) && (e.under[g.gen] ?? 0) > 0).map((g) => `${values(e.under[g.gen]!)} under ${g.name}`);
-  if (!held.length) return;
-  if (e.state !== "done") {
-    throw no(`something still needs them: ${held.join(", ")}. The Auth object moves them to generation ${newest} ${e.state === "waiting" && e.movesAt ? `from ${day(e.movesAt)} on, a week after it was bound` : "now"}: run this again once ${status} shows none`);
+  const { needed, lost } = heldUnder(remove, e);
+  if (needed) {
+    throw no(`something still needs them: ${needed}. The Auth object moves them to generation ${newest} ${e.state === "waiting" && e.movesAt ? `from ${day(e.movesAt)} on, a week after it was bound` : "now"}: run this again once ${status} shows none`);
   }
-  log(`  warning: ${held.join(", ")} (2FA secrets, OAuth tokens): no bound secret decrypts them, so they are lost with or without this deletion, unless a generation that was overwritten is bound again with its old value`);
+  if (lost) log(`  warning: ${lost} (2FA secrets, OAuth tokens): no bound secret decrypts them, so they are lost with or without this deletion, unless a generation that was overwritten is bound again with its old value`);
+}
+
+/** What is under the generations `remove`: `needed` where the Auth DO can decrypt any of it, or did not say that it cannot. */
+function heldUnder(remove: string[], e: EncryptedStatus): { needed: string; lost: string } {
+  const held = generations(remove, "EMBER_AUTH_SECRET").filter((g) => (e.under[g.gen] ?? 0) > 0);
+  const said = (lost: boolean) => held.filter((g) => !!e.unreadable?.includes(g.gen) === lost).map((g) => `${values(e.under[g.gen]!)} under ${g.name}`).join(", ");
+  return { needed: said(false), lost: said(true) };
 }
 
 /**
  * After the rotation, before the deletion: why `remove` has to stay, or null. The Auth DO looks at every row again once it
  * runs with the new generation. A look from before says less: a token refresh that was asking its provider while its row
- * moved writes back what it had read. `before`: what `checkPrune` let pass, which no bound secret decrypts.
+ * moved writes back what it had read, and a generation that nothing could use may have its old value back.
  */
-function stillNeeded(remove: string[], gen: number, e: EncryptedStatus | undefined, before: EncryptedStatus | undefined): { why: string; again: boolean } | null {
-  if (!e) return { why: "the Auth object does not say what is still encrypted under them", again: true };
-  if (e.newest !== gen) return { why: `the Auth object still runs with generation ${e.newest} as its newest`, again: true };
-  if (e.state === "counting") return { why: "the Auth object is still counting what is encrypted under them", again: true };
-  const held = generations(remove, "EMBER_AUTH_SECRET").filter((g) => (e.under[g.gen] ?? 0) > (before?.under[g.gen] ?? 0));
-  return held.length ? { why: `something was written under them since: ${held.map((g) => `${values(e.under[g.gen]!)} under ${g.name}`).join(", ")}`, again: false } : null;
+function stillNeeded(remove: string[], gen: number, e: EncryptedStatus | undefined): { why: string; again: "soon" | "counting" | null } | null {
+  if (!e) return { why: "the Auth object does not say what is still encrypted under them", again: "soon" };
+  if (e.newest !== gen) return { why: `the Auth object still runs with generation ${e.newest} as its newest`, again: "soon" };
+  if (e.state === "counting") return { why: "the Auth object is still counting what is encrypted under them", again: "counting" };
+  const { needed } = heldUnder(remove, e);
+  return needed ? { why: `something needs them: ${needed}`, again: null } : null;
 }
 const values = (n: number) => `${n} value${n === 1 ? "" : "s"}`;
 
@@ -523,12 +538,20 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
     out.jwt = { ...out.jwt!, wrappedUnder: last.wrappedUnder };
     // Only on --prune-old-generations (#299), and only by a look that the Auth DO made with the new generation.
     let needed: ReturnType<typeof stillNeeded> = null;
-    for (let i = 0; remove.length && i < 20; i++) {
-      if (i) await sleep(1500);
+    // A new version is there within seconds. A whole count takes a turn of the alarm for each 2,000 rows: up to 5 minutes.
+    for (let soon = 20, counting = 60; remove.length; ) {
       const st = await readAuthStatus(f, o.url, o.adminToken);
-      needed = st.ok ? stillNeeded(remove, gen, st.missing.length ? undefined : st.status.encrypted, encrypted) : { why: `auth/status failed: ${st.message}`, again: !st.permanent };
+      needed = st.ok ? stillNeeded(remove, gen, st.missing.length ? undefined : st.status.encrypted) : { why: `auth/status failed: ${st.message}`, again: st.permanent ? null : "soon" };
       if (!needed?.again) break;
-      log(`  auth-secret: ${needed.why}; waiting`);
+      if (needed.again === "counting") {
+        if (!counting) break;
+        if (counting-- % 12 === 0) log(`  auth-secret: ${needed.why}; waiting, up to 5 minutes for a whole count`);
+        await sleep(5000);
+      } else {
+        if (!--soon) break;
+        log(`  auth-secret: ${needed.why}; waiting`);
+        await sleep(1500);
+      }
     }
     if (needed) {
       log(
@@ -1099,12 +1122,12 @@ function encryptedLines(e: EncryptedStatus): string[] {
   const under = Object.entries(e.under).filter(([, n]) => n > 0);
   const what = "2FA secrets, OAuth tokens and other encrypted values";
   const left = under.map(([g, n]) => `${n} under generation ${g}`).join(", ");
-  const lines = [`  ${what}: ${e.state === "counting" ? `still being counted${left ? ` (so far ${left})` : ""}` : left || `none under another generation than ${e.newest}`}`];
+  const lines = [`  ${what}: ${e.state === "counting" ? `still being counted${left ? ` (so far ${left})` : ""}` : left || `none under another generation than ${e.newest}`}${e.countedAt ? ` (counted ${ago(Math.max(0, Date.now() - e.countedAt))})` : ""}`];
   if (e.inCookies) lines.push("    the browsers have encrypted OAuth tokens too (`account.storeAccountCookie`), which nobody can count: no older generation can be pruned while that is on");
   if (e.state === "counting" || !left) return lines;
   if (e.state === "waiting") lines.push(`    moving to generation ${e.newest} from ${e.movesAt ? day(e.movesAt) : "a week after it was bound"} on: do not delete older generations before`);
   else if (e.state === "moving") lines.push(`    moving to generation ${e.newest} now: do not delete older generations yet`);
-  else lines.push("    no bound secret decrypts them (a generation was deleted or overwritten): they are left as they are");
+  if (e.unreadable?.length) lines.push(`    no bound secret decrypts those under generation ${e.unreadable.join(", ")} (it was deleted or overwritten): they are left as they are`);
   return lines;
 }
 

@@ -488,6 +488,7 @@ describe("key rotation by secret generation", () => {
     const cases: Array<[Record<string, unknown> | null, RegExp]> = [
       [{ under: { 1: 12, 2: 3 }, state: "waiting", movesAt: at }, /something still needs them: 12 values under EMBER_AUTH_SECRET_R1\. The Auth object moves them to generation 2 from 2027-01-07T10:00Z on.*`ember keys status` shows none/],
       [{ under: { 1: 1 }, state: "moving" }, /1 value under EMBER_AUTH_SECRET_R1\. The Auth object moves them to generation 2 now/],
+      [{ under: { 1: 4 } }, /something still needs them: 4 values under EMBER_AUTH_SECRET_R1/], // (which it can read)
       [{ under: {}, state: "counting" }, /still counting/],
       [{ newest: 1 }, /runs with generation 1 as its newest, not 2/],
       [null, /does not say what is still encrypted under them \(an older/],
@@ -507,7 +508,7 @@ describe("key rotation by secret generation", () => {
     const stays = deployment({ names: R123, encrypted: { under: { 0: 4, 2: 9 }, state: "waiting", movesAt: at } });
     expect((await stays.rotate()).authSecret?.removed).toEqual(["EMBER_AUTH_SECRET_R1"]);
     // Nothing decrypts these any more: said, and no reason to keep it.
-    const lost = deployment({ names: R123, encrypted: { under: { 1: 2 } } });
+    const lost = deployment({ names: R123, encrypted: { under: { 1: 2 }, unreadable: [1] } });
     expect((await lost.rotate()).authSecret?.removed).toEqual(["EMBER_AUTH_SECRET_R1"]);
     expect(lost.logs[0]).toMatch(/warning: 2 values under EMBER_AUTH_SECRET_R1 .*no bound secret decrypts them/);
   });
@@ -526,16 +527,27 @@ describe("key rotation by secret generation", () => {
     expect(await run({ newest: 2 }, { state: "counting" }, null, waiting({ 2: 5 }))).toBe("deleted");
     // A token refresh that was under way while its row moved.
     const line = await run({ state: "counting" }, waiting({ 1: 1, 2: 5 }));
-    expect(line).toMatch(/something was written under them since: 1 value under EMBER_AUTH_SECRET_R1\. EMBER_AUTH_SECRET_R1 stays bound, which is safe/);
+    expect(line).toMatch(/something needs them: 1 value under EMBER_AUTH_SECRET_R1\. EMBER_AUTH_SECRET_R1 stays bound, which is safe/);
     expect(line).toMatch(/do not run it again now, it would sign everyone out again.*once `ember keys status` shows nothing under them, the next rotation with --prune-old-generations deletes them/);
     expect(await run({ state: "counting" })).toMatch(/NOT pruned: the Auth object is still counting/);
     expect(await run({ newest: 2 })).toMatch(/NOT pruned: the Auth object still runs with generation 2/);
     expect(await run(null)).toMatch(/NOT pruned: the Auth object does not say/);
-    // What nothing decrypted before is no reason, but one more is.
-    for (const [n, removed] of [[2, ["EMBER_AUTH_SECRET_R1"]], [3, []]] as const) {
-      const d = deployment({ names: R123, encrypted: { under: { 1: 2 } }, encryptedAfter: [waiting({ 1: n, 2: 5 })] });
+    // What nothing decrypts is no reason, however many; what can be read is, though the preflight had the same number of lost
+    // ones: the generation's old value was bound again (the rotation's look is the first with it).
+    const before = { under: { 1: 4 }, unreadable: [1] };
+    for (const [after, removed] of [[{ under: { 1: 6 }, unreadable: [1] }, ["EMBER_AUTH_SECRET_R1"]], [{ under: { 1: 4 } }, []], [{ under: { 1: 1 } }, []]] as const) {
+      const d = deployment({ names: R123, encrypted: before, encryptedAfter: [{ ...waiting({}), ...after }] });
       expect((await d.rotate()).authSecret!.removed).toEqual(removed);
     }
+  });
+
+  it("#299: --prune-old-generations waits up to five minutes for a count of many accounts, and says so", async () => {
+    const run = async (counts: number) => {
+      const d = deployment({ names: R123, encryptedAfter: [{}, ...Array.from({ length: counts }, () => ({ state: "counting" })), {}] });
+      return [(await d.rotate()).authSecret!.removed.length, d.logs.filter((l) => /still counting .*; waiting, up to 5 minutes/.test(l)).length];
+    };
+    expect(await run(60)).toEqual([1, 5]);
+    expect(await run(61)).toEqual([0, 5]);
   });
 
   it("#299: keys status says how much is under which generation, and what happens to it", async () => {
@@ -543,7 +555,7 @@ describe("key rotation by secret generation", () => {
       const d = deployment({ names: R123, encrypted });
       const lines: string[] = [];
       const st = await keysStatus({ client: d.client, worker: "w", url: "https://w.example", adminToken: "a", fetch: d.fetchImpl, log: (l) => void lines.push(l) });
-      return [lines.filter((l) => /OAuth tokens|moving|decrypts them/.test(l)).map((l) => l.trim()), st.encrypted, keysStatusExitCode(st)] as const;
+      return [lines.filter((l) => /OAuth tokens|moving|no bound secret/.test(l)).map((l) => l.trim()), st.encrypted, keysStatusExitCode(st)] as const;
     };
     const what = "2FA secrets, OAuth tokens and other encrypted values";
     const waiting = { newest: 2, under: { 0: 1, 1: 12 }, state: "waiting", movesAt: Date.parse("2027-01-07T10:00:00Z") };
@@ -551,7 +563,7 @@ describe("key rotation by secret generation", () => {
     expect((await said({ under: { 1: 12 }, state: "moving" }))[0]).toEqual([`${what}: 12 under generation 1`, "moving to generation 2 now: do not delete older generations yet"]);
     expect((await said({ under: { 1: 12 }, state: "counting" }))[0]).toEqual([`${what}: still being counted (so far 12 under generation 1)`]);
     expect((await said({}))[0]).toEqual([`${what}: none under another generation than 2`]);
-    expect((await said({ under: { 1: 2 } }))[0]).toEqual([`${what}: 2 under generation 1`, "no bound secret decrypts them (a generation was deleted or overwritten): they are left as they are"]);
+    expect((await said({ under: { 1: 2 }, unreadable: [1], countedAt: Date.now() - 3 * 3_600_000 }))[0]).toEqual([`${what}: 2 under generation 1 (counted 3h ago)`, "no bound secret decrypts those under generation 1 (it was deleted or overwritten): they are left as they are"]);
     expect((await said({ inCookies: true }))[0]).toEqual([`${what}: none under another generation than 2`, expect.stringMatching(/^the browsers have encrypted OAuth tokens too .*no older generation can be pruned while that is on$/)]);
     expect((await said(null))[0]).toEqual([expect.stringMatching(/^2FA secrets and OAuth tokens: not known under which generation/)]);
   });

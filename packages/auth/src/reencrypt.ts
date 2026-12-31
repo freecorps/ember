@@ -6,8 +6,8 @@
  * Auth object moves these values (`encryptedFields`) to the newest generation, a few on each turn of its alarm.
  *
  * - **Nothing but the rows says how far it is.** A look counts from the first row, so an object stopped anywhere finds what
- *   is left. What a whole look found is kept (`Look`), and a boot looks again only after a day, or when the bound
- *   generations or the columns are others: most alarms of an object in use start a new instance (#1011). The kept one is
+ *   is left. What a whole look found is kept (`Look`), and a boot looks again only after a day, or when a bound secret or
+ *   the columns are others: most alarms of an object in use start a new instance (#1011). The kept one is
  *   as old as the rows after a restore, and a rollback to other secrets makes it void.
  * - **Within that day it can miss a value.** Better Auth writes under the newest generation, but for one case: a token
  *   refresh whose provider gives no new refresh token writes back the ciphertext that it read before it asked. A row that
@@ -17,8 +17,11 @@
  *   back to before the rotation has no `R<n>`, and could not read what was moved: nobody would pass two-factor there.
  * - **A turn is bounded** (`LOOK` rows read, `MOVE` values encrypted) and other calls run between two of them. Decrypting
  *   is asynchronous, so a write applies only to the value it was made from: what the app wrote meanwhile stays.
- * - **What no bound secret decrypts is left as it is**, and counted.
+ * - **What no bound secret decrypts is left as it is**, and counted. A look tries the values of each generation until one
+ *   opens, so its status says which generations are of no use to anything left (`unreadable`). Only those may be deleted.
  */
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js";
 import type { BetterAuthOptions } from "better-auth";
 import { tableSpecs, type SqlLike } from "./ddl.ts";
 import { needsRewrap, unwrap, wrap, type SecretConfig } from "./refresh/keys.ts";
@@ -27,7 +30,7 @@ import { needsRewrap, unwrap, wrap, type SecretConfig } from "./refresh/keys.ts"
 export const SETTLE_MS = 7 * 86_400_000;
 /** Rows a turn reads at most. */
 export const LOOK = 2_000;
-/** Values a turn encrypts at most. */
+/** Values a turn decrypts at most, and encrypts. */
 export const MOVE = 50;
 /** How long a boot takes the last whole look at its word. It is also how long a write of an older package can go unseen. */
 export const LOOK_AGAIN_MS = 86_400_000;
@@ -36,8 +39,8 @@ export const GENERATION_META = "secret_generation";
 
 /** The newest generation the object last booted with, since when, and what the last whole look found. */
 type Mark = { gen: number; at: number; look?: Look };
-/** `of`: the generations and columns it was made with. `moved`: what `under` has is what a pass left. */
-type Look = { at: number; of: string; under: Record<string, number>; moved: boolean };
+/** `of`: the secrets and columns it was made with (`madeWith`). */
+type Look = { at: number; of: string; under: Record<string, number>; unreadable: number[] };
 
 /** `AuthKeyStatus.encrypted`: what is encrypted under another generation than the newest. No value is in it. */
 export type EncryptedStatus = {
@@ -47,6 +50,10 @@ export type EncryptedStatus = {
   under: Record<string, number>;
   /** `counting`: `under` is not whole yet. `waiting`: until `movesAt`. `done`: what `under` still has, no bound secret decrypts. */
   state: "counting" | "waiting" | "moving" | "done";
+  /** The generations in `under` of which no value can be decrypted, each one tried. Any other one is needed. Not while `counting`. */
+  unreadable?: number[];
+  /** When the count ended: a boot takes it over for a day. Not while `counting`. */
+  countedAt?: number;
   movesAt?: number;
   /**
    * `account.storeAccountCookie` with encrypted tokens: the browsers have ciphertexts too, and Better Auth sets that cookie
@@ -109,6 +116,18 @@ const generationSql = (c: string, bare: boolean) => {
   return `CASE WHEN ${head} GLOB '$ba$[0-9]*$*' THEN substr(${c}, 5, 12)${bare ? ` WHEN length(${head}) = 80 AND ${head} NOT GLOB '*[^0-9a-fA-F]*' THEN '0'` : ""} END`;
 };
 
+/**
+ * What a kept look has to be of: the columns, and the bound secrets by number and value, since one can be overwritten and
+ * bound again. The values go in as one SHA-256 of them all together, which goes nowhere but into the object's own storage.
+ * Whoever reads it there gets no way to try a weak secret by itself: they would have to have every other one, and each
+ * `R<n>` is 32 random bytes. The ciphertexts beside it are easier to try, one secret at a time.
+ */
+function madeWith(c: Versioned, fields: Field[]): string {
+  const bound = [...(c.legacySecret === undefined ? [] : [[0, c.legacySecret] as const]), ...c.keys].sort(([a], [b]) => a - b);
+  const print = bytesToHex(sha256(utf8ToBytes(`ember auth re-encryption look:${JSON.stringify(bound)}`)));
+  return JSON.stringify([bound.map(([gen]) => gen), print, fields.map((f) => [f.table, f.column, f.bare])]);
+}
+
 /** At a boot with one secret: the week begins again with the next rotation, also after a rollback past the first one. */
 export const forgetGeneration = (sql: SqlLike): void => void sql.exec(`DELETE FROM "_ember_auth_meta" WHERE "key" = ?`, GENERATION_META);
 
@@ -118,18 +137,19 @@ export class Reencryption {
   readonly #c: Versioned;
   readonly #fields: Field[];
   readonly #inCookies: boolean;
-  /** What a kept look has to be of. */
   readonly #of: string;
   readonly #mark: Mark;
   #state: EncryptedStatus["state"] = "counting";
   /** The walk: the field it is at, and the last row it has done there. */
   #field = 0;
   #after = Number.MIN_SAFE_INTEGER;
-  /** While values move: the rows read that no turn has come to, and whether they are the field's last. */
+  /** The rows read that no turn has come to, and whether they are the field's last. */
   #ahead: Row[] = [];
   #isLast = false;
   /** What the count found; while values move, less those that did. */
   #under = new Map<number, number>();
+  /** The generations in it of which a value could be decrypted. */
+  #readable = new Set<number>();
   /** What the walk that moves leaves. */
   #left = new Map<number, number>();
 
@@ -139,17 +159,17 @@ export class Reencryption {
     this.#c = o.c;
     this.#fields = encryptedFields(o.options);
     this.#inCookies = !!(o.options.account?.storeAccountCookie && o.options.account.encryptOAuthTokens);
-    const bound = [...(o.c.legacySecret === undefined ? [] : [0]), ...o.c.keys.keys()].sort((a, b) => a - b);
-    this.#of = JSON.stringify([bound, this.#fields.map((f) => [f.table, f.column, f.bare])]);
-    this.#mark = this.#read() ?? this.#write({ gen: o.c.currentVersion, at: o.now });
+    this.#of = madeWith(o.c, this.#fields);
+    this.#mark = this.#lastMark() ?? this.#write({ gen: o.c.currentVersion, at: o.now });
     const { look } = this.#mark;
     if (look?.of !== this.#of || look.at > o.now || o.now - look.at >= LOOK_AGAIN_MS) return;
     for (const [gen, n] of Object.entries(look.under)) this.#under.set(Number(gen), n);
-    this.#state = look.moved ? "done" : this.#toMove();
+    for (const gen of this.#under.keys()) if (!look.unreadable.includes(gen)) this.#readable.add(gen);
+    this.#state = this.#toMove();
   }
 
   /** What the last boot wrote, if its newest generation is this one's: then the week goes on. */
-  #read(): Mark | null {
+  #lastMark(): Mark | null {
     const row = this.#sql.exec(`SELECT "value" FROM "_ember_auth_meta" WHERE "key" = ?`, GENERATION_META).toArray()[0];
     try {
       const v = JSON.parse(String(row?.value)) as Mark | null;
@@ -164,11 +184,14 @@ export class Reencryption {
     return mark;
   }
   /** A look at every row has ended. */
-  #looked(now: number, moved: boolean): void {
-    this.#mark.look = { at: now, of: this.#of, under: this.status().under, moved };
+  #looked(now: number): void {
+    this.#state = this.#toMove();
+    this.#field = 0;
+    this.#mark.look = { at: now, of: this.#of, under: this.status().under, unreadable: this.#unreadable() };
     this.#write(this.#mark);
   }
-  #toMove = () => ([...this.#under].some(([g, n]) => n > 0 && g < this.#c.currentVersion) ? "waiting" : "done");
+  #toMove = () => (this.#readable.size ? "waiting" : "done");
+  #unreadable = () => [...this.#under].filter(([g, n]) => n > 0 && !this.#readable.has(g)).map(([g]) => g).sort((a, b) => a - b);
   get #movesAt(): number {
     return this.#mark.at + SETTLE_MS;
   }
@@ -181,23 +204,35 @@ export class Reencryption {
 
   status(): EncryptedStatus {
     const under = Object.fromEntries([...this.#under].filter(([, n]) => n > 0).sort(([a], [b]) => a - b));
-    return { newest: this.#c.currentVersion, under, state: this.#state, ...(this.#state === "waiting" ? { movesAt: this.#movesAt } : {}), ...(this.#inCookies ? { inCookies: true } : {}) };
+    const unreadable = this.#state === "counting" ? [] : this.#unreadable();
+    return {
+      newest: this.#c.currentVersion,
+      under,
+      state: this.#state,
+      ...(unreadable.length ? { unreadable } : {}),
+      ...(this.#state === "waiting" ? { movesAt: this.#movesAt } : {}),
+      ...(this.#state !== "counting" && this.#mark.look ? { countedAt: this.#mark.look.at } : {}),
+      ...(this.#inCookies ? { inCookies: true } : {}),
+    };
   }
 
   /** One turn that counts, if the kept look will not do: the boot runs the first, which is all of it for a small app. */
-  count(now: number): void {
-    for (let room = LOOK; this.#state === "counting" && room > 0; ) {
+  async count(now: number): Promise<void> {
+    for (let room = LOOK, tries = MOVE; this.#state === "counting" && room > 0; ) {
       const f = this.#fields[this.#field];
-      if (!f) {
-        this.#state = this.#toMove();
-        this.#field = 0;
-        this.#looked(now, false);
-        break;
+      if (!f) return this.#looked(now);
+      if (!this.#ahead.length) room -= this.#read(f, room);
+      let done = 0;
+      for (const { row, gen } of this.#ahead) {
+        if (gen !== null && gen < this.#c.currentVersion && !this.#readable.has(gen)) {
+          if (!tries--) return this.#passed(done);
+          const from = this.#value(f, row);
+          if (from !== null && (await this.#open(from)) !== null) this.#readable.add(gen);
+        }
+        if (gen !== null && gen !== this.#c.currentVersion) add(this.#under, gen, 1);
+        done++;
       }
-      const rows = this.#rows(f, room);
-      for (const { gen } of rows) if (gen !== null && gen !== this.#c.currentVersion) add(this.#under, gen, 1);
-      this.#passed(rows.at(-1)?.row, rows.length < room);
-      room -= rows.length;
+      this.#passed(done);
     }
   }
 
@@ -212,36 +247,28 @@ export class Reencryption {
     const f = this.#fields[this.#field];
     if (!f) {
       this.#under = this.#left;
-      this.#state = "done";
-      this.#looked(now, true);
-      return;
+      this.#readable.clear();
+      return this.#looked(now);
     }
     const { currentVersion } = this.#c;
     const [table, column] = [qi(f.table), qi(f.column)];
-    if (!this.#ahead.length) {
-      this.#ahead = this.#rows(f, LOOK);
-      this.#isLast = this.#ahead.length < LOOK;
-    }
-    const rows = this.#ahead;
+    if (!this.#ahead.length) this.#read(f, LOOK);
     const moved: Array<{ row: number; gen: number; from: string; to: string }> = [];
     const left: number[] = [];
-    let last: number | undefined;
     let tried = 0;
     let done = 0;
-    for (const { row, gen } of rows) {
+    for (const { row, gen } of this.#ahead) {
       if (gen !== null && gen > currentVersion) left.push(gen);
       else if (gen !== null && gen < currentVersion) {
         if (tried === MOVE) break;
         tried++;
-        const from = this.#sql.exec(`SELECT ${column} AS v FROM ${table} WHERE rowid = ?`, row).toArray()[0]?.v;
-        // Gone, or written by the app since: that is under the newest generation.
-        if (typeof from === "string" && needsRewrap(from, this.#c)) {
-          const plain = await unwrap(this.#c, from).catch(() => null);
+        const from = this.#value(f, row);
+        if (from !== null) {
+          const plain = await this.#open(from);
           if (plain === null) left.push(gen);
           else moved.push({ row, gen, from, to: await wrap(this.#c, plain) });
         }
       }
-      last = row;
       done++;
     }
     if (moved.length) {
@@ -251,24 +278,34 @@ export class Reencryption {
     }
     for (const m of moved) add(this.#under, m.gen, -1);
     for (const g of left) add(this.#left, g, 1);
-    this.#ahead = rows.slice(done);
-    this.#passed(last, this.#isLast && !this.#ahead.length);
+    this.#passed(done);
   }
 
-  /** The next rows of `f`, and the generation the value of each names. */
-  #rows(f: Field, limit: number): Row[] {
+  /** The value there now; null if it is gone, or the app wrote it since: that is under the newest generation. */
+  #value(f: Field, row: number): string | null {
+    const v = this.#sql.exec(`SELECT ${qi(f.column)} AS v FROM ${qi(f.table)} WHERE rowid = ?`, row).toArray()[0]?.v;
+    return typeof v === "string" && needsRewrap(v, this.#c) ? v : null;
+  }
+  #open = (value: string): Promise<string | null> => unwrap(this.#c, value).catch(() => null);
+
+  /** Reads the next rows of `f` into `#ahead`, with the generation the value of each names, and says how many there were. */
+  #read(f: Field, limit: number): number {
     const c = qi(f.column);
-    return this.#sql
+    this.#ahead = this.#sql
       .exec(`SELECT rowid AS r, ${generationSql(c, f.bare)} AS g FROM ${qi(f.table)} WHERE rowid > ? ORDER BY rowid LIMIT ?`, this.#after, limit)
       .toArray()
       .map((x) => ({ row: Number(x.r), gen: typeof x.g === "string" ? Number.parseInt(x.g, 10) : null }));
+    this.#isLast = this.#ahead.length < limit;
+    return this.#ahead.length;
   }
 
-  #passed(last: number | undefined, whole: boolean): void {
-    if (whole) {
-      this.#field++;
-      this.#after = Number.MIN_SAFE_INTEGER;
-    } else if (last !== undefined) this.#after = last;
+  /** The first `done` rows of `#ahead` are done, and with the last of a field, that field. */
+  #passed(done: number): void {
+    if (done) this.#after = this.#ahead[done - 1]!.row;
+    this.#ahead = this.#ahead.slice(done);
+    if (this.#ahead.length || !this.#isLast) return;
+    this.#field++;
+    this.#after = Number.MIN_SAFE_INTEGER;
   }
 }
 
