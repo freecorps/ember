@@ -2484,16 +2484,20 @@ export class Database {
       for (const r of (ts.isVariableDeclaration(n) || ts.isParameter(n) || ts.isBindingElement(n)) && ts.isIdentifier(n.name) ? a.refsOf(n) : []) {
         let x = outerOf(r);
         while (isWrittenTo(x.parent) && x.parent.expression === x) x = outerOf(x.parent);
-        const by = x.parent;
+        // (`fill(...by)`: the elements of it.)
+        const given = ts.isSpreadElement(x.parent) ? x.parent : x;
+        const by = given.parent;
         // (`by.at = proxy`, `const same = by`, `by.push(proxy)`, `Object.assign(by, { at: proxy })`, `put(by, proxy)`)
         if (ts.isBinaryExpression(by) && by.operatorToken.kind === ts.SyntaxKind.EqualsToken) add(by.left === x ? by.right : by.left);
         else if (ts.isVariableDeclaration(by) && by.initializer === x && ts.isIdentifier(by.name)) names.add(by);
         else if (ts.isCallExpression(by) || ts.isNewExpression(by)) {
           // (`fill(by)`, `put(by, proxy)`: what the function puts there, by the parameter that has it.)
-          const i = by.arguments?.findIndex((y) => y === x) ?? -1;
+          const i = by.arguments?.findIndex((y) => y === given) ?? -1;
           const f = i < 0 ? undefined : this.functionOf(by.expression);
-          const to = paramsOf(f)[i];
-          if (to) names.add(to);
+          // (After a spread, `put(...more, by)`, nobody knows which parameter has it: any from there on. `...all` has what comes at its place or later.)
+          const spread = by.arguments?.findIndex(ts.isSpreadElement) ?? -1;
+          const isAfter = spread >= 0 && spread <= i;
+          for (const [k, p] of paramsOf(f).entries()) if (k === i || (isAfter && k >= spread) || (p.dotDotDotToken && k < i)) names.add(p);
           // (Of the language, one that is given it as an argument puts nothing there but by `Object` and `Reflect`. A ctx is given to all that asks the database.)
           const isStill = f || a.ctxPath(r) || (by.expression !== x && this.isLibrary(a.checker.getResolvedSignature(by)?.declaration) && !/^(Object|Reflect)\b/.test(by.expression.getText()));
           for (const y of isStill ? [] : (by.arguments ?? [])) visit(y);
