@@ -106,8 +106,9 @@ has confirmed it. What an app can see of that:
   anew. `ConvexBetterAuthProvider` gives one function for a session, so this happens there only for another session.
 - Keep the provider at the root of the app: one that unmounts signs its client out. With offline storage, and a token that
   does not say who the user is, the values on the device go with it (in development, strict mode does it at every start).
-- When another user signs in, or the user signs out, a query on the screen is `undefined` until the server answered.
-  Convex shows the value of the user before until then.
+- When another user's token is here, or the user signs out, a query on the screen is `undefined` until the server answered.
+  Convex shows the value of the user before until then. Until that token is here, Ember shows it too: see "Another user with
+  no sign-out in between" below.
 
 ## Better Auth
 
@@ -202,6 +203,9 @@ What is not the same as in Convex, and is not refused either:
   is signed in now. A result that came with a server render does that too when the client had asked anything before
   `setAuth`: what it was asked then was asked as nobody, and the sign-in is a change of user. Give the page's token first
   (`initialToken`, or `setAuth` before the first call), and the rendered result stays.
+- **Another user with no sign-out in between** (a sign-in in another tab, say): until the new `fetchAccessToken` has
+  answered it may be the same user's, so live queries keep the previous user's values, up to date (as on Convex). Convex's
+  `setAuth` has no way to say whose it is: call `clearAuth()` first where that matters.
 
 These throw, and are type errors: `consistentQuery` of `ConvexHttpClient`, and the options `reportDebugInfoToConvex` and
 `onServerDisconnectError` of `ConvexReactClient` (`ember: { onError }` hears of every error that is no call's). The

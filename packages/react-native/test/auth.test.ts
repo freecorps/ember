@@ -332,6 +332,46 @@ describe("races and bindings", () => {
     expect(subOf(await auth.fetchToken())).toBe(bob);
   });
 
+  it("a sign-in over another user's session: nothing of that one is shown while the new token is asked for (#1122)", async () => {
+    const ember = new FakeEmberServer({ verify: (t) => ({ subject: jwtPayload(t)!.sub as string }), queries: { "users:me": (_db, _args, ctx) => ctx.identity?.subject ?? null } });
+    const server = fakeAuthServer({ now: Date.now });
+    /** `/token` answers only once this is over. */
+    let held = Promise.resolve();
+    const fetch: typeof globalThis.fetch = async (input, init) => (String(input).endsWith("/token") && (await held), server.fetch(input, init));
+    const store = secureTokenStore({ secureStore: fakeSecureStore() });
+    const make = () => createEmberAuthClient({ url: "https://app.example.com/", fetch, tokenStore: store, validateOnLoad: false });
+    const first = make();
+    await first.signUpEmail({ email: "ana@x.dev", password: "pw-123456", name: "Ana" });
+    // A restart, too: who the stored session is of is not known then.
+    for (const auth of [first, make()]) {
+      await auth.ready();
+      if (auth === first) expect(auth.getState().user?.id).toBe("u1");
+      else expect(auth.getState()).toEqual({ status: "signedIn", user: null });
+      const client = createEmberClient({ url: "https://app.example.com", auth, WebSocket: ember.WebSocket, connectivity: null, storage: "memory", heartbeat: false, defaultShard: "global:main" });
+      const setAuth = vi.spyOn(client, "setAuth");
+      const seen = (into: unknown[]) => client.subscribe(unsafeRef<"query">("users:me"), {}, {}, (s) => into.push(s.status === "loading" ? "loading" : s.value));
+      const shown: unknown[] = [];
+      seen(shown);
+      await vi.waitFor(() => expect(shown.at(-1)).toBe("u1"));
+      let answer!: () => void;
+      held = new Promise((r) => (answer = r));
+      const bob = (await auth.signUpEmail({ email: `bob${ember.history.length}@x.dev`, password: "pw-123456", name: "Bob" }))!;
+      const late: unknown[] = [];
+      seen(late);
+      expect([shown.at(-1), late]).toEqual(["loading", []]);
+      answer();
+      await vi.waitFor(() => expect([shown.at(-1), late.at(-1)]).toEqual([bob.id, bob.id]));
+      expect(late).not.toContain("u1");
+      // The same person signs in again: what is on the screen stays.
+      const before = shown.length;
+      await auth.signInEmail({ email: bob.email, password: "pw-123456" });
+      expect(setAuth.mock.calls.map((c) => c[1])).toEqual([{ otherPerson: true }, undefined]);
+      expect(shown.slice(before)).not.toContain("loading");
+      await client.close();
+      if (auth === first) await store.set([...server.sessions.keys()].find((t) => server.sessions.get(t) === "u1")!);
+    }
+  });
+
   it("createEmberClient({ auth }) follows sign-in/out by itself until close(); a second binding of the pair adds no setAuth", async () => {
     const { make } = setup();
     const auth = make();
