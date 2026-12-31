@@ -16,7 +16,7 @@ import {
 import { applyRowDiff, applyValueDiff, claimKey, redirected, reuseUnchanged, unencodable, validate, type ObjectShape, type RowDiff, type ShardSpec, type ValueDiff } from "@freecorps/ember-values";
 import { readOnly } from "./frozen.ts";
 import { jwtPayload, tokenEnd } from "./jwt.ts";
-import { MAX_BATCH_BYTES, MAX_BATCH_MESSAGES, PING, PONG, PROTOCOL_VERSION, type ClientMessage, type Id, type ServerMessage } from "./protocol.ts";
+import { MAX_BATCH_BYTES, MAX_BATCH_MESSAGES, PING, PONG, PROTOCOL_VERSION, type ClientMessage, type Id, type LastWords, type ServerMessage } from "./protocol.ts";
 import type { RumCollector, RumMetric, RumOptions } from "./rum.ts";
 import {
   isStorageAdapter,
@@ -1113,6 +1113,10 @@ export class EmberClient {
     send: (shard, m) => {
       const c = this.conns.get(shard);
       if (c) this.send(c, m);
+    },
+    keep: (shard, m) => {
+      const c = this.conns.get(shard);
+      if ((c?.ws as { keepsWords?: boolean } | null | undefined)?.keepsWords) this.send(c!, m);
     },
     report: (e, shard) => this.report(e, { shard }),
     joinedFirst: (shard) => {
@@ -4674,7 +4678,7 @@ export class EmberClient {
     return ws && ws.readyState === OPEN && conn.failedWs !== ws ? ws : null;
   }
 
-  private send(conn: Conn, m: ClientMessage | typeof PING): void {
+  private send(conn: Conn, m: ClientMessage | LastWords | typeof PING): void {
     const ws = this.openWs(conn);
     if (!ws) return;
     if (m === PING) return void this.sendFrame(conn, ws, PING);

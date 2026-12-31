@@ -34,6 +34,14 @@ export type ClientMessage =
   /** Feature "ephemeral": broadcast to the channel's other members (`ref`: answered `published` or `err` with it). */
   | { t: "pub"; ch: string; data: unknown; ref?: number };
 
+/**
+ * Not of the shard: from a tab to the leader of its `multiTab` group, in the tab's frames, and only to a leader that says it
+ * takes them. What the leader publishes in the channel for the tab once that is out of it and others are in.
+ */
+export type LastWords = { t: "last"; ch: string; words: LastWord[] };
+/** `id`: the handle that gave it, in its tab. */
+export type LastWord = { id: number; data: unknown };
+
 /** A channel member on the wire (feature "ephemeral"): one per socket. */
 export type WireChannelMember = { id: string; user: string | null; state?: unknown };
 
