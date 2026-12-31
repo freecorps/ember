@@ -8,9 +8,16 @@ type Obj = { key: string; body: Uint8Array; size: number; etag: string; uploaded
 
 export function memoryBucket(o: { conditional?: boolean } = {}) {
   const objects = new Map<string, Obj>();
+  const marks = new Map<string, Obj>();
+  const at = (key: string) => (key.startsWith("audit-scrubbed/") ? marks : objects);
   const toBytes = (v: ArrayBuffer | Uint8Array | string) => (typeof v === "string" ? new TextEncoder().encode(v) : v instanceof Uint8Array ? v : new Uint8Array(v));
   return {
+    /** The archives (and what stands under their prefix). */
     objects,
+    /** The scrub marks (#261): not under that prefix, so no list of it has them. */
+    marks,
+    /** Reads (class B) of the archives and of the marks, and archives written. */
+    reads: [] as string[],
     puts: 0,
     /** Conditional puts that lost (their etag no longer the object's). */
     conflicts: 0,
@@ -22,26 +29,28 @@ export function memoryBucket(o: { conditional?: boolean } = {}) {
       const want = p?.onlyIf?.etagMatches;
       const forbid = p?.onlyIf?.etagDoesNotMatch;
       if (o.conditional !== false) {
-        if (want !== undefined && objects.get(key)?.etag !== want) {
+        if (want !== undefined && at(key).get(key)?.etag !== want) {
           this.conflicts++;
           return null;
         }
-        if (forbid !== undefined && (forbid === "*" ? objects.has(key) : objects.get(key)?.etag === forbid)) {
+        if (forbid !== undefined && (forbid === "*" ? at(key).has(key) : at(key).get(key)?.etag === forbid)) {
           this.conflicts++;
           return null;
         }
       }
-      this.puts++;
+      if (at(key) === objects) this.puts++;
       const body = toBytes(value).slice();
       const obj = { key, body, size: body.byteLength, etag: createHash("md5").update(body).digest("hex"), uploaded: new Date(), customMetadata: p?.customMetadata ?? {}, httpMetadata: p?.httpMetadata ?? {} };
-      objects.set(key, obj);
+      at(key).set(key, obj);
       return obj;
     },
     async head(key: string) {
-      return objects.get(key) ?? null;
+      this.reads.push(`head ${key}`);
+      return at(key).get(key) ?? null;
     },
     async get(key: string) {
-      const o = objects.get(key);
+      this.reads.push(`get ${key}`);
+      const o = at(key).get(key);
       if (!o) return null;
       return { ...o, body: new Blob([o.body as BlobPart]).stream(), arrayBuffer: async () => o.body.slice().buffer };
     },

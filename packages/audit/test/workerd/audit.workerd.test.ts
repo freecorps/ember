@@ -4,10 +4,11 @@
  * continue through the shard's scheduler: every row lands in exactly one object, then leaves the shard.
  */
 import { env, runDurableObjectAlarm, SELF } from "cloudflare:test";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { gunzipNdjson, type AuditEntry } from "../../src/index.ts";
+import { isArchiveTombstone } from "../../src/component.ts";
 
-const call = async (kind: "query" | "mutation", fn: string, args: unknown, shard = "global:main") => {
+const call = async (kind: "query" | "mutation" | "action", fn: string, args: unknown, shard = "global:main") => {
   const res = await SELF.fetch(`http://ember/api/${kind}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ fn, args, shard }) });
   return (await res.json()) as { ok: boolean; value?: any; error?: { message: string } };
 };
@@ -47,5 +48,25 @@ describe("audit in workerd", () => {
       archived.push(...((await gunzipNdjson(await obj!.arrayBuffer())) as AuditEntry[]).map((e) => e._id));
     }
     expect(archived.sort()).toEqual(ids);
+  });
+
+  it("#261: after a scrub, a shard that was not purged writes no more of what it took out, and keeps those rows", async () => {
+    await call("mutation", "api:add", { names: ["SECRET-1", "SECRET-2"] });
+    // Twice: the mark is created, then written over the one read (R2's own conditional puts).
+    for (let i = 0; i < 2; i++) expect(await call("action", "api:scrub", {})).toMatchObject({ ok: true, value: { done: true } });
+    const tick = await env.SYSTEM.get(env.SYSTEM.idFromName("system")).tick(Math.floor(Date.now() / DAY) * DAY - DAY + 3 * 3_600_000);
+    expect(tick.dispatched.map((d) => d.name)).toEqual(["@audit/archive"]);
+    // Both rows are held back, so their batch ends as a tombstone (no archive) at its key.
+    const tombstones = async () => (await env.EMBER_FILES.list({ prefix: "audit/audit/", include: ["customMetadata"] })).objects.filter((o) => isArchiveTombstone(o.customMetadata));
+    await vi.waitFor(async () => {
+      await runDurableObjectAlarm(env.SHARD.get(env.SHARD.idFromName("global:main")));
+      expect(await tombstones()).toHaveLength(1);
+    }, 10_000);
+    expect(((await call("query", "api:audit", {})).value as AuditEntry[]).map((r) => r.diff?.name?.to).sort()).toEqual(["SECRET-1", "SECRET-2"]);
+    const listed = await env.EMBER_FILES.list({ prefix: "audit/" });
+    for (const o of listed.objects) {
+      const rows = (await gunzipNdjson(await (await env.EMBER_FILES.get(o.key))!.arrayBuffer())) as AuditEntry[];
+      expect(rows.every((r) => r.diff?.name?.to === "[redacted]")).toBe(true);
+    }
   });
 });

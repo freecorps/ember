@@ -409,7 +409,9 @@ Commands:
                                           then R2 archives (only with --all, no --kind: they hold every
                                           shard's history); the server side needs --wait. On a bucketed
                                           catalog the archives are refused after any catalog loss, a
-                                          quarantined name or an unchecked one (--accept-directory-loss).
+                                          quarantined name or an unchecked one. --accept-directory-loss
+                                          scrubs them anyway: a shard that the catalog misses keeps its
+                                          plaintext in its own audit log, and out of R2 until it is purged.
                                           --user-field: the field naming each document's user (scope "user").
                                           --policy-module: the app's policy module of the table (decrypt).
                                           --accept-policy-change: confirm the signed policy change the run printed.

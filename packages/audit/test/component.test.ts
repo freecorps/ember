@@ -265,12 +265,12 @@ describe("archive", () => {
     let other: (() => Promise<unknown>) | null = null;
     const racing = {
       ...bucket,
-      get: bucket.get.bind(bucket),
+      head: bucket.head.bind(bucket),
       list: bucket.list.bind(bucket),
       put: bucket.put.bind(bucket),
-      // Run A looks for the object, finds none, and before it reads the rows run B archives the whole batch.
-      head: async (k: string) => {
-        const there = await bucket.head(k);
+      // Run A has named the batch and reads the scrub marks, and before it reads the rows run B archives the whole batch.
+      get: async (k: string) => {
+        const there = await bucket.get(k);
         const b = other;
         other = null;
         if (b) await b();

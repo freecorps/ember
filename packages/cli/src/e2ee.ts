@@ -159,7 +159,7 @@ export interface E2eeMigrateOptions extends E2eeCliOptions {
    * has it).
    */
   directoryFacts?: () => Promise<{ layout: "global" | "buckets"; losses: LossFacts; quarantined: number; occupancy?: OccupancyFinding }>;
-  /** `--accept-directory-loss`: scrub the archives despite those refusals (the operator accepts that a lost shard's archives keep plaintext). */
+  /** `--accept-directory-loss`: scrub the archives despite those refusals (the operator accepts that a lost shard keeps plaintext in its own audit log; its archiver holds that back from R2, #261). */
   acceptDirectoryLoss?: boolean;
   /** Client-side runs of a `scope: "user"` table: the document field holding its user (`user:<doc[field]>`). */
   userField?: string;
@@ -710,7 +710,7 @@ async function purgeAuditOf(o: E2eeMigrateOptions, mod: string, outs: E2eeShardO
     if (e instanceof CatalogLossyError) return incomplete("the bucketed shard catalog has an unacknowledged loss, so its list may miss shards: acknowledge it once recovered (`ember shards directory status`, then `ember shards directory ack-loss <L>`), or pass --accept-directory-loss to scrub against a list marked lossy");
     return incomplete(`global:main's shard catalog could not be read (${(e as Error).message}): the run cannot show it covered every shard`);
   }
-  if (lossyList && !o.json) log("  WARNING: --accept-directory-loss: the shard catalog has an UNACKNOWLEDGED loss; the list was read with lossy=ok and may miss shards, whose archives keep the table's plaintext");
+  if (lossyList && !o.json) log("  WARNING: --accept-directory-loss: the shard catalog has an UNACKNOWLEDGED loss; the list was read with lossy=ok and may miss shards, which keep the table's plaintext in their own audit log (they write none of it to R2 until they are purged too)");
   // The bucketed catalog's refusals (§4.4, I8): a loss, even acknowledged, may hide a shard whose archives would keep
   // the table's plaintext while the run reports them scrubbed.
   if (o.directoryFacts) {
@@ -721,7 +721,7 @@ async function purgeAuditOf(o: E2eeMigrateOptions, mod: string, outs: E2eeShardO
       if (e instanceof LossError) return incomplete(e.message);
       return incomplete(`the shard directory's losses could not be read (${(e as Error).message}): the run cannot show it covered every shard`);
     }
-    if (refusals.length && !o.acceptDirectoryLoss) return incomplete(`${refusals.join("; ")}. --accept-directory-loss scrubs anyway (the archives of a shard missing from the catalog keep their rows)`);
+    if (refusals.length && !o.acceptDirectoryLoss) return incomplete(`${refusals.join("; ")}. --accept-directory-loss scrubs anyway (a shard missing from the catalog keeps the table's plaintext in its own audit log, and writes none of it to R2 until it is purged too)`);
     if (refusals.length && !o.json) log(`  warning: --accept-directory-loss: ${refusals.join("; ")}`);
   }
   const covered = new Set(outs.map((x) => x.shard));

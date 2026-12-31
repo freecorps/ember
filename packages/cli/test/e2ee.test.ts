@@ -620,7 +620,7 @@ describe("ember e2ee", () => {
     lines.length = 0;
     await e2eeMigrate({ ...o, directoryFacts: unacked, acceptDirectoryLoss: true, table: "notes", direction: "encrypt", wait: true, pollMs: 1, purgeAudit: "delete" });
     expect(listed.some((u) => u.includes("lossy=ok"))).toBe(true);
-    expect(lines).toContain("  WARNING: --accept-directory-loss: the shard catalog has an UNACKNOWLEDGED loss; the list was read with lossy=ok and may miss shards, whose archives keep the table's plaintext");
+    expect(lines).toContain("  WARNING: --accept-directory-loss: the shard catalog has an UNACKNOWLEDGED loss; the list was read with lossy=ok and may miss shards, which keep the table's plaintext in their own audit log (they write none of it to R2 until they are purged too)");
     expect(purges.some((x) => x.args.archives)).toBe(true);
     lossyCatalog = false;
 
