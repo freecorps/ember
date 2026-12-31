@@ -2,12 +2,18 @@
  * The flags component in workerd with real shards: a flag written in global:main reaches an org shard by replication,
  * and the org shard evaluates it from its own copy. To show evaluation makes no cross-shard call, the test then
  * changes global:main's row behind the replication log's back: the org shard keeps serving what it was sent.
+ *
+ * It runs in both layouts of the replicated tables (vitest.workerd.config.ts, #345).
  */
 import { env, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import { REPLICAS_TEST_FLAG as PULL, replicasTest } from "../../../runtime/src/replicated-publish.ts";
+
+// In the pull layout, every request to a shard first looks for a newer head, and waits for what it finds.
+if (PULL) Object.assign(replicasTest, { debounceMs: 0, staleness: 0, headTtl: 0, waitMs: 10_000 });
 
 type Target = { target: string; pending: number; snapshot: number; dead: number };
-type Status = { targets: Target[] };
+type Status = { seq: number; targets: Target[]; publish?: { layout: string; seq: number; publishedAt: number | null; lastError: string | null } };
 const stub = (shard: string) => env.SHARD.get(env.SHARD.idFromName(shard));
 const global = () => stub("global:main") as unknown as { replicaStatus(shard?: string): Promise<Status> };
 
@@ -18,13 +24,14 @@ const call = async (kind: "query" | "mutation", fn: string, args: unknown, shard
   return body.value;
 };
 
-/** Runs global:main's alarm until `shard` is a target with nothing left to deliver. */
+/** Runs global:main's alarm until `shard` is a target with nothing left to deliver; pulled: until all is published. */
 async function settle(shard: string) {
   for (let i = 0; i < 300; i++) {
     await runDurableObjectAlarm(stub("global:main"));
     const s = await global().replicaStatus();
     const t = s.targets.find((x) => x.target === shard);
-    if (t && t.pending === 0 && t.snapshot === 0 && t.dead === 0) return;
+    const p = s.publish;
+    if (PULL ? p?.layout === "pull" && p.publishedAt !== null && p.seq === s.seq && p.lastError === null : t && t.pending === 0 && t.snapshot === 0 && t.dead === 0) return;
     await new Promise((r) => setTimeout(r, 10));
   }
   throw new Error(`replication did not settle: ${JSON.stringify(await global().replicaStatus())}`);

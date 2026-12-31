@@ -54,7 +54,7 @@ interceptFetch(GOOGLE_APIS, (r) => google.handle(r));
 class Browser {
   jar = new Map<string, string>();
   async req(k: number, path: string, body?: unknown) {
-    const headers = new Headers({ origin: ORIGIN, "x-ember-auth-shard": String(k) });
+    const headers = new Headers({ origin: ORIGIN });
     if (this.jar.size) headers.set("cookie", [...this.jar].map(([n, v]) => `${n}=${v}`).join("; "));
     if (body !== undefined) headers.set("content-type", "application/json");
     const res = await stub(k).handle(new Request(`${ORIGIN}${path}`, { method: body !== undefined ? "POST" : "GET", headers, body: body !== undefined ? JSON.stringify(body) : null, redirect: "manual" }));

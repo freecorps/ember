@@ -35,6 +35,7 @@ import { sendCommands } from "./command-classes.ts";
 import { tellMinted, type Minted } from "./minted.ts";
 import type { AuthEnv } from "./define.ts";
 import { checkRotateOptions, confirmEmergency, type RotatedKeys } from "./refresh/emergency.ts";
+import type { LimiterState } from "./rate-limit-precheck.ts";
 import type { OrderedJwks } from "./refresh/keys.ts";
 import { isDisabledAuthPath } from "./disabled-paths.ts";
 import { isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, parseJwksEnv, sameStaticSettings, secretOf, staticIssuer, type AuthStaticSettings } from "./settings.ts";
@@ -46,7 +47,7 @@ import { AUTH_FIELDS, AUTH_HIDDEN_USER, AUTH_STOPPED, OWN_ALARM } from "./own-al
 import { APP_SYNC, appSyncHook, replicaFamilyHook, type AppSyncShard } from "./shards/app-sync.ts";
 import { SESSION_EVENTS, sessionEventsHook } from "./session-events.ts";
 import type { SessionSource } from "./session-journal.ts";
-import { apiShard, importPlaceKey, noRouteRedirect, notRoutable, place, queryShard, routeShard, shardOf, withoutRoutingHeaders, withRoutedShard, type AuthRouteOptions, type PlaceKey } from "./routing.ts";
+import { apiShard, importPlaceKey, noRouteRedirect, notRoutable, place, queryShard, routeShard, shardOf, withoutRoutingHeaders, type AuthRouteOptions, type PlaceKey } from "./routing.ts";
 import { routedFetch, type RouteHost } from "./shards/route.ts";
 import { placeKeyIn, testShardsOf, withShardsOption } from "./shards/flag.ts";
 import { tierStatus, tierUsers } from "./shards/admin.ts";
@@ -179,17 +180,16 @@ export function emberAuthLazy(
         stats: { padFailures: 0 },
       }
     : null;
-  /** The shard of a `<basePath>/*` request (§3), passed via `AuthHandleOptions` (and transitional headers for one release) for the shard's self-check; 0 without shards. */
+  /** The shard of a `<basePath>/*` request (§3), passed via `AuthHandleOptions` for the shard's self-check; 0 without shards. */
   const routed = (request: Request, route: string): { request: Request; shard: number; opts?: AuthRouteOptions } => {
     if (!layout) return { request, shard: 0 };
     const shard = routeShard({ route, headers: request.headers, project: settings.project, n: layout.n, apiKeyHeader });
-    // Transitional (#250): keep `withRoutedShard` headers beside `opts` for one release so a new Worker works against
-    // an older Auth DO during `ember deploy --gradual`; remove once every DO reads `AuthHandleOptions`.
-    return { request: withRoutedShard(request, shard), shard, opts: { shard } };
+    return { request, shard, opts: { shard } };
   };
 
   /** The static settings in use: null after a divergence (this isolate then verifies and routes as `emberAuth`). */
   let active: AuthStaticSettings | null = known ?? null;
+  const limiter: LimiterState = { offUntil: 0 };
   let verifier: Verifier | null = null;
   let full: Promise<EmberAuth> | null = null;
   let isLoaded = false;
@@ -525,11 +525,11 @@ export function emberAuthLazy(
     // config's hasher, past the gate already (no second gate, the token is spent).
     if (!active) return (await loadOnce()).fetchGated(request, env, ctx);
     if (routeHost) {
-      return routedFetch(routeHost, request, route, env, (req, lookup, precheck) => preparePasswordPlan(req, route, defaultHasher, lookup, rules, precheck), deliverOf(env, ctx), { early: true });
+      return routedFetch(routeHost, request, route, env, (req, lookup, precheck) => preparePasswordPlan(req, route, defaultHasher, lookup, rules, precheck), deliverOf(env, ctx), { early: true, limiter });
     }
     const r = routed(request, route);
     const stub = stubOf(env, r.shard);
-    const { request: forward, plan, response } = await preparePasswordPlan(r.request, route, defaultHasher, (by) => stub.credentialHash(by) as Promise<string | null>, rules, precheckForStub(stub));
+    const { request: forward, plan, response } = await preparePasswordPlan(r.request, route, defaultHasher, (by) => stub.credentialHash(by) as Promise<string | null>, rules, precheckForStub(stub, false, { limiter }));
     if (response) return withoutInternalHeaders(response);
     // Same during the planning (body, hashing, credential lookup): a default-hasher plan does not fit the runtime
     // hooks. `forward` still carries the body; past the gate already (and past the limiter if already checked).

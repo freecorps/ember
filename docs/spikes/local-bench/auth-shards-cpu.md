@@ -362,6 +362,8 @@ Implemented fixes **A**, **B**, **C**, and **E**, plus the N > 1-only plumbing r
 
 Measured with the same bench (`ORDER=aba K=400 WARMUP=400`) both **with** the transitional headers kept for this release (`LABEL=after3`, `evidence/auth-shards-cpu-after3.json` and `auth-shards-cpu-after3-analysis.txt`) and **without** them as in the next release (`LABEL=after2`, `evidence/auth-shards-cpu-after2.json` and `auth-shards-cpu-after2-analysis.txt`):
 
+(The headers were dropped in #436. `/__seed` of `auth-shards-worker.ts` still sets one, which a shard ignores.)
+
 | op | Before (`min`): N = 1 → N = 8 | This release (`after3`, with transitional headers): N = 1 → N = 8, median (range) | Next release (`after2`, headers dropped): N = 1 → N = 8, median (range) |
 |---|---|---|---|
 | gs | 822 → 890 (1.08×, +68 µs) | 798 (774–896) → 839 (820–940) (**1.05×**, +41 µs) | 797 (777–928) → 817 (806–931) (**1.03×**, +20 µs) |

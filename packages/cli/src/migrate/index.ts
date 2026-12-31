@@ -18,6 +18,7 @@ import { componentCalls, emberInstalls, entryFindings, entryItems } from "./comp
 import { componentFindings, findLocalComponents } from "./components.ts";
 import { classifyCrons, type CronReport } from "./crons.ts";
 import { emberConfigFile, envFindings, envReads, hasSetting, hasStorageRule, platformEnvFindings, readConvexAppConfig, type ConvexAppConfig, type EmberInstall } from "./env.ts";
+import { isOverflow, longChain, longChains, PARTS, TOO_LONG } from "./chains.ts";
 import { checkLibraries, type LibraryCheck } from "./deps.ts";
 import { isDiscovered, RESERVED } from "../modules.ts";
 import { bufferItems } from "./buffers.ts";
@@ -173,20 +174,29 @@ function compilerOptions(src: string, aliases: ts.CompilerOptions): ts.CompilerO
  */
 export function migrateConvex(options: MigrateOptions): MigrateResult {
   const left = new Map<string, string>();
+  const look: Look = { part: 0 };
   for (;;) {
     try {
-      return convert(options, left);
+      return convert(options, left, look);
     } catch (e) {
+      // (Once more, with the chains cut that are too long for the stack: chains.ts.)
+      const part = isOverflow(e instanceof FileError ? e.cause : e) ? PARTS.find((x) => x > look.part && look.isLong?.(x)) : undefined;
+      if (part) {
+        look.part = part;
+        continue;
+      }
       if (!options.leaveOut || !(e instanceof FileError) || [...e.files.keys()].some((f) => left.has(f))) throw e;
       for (const [f, error] of e.files) left.set(f, errorText(error));
     }
   }
 }
+/** The chains of functions that are too long for the stack: the part of the limits (`PARTS`) that they are cut at, 0 as long as it holds them. */
+interface Look { part: number; isLong?: (part: number) => boolean }
 
 const EMBER_CONFIG = /^ember\.config\.(ts|js|mts)$/;
 
 /** One conversion, written only once it is whole. `left`: the files that are not to be converted (paths in the folder), and why. */
-function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): MigrateResult {
+function convert(options: MigrateOptions, left: ReadonlyMap<string, string>, look: Look): MigrateResult {
   const src = resolve(options.src);
   if (!existsSync(src) || !statSync(src).isDirectory()) throw new Error(`${src} is not a directory (pass --src <convex dir>)`);
   const outDir = options.inPlace ? src : resolve(options.out ?? join(dirname(src), "ember"));
@@ -299,6 +309,19 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
   const name = (file: string) => outside.copies.get(rel(file)) ?? rel(file);
   const a = new Analysis(program, new Set(abs.keys()), rel, name);
   a.folder = src;
+  // (Of what is left out too: the rules read on in it.)
+  const chains = (part: number) => longChains(a, [...abs.keys(), ...others].flatMap((file) => program.getSourceFile(file) ?? []), part);
+  look.isLong = (part) => chains(part).size > 0;
+  if (look.part) {
+    const cut = chains(look.part);
+    a.cut = cut;
+    const long = new Map<string, string>();
+    for (const [f, steps] of cut) {
+      const file = abs.get(f.getSourceFile().fileName);
+      if (file !== undefined && !long.has(file)) long.set(file, longChain(a, f, steps));
+    }
+    if (long.size) throw new FileError(long);
+  }
   a.tests = {
     files: [...tests].map((f) => ({ file: f, text: start(f) })),
     resolve: (from, spec) => {
@@ -353,7 +376,7 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
         `the codemod failed on this file (${error}), and left all of it out. The module in its place throws as it loads, with the original in comments, so the app cannot run until you port it by hand` +
         `${registers(f) ? "; the triggers it registers go in ember/triggers.ts, where they run on the writes of every mutation, also of those built without `wrapDB`, and of the writes of other triggers unless one is `trigger(fn, { nested: false })`: check what else writes to their tables" : ""}. ` +
         `${users.length ? `${users.join(", ")} import${users.length === 1 ? "s" : ""} it: what ${users.length === 1 ? "it calls" : "they call"} there is taken as not known, and stays as it was, \`await\` included. ` : ""}` +
-        (error.startsWith(NO_PARSE) ? "Correct it, and run the codemod again" : "This is a fault of the codemod, not of your code: report it with the error, or change what it fails on and run the codemod again"),
+        (error.startsWith(NO_PARSE) ? "Correct it, and run the codemod again" : error.startsWith(TOO_LONG) ? "Make the chain shorter (a loop, or a function that does the work of several), and run the codemod again" : "This is a fault of the codemod, not of your code: report it with the error, or change what it fails on and run the codemod again"),
     });
     if (/better-?auth/i.test(text)) auth.config?.close(`what ${from ?? f} has of Better Auth, which was not converted`, "tables");
   }

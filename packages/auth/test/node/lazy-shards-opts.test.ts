@@ -23,6 +23,7 @@ vi.mock("cloudflare:workers", () => ({
 
 const { defineAuth, authStaticSettings } = await import("../../src/index.ts");
 const { emberAuthLazy } = await import("../../src/lazy.ts");
+const { emberAuth } = await import("../../src/worker.ts");
 
 interface Call {
   shard: number;
@@ -46,9 +47,8 @@ function fakeCluster() {
         },
         async handle(request: Request, plan?: unknown, opts?: Record<string, unknown>) {
           calls.push({ shard: self, path: new URL(request.url).pathname, plan, opts, headers: new Headers(request.headers) });
-          const hdr = request.headers.get(ROUTED_SHARD_HEADER);
-          if (opts?.shard !== self || hdr !== String(self)) {
-            return Response.json({ code: "AuthMisrouted", message: `wrong shard opts=${String(opts?.shard)} hdr=${String(hdr)} on ${self}` }, { status: 500 });
+          if (opts?.shard !== self) {
+            return Response.json({ code: "AuthMisrouted", message: `wrong shard opts=${String(opts?.shard)} on ${self}` }, { status: 500 });
           }
           return Response.json({ ok: true, shard: self }, { status: 200 });
         },
@@ -105,7 +105,7 @@ describe("emberAuthLazy at N = 4: every lazy branch forwards opts.shard and stri
         expect(calls).toHaveLength(1);
         expect(calls[0]!.shard).toBe(2);
         expect(calls[0]!.opts?.shard).toBe(2);
-        expect(calls[0]!.headers.get(ROUTED_SHARD_HEADER)).toBe("2");
+        expect(calls[0]!.headers.has(ROUTED_SHARD_HEADER)).toBe(false);
         expect(calls[0]!.headers.has(ROUTE_KEY_HEADER)).toBe(false);
         expect(calls[0]!.headers.has(ACTIVE_ORG_HEADER)).toBe(false);
       }
@@ -118,7 +118,7 @@ describe("emberAuthLazy at N = 4: every lazy branch forwards opts.shard and stri
         expect(calls).toHaveLength(1);
         expect(calls[0]!.shard).toBe(2);
         expect(calls[0]!.opts?.shard).toBe(2);
-        expect(calls[0]!.headers.get(ROUTED_SHARD_HEADER)).toBe("2");
+        expect(calls[0]!.headers.has(ROUTED_SHARD_HEADER)).toBe(false);
         expect(calls[0]!.headers.has(ROUTE_KEY_HEADER)).toBe(false);
         expect(calls[0]!.headers.has(ACTIVE_ORG_HEADER)).toBe(false);
       }
@@ -144,8 +144,8 @@ describe("emberAuthLazy at N = 4: every lazy branch forwards opts.shard and stri
         expect(calls).toHaveLength(1);
         expect(calls[0]!.opts?.shard).toBe(calls[0]!.shard);
         expect(calls[0]!.opts?.routeKey).toBe("email:alice%40example.com");
-        expect(calls[0]!.headers.get(ROUTED_SHARD_HEADER)).toBe(String(calls[0]!.shard));
-        expect(calls[0]!.headers.get(ROUTE_KEY_HEADER)).toBe("email:alice%40example.com");
+        expect(calls[0]!.headers.has(ROUTED_SHARD_HEADER)).toBe(false);
+        expect(calls[0]!.headers.has(ROUTE_KEY_HEADER)).toBe(false);
         expect(calls[0]!.headers.has(ACTIVE_ORG_HEADER)).toBe(false);
       }
 
@@ -168,7 +168,7 @@ describe("emberAuthLazy at N = 4: every lazy branch forwards opts.shard and stri
         expect(calls[0]!.opts?.shard, label).toBe(calls[0]!.shard);
         expect(calls[0]!.opts?.bodyFields, label).toEqual({ email: `${label}@example.com` });
         expect(calls[0]!.plan, label).toBeTruthy();
-        expect(calls[0]!.headers.get(ROUTED_SHARD_HEADER), label).toBe(String(calls[0]!.shard));
+        expect(calls[0]!.headers.has(ROUTED_SHARD_HEADER), label).toBe(false);
         expect(calls[0]!.headers.has(ROUTE_KEY_HEADER), label).toBe(false);
         expect(calls[0]!.headers.has(ACTIVE_ORG_HEADER), label).toBe(false);
       }
@@ -177,6 +177,16 @@ describe("emberAuthLazy at N = 4: every lazy branch forwards opts.shard and stri
       expect(base.loaded()).toBe(false);
       expect(gated.loaded()).toBe(false);
     });
+  }
+});
+
+it("the full entry point (`emberAuth`) strips a client's routing headers too, on a routed path and on a disabled one (#436)", async () => {
+  const auth = emberAuth(defineAuth({ baseURL: ORIGIN, emailAndPassword: { enabled: true }, disabledPaths: ["/disabled-test"], ember: { shards: 4 } }), { project: "full" });
+  for (const path of ["/disabled-test", "/get-session"]) {
+    const { env, calls } = fakeCluster();
+    const headers = { authorization: `Bearer ${taggedRandom(2)}`, [ROUTED_SHARD_HEADER]: "0", [ROUTE_KEY_HEADER]: "email:victim%40example.com", [ACTIVE_ORG_HEADER]: "1" };
+    const res = await auth.fetch(new Request(`${ORIGIN}/api/auth${path}`, { headers }), env);
+    expect([path, res!.status, calls.map((c) => [c.shard, c.opts?.shard, [...c.headers.keys()]])]).toEqual([path, 200, [[2, 2, ["authorization"]]]]);
   }
 });
 

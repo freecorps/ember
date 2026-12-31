@@ -667,6 +667,8 @@ const touch = {
       await c.context.internalAdapter.updateSession(c.context.session.session.token, { activeTeamId: `touch-${Date.now()}` });
       return c.json({ ok: true });
     }),
+    /** The internal headers that a request still has when Better Auth gets it. */
+    headers: createAuthEndpoint("/test/headers", { method: "GET", requireHeaders: true }, async (c) => c.json([...c.headers.keys()].filter((h) => h.startsWith("x-ember-auth")))),
     // #407 round 2: the session's own row written (a refresh reset), then an AUTH_BUSY a library swallows, or throws.
     touchBusy: createAuthEndpoint("/test/touch-busy", { method: "POST", use: [sessionMiddleware] }, async (c) => {
       await c.context.internalAdapter.updateSession(c.context.session.session.token, { activeTeamId: `busy-${Date.now()}` });
@@ -735,9 +737,14 @@ const rerunConfig = defineAuth((e) => {
 });
 /** Every transaction the two shards' routers ran, as they ended: the load test counts its re-runs (review A2 on #376). */
 export const RERUN_TRANSACTIONS: Array<{ shard: number; flow: string | undefined; runs: number; committed: boolean }> = [];
+/**
+ * While `of` is set, its answer ends a wait of the two shards on each other instead of their 2 s (the flag's `deadline`): 40 requests at
+ * once in one isolate take that long on a slow machine (#1141).
+ */
+export const RERUN_DEADLINE: { of?: (of: AuthDeadline) => Promise<unknown> | undefined } = {};
 export const rerunAuth = emberAuth(
   rerunConfig,
-  withTestShards({ project: "acme", binding: "AUTH_RERUN", apiKeys: true }, { shards: 2, placeKey: RERUN_PLACE_KEY, locationHint: "weur", observeTransactions: (shard, t) => void RERUN_TRANSACTIONS.push({ shard, ...t }) }),
+  withTestShards({ project: "acme", binding: "AUTH_RERUN", apiKeys: true }, { shards: 2, placeKey: RERUN_PLACE_KEY, locationHint: "weur", observeTransactions: (shard, t) => void RERUN_TRANSACTIONS.push({ shard, ...t }), deadline: (of) => RERUN_DEADLINE.of?.(of) }),
 );
 export const RerunAuth = rerunAuth.Auth;
 
@@ -933,9 +940,8 @@ export default {
       const forward = new Request(new URL(to, url), { method, headers: request.headers, body: method === "GET" ? null : await request.arrayBuffer() });
       forward.headers.delete("x-deliver-path");
       forward.headers.delete("x-deliver-method");
-      forward.headers.set("x-ember-auth-shard", String(k));
       const paths = shardsRefreshPaths(url.searchParams.get("isolate") ?? undefined);
-      const res = await paths.send(forward, k, env as unknown as Record<string, unknown>, ctx, undefined);
+      const res = await paths.send(forward, k, env as unknown as Record<string, unknown>, ctx, undefined, { shard: k });
       // The shard's path's counters after it, for the test to read.
       const out = new Response(res.body, res);
       out.headers.set("x-test-stats", JSON.stringify(paths.pathOf(k).stats));

@@ -10,17 +10,18 @@
  * - accept-invitation to a team, on the organization's shard, for a user homed on the other: the session's active
  *   organization and team are set (moved from c3a, review A-3 on #374).
  *
- * Concurrency is driven explicitly (`Promise.all`); nothing here depends on timing.
+ * Concurrency is driven explicitly (`Promise.all`); nothing here depends on timing: under the load, no wait of a shard on
+ * the other ends by the clock (`RERUN_DEADLINE`), and one that never ends is named (`answered`).
  */
 import { env, runInDurableObject } from "cloudflare:test";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { importPlaceKey, place, shardOf } from "../src/routing.ts";
 import { uncountedAuthStub } from "../src/stub.ts";
 import type { AuthRpc } from "../src/worker.ts";
 import { ORIGIN } from "./helpers.ts";
 import SAML_CERT from "./plugins/fixtures/saml-idp.crt?raw";
 import SAML_KEY from "./plugins/fixtures/saml-idp.key?raw";
-import { RERUN_PLACE_KEY, RERUN_SSO, RERUN_TRANSACTIONS } from "./worker.ts";
+import { RERUN_DEADLINE, RERUN_PLACE_KEY, RERUN_SSO, RERUN_TRANSACTIONS } from "./worker.ts";
 
 const N = 2;
 const PASSWORD = "password-123456";
@@ -39,7 +40,7 @@ async function drawAt(kind: string, d: number, make: (i: number) => string, from
 class Browser {
   jar = new Map<string, string>();
   async req(k: number, path: string, o: { body?: unknown; form?: Record<string, string> } = {}) {
-    const headers = new Headers({ origin: ORIGIN, "x-ember-auth-shard": String(k) });
+    const headers = new Headers({ origin: ORIGIN });
     if (this.jar.size) headers.set("cookie", [...this.jar].map(([n, v]) => `${n}=${v}`).join("; "));
     let body: string | null = null;
     if (o.form) {
@@ -71,6 +72,19 @@ class Browser {
     return r;
   }
 }
+
+/** Every request with its answer; a guard against a stall, which says who still waits. */
+async function answered<R extends { k: number; e: string }, A>(requests: R[], send: (r: R) => Promise<A>): Promise<Array<R & A>> {
+  const waiting = new Set(requests);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const stalled = new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`the shards stalled: no answer to ${[...waiting].map((r) => `${r.e} on ${r.k}`).join(", ")}`)), 45_000)));
+  const all = Promise.all(requests.map(async (r) => ({ ...r, ...(await send(r).finally(() => waiting.delete(r))) })));
+  return Promise.race([all, stalled]).finally(() => clearTimeout(timer));
+}
+
+afterEach(() => {
+  delete RERUN_DEADLINE.of;
+});
 
 describe("the re-run on 2 Auth shards (#217 c3b)", () => {
   it("two shards reserving on each other under load: every SAML sign-in re-runs and commits, every sign-up commits, a duplicate answers 422, never 503, one user per email", async () => {
@@ -106,14 +120,12 @@ describe("the re-run on 2 Auth shards (#217 c3b)", () => {
     const signUp = (k: number, email: string) => new Browser().req(k, "/sign-up/email", { body: { email, password: PASSWORD, name: "Load" } });
     const requests = [...on0.map((e) => ({ k: 0, e })), ...on1.map((e) => ({ k: 1, e })), ...both.map((e) => ({ k: on0.includes(e) ? 1 : 0, e }))];
     const at = RERUN_TRANSACTIONS.length;
-    const [answers, signIns] = await Promise.all([
-      Promise.all(requests.map((r) => signUp(r.k, r.e).then((a) => ({ ...r, ...a })))),
-      Promise.all(forms.map((r) => new Browser().req(r.k, acs, { form: r.form }).then((a) => ({ ...r, ...a })))),
-    ]);
+    RERUN_DEADLINE.of = () => new Promise(() => {});
+    const [answers, signIns] = await Promise.all([answered(requests, (r) => signUp(r.k, r.e)), answered(forms, (r) => new Browser().req(r.k, acs, { form: r.form }))]);
     for (const a of answers) {
       // Every request commits or is refused as a duplicate, with no retry: §5.2 answers a lost race with the model's
-      // conflict error (422), and `AUTH_BUSY` only for a stale reserve (60 s late), a deadline or a ninth need, none of
-      // which this load reaches. A 503 here fails the test.
+      // conflict error (422), and `AUTH_BUSY` only for a stale reserve (60 s late), a deadline (there is none here) or a
+      // ninth need, none of which this load reaches. A 503 here fails the test.
       if (!both.includes(a.e)) expect(a.status, `${a.e} on ${a.k}: ${a.text}`).toBe(200);
       else expect([200, 422], `${a.e} on ${a.k}: ${a.text}`).toContain(a.status);
     }

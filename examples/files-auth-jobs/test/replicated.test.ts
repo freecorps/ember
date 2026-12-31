@@ -1,24 +1,42 @@
 // `.replicated()` tables and `ctx.shards` (PLAN §22 L5) on workerd with real shards: `fxRates` is written in global:main
 // and copied to every org shard (ember/rates.ts). Each org shard registers in global:main's catalog when it first
-// serves a request, gets a full copy, then deltas in order; a live query in an org shard gets the patches.
+// serves a request, gets a full copy, then deltas in order; a live query in an org shard gets the patches. All of it in both
+// layouts (vitest.config.ts, #345): `global:main` sends each shard its rows, or publishes them in R2, where the shards look.
 import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { selfFetch, testClient } from "@freecorps/ember-example-testing";
 import { describe, expect, it } from "vitest";
 import { api } from "../ember/_generated/api";
+import { REPLICAS_TEST_FLAG as PULL, replicasTest } from "../../../packages/runtime/src/replicated-publish.ts";
+
+// In the pull layout, every request to a shard first looks for a newer head, and waits for what it finds.
+if (PULL) Object.assign(replicasTest, { debounceMs: 0, staleness: 0, headTtl: 0, waitMs: 10_000 });
 
 type Target = { target: string; pending: number; snapshot: number; dead: number; last_seq: number };
-type Status = { enabled: boolean; seq: number; targets: Target[]; next: number | null };
+type Published = { layout: string; seq: number | null; publishedAt: number | null; lastError: string | null };
+type Status = { enabled: boolean; seq: number; targets: Target[]; next: number | null; publish?: Published };
 const global = () => env.SHARD.get(env.SHARD.idFromName("global:main")) as unknown as { replicaStatus(shard?: string): Promise<Status>; replicaResync(shard: string | null): Promise<{ ok: boolean; targets?: number }> };
 const orgShard = (org: string) => env.SHARD.get(env.SHARD.idFromName(`org:${org}`));
 const BASE = "http://localhost:8787";
 
-/** Runs global:main's alarm until every org in `orgs` is a target and nothing is left to deliver. */
+/** Runs global:main's alarm until it knows every org in `orgs` and each has what was written. */
 async function settle(orgs: string[]): Promise<Status> {
   for (let i = 0; i < 300; i++) {
     await runDurableObjectAlarm(global() as never);
     const s = await global().replicaStatus();
-    const known = new Set(s.targets.map((t) => t.target));
-    if (orgs.every((o) => known.has(`org:${o}`)) && s.targets.every((t) => t.pending === 0 && t.snapshot === 0 && t.dead === 0)) return s;
+    if (PULL) {
+      // No target rows: the orgs of the catalog, everything published, and then a request to each, which has it look.
+      const known = await runInDurableObject(global() as never, (_i, state) => new Set((state as DurableObjectState).storage.sql.exec(`SELECT "shard" FROM "_ember_shard_directory"`).toArray().map((r) => r.shard)));
+      const p = s.publish;
+      if (orgs.every((o) => known.has(`org:${o}`)) && p?.layout === "pull" && p.publishedAt !== null && p.seq === s.seq && p.lastError === null) {
+        const client = testClient();
+        for (const o of orgs) await rateIn(client, o);
+        client.close();
+        return s;
+      }
+    } else {
+      const known = new Set(s.targets.map((t) => t.target));
+      if (orgs.every((o) => known.has(`org:${o}`)) && s.targets.every((t) => t.pending === 0 && t.snapshot === 0 && t.dead === 0)) return s;
+    }
     await new Promise((r) => setTimeout(r, 10));
   }
   throw new Error(`replicated tables did not settle: ${JSON.stringify(await global().replicaStatus())}`);
@@ -91,15 +109,21 @@ describe(".replicated() tables", () => {
         headers: { authorization: "Bearer admin-secret", ...(body !== undefined ? { "content-type": "application/json" } : {}) },
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
       }).then((r) => r.json() as Promise<any>);
-    expect(await admin("/api/_ember/replicas/resync", { shard: `org:${org}`, source: "global:main" })).toEqual({ ok: true, value: { "global:main": { ok: true, targets: 1 } } });
+    const resync = (body: object) => admin("/api/_ember/replicas/resync", { ...body, source: "global:main" });
+    if (PULL) {
+      // The source keeps no list of targets: not one by itself, but all, each at its next look.
+      expect(await resync({ shard: `org:${org}` })).toEqual({ ok: true, value: { "global:main": { ok: false, error: expect.stringContaining("NotSupported: in the pull layout") } } });
+      expect(await resync({ all: true })).toEqual({ ok: true, value: { "global:main": { ok: true, targets: null } } });
+    } else expect(await resync({ shard: `org:${org}` })).toEqual({ ok: true, value: { "global:main": { ok: true, targets: 1 } } });
     await settle([org]);
-    expect((await rateIn(client, org, "EUR", "BRL")).rate).toMatchObject({ rate: 6 });
+    // (Pulled: the resync is a publish of its own, which moves no seq that `settle` could wait for.)
+    await expect.poll(async () => (await rateIn(client, org, "EUR", "BRL")).rate, { timeout: 10_000 }).toMatchObject({ rate: 6 });
     const listed = await admin(`/api/_ember/replicas?source=global:main&shard=org:${org}`);
     expect(listed.tables).toContainEqual({ name: "fxRates", source: "global:main" });
-    expect(listed.sources["global:main"].targets).toEqual([expect.objectContaining({ target: `org:${org}`, pending: 0, snapshot: 0 })]);
+    expect(listed.sources["global:main"].targets).toEqual(PULL ? [] : [expect.objectContaining({ target: `org:${org}`, pending: 0, snapshot: 0 })]);
     // Admin API level 18 (the dashboard's Replication screen): the source's outbox and maxAttempts, the target's lag.
     expect(listed.sources["global:main"]).toMatchObject({ maxAttempts: 10, outbox: { seq: expect.any(Number), depth: expect.any(Number), parked: 0 } });
-    expect(listed.sources["global:main"].targets[0]).toMatchObject({ oldest_at: null, last_seq: expect.any(Number) });
+    if (!PULL) expect(listed.sources["global:main"].targets[0]).toMatchObject({ oldest_at: null, last_seq: expect.any(Number) });
     client.close();
   });
 

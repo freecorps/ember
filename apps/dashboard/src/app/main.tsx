@@ -10,7 +10,7 @@
 import { Fragment, StrictMode, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { ApiError, path, session, type Me } from "./api.ts";
-import { href, SessionContext, useApi, useRenavigations, useRoute, useShortcuts, useTheme, type Route, type SessionInfo, type Theme } from "./hooks.ts";
+import { href, SessionContext, useApi, useRenavigations, useRoute, useSearch, useShortcuts, useTheme, type Route, type SessionInfo, type Theme } from "./hooks.ts";
 import { Audit } from "./pages/audit.tsx";
 import { DataBrowser } from "./pages/data.tsx";
 import { Health } from "./pages/health.tsx";
@@ -84,13 +84,18 @@ function ShardPicker({ project, env, current, section, rest }: { project: string
     return () => clearTimeout(t);
   }, [q]);
   const list = useApi<{ shards: ShardRow[] }>(open ? path("/api/shards", { project, env, q: debounced }) : null);
+  const answer = useSearch(list, `${project}/${env}`);
   const names = useMemo(() => {
     const typed = q.trim();
     // Filtered here too: the server's answer may be for an older (debounced) term.
-    const found = (list.data?.shards ?? []).map((s) => s.shard).filter((n) => n.includes(typed)).slice(0, 12);
-    // A typed full name can be opened even when the catalog has not heard of it yet.
-    return typed.includes(":") && !found.includes(typed) ? [typed, ...found] : found;
-  }, [list.data, q]);
+    const lower = typed.toLowerCase();
+    const found = (answer?.shards ?? []).map((s) => s.shard).filter((n) => n.toLowerCase().includes(lower));
+    if (!typed.includes(":")) return found.slice(0, 12);
+    // A typed full name is that shard, first: also when the catalog has not heard of it, and never a longer (larger) one.
+    // Only a shard that the catalog has, and that differs only in case, comes before a name that it does not have.
+    const sameButCase = found.includes(typed) ? [] : found.filter((n) => n.toLowerCase() === lower);
+    return [...new Set([...sameButCase, typed, ...found])].slice(0, 13);
+  }, [answer, q]);
   useShortcuts({ "/": () => input.current?.focus() });
   const go = (shard: string) => {
     setOpen(false);

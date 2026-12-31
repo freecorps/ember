@@ -38,8 +38,19 @@ export type CredentialHashResult =
   | { hash: string | null; rateLimitChecked: true }
   | { response: SerializedResponse };
 
-/** Answer of `Auth.rateLimitCheck(request)`: a serialized refusal response, or null when allowed (counted once). */
-export type RateLimitCheckResult = SerializedResponse | null;
+/**
+ * Answer of `Auth.rateLimitCheck(request)`: a serialized refusal response, null when allowed (counted once), or false when
+ * the limiter is off (an older object says null then too).
+ */
+export type RateLimitCheckResult = SerializedResponse | null | false;
+
+/** How long a limiter that said it is off is not asked: another version of the object (a deploy, a rollback) may have it on. */
+const OFF_MS = 60_000;
+
+/** What an isolate knows of its app's limiter (`emberAuthLazy`, which cannot read the config): until when it is off. */
+export interface LimiterState {
+  offUntil: number;
+}
 
 export const deserializeResponse = (r: SerializedResponse): Response =>
   new Response(r.body, { status: r.status, statusText: r.statusText, headers: r.headers });
@@ -84,6 +95,8 @@ export type PrecheckHooks = {
   onChecked?: () => void;
   onHome?: (home: number) => never;
   afterLookup?: (by: CredentialLookup) => Promise<void>;
+  /** Not asked again where it said that it is off, when asking is a call of its own (`checkRateLimit`, #454). */
+  limiter?: LimiterState | undefined;
 };
 
 /**
@@ -112,10 +125,11 @@ export function precheckForStub(stub: PasswordPrecheckStub, alreadyChecked = fal
       return { hash: typeof res === "string" ? res : null, rateLimitChecked: false };
     },
     async checkRateLimit(rl) {
-      if (!stub.rateLimitCheck) return { rateLimitChecked: false };
+      if (!stub.rateLimitCheck || (hooks.limiter && Date.now() < hooks.limiter.offUntil)) return { rateLimitChecked: false };
       try {
         const res = await stub.rateLimitCheck(rl);
         if (res) return { response: deserializeResponse(res) };
+        if (res === false && hooks.limiter) hooks.limiter.offUntil = Date.now() + OFF_MS;
         hooks.onChecked?.();
         return { rateLimitChecked: true };
       } catch (e) {

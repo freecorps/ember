@@ -49,7 +49,7 @@ const signUp = (k: number, email: string, name = "S") =>
   stub(k).handle(
     new Request(`${ORIGIN}/api/auth/sign-up/email`, {
       method: "POST",
-      headers: { "content-type": "application/json", origin: ORIGIN, "x-ember-auth-shard": String(k) },
+      headers: { "content-type": "application/json", origin: ORIGIN },
       body: JSON.stringify({ email, password: "password-123456", name }),
     }),
   );

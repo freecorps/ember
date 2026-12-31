@@ -4,12 +4,12 @@
 // announcement (`global:main.registerShard`, until slice 5b's `announceTarget`) runs after the bucket's ack, in the
 // background, never on the gate's path. Under the test flag (the `catalog` project), with this file's own schema.
 import { createExecutionContext, env, evictDurableObject, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { defineSchema, defineShard, defineTable, mutation, query, v, type DirLayoutRecord, type MutationCtx, type QueryCtx } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
 import { dirTest } from "../src/directory.ts";
 import { BROADCAST_TARGETS } from "../src/replicated.ts";
-import { createEmberWorker, type EmberConfig, type Shard } from "../src/index.ts";
+import { createEmberWorker, Shard, type EmberConfig } from "../src/index.ts";
 import { runAlarm } from "./alarms.ts";
 import { appWithoutScreens } from "./components-app.ts";
 import { sleep } from "./helpers.ts";
@@ -129,4 +129,38 @@ describe("a receiving kind's direct bucket registration (catalog §8)", () => {
     expect(await meta(shard, "bcast_pending")).toBeNull();
     await until(() => call("query", "t:rates", {}, shard), (n) => (n as number) >= 1, "the initial snapshot");
   });
+});
+
+it("a parked target that does not answer holds neither global:main's alarm nor the other targets (#854)", async () => {
+  const gm = byName("global:main");
+  const [well, parked] = ["well", "parked"].map((k) => `team:${k}-${crypto.randomUUID().slice(0, 8)}`) as [string, string];
+  const rates = (shard: string) => call("query", "t:rates", {}, shard) as Promise<number>;
+  await call("mutation", "t:putRate", { base: "one" });
+  const n = await rates("global:main");
+  for (const shard of [well, parked]) {
+    await call("mutation", "t:note", { body: "first" }, shard);
+    await until(() => rates(shard), (x) => x === n, "the first copy");
+  }
+  const mutation = Shard.prototype.mutation;
+  let silent = true;
+  let asked = 0;
+  const spy = vi.spyOn(Shard.prototype, "mutation").mockImplementation(async function (this: Shard, ...a: Parameters<Shard["mutation"]>) {
+    if (a[0] === parked) for (asked++; silent; ) await sleep(10);
+    return mutation.apply(this, a);
+  } as Shard["mutation"]);
+  try {
+    await runInDurableObject(gm, (_i: Shard, s) => void s.storage.sql.exec(`UPDATE ${BROADCAST_TARGETS} SET dead = 1, snapshot = 1, attempts = 10, next_at = 0 WHERE target = ?`, parked));
+    for (const base of ["two", "three"]) {
+      await call("mutation", "t:putRate", { base });
+      expect(await runAlarm(gm)).toBe(true);
+    }
+    await until(() => rates(well), (x) => x === n + 2, "the rows of the others");
+    expect(asked).toBe(1);
+    // Its answer is still counted, and what was written meanwhile follows with nothing else to wake global:main.
+    silent = false;
+    await until(() => rates(parked), (x) => x === n + 2, "the rows of the parked one");
+  } finally {
+    silent = false;
+    spy.mockRestore();
+  }
 });

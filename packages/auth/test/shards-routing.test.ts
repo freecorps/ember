@@ -60,7 +60,7 @@ const routing = () => SHARDS_RPCS.filter(([, m]) => ROUTING.has(m)).map(([k, m])
 async function homedOn(k: number, d: number) {
   const email = await emailAt(d);
   const res = await raw(k).handle(
-    new Request(`${ORIGIN}/api/auth/sign-up/email`, { method: "POST", headers: { "content-type": "application/json", origin: ORIGIN, "x-ember-auth-shard": String(k) }, body: JSON.stringify({ email, password: PASSWORD, name: "R" }) }),
+    new Request(`${ORIGIN}/api/auth/sign-up/email`, { method: "POST", headers: { "content-type": "application/json", origin: ORIGIN }, body: JSON.stringify({ email, password: PASSWORD, name: "R" }) }),
   );
   expect(res.status).toBe(200);
   const { user, token } = (await res.json()) as { user: { id: string }; token: string };
@@ -224,21 +224,10 @@ describe("a client's routing headers (gotcha 23, §3)", () => {
     }
   });
 
-  it("a malformed route key on a shard is a 400 before anything runs: nothing created (both options and old-Worker headers)", async () => {
+  it("a malformed route key on a shard is a 400 before anything runs: nothing created", async () => {
     const email = await emailAt(1);
     for (const key of ["email:%E0%A4%A", "email", "email:", "secret:x", ":x"]) {
-      // Old-Worker header form
       const res = await raw(1).handle(
-        new Request(`${ORIGIN}/api/auth/sign-up/email`, {
-          method: "POST",
-          headers: { "content-type": "application/json", origin: ORIGIN, "x-ember-auth-shard": "1", "x-ember-auth-route-key": key },
-          body: JSON.stringify({ email, password: PASSWORD, name: "R" }),
-        }),
-      );
-      expect([key, res.status]).toEqual([key, 400]);
-      expect(await res.json()).toMatchObject({ code: "AuthBadRouteKey" });
-      // New-Worker options form
-      const viaOpts = await raw(1).handle(
         new Request(`${ORIGIN}/api/auth/sign-up/email`, {
           method: "POST",
           headers: { "content-type": "application/json", origin: ORIGIN },
@@ -247,50 +236,26 @@ describe("a client's routing headers (gotcha 23, §3)", () => {
         undefined,
         { shard: 1, routeKey: key },
       );
-      expect([key, viaOpts.status]).toEqual([key, 400]);
-      expect(await viaOpts.json()).toMatchObject({ code: "AuthBadRouteKey" });
+      expect([key, res.status]).toEqual([key, 400]);
+      expect(await res.json()).toMatchObject({ code: "AuthBadRouteKey" });
     }
     expect(await sql(1, `SELECT COUNT(*) AS n FROM "user" WHERE "email" = ?`, email)).toEqual([{ n: 0 }]);
     expect(await sql(1, `SELECT COUNT(*) AS n FROM "_ember_auth_dir" WHERE "key" = ?`, email)).toEqual([{ n: 0 }]);
   });
 
-  it("old-Worker-new-DO compatibility: x-ember-auth-route-key header still triggers the directory redirect (#250)", async () => {
+  it("the route key of the options makes a shard answer its redirect; one in a header that reaches it does nothing (#436)", async () => {
     const u = await homedOn(3, 0);
-    const viaHeader = await raw(0).handle(
-      new Request(`${ORIGIN}/api/auth/request-password-reset`, {
-        method: "POST",
-        headers: { "content-type": "application/json", origin: ORIGIN, "x-ember-auth-shard": "0", "x-ember-auth-route-key": `email:${encodeURIComponent(u.email)}` },
-        body: JSON.stringify({ email: u.email, redirectTo: "/reset" }),
-      }),
-    );
-    expect([viaHeader.status, viaHeader.headers.get("x-ember-auth-route")]).toEqual([307, "3"]);
-    const viaOpts = await raw(0).handle(
-      new Request(`${ORIGIN}/api/auth/request-password-reset`, {
-        method: "POST",
-        headers: { "content-type": "application/json", origin: ORIGIN },
-        body: JSON.stringify({ email: u.email, redirectTo: "/reset" }),
-      }),
-      undefined,
-      { shard: 0, routeKey: `email:${encodeURIComponent(u.email)}` },
-    );
-    expect([viaOpts.status, viaOpts.headers.get("x-ember-auth-route")]).toEqual([307, "3"]);
-    // Review finding 2: when a new Worker passes `opts.shard`, stray `x-ember-auth-route-key` headers are ignored (and stripped).
-    const strayValid = await raw(0).handle(
-      new Request(`${ORIGIN}/api/auth/ok`, {
-        headers: { "x-ember-auth-route-key": `email:${encodeURIComponent(u.email)}` },
-      }),
-      undefined,
-      { shard: 0 },
-    );
-    expect([strayValid.status, strayValid.headers.get("x-ember-auth-route")]).toEqual([200, null]);
-    const strayBad = await raw(0).handle(
-      new Request(`${ORIGIN}/api/auth/ok`, {
-        headers: { "x-ember-auth-route-key": "secret:forged" },
-      }),
-      undefined,
-      { shard: 0 },
-    );
-    expect(strayBad.status).toBe(200);
+    const key = `email:${encodeURIComponent(u.email)}`;
+    const ask = async (headers: Record<string, string>, opts?: { shard: number; routeKey?: string }) => {
+      const body = JSON.stringify({ email: u.email, redirectTo: "/reset" });
+      const res = await raw(0).handle(new Request(`${ORIGIN}/api/auth/request-password-reset`, { method: "POST", headers: { "content-type": "application/json", origin: ORIGIN, ...headers }, body }), undefined, opts);
+      return [res.status, res.headers.get("x-ember-auth-route")];
+    };
+    expect(await ask({}, { shard: 0, routeKey: key })).toEqual([307, "3"]);
+    for (const forged of [key, "secret:forged"]) {
+      const headers = { "x-ember-auth-shard": "0", "x-ember-auth-route-key": forged };
+      expect([await ask(headers, { shard: 0 }), await ask(headers)]).toEqual([[200, null], [200, null]]);
+    }
   });
 
   it("on a redirect rule, the Worker's own key decides, and the one re-send never shows the client a redirect (review A-1 on #381)", async () => {
@@ -463,6 +428,14 @@ describe("the limiter on Auth shards (D-c9, D-c14)", () => {
     expect(SHARDS_RPCS.filter(([, m]) => m === "consume").map(([k]) => k)).toEqual([0, 1, 2].map(() => own));
   });
 
+  it("a route with a path parameter has one bucket on one shard, whatever the value (#291)", async () => {
+    const ip = "198.51.100.90";
+    for (let n = 0; n < 8; n++) await new Client().req(`/api/auth/callback/p${n}`, { headers: { "x-auth": "shards-rl", "cf-connecting-ip": ip } });
+    const rows = await Promise.all([0, 1, 2, 3].map((k) => rlSql<{ key: string; count: number }>(k, `SELECT "key", "count" FROM "rateLimit" WHERE "key" LIKE ?`, `${ip}|%`)));
+    const own = await dirOf("rl", `${ip}|/callback/:id 100/10s`, RL_KEY);
+    expect(rows).toEqual([0, 1, 2, 3].map((k) => (k === own ? [{ key: `${ip}|/callback/:id 100/10s`, count: 8 }] : [])));
+  });
+
   it("a real consume sent to a shard that does not own the key: AuthMisrouted (500, logged), never AUTH_BUSY (Mira r4861249473)", async () => {
     const key = "198.51.100.79|/sign-in/email";
     const own = await dirOf("rl", key, RL_KEY);
@@ -525,7 +498,7 @@ describe("the limiter on Auth shards (D-c9, D-c14)", () => {
       if ((await dirOf("email", email, RL_KEY)) === 1) break;
     }
     const res = await raw(3, "AUTH_SHARDS_RL").handle(
-      new Request(`${ORIGIN}/api/auth/sign-up/email`, { method: "POST", headers: { "content-type": "application/json", origin: ORIGIN, "x-ember-auth-shard": "3" }, body: JSON.stringify({ email, password: PASSWORD, name: "R" }) }),
+      new Request(`${ORIGIN}/api/auth/sign-up/email`, { method: "POST", headers: { "content-type": "application/json", origin: ORIGIN }, body: JSON.stringify({ email, password: PASSWORD, name: "R" }) }),
     );
     expect(res.status).toBe(200);
     await eventually(async () => expect(await rlSql(1, `SELECT "home", "state" FROM "_ember_auth_dir" WHERE "kind" = 'email' AND "key" = ?`, email)).toEqual([{ home: 3, state: 2 }]));
