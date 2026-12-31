@@ -159,7 +159,7 @@ export interface E2eeMigrateOptions extends E2eeCliOptions {
    * has it).
    */
   directoryFacts?: () => Promise<{ layout: "global" | "buckets"; losses: LossFacts; quarantined: number; occupancy?: OccupancyFinding }>;
-  /** `--accept-directory-loss`: scrub the archives despite those refusals (the operator accepts that a lost shard keeps plaintext in its own audit log; its archiver holds that back from R2, #261). */
+  /** `--accept-directory-loss`: scrub the archives despite those refusals (the operator accepts that a lost shard keeps plaintext in its own audit log; an audit component that marks the table holds it back from R2, #261). */
   acceptDirectoryLoss?: boolean;
   /** Client-side runs of a `scope: "user"` table: the document field holding its user (`user:<doc[field]>`). */
   userField?: string;
@@ -646,14 +646,17 @@ async function purgeAuditOf(o: E2eeMigrateOptions, mod: string, outs: E2eeShardO
     else if (!o.json) log(`  ${x.shard}: no job, audit log left alone`);
   }
   let unreconciled = 0;
+  /** Whether the scrub marked the table (#261): an audit component from before the marks does not say so. */
+  let marked = false;
   const loop = async (shard: string, archives: boolean) => {
     let cursor: string | null = null;
     let n = 0;
     let stalled = 0;
     do {
-      const r: { done: boolean; cursor: string | null; processed?: number; rows?: number; unreconciled?: number } = await adminCall(o, fn, { table: o.table, mode, ...(archives ? { archives: true } : {}), cursor }, shard);
+      const r: { done: boolean; cursor: string | null; processed?: number; rows?: number; unreconciled?: number; marked?: boolean } = await adminCall(o, fn, { table: o.table, mode, ...(archives ? { archives: true } : {}), cursor }, shard);
       n += (archives ? r.rows : r.processed) ?? 0;
       unreconciled += r.unreconciled ?? 0;
+      marked ||= r.marked === true;
       // A page that is not done must say where to go on (as `Audit.purgeTable`): never read as a finished purge.
       if (!r.done && (typeof r.cursor !== "string" || !r.cursor)) throw new Error(`${archives ? "the archive scrub" : "the purge"} of ${o.table} is not done but returned no cursor: run again`);
       // Nor loop forever on a cursor that does not move (an archive's scrub lease held by another purge): a few tries.
@@ -710,7 +713,7 @@ async function purgeAuditOf(o: E2eeMigrateOptions, mod: string, outs: E2eeShardO
     if (e instanceof CatalogLossyError) return incomplete("the bucketed shard catalog has an unacknowledged loss, so its list may miss shards: acknowledge it once recovered (`ember shards directory status`, then `ember shards directory ack-loss <L>`), or pass --accept-directory-loss to scrub against a list marked lossy");
     return incomplete(`global:main's shard catalog could not be read (${(e as Error).message}): the run cannot show it covered every shard`);
   }
-  if (lossyList && !o.json) log("  WARNING: --accept-directory-loss: the shard catalog has an UNACKNOWLEDGED loss; the list was read with lossy=ok and may miss shards, which keep the table's plaintext in their own audit log (they write none of it to R2 until they are purged too)");
+  if (lossyList && !o.json) log("  WARNING: --accept-directory-loss: the shard catalog has an UNACKNOWLEDGED loss; the list was read with lossy=ok and may miss shards, which keep the table's plaintext in their own audit log");
   // The bucketed catalog's refusals (§4.4, I8): a loss, even acknowledged, may hide a shard whose archives would keep
   // the table's plaintext while the run reports them scrubbed.
   if (o.directoryFacts) {
@@ -721,7 +724,7 @@ async function purgeAuditOf(o: E2eeMigrateOptions, mod: string, outs: E2eeShardO
       if (e instanceof LossError) return incomplete(e.message);
       return incomplete(`the shard directory's losses could not be read (${(e as Error).message}): the run cannot show it covered every shard`);
     }
-    if (refusals.length && !o.acceptDirectoryLoss) return incomplete(`${refusals.join("; ")}. --accept-directory-loss scrubs anyway (a shard missing from the catalog keeps the table's plaintext in its own audit log, and writes none of it to R2 until it is purged too)`);
+    if (refusals.length && !o.acceptDirectoryLoss) return incomplete(`${refusals.join("; ")}. --accept-directory-loss scrubs anyway (a shard missing from the catalog keeps the table's plaintext in its own audit log)`);
     if (refusals.length && !o.json) log(`  warning: --accept-directory-loss: ${refusals.join("; ")}`);
   }
   const covered = new Set(outs.map((x) => x.shard));
@@ -732,6 +735,8 @@ async function purgeAuditOf(o: E2eeMigrateOptions, mod: string, outs: E2eeShardO
   try {
     const n = await loop(first.shard, true);
     if (!o.json) log(`  audit archives (R2): ${n} row(s) of ${o.table} ${mode === "delete" ? "deleted" : "redacted"}`);
+    if (o.acceptDirectoryLoss && !marked) (o.json ? (l: string) => console.error(l) : log)("warning: --accept-directory-loss: the app's @freecorps/ember-audit is of a release that marks no table: a shard missing from the list still writes the table's plaintext to R2. Deploy this release, then run this again");
+    else if (o.acceptDirectoryLoss && !o.json) log(`  a shard missing from the list keeps the rows of ${o.table} that hold plaintext in its own audit log, out of R2, until it is purged too`);
     // Scrubbed, but their batch rows (the dashboard's archive list) could not be found to update (#207).
     if (unreconciled) (o.json ? (l: string) => console.error(l) : log)(`warning: ${unreconciled} archive(s) from before this release name no shard and their batch is in none of the audit cron's shards (config.shardKinds): scrubbed, but their dashboard rows keep the old count`);
   } catch (e) {

@@ -24,7 +24,7 @@ import { encodeJson } from "@freecorps/ember-values";
 import { archiveKey, gunzipNdjson, gzipNdjson, type R2BucketLike } from "./archive.ts";
 import { REDACTED } from "./diff.ts";
 import { isE2eeSystemField, summarizeEnvelopes } from "./e2ee.ts";
-import { heldBack, marksEtag, marksKey, readMarks, writeMark, type ScrubMarks } from "./marks.ts";
+import { heldBack, marksEtag, marksKey, readMarks, scrubbedOf, writeMark, type ScrubMarks } from "./marks.ts";
 import { afterBudgetFailure, afterSuccess, FANOUT_MAX_PAGE, FANOUT_NO_BAD, FANOUT_PROBE_MS, FANOUT_WATCHDOG_MS, isBudgetError, probed, type PageSize } from "./fanout.ts";
 
 export const DEFAULT_RETAIN_DAYS = 30;
@@ -93,8 +93,8 @@ const schema = defineSchema({
     /**
      * One row while rows are held back (#261): old rows still with what a scrub took out of the archives, which are not
      * written to R2 until this shard is purged. `at` and `created` (its `_creationTime`) are the place in `by_at` that the
-     * archive goes on after: each row up to it is held, or in the pending batch. A purge that changes a row removes it:
-     * every old row is looked at again.
+     * archive goes on after: each row up to it is held, or in the pending batch. A purge removes it when it
+     * changes a row, and when it ends: every old row is looked at again.
      */
     held: defineTable({ at: v.number(), created: v.number() }),
     /**
@@ -404,8 +404,8 @@ async function archiveOnce(ctx: ActCtx): Promise<ArchiveRunResult> {
       // A purge since the read (they may be clean now), or another run of this batch: read again.
       if (!(await ctx.runMutation(holdRef, { id: batch._id, ids: back.map((r) => r._id), gen }))) continue;
       held += back.length;
-      const tables = [...new Set(back.map((r) => r.table))].join(", ");
-      console.warn(`audit: ${ctx.shard} holds back ${back.length} old row(s) of ${tables}: the archives were scrubbed of what they hold, and this shard was not purged. They stay in its log until it is (purgeAudit, or Audit.purgeTable)`);
+      for (const t of new Set(back.map((r) => r.table)))
+        console.warn(`audit: ${ctx.shard} holds back ${back.filter((r) => r.table === t).length} old row(s) of ${t} (${scrubbedOf(marks, t)}): the archives were scrubbed of that. They stay in its log until ${t} is purged of it in this shard; if it was purged before, purge it again`);
     }
     const rows = back.length ? read.rows.filter((r) => !back.includes(r)) : read.rows;
     /** The batch's rows left; with none (all held back) a tombstone takes the key, so no slower run can write them there. */
@@ -499,8 +499,9 @@ export type RedactTableResult = { processed: number; redacted: number; deleted: 
 /**
  * `unreconciled`: archives this page changed whose batch row it could not update (an archive written before #207 that
  * names no shard, its batch in none of the cron's shards, `config.shardKinds`): their dashboard rows stay stale.
+ * `marked`: this page (a scrub's first) marked the table (#261); a release before the marks never says it.
  */
-export type ScrubArchivesResult = { scanned: number; rewritten: number; removed: number; rows: number; unreconciled: number; cursor: string | null; done: boolean };
+export type ScrubArchivesResult = { scanned: number; rewritten: number; removed: number; rows: number; unreconciled: number; cursor: string | null; done: boolean; marked?: true };
 
 /**
  * A row's `diff` with `fields`, every blind index (`_bi_*`) and `_e2ee` past values gone: `fields` and `_bi_*` become
@@ -1013,7 +1014,10 @@ export const functions = {
           const p = ctx.db.query("purges").first();
           if (p) ctx.db.patch(p._id, { gen: p.gen + 1 });
           else ctx.db.insert("purges", { gen: 1 });
-          // Rows held back may be clean now: the archive looks at every old row again (#261).
+        }
+        // Rows held back may be clean now, also when this purge found nothing to change (a release that knows no `held` ran
+        // one before): the archive looks at every old row again (#261).
+        if (redacted + deleted || page.isDone) {
           const h = ctx.db.query("held").first();
           if (h) ctx.db.delete(h._id);
         }
@@ -1034,7 +1038,8 @@ export const functions = {
         if (!a.table) throw new EmberError("ValidationError", "audit: scrubArchives needs a table (app events have none)");
         const bucket = bucketOf(ctx);
         const fields = new Set(a.fields ?? []);
-        if (!a.cursor) await writeMark(bucket, marksKey(prefixOf(ctx)), a.table, fields, ctx.now);
+        if (!a.cursor) await writeMark(bucket, marksKey(prefixOf(ctx)), a.table, a.mode, fields, ctx.now);
+        const marked = a.cursor ? {} : { marked: true as const };
         // Paged by key (`after:<last key>` → `startAfter`), never by R2's own cursor: removing an emptied archive below
         // must not shift a later one out of the next page (an archive skipped would keep its plaintext). `after:`
         // alone: from the first key.
@@ -1057,7 +1062,7 @@ export const functions = {
             if (!held) await sleep(SCRUB_LEASE_WAIT_MS);
           }
           // Still taken: stop before it (not done); the caller calls again from here.
-          if (!held) return { scanned, rewritten, removed, rows, unreconciled, cursor: `${AFTER}${last ?? ""}`, done: false };
+          if (!held) return { scanned, rewritten, removed, rows, unreconciled, cursor: `${AFTER}${last ?? ""}`, done: false, ...marked };
           try {
             const r = await scrubOne(ctx, bucket, o.key, a.table, a.mode, fields);
             rows += r.changed;
@@ -1073,7 +1078,7 @@ export const functions = {
         const end = page.objects.at(-1)?.key;
         // A truncated page without a key (R2 may return none with `include`): its own cursor, nothing was removed.
         const cursor = !page.truncated ? null : end !== undefined ? `${AFTER}${end}` : (page.cursor ?? null);
-        return { scanned, rewritten, removed, rows, unreconciled, cursor, done: !page.truncated };
+        return { scanned, rewritten, removed, rows, unreconciled, cursor, done: !page.truncated, ...marked };
       },
     }),
     /**

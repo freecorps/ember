@@ -145,6 +145,39 @@ describe("a shard left out of the scrub", () => {
     expect(await w.inShard("org:lost")).toEqual([]);
   });
 
+  test("a `delete` without `fields` takes every row out: every row recorded up to it is held, and none recorded after", async () => {
+    const w = setup();
+    const args = { table: "mail", mode: "delete" };
+    const redactTable = (shard: string) => w.ember.mutation(unsafeRef<"mutation">("@audit/lib:redactTable"), args, { shard });
+    await w.write("org:lost", "mail", "lost-1");
+    await w.write("org:lost", "other", "kept-1");
+    await redactTable("org:a");
+    await w.ember.action(unsafeRef<"action">("@audit/lib:scrubArchives"), args);
+    await w.ember.advance(1);
+    await w.write("org:lost", "mail", "after-1");
+    await w.ember.advance(2 * DAY);
+    expect(await w.archiveAll("org:lost")).toMatchObject({ archived: 2, held: 1 });
+    expect(await w.docs()).toEqual(["after-1", "kept-1"]);
+    expect(await w.inShard("org:lost")).toEqual(["lost-1"]);
+    // A purge that leaves the row leaves it held; the same purge as the scrub's takes it out.
+    await w.purge("org:lost");
+    await w.archiveAll("org:lost");
+    expect(await w.inShard("org:lost")).toEqual(["lost-1"]);
+    await redactTable("org:lost");
+    expect(await w.stats("org:lost")).toMatchObject({ rows: 0, held: 0 });
+  });
+
+  test("the run says which rows wait and for what", async () => {
+    const w = setup();
+    await w.write("org:lost", "mail", "m1");
+    await scrub(w);
+    await w.ember.advance(2 * DAY);
+    const warn = vi.mocked(console.warn);
+    warn.mockClear();
+    await w.archiveAll("org:lost");
+    expect(warn.mock.calls.flat()).toEqual(["audit: org:lost holds back 1 old row(s) of mail (title): the archives were scrubbed of that. They stay in its log until mail is purged of it in this shard; if it was purged before, purge it again"]);
+  });
+
   test("only what the scrub took out is held: not a row without it, nor one recorded after (a shard made later, a table decrypted since)", async () => {
     const w = setup();
     await w.ember.mutation(unsafeRef<"mutation">("@audit/lib:record"), { table: "mail", docId: "clean", op: "insert", diff: { title: { to: REDACTED }, folder: { to: "inbox" } } }, { shard: "org:new" });
@@ -323,6 +356,28 @@ describe("the archive's position", () => {
     expect(await w.leaked()).toBe(false);
   });
 
+  test("clean rows behind the position (a release without `held` purged them) are archived after the next purge, though it finds nothing to change", async () => {
+    const w = setup();
+    await w.write("org:lost", "mail", "m1");
+    await w.purge("org:lost");
+    await w.ember.advance(2 * DAY);
+    w.hook.before = () => {
+      delete w.hook.before;
+      throw new Error("died here");
+    };
+    await expect(w.archive("org:lost")).rejects.toThrow("died here");
+    // As that release leaves it: the row holds nothing in clear, and the position is after it.
+    const [batch] = await w.batches("org:lost");
+    const { page } = (await w.ember.query(unsafeRef<"query">("@audit/lib:list"), { paginationOpts: { numItems: 9, cursor: null } }, { shard: "org:lost" })) as { page: AuditEntry[] };
+    expect(await w.ember.mutation(unsafeRef<"mutation">("@audit/lib:hold"), { id: batch!._id, ids: page.map((r) => r._id), gen: 1 }, { shard: "org:lost" })).toBe(true);
+    await w.archiveAll("org:lost");
+    expect(await w.stats("org:lost")).toMatchObject({ rows: 1, held: 1, pending: null });
+    await w.purge("org:lost");
+    await w.archiveAll("org:lost");
+    expect(await w.docs()).toEqual(["m1"]);
+    expect(await w.stats("org:lost")).toMatchObject({ rows: 0, held: 0 });
+  });
+
   test("rows read before a purge of their shard are not held: they may be clean", async () => {
     const w = setup();
     await w.write("org:lost", "mail", "m1");
@@ -362,7 +417,7 @@ describe("the marks", () => {
   });
 
   test("an object that this version did not write: nothing is archived, and no scrub begins", async () => {
-    for (const body of ["{", "null", '{"v":2,"tables":{}}', '{"v":1,"tables":{"mail":{"at":"now","fields":{}}}}', '{"v":1,"tables":{"mail":null}}']) {
+    for (const body of ["{", "null", '{"v":2,"tables":{}}', '{"v":1,"tables":{"mail":{"at":"now","fields":{}}}}', '{"v":1,"tables":{"mail":null}}', '{"v":1,"tables":{"mail":{"at":1,"fields":{},"rows":"now"}}}']) {
       const w = setup();
       await w.write("org:x", "mail", "x-1");
       await w.ember.advance(2 * DAY);
@@ -375,10 +430,11 @@ describe("the marks", () => {
 
   test("scrubs of two tables at once keep both; a later one moves only the fields it names", async () => {
     const b = memoryBucket();
-    await Promise.all([writeMark(b, "k", "mail", ["title"], 10), writeMark(b, "k", "__proto__", ["body"], 20)]);
-    await writeMark(b, "k", "mail", ["body"], 30);
+    await Promise.all([writeMark(b, "k", "mail", "redact", new Set(["title"]), 10), writeMark(b, "k", "__proto__", "delete", new Set(["body"]), 20)]);
+    await writeMark(b, "k", "mail", "delete", new Set(), 25);
+    await writeMark(b, "k", "mail", "redact", new Set(["body"]), 30);
     const { tables } = await readMarks(b, "k");
-    expect(Object.entries(tables).sort()).toEqual([["__proto__", { at: 20, fields: { body: 20 } }], ["mail", { at: 30, fields: { title: 10, body: 30 } }]]);
+    expect(Object.entries(tables).sort()).toEqual([["__proto__", { at: 20, fields: { body: 20 } }], ["mail", { at: 30, fields: { title: 10, body: 30 }, rows: 25 }]]);
   });
 
   test("an install that never scrubbed: two reads of one object for each batch, whatever its tables, and no other call", async () => {
