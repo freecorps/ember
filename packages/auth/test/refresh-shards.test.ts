@@ -78,11 +78,11 @@ async function land() {
 
 /** A request straight to shard `k`'s DO (setup; as the router delivers it), with its answer and cookies. */
 async function direct(k: number, path: string, o: { body?: unknown; bearer?: string; cookie?: string } = {}) {
-  const headers = new Headers({ origin: ORIGIN, "x-ember-auth-shard": String(k) });
+  const headers = new Headers({ origin: ORIGIN });
   if (o.bearer) headers.set("authorization", `Bearer ${o.bearer}`);
   if (o.cookie) headers.set("cookie", o.cookie);
   if (o.body !== undefined) headers.set("content-type", "application/json");
-  const res = await raw(k).handle(new Request(`${ORIGIN}/api/auth${path}`, { method: o.body === undefined ? "GET" : "POST", headers, body: o.body === undefined ? null : JSON.stringify(o.body) }));
+  const res = await raw(k).handle(new Request(`${ORIGIN}/api/auth${path}`, { method: o.body === undefined ? "GET" : "POST", headers, body: o.body === undefined ? null : JSON.stringify(o.body) }), undefined, { shard: k });
   const text = await res.text();
   let json: any = null;
   try {
@@ -453,15 +453,15 @@ describe("the grant reset after a remote write (D-77, D-84)", () => {
     const opts = { refresh: false };
     const setActive = (organizationId: string | null) =>
       raw(O).handle(
-        new Request(`${ORIGIN}/api/auth/organization/set-active`, { method: "POST", headers: { origin: ORIGIN, "content-type": "application/json", authorization: `Bearer ${member.token}`, "x-ember-auth-shard": String(O) }, body: JSON.stringify({ organizationId }) }),
+        new Request(`${ORIGIN}/api/auth/organization/set-active`, { method: "POST", headers: { origin: ORIGIN, "content-type": "application/json", authorization: `Bearer ${member.token}` }, body: JSON.stringify({ organizationId }) }),
         undefined,
-        opts,
+        { ...opts, shard: O },
       );
     // H's own write (its session's name change on H) answers H's Kc(token).
     const own = await raw(H).handle(
-      new Request(`${ORIGIN}/api/auth/update-user`, { method: "POST", headers: { origin: ORIGIN, "content-type": "application/json", authorization: `Bearer ${member.token}`, "x-ember-auth-shard": String(H) }, body: JSON.stringify({ name: `R ${rnd()}` }) }),
+      new Request(`${ORIGIN}/api/auth/update-user`, { method: "POST", headers: { origin: ORIGIN, "content-type": "application/json", authorization: `Bearer ${member.token}` }, body: JSON.stringify({ name: `R ${rnd()}` }) }),
       undefined,
-      opts,
+      { ...opts, shard: H },
     );
     const kcH = own.headers.get("x-ember-grant-reset")!;
     expect(kcH).toMatch(/^[A-Za-z0-9_-]{43}$/);
@@ -550,9 +550,9 @@ describe("the grant reset after a remote write (D-77, D-84)", () => {
 async function touchBusy(k: number, thrown: boolean) {
   const u = await userOn(k);
   const res = await raw(k).handle(
-    new Request(`${ORIGIN}/api/auth/test/touch-busy`, { method: "POST", headers: { origin: ORIGIN, "content-type": "application/json", authorization: `Bearer ${u.token}`, "x-ember-auth-shard": String(k) }, body: JSON.stringify({ thrown }) }),
+    new Request(`${ORIGIN}/api/auth/test/touch-busy`, { method: "POST", headers: { origin: ORIGIN, "content-type": "application/json", authorization: `Bearer ${u.token}` }, body: JSON.stringify({ thrown }) }),
     undefined,
-    { refresh: false },
+    { refresh: false, shard: k },
   );
   const reset = res.headers.get("x-ember-grant-reset");
   const handle = [res.status, ((await res.json()) as { code?: string }).code, res.headers.get("retry-after"), reset === null ? null : /^[A-Za-z0-9_-]{43}$/.test(reset) ? "Kc" : reset];
@@ -571,4 +571,12 @@ describe("#407: a recorded AUTH_BUSY through the Auth DO's handle and api", () =
     SHARDS_REFRESH_SEED.of = "busy-no-reset";
     expect((await touchBusy(2, false)).handle).toEqual([503, "AUTH_BUSY", "1", null]);
   });
+});
+
+it("a routing header that reaches a shard gets no further: Better Auth sees none (#436)", async () => {
+  const headers = { origin: ORIGIN, "x-ember-auth-shard": "2", "x-ember-auth-route-key": "email:a%40b.test", "x-ember-auth-active-org": "1" };
+  for (const opts of [undefined, { shard: 2 }]) {
+    const res = await raw(2).handle(new Request(`${ORIGIN}/api/auth/test/headers`, { headers }), undefined, opts);
+    expect([res.status, await res.json()]).toEqual([200, []]);
+  }
 });

@@ -46,7 +46,7 @@ import { AUTH_FIELDS, AUTH_HIDDEN_USER, AUTH_STOPPED, OWN_ALARM } from "./own-al
 import { APP_SYNC, appSyncHook, replicaFamilyHook, type AppSyncShard } from "./shards/app-sync.ts";
 import { SESSION_EVENTS, sessionEventsHook } from "./session-events.ts";
 import type { SessionSource } from "./session-journal.ts";
-import { apiShard, importPlaceKey, noRouteRedirect, notRoutable, place, queryShard, routeShard, shardOf, withoutRoutingHeaders, withRoutedShard, type AuthRouteOptions, type PlaceKey } from "./routing.ts";
+import { apiShard, importPlaceKey, noRouteRedirect, notRoutable, place, queryShard, routeShard, shardOf, withoutRoutingHeaders, type AuthRouteOptions, type PlaceKey } from "./routing.ts";
 import { routedFetch, type RouteHost } from "./shards/route.ts";
 import { placeKeyIn, testShardsOf, withShardsOption } from "./shards/flag.ts";
 import { tierStatus, tierUsers } from "./shards/admin.ts";
@@ -179,13 +179,11 @@ export function emberAuthLazy(
         stats: { padFailures: 0 },
       }
     : null;
-  /** The shard of a `<basePath>/*` request (§3), passed via `AuthHandleOptions` (and transitional headers for one release) for the shard's self-check; 0 without shards. */
+  /** The shard of a `<basePath>/*` request (§3), passed via `AuthHandleOptions` for the shard's self-check; 0 without shards. */
   const routed = (request: Request, route: string): { request: Request; shard: number; opts?: AuthRouteOptions } => {
     if (!layout) return { request, shard: 0 };
     const shard = routeShard({ route, headers: request.headers, project: settings.project, n: layout.n, apiKeyHeader });
-    // Transitional (#250): keep `withRoutedShard` headers beside `opts` for one release so a new Worker works against
-    // an older Auth DO during `ember deploy --gradual`; remove once every DO reads `AuthHandleOptions`.
-    return { request: withRoutedShard(request, shard), shard, opts: { shard } };
+    return { request, shard, opts: { shard } };
   };
 
   /** The static settings in use: null after a divergence (this isolate then verifies and routes as `emberAuth`). */

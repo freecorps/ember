@@ -89,7 +89,7 @@ describe("ember.shards: 2, the public option (§2.1, §11.1)", () => {
     const before = await contents(stub(1));
     const why = "this Auth DO first booted as shard 1 of 4, and is now shard 1 of 2 (ember.shards cannot change on an environment; see #332)";
     expect((await refusal(() => stub(1).lookupSession({ token: "x".repeat(33) })))?.message).toBe(`AuthShardsChanged: ${why}`);
-    expect((await refusal(() => stub(1).handle(new Request(`${ORIGIN}/api/auth/ok`, { headers: { "x-ember-auth-shard": "1" } }))))?.message).toBe(`AuthShardsChanged: ${why}`);
+    expect((await refusal(() => stub(1).handle(new Request(`${ORIGIN}/api/auth/ok`), undefined, { shard: 1 })))?.message).toBe(`AuthShardsChanged: ${why}`);
     // m-4 on #420: the alarm resolves without running anything.
     await runInDurableObject(stub(1), (instance) => (instance as unknown as { alarm(): Promise<void> }).alarm());
     const s = (await optionAuth.status(e)) as ShardedAuthStatus;
@@ -104,7 +104,7 @@ describe("ember.shards: 2, the public option (§2.1, §11.1)", () => {
     const fp = await placeKeyFingerprint(other);
     await rewrite(0, { n: 2, k: 0, fp, h: "weur" });
     restore.push(async () => rewrite(0, { n: 2, k: 0, fp: await placeKeyFingerprint(KEY), h: "weur" }));
-    const refused = await refusal(() => stub(0).handle(new Request(`${ORIGIN}/api/auth/ok`, { headers: { "x-ember-auth-shard": "0" } })));
+    const refused = await refusal(() => stub(0).handle(new Request(`${ORIGIN}/api/auth/ok`), undefined, { shard: 0 }));
     expect(refused?.message).toBe("AuthShardsChanged: EMBER_AUTH_PLACE_KEY is not the key this Auth shard first booted with (`ember auth shards restore-place-key` sets that one again)");
     const s = (await optionAuth.status(e)) as ShardedAuthStatus;
     expect(s.missingShards).toEqual([{ shard: 0, error: "AuthShardsChanged: EMBER_AUTH_PLACE_KEY is not the key this Auth shard first booted with (`ember auth shards restore-place-key` sets that one again)", bootShards: 2, bootHint: "weur", placeKeyFp: fp }]);

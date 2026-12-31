@@ -129,7 +129,6 @@ import { answerIdentity, answerJwt, driftedClaims, GRANT_HEADER, grantBodyFor, n
 import { chunkedCookie, decodeSessionData, parseCookies, sessionDataDigest } from "./refresh/cookie.ts";
 import { authShardIndexOf, authStub, uncountedAuthStub, type AuthShardAt } from "./stub.ts";
 import {
-  ACTIVE_ORG_HEADER,
   apiKeyShardOf,
   apiShard,
   AUTH_BAD_ROUTE_KEY,
@@ -146,13 +145,10 @@ import {
   place,
   queryShard,
   isSessionTokenShape,
-  ROUTE_KEY_HEADER,
   ROUTE_REDIRECT_HEADER,
-  ROUTED_SHARD_HEADER,
   routeShard,
   shardOf,
   withoutRoutingHeaders,
-  withRoutedShard,
   type AuthProbeKind,
   type AuthRouteBodyFields,
   type AuthRouteOptions,
@@ -257,11 +253,11 @@ export interface AuthHandleOptions {
   /** Worker refresh mode: advisory flag for `/token` (`false` elsewhere). Omit when not in `worker` refresh mode. */
   refresh?: boolean;
   prev?: string;
-  /** Auth shards (§2.1): the shard index the Worker routed this request to (replaces `x-ember-auth-shard`). */
+  /** Auth shards (§2.1): the shard index the Worker routed this request to. */
   shard?: number;
-  /** Auth shards (§3): the directory key (`kind:key`, URI-encoded) the Worker routed by (replaces `x-ember-auth-route-key`). */
+  /** Auth shards (§3): the directory key (`kind:key`, URI-encoded) the Worker routed by. */
   routeKey?: string;
-  /** Auth shards (§3.1 step 4.3): whether the Worker routed by active organization (replaces `x-ember-auth-active-org`). */
+  /** Auth shards (§3.1 step 4.3): whether the Worker routed by active organization. */
   activeOrg?: true;
   /** Auth shards (#250): raw pre-reservation fields parsed from the Worker's buffered JSON body. */
   bodyFields?: AuthRouteBodyFields;
@@ -605,9 +601,6 @@ let tokenHooksWarned = false;
 
 /** What a shard answers to a request named for another (`#misrouted`), whole: what `api` tells from an app's own error. */
 const misroutedMessage = (routed: number | null, reached: number | null | undefined) => `${AUTH_MISROUTED}: routed to Auth shard ${routed ?? "?"}, reached ${reached ?? "an object that is no Auth shard"}`;
-
-/** `request` naming the Auth shard it is routed to (§2.1): a client's routing headers are replaced or removed. */
-export { withRoutedShard };
 
 /**
  * The methods `#watchFields` holds back nothing of (#507): what the boot runs, and what one Auth shard asks another, which
@@ -1834,7 +1827,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
 
     /**
      * The shard self-check (§2.1): on Auth shards, a request routed to another index (the Worker's
-     * `x-ember-auth-shard`), or any request to an object that is none of the N, is refused with `AuthMisrouted`, a 500
+     * `opts.shard`), or any request to an object that is none of the N, is refused with `AuthMisrouted`, a 500
      * logged with both indexes. Null: this shard serves it.
      */
     #misrouted(routed: number | null, what: string | (() => string)): Error | null {
@@ -1911,32 +1904,18 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       let parsedPath: string | undefined;
       const pathname = () => (parsedPath ??= new URL(request.url).pathname);
       if (this.#shard !== undefined) {
-        // #250: read routing facts from `opts` (new Worker) and still accept and strip the headers when present (older
-        // Worker during a gradual deploy, kept for one release). Disagreement between `opts.shard` and the header is
-        // refused as misrouted.
-        const h = request.headers.get(ROUTED_SHARD_HEADER);
-        const hKey = request.headers.get(ROUTE_KEY_HEADER);
-        const hOrg = request.headers.has(ACTIVE_ORG_HEADER);
-        const optRouted = opts?.shard !== undefined ? (typeof opts.shard === "number" && Number.isInteger(opts.shard) && opts.shard >= 0 ? opts.shard : -1) : null;
-        const hdrRouted = h === null ? null : /^\d{1,2}$/.test(h) ? Number(h) : -1;
-        const routed = optRouted !== null && hdrRouted !== null ? (optRouted === hdrRouted ? optRouted : -1) : (optRouted ?? hdrRouted);
+        // The Worker says how it routed the request in `opts` (#250), never in a header.
+        const routed = opts?.shard === undefined ? null : Number.isInteger(opts.shard) && opts.shard >= 0 ? opts.shard : -1;
         const refused = this.#misrouted(routed, () => `${request.method} ${pathname()}`);
         if (refused) return Response.json({ code: AUTH_MISROUTED, message: refused.message }, { status: 500 });
-        const legacy = opts?.shard === undefined;
-        const dirKey = opts?.routeKey !== undefined ? (typeof opts.routeKey === "string" ? opts.routeKey : "") : legacy ? hKey : null;
-        activeOrg = opts?.activeOrg === true || (legacy && hOrg);
-        if (h !== null || hKey !== null || hOrg) {
-          const headers = new Headers(request.headers);
-          headers.delete(ROUTED_SHARD_HEADER);
-          headers.delete(ROUTE_KEY_HEADER);
-          headers.delete(ACTIVE_ORG_HEADER);
-          request = new Request(request, { headers });
-        }
+        const dirKey = opts?.routeKey === undefined ? null : typeof opts.routeKey === "string" ? opts.routeKey : "";
+        activeOrg = opts?.activeOrg === true;
+        request = withoutRoutingHeaders(request);
         // §3: the Worker routed a keyed request by its directory key to this shard, the key's directory shard; when
         // the key's active entry names another home, the answer is the redirect the Worker follows once.
         // A malformed key is refused before anything runs (nothing drained, reserved or served).
         const parsed = dirKey === null ? null : parseRouteKey(dirKey);
-        if (dirKey !== null && parsed === null) return Response.json({ code: AUTH_BAD_ROUTE_KEY, message: `${AUTH_BAD_ROUTE_KEY}: a malformed ${ROUTE_KEY_HEADER}` }, { status: 400 });
+        if (dirKey !== null && parsed === null) return Response.json({ code: AUTH_BAD_ROUTE_KEY, message: `${AUTH_BAD_ROUTE_KEY}: a malformed route key` }, { status: 400 });
         // A lookup that fails is never "not found": the request is not served here by default (gotcha 23).
         let home: number | undefined;
         try {
@@ -1976,8 +1955,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * `auth_org` cookie, else the session) is checked here first: the session, read as Better Auth reads it (its own
      * session lookup, whose remote reads `remember` keeps for Better Auth's read right after: no extra call), names its
      * active organization; homed on another shard, the answer is the one redirect there, and nothing runs here. The
-     * cookie never decides: it only picks this shard. The redirect's re-send carries no check (the Worker drops the
-     * header), so a set-active that raced it is served here with remote reads, never redirected again. The answer names
+     * cookie never decides: it only picks this shard. The redirect's re-send carries no check (the Worker leaves
+     * `activeOrg` out), so a set-active that raced it is served here with remote reads, never redirected again. The answer names
      * the active organization's shard (`ORG_SHARD_HEADER`): the one the request's own session update set, else the one
      * checked here, for the Worker's cookie.
      */
@@ -3184,9 +3163,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     const route = url.pathname.startsWith(basePath) ? url.pathname.slice(basePath.length) || "/" : url.pathname;
     if (isDisabledAuthPath(url.pathname, staticSettings)) {
       const shard = layout ? routeShard({ route, headers: request.headers, project: settings.project, n: layout.n, apiKeyHeader }) : 0;
-      // Transitional (#250): keep `withRoutedShard` headers beside `opts` for one release so a new Worker works
-      // against an older Auth DO during `ember deploy --gradual`; remove once every DO reads `AuthHandleOptions`.
-      return noRouteRedirect(withoutInternalHeaders(await stubOf(env, shard).handle(layout ? withRoutedShard(request, shard) : request, undefined, layout ? { shard } : undefined)));
+      return noRouteRedirect(withoutInternalHeaders(await stubOf(env, shard).handle(request, undefined, layout ? { shard } : undefined)));
     }
     // The JWKS from the verifier's cache (rotation drops it), without a round trip to the DO. Public keys are never
     // behind the captcha (an endpoint list like "/**" would otherwise break every verifier), also when the cache
