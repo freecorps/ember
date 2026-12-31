@@ -44,7 +44,8 @@ export interface SahPool {
 export interface OpfsWorkerOptions extends OfflineOptions {
   /**
    * Storage name (OPFS directory `.ember-<name>`, database prefix, tab lock / channel). Default `"ember"`. It throws for one that
-   * would put all databases in one file: with `#` or `?`, or with a slash at its start and none after it (`/chat`).
+   * would put all databases in one file: with `#` or `?`, or with a slash at its start and none after it (`/chat`);
+   * and for one that the browser cannot read as part of a URL, under which no database opens (`/a<b/c`).
    */
   name?: string;
   /** Loads SQLite-Wasm. Default: `import("@sqlite.org/sqlite-wasm")` and its default init. */

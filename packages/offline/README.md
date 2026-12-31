@@ -99,7 +99,7 @@ Common options: `schema`, `queries` (functions that run locally, by name), `sync
   refuses). OPFS needs a module Worker and `createSyncAccessHandle`; only Chromium is tested here. The OPFS pool keeps
   `capacity` files open (two per database: the main one plus one per shard). An OPFS storage is refused when
   it opens if its `name` would put all its databases in one file: a name with `#` or `?`, or with a `/` (or `\`) at its
-  start and none after it (`/chat`; `/team/chat` works).
+  start and none after it (`/chat`; `/team/chat` works). So is one that the browser cannot read as part of a URL (`/a<b/c`).
 - A shard keeps the offline values of one signed-in user. Signing out keeps them on the device for the same user, and no
   local query shows them to anybody else. When another user signs in, the first one's go from each shard that the second
   one uses; the rest stays on the disk. `clear()` on the storage removes all of them at once, also what another tab
