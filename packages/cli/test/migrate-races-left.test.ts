@@ -772,6 +772,8 @@ const NO_CALL_FINE: readonly Row[] = [
   ["what is only read on `globalThis`", `${SHELF} const key = await hash("t"); return key + shelf.at + typeof (globalThis as any).nothing;`],
 ];
 const GO = `const go = ${LATE};`;
+/** It is set before `kick`, which only raises it. */
+const SET = (set: string): string => `const c = new AbortController(); ${GO} ${set} const kick = () => { c.abort(); return 1; };`;
 const HANDLERS: readonly Row[] = [
   ...KICK("set where it is not raised", `const c = new AbortController(); c.signal.onabort = () => { void mark(shelf); }; const kick = () => { c.abort(); return 1; };`),
   ...KICK("by its name", STOPS("c.signal.onabort = go;", GO)),
@@ -782,13 +784,15 @@ const HANDLERS: readonly Row[] = [
   ...KICK("by `handleEvent`", STOPS(`c.signal.addEventListener("abort", { handleEvent: go });`, GO)),
   ...KICK("by a helper that is given it", `const c = new AbortController(); ${GO} const on = (f: () => void) => { c.signal.onabort = f; }; on(go); const kick = () => { c.abort(); return 1; };`),
   ...KICK("that a function makes, which a helper is given", `const c = new AbortController(); const on = (g: () => () => void) => { c.signal.onabort = g(); }; on(() => () => { void mark(shelf); }); const kick = () => { c.abort(); return 1; };`),
-  ...KICK("by another name of the signal", STOPS("const { signal } = c; const s = signal; s.onabort = go;", GO)),
-  ...KICK("by a helper that is given the signal", STOPS("on(c.signal);", `${GO} const on = (s: AbortSignal) => { s.addEventListener("abort", go); };`)),
-  ...KICK("by a helper that is given it in its options", STOPS("on({ signal: c.signal });", `${GO} const on = (o: { signal?: AbortSignal }) => { o.signal?.addEventListener("abort", go); };`)),
-  ...KICK("by a helper that is given it in a list", STOPS("on([c.signal]);", `${GO} const on = (all: AbortSignal[]) => { for (const s of all) s.addEventListener("abort", go); };`)),
+  ...KICK("by another name of the signal", SET("const { signal } = c; const s = signal; s.onabort = go;")),
+  ...KICK("by a helper that is given the signal", SET(`const on = (s: AbortSignal) => { s.onabort = go; }; on(c.signal);`)),
+  ...KICK("by a helper that is given it in its options", SET(`const on = (o: { signal?: AbortSignal }) => { if (o.signal) o.signal.onabort = go; }; on({ signal: c.signal });`)),
+  ...KICK("by a helper that is given it in a list", SET(`const on = (all: AbortSignal[]) => { for (const s of all) s.onabort = go; }; on([c.signal]);`)),
+  ...KICK("by a callback that is given each of a list", SET(`[c.signal].forEach((s) => { s.onabort = go; });`)),
+  ...KICK("that is async", SET("c.signal.onabort = async () => { await mark(shelf); };")),
   ...KICK("by the function that makes it", `${GO} const make = () => { const own = new AbortController(); own.signal.onabort = go; return own; }; const c = make(); const kick = () => { c.abort(); return 1; };`),
   ...KICK("in a class that has it", `${GO} class Own { c = new AbortController(); constructor() { this.c.signal.onabort = go; } stop() { this.c.abort(); return 1; } } const own = new Own(); const kick = () => own.stop();`),
-  ...KICK("that is not found", STOPS("c.signal.onabort = quiet(go);", GO)),
+  ...KICK("that is not found", SET("c.signal.onabort = quiet(go);")),
   ...KICK("by `dispatchEvent`", `const c = new EventTarget(); ${GO} c.addEventListener("fine", go); const kick = () => { c.dispatchEvent(new Event("fine")); return 1; };`),
 ];
 const HANDLERS_NONE: readonly Row[] = [
