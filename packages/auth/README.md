@@ -734,8 +734,9 @@ export default defineConfig({ test: { server: { deps: { inline: [/better-auth/, 
   row was deleted then and that nothing in the object names any more; and a row that your own SQL replaces (`REPLACE`).
   After a restore of the object to an earlier time the ids go on after a gap: 16.7 million (2^24), and 4.3 billion (2^32)
   for sessions and verifications, or a multiple of it. Ember sees a restore by a change of the object's bookmark, which
-  Cloudflare does not document as a mark of one. It was seen to change without one too, with the same gap, and how often
-  is not measured: do not keep these ids in a 32-bit column. A bookmark that cannot be read, or does not come within 2 s,
+  Cloudflare does not document as a mark of one. It also changes, with the same gap, each time the object starts after a
+  minute or more without a call. In production that was 3 to 14 times an hour, and 128 times pass 2^31: do not keep these
+  ids in a 32-bit column. A bookmark that cannot be read, or does not come within 2 s,
   counts as a restore too, once until it can be read again. Text ids, the default, are not affected.
   **Before the upgrade of an app with integer ids**, check the columns and the code that keep one in 32 bits: at the first
   start after it, the ids can go up by a large number at once (a bookmark's field above 100 is some 2 billion).
@@ -746,9 +747,14 @@ export default defineConfig({ test: { server: { deps: { inline: [/better-auth/, 
     `POST /api/_ember/replicas/resync` with `{ "all": true, "source": "auth" }` and the admin token. Until then a member who
     is removed can keep their access in the organization's shard.
   - An organization that was created after that time is gone from the `Auth` object, and its shard keeps its rows.
-  - Ember sees a restore by a change of the object's bookmark, which can change without one too: then each organization's
-    shard is sent its rows once more, which changes nothing. Each time logs `the bookmark generation went from … to …` with
-    the number of organizations. How often that happens is not measured.
+  - Ember sees a restore by a change of the object's bookmark. That also changes each time the object starts after a minute
+    or more without a call (measured in production: 3 to 14 times an hour). Then Ember asks one organization's shard
+    whether there was a restore, and sends the others nothing when there was none. When that shard does not answer, or
+    there was no shard to ask, each organization's shard is sent its rows once more, which changes nothing. Each change
+    logs `the bookmark generation went from … to …`, with `no restore` or with the number of organizations.
+  - One restore can pass unseen: to a time before the shard that Ember asks was changed for another (it had stopped
+    answering), when that first shard is back but was not sent anything since. After a restore you can always run the
+    resync above; it is safe to repeat.
 - **The organization's shard is woken for the user.** When the Worker hands out a JWT (`/token`, `/get-session`), it
   wakes the shard of the active organization, so the first query after a sign-in or a change of organization finds it
   awake. It costs one request to that shard, at most once per 30 s in each Worker isolate, and never delays the answer.

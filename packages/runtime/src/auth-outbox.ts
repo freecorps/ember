@@ -15,7 +15,8 @@ import { guarded, GUARD_DDL } from "@freecorps/ember-server/turn-guard";
 import { alarmTime } from "./alarm-time.ts";
 import { authReplicaReader, replicaTablesOfSpec, type AuthReplicaSpec } from "./auth-replicas.ts";
 import { getEmberConfig, isValidShardName, type EmberEnv, type ReplicationSourceRpc } from "./config.ts";
-import { drainReplication, ensureReplicationTables, nextReplicationAt, REPLICATION_META, replicationOutbox, replicationTargets, replicationWaits, requestSnapshot, resyncRestored, type ReplicationOptions, type ReplicationOutbox, type ReplicationTargetRow } from "./replication.ts";
+import { askWitness, drainReplication, dropWitness, ensureReplicationTables, nextReplicationAt, REPLICATION_META, replicationOutbox, replicationTargets, replicationWaits, requestSnapshot, resyncRestored, type ReplicationOptions, type ReplicationOutbox, type ReplicationTargetRow } from "./replication.ts";
+import { oneStep, type WitnessRow } from "./restore-witness.ts";
 import type { Shard } from "./shard.ts";
 import { holdWhileAlone, keepOpen, OPEN_SENDS, openUntil, SEND_WAIT_MS, settled, within, type Late, type OpenSends } from "./slow-sends.ts";
 import { shardStub, singletonStub } from "./stubs.ts";
@@ -321,8 +322,8 @@ function mintLineage(lane: Lane, storage: DurableObjectStorage, why: LineageWhy,
  * - the rebuild of the outbox replaced it (`rebuilt`: `ensureOutbox`, whose AUTOINCREMENT may restart);
  * - the platform's bookmark generation is not the one stored with it (`generation`): the object was restored to a point
  *   in time, which rewinds `sqlite_sequence` and every user's `uver` with the epoch stored here; nothing else in the
- *   object survives a restore. The generation also moves on its own now and then (R6): each such epoch costs a
- *   reconcile of the users the app shards hold from this shard, never a lost row;
+ *   object survives a restore. The generation also moves at each start after a minute or more without a call (#1011):
+ *   each such epoch costs a reconcile of the users the app shards hold from this shard, never a lost row;
  * - the generation cannot be read now, or could not when the stored epoch was minted (`unreadable`): nothing then
  *   vouches that no restore happened, so it fails closed (a reconcile, never a lost row).
  * Later in the instance, an answer can still prove the lineage over (`drainTargets`: `self-check`, `refused`). A restore
@@ -508,6 +509,8 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
     sql.exec(`CREATE TABLE IF NOT EXISTS ${META} (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
     metaReady.add(sql);
   };
+  /** No organization has it: SQLite gives no row an empty id. Integer ids are text there too. */
+  const WITNESS_ROW: WitnessRow = { table: "auth:organization", id: "" };
   /** #602: the bookmark generation the organizations' shards were last served under. */
   const GENERATION = "replica_generation";
   const keepGeneration = (sql: SqlStorage, gen: string) => sql.exec(`INSERT INTO ${META} (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, GENERATION, gen);
@@ -516,7 +519,8 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
   const unread = new WeakSet<SqlStorage>();
   /**
    * #602: at the start, before anything is sent. A restore to an earlier time takes the numbers of the changes back, and an
-   * organization's shard skips each one up to the mark it holds. So under another generation every organization is resynced.
+   * organization's shard skips each one up to the mark it holds. So under another generation every organization is resynced,
+   * unless one of them rules a restore out (#1011: the generation moves by one at each start after some idle minutes, too).
    * The first start only keeps the generation. One that cannot be read is read again at each turn, and until then an answer
    * can still show the restore (`drainReplication`).
    */
@@ -627,18 +631,41 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
     const { sql, transaction } = dbOf(storage);
     ensureReplication(sql);
     if (unread.has(sql)) await noticeRestore(storage);
+    const drainOpts: ReplicationOptions = {
+      source: sourceOf(sql),
+      snapshot: (s, target) => reader!.snapshot(s, target),
+      targets: (s) => reader!.allTargets(s),
+      timeoutMs: sendTimeout,
+      late: lateOf(storage),
+      witness: { row: WITNESS_ROW, unnumbered: (s) => reader!.journalPending(s) },
+      ...opts.replication,
+    };
     const gen = moved.get(sql);
     if (gen !== undefined) {
-      const n = resyncRestored(sql, transaction, () => reader!.allTargets(sql), 0, () => keepGeneration(sql, gen.to));
+      // Nothing is numbered or sent until this is known; what the app writes meanwhile waits in the journal.
+      const keep = () => keepGeneration(sql, gen.to);
+      const what = `ember: auth replication (${drainOpts.source}): the bookmark generation went from ${gen.from} to ${gen.to}`;
+      const targets = reader!.allTargets(sql);
+      const why = !targets.length ? null : oneStep(gen.from, gen.to) ? await askWitness(storage, env as EmberEnv, drainOpts, keep) : "it moves by one when the object only started again";
+      if (!targets.length) keep();
+      if (why === null) console.log(`${what} with no restore: no organization shard is resynced`);
+      else {
+        const n = resyncRestored(sql, transaction, () => reader!.allTargets(sql), 0, keep);
+        console.warn(`${what}, so this object may have been restored to an earlier time (${why}): resyncing ${n} organization shards`);
+      }
       moved.delete(sql);
-      console.warn(`ember: auth replication (${sourceOf(sql)}): the bookmark generation went from ${gen.from} to ${gen.to}, so this object may have been restored to an earlier time: resyncing ${n} organization shards`);
+    }
+    // A turn that does not know its generation tells no witness, so that the one that knows it does not trust one.
+    if (unread.has(sql)) {
+      dropWitness(storage, WITNESS_ROW);
+      delete drainOpts.witness;
     }
     replicaConversion.run(sql, () => {
       transaction(() => reader!.bootstrap(sql));
       // Journal → outbox in bounded transactions (each one atomic: journal rows out, outbox rows in).
       for (let i = 0; i < 20 && transaction(() => reader!.convert(sql)) > 0; i++);
     });
-    const r = await drainReplication(storage, env as EmberEnv, { source: sourceOf(sql), snapshot: (s, target) => reader!.snapshot(s, target), targets: (s) => reader!.allTargets(s), timeoutMs: sendTimeout, late: lateOf(storage), ...opts.replication });
+    const r = await drainReplication(storage, env as EmberEnv, drainOpts);
     let next = r.next;
     if (reader!.journalPending(sql) || !bootstrapped(sql)) next = Math.min(next ?? Infinity, replicaConversion.at(sql));
     if (next !== null) await armAt(storage, next);

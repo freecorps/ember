@@ -5,7 +5,7 @@ import { env, runInDurableObject } from "cloudflare:test";
 import type { ReplicaApplyArgs, ReplicaApplyResult } from "@freecorps/ember-server";
 import { describe, expect, it, vi } from "vitest";
 import { authOutbox, authReplicaReader, drainReplication, enqueueReplica, ensureReplicationTables, nextReplicationAt, replicationOutbox, replicationTargets, replicationWaits, requestSnapshot, type ReplicationOptions, type SnapshotWait } from "../src/index.ts";
-import { resyncRestored } from "../src/replication.ts";
+import { askWitness, resyncRestored } from "../src/replication.ts";
 import { probes, replicaSpec } from "./worker.ts";
 
 const box = () => env.OUTBOX.get(env.OUTBOX.idFromName(`replication-${crypto.randomUUID()}`));
@@ -233,7 +233,7 @@ describe("replication outbox", () => {
           // Nothing new, nothing sent.
           const calls = w.t.calls.length;
           await w.drain(wild);
-          expect(w.t.calls.length).toBe(calls);
+          expect(w.t.calls.length, "sent after its turn").toBe(calls);
         }
         expect([w.resyncs("org:a"), w.resyncs("org:b")]).toEqual([5, 1]);
       });
@@ -320,6 +320,154 @@ describe("replication outbox", () => {
         await w.drain();
         expect(await w.t.deliver(null, "org:a", { source: "test", prev: 0, rows: [{ seq: 21, op: "upsert", ...member("undone") }] })).toMatchObject({ applied: 0, skipped: 1 });
         expect(w.members("org:a")).toEqual(["m1"]);
+      });
+    });
+  });
+
+  describe("the witness (#1011)", () => {
+    const row = { table: "auth:organization", id: "" };
+    const orgs = ["org:a", "org:b", "org:c"];
+    /** Three targets with a row each, the first of them the witness, and nothing waiting. */
+    const world = async (run: (w: { sql: SqlStorage; storage: DurableObjectStorage; t: ReturnType<typeof fakeTargets>; o: ReplicationOptions; add(target: string, id: string): void; drain(): ReturnType<typeof drainReplication>; ask(o?: Partial<ReplicationOptions>): Promise<string | null>; seq(): number; name(): unknown; journal: { waits: boolean } }) => Promise<void>) => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const t = fakeTargets();
+      await runInDurableObject(box(), async (_i, { storage }) => {
+        const { sql } = storage;
+        ensureReplicationTables(sql);
+        const journal = { waits: false };
+        const o: ReplicationOptions = { ...opts(t), batch: 100, witness: { row, unnumbered: () => journal.waits } };
+        const add = (target: string, id: string) => void enqueueReplica(sql, [{ target, table: "auth:member", id, op: "upsert", doc: { role: "member" } }]);
+        const drain = () => drainReplication(storage, env as never, o);
+        for (const x of orgs) {
+          add(x, "m1");
+          expect(await drain()).toMatchObject({ failed: 0, next: null });
+        }
+        const name = () => sql.exec(`SELECT value FROM _ember_replication_meta WHERE key = 'witness'`).toArray()[0]?.value;
+        expect(name()).toBe("org:a");
+        t.calls.length = 0;
+        await run({ sql, storage, t, o, add, drain, journal, name, seq: () => replicationOutbox(sql).seq, ask: (more) => askWitness(storage, env as never, { ...o, ...more }, () => {}) });
+      });
+    };
+    const lastOf = (args: ReplicaApplyArgs) => ("snapshot" in args && args.snapshot ? args.snapshot.end!.cut : (args as { rows: Array<{ seq: number }> }).rows.at(-1)!.seq);
+
+    it("no other target is sent a number that the witness has not confirmed; what only it is sent costs no more", async () => {
+      await world(async (w) => {
+        const high = () => w.t.state.get("org:a")!.seq;
+        w.o.deliver = async (e, target, args) => {
+          if (target !== "org:a") expect(high(), `${target} is sent ${lastOf(args)}`).toBeGreaterThanOrEqual(lastOf(args));
+          return w.t.deliver(e, target, args);
+        };
+        w.add("org:b", "m2");
+        w.add("org:c", "m2");
+        expect(await w.drain()).toMatchObject({ failed: 0, next: null });
+        expect(w.t.calls.map((c) => c.target).sort()).toEqual(orgs);
+        // A resync whose rows hold a change with no number yet: it takes one, and the witness is told.
+        const before = w.seq();
+        w.journal.waits = true;
+        requestSnapshot(w.sql, "org:b");
+        expect(await w.drain()).toMatchObject({ failed: 0, snapshots: 1, next: null });
+        expect(lastOf(w.t.calls.filter((c) => c.target === "org:b").at(-1)!.args)).toBeGreaterThan(before);
+        w.t.calls.length = 0;
+        w.add("org:a", "m2");
+        expect(await w.drain()).toMatchObject({ delivered: 1, next: null });
+        expect(w.t.calls.map((c) => c.target)).toEqual(["org:a"]);
+      });
+    });
+
+    it("no restore: one call says so, no target is resynced, and what is written next arrives everywhere", async () => {
+      await world(async (w) => {
+        expect(await w.ask()).toBeNull();
+        expect(w.t.calls.map((c) => c.target)).toEqual(["org:a"]);
+        for (const x of orgs) w.add(x, "m9");
+        expect(await w.drain()).toMatchObject({ failed: 0, snapshots: 0, next: null });
+        for (const x of orgs) expect(w.t.state.get(x)!.rows.has("auth:member/m9"), x).toBe(true);
+        expect(await w.ask()).toBeNull();
+      });
+    });
+
+    it("rows that wait for the witness when it is asked are not lost: its mark goes above them, so it is resynced, alone", async () => {
+      await world(async (w) => {
+        w.add("org:a", "waits");
+        w.sql.exec(`UPDATE _ember_replication_targets SET attempts = 1 WHERE target = 'org:a'`);
+        w.o.snapshot = () => ["m1", "waits"].map((id) => ({ table: "auth:member", id, doc: { role: "member" } }));
+        expect(await w.ask()).toBeNull();
+        expect(await w.drain()).toMatchObject({ failed: 0, snapshots: 1, next: null });
+        expect(w.t.state.get("org:a")!.rows.has("auth:member/waits")).toBe(true);
+      });
+    });
+
+    it.each<[string, string, (w: { sql: SqlStorage; t: ReturnType<typeof fakeTargets> }) => Partial<ReplicationOptions> | void]>([
+      ["got a change that this object does not know", "holds a change", ({ t }) => void t.state.get("org:a")!.seq++],
+      ["was restored itself", "has lost", ({ t }) => void (t.state.get("org:a")!.seq = 1)],
+      ["is new", "has lost", ({ t }) => void t.state.delete("org:a")],
+      ["fails", "failed (org:a is down)", ({ t }) => void t.failing.add("org:a")],
+      ["does not answer", "did not answer", () => ({ timeoutMs: 20, deliver: () => new Promise(() => {}) })],
+      ["answers what says nothing", "says nothing", () => ({ deliver: async () => ({ seq: 1, applied: 0, skipped: 0 }) })],
+      ["waits for its own rows", "waits for its own rows", ({ sql }) => requestSnapshot(sql, "org:a")],
+      ["never got anything", "no shard was told", ({ sql }) => void sql.exec(`UPDATE _ember_replication_targets SET last_seq = 0 WHERE target = 'org:a'`)],
+      ["is not named: a version before it wrote this state", "no shard was told", ({ sql }) => void sql.exec(`DELETE FROM _ember_replication_meta WHERE key = 'witness'`)],
+    ])("a witness that %s does not rule a restore out, and nothing is written here", async (_n, why, change) => {
+      await world(async (w) => {
+        const more = change(w) ?? {};
+        const state = () => [w.seq(), w.name(), replicationTargets(w.sql).map((x) => [x.target, x.last_seq, x.snapshot])];
+        const before = state();
+        expect(await w.ask(more)).toContain(why);
+        expect(state()).toEqual(before);
+      });
+    });
+
+    it("a witness that fails is changed in the same turn, the others get their changes, and it is told a last number once it answers", async () => {
+      await world(async (w) => {
+        w.o.backoffBaseMs = 0;
+        w.t.failing.add("org:a");
+        w.add("org:b", "m2");
+        await w.drain();
+        expect(w.name()).not.toBe("org:a");
+        expect(w.t.state.get("org:b")!.rows.has("auth:member/m2")).toBe(true);
+        w.t.failing.clear();
+        // Above the one it did not take: the object's state may be of a time after that.
+        const told = Math.max(...w.t.calls.filter((c) => c.target === "org:a").map((c) => lastOf(c.args)));
+        expect(await w.drain()).toMatchObject({ failed: 0, next: null });
+        expect(w.t.state.get("org:a")!.seq).toBeGreaterThan(told);
+      });
+    });
+
+    it("a send that goes on after its turn leaves what the witness was not told to the next turn", async () => {
+      await world(async (w) => {
+        let answer = (): void => {};
+        const held = new Promise<void>((r) => (answer = r));
+        let ended = (): void => {};
+        const end = new Promise<void>((r) => (ended = r));
+        const b = () => w.t.calls.filter((c) => c.target === "org:b").length;
+        w.o.late = { waitMs: 20, open: new Set(), then: () => ended() };
+        w.o.deliver = async (e, target, args) => {
+          const r = await w.t.deliver(e, target, args);
+          if (target === "org:b" && b() === 1) await held;
+          return r;
+        };
+        w.o.batch = 1;
+        w.add("org:b", "m2");
+        await w.drain();
+        expect(b()).toBe(1);
+        w.add("org:b", "m3");
+        const calls = w.t.calls.length;
+        answer();
+        await end;
+        expect(w.t.calls.length, "sent after its turn").toBe(calls);
+        expect(await w.drain()).toMatchObject({ failed: 0, snapshots: 0, next: null });
+        expect(w.t.state.get("org:b")!.rows.has("auth:member/m3")).toBe(true);
+      });
+    });
+
+    it("no target can be told: the changes go all the same, and the next move of the generation counts as a restore", async () => {
+      await world(async (w) => {
+        w.t.failing.add("org:a").add("org:c");
+        w.sql.exec(`UPDATE _ember_replication_targets SET attempts = 1 WHERE target = 'org:b'`);
+        w.add("org:b", "m2");
+        await w.drain();
+        expect(w.t.state.get("org:b")!.rows.has("auth:member/m2")).toBe(true);
+        expect(w.name()).toBeUndefined();
+        expect(await w.ask()).toContain("no shard was told");
       });
     });
   });
@@ -628,7 +776,8 @@ describe("auth replication: what a write leaves is sent now, not at the next ala
       expect(sent).toEqual([]);
       expect(alarm! - Date.now()).toBeLessThan(60_000);
       await auth.alarm();
-      expect(sent).toEqual(["org:o2"]);
+      // Its number is told to the witness first (#1011).
+      expect(sent).toEqual(["org:o1", "org:o2"]);
     });
   });
 });

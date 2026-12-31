@@ -99,9 +99,18 @@ describe.each([1, SUBS_SHARDS])("N = %i", (N) => {
       const m = new Map(s.storage.sql.exec(`SELECT key, value FROM _ember_replication_meta`).toArray().map((r) => [String(r.key), String(r.value)]));
       return { resync: Number(m.get("resync_at") ?? 0), generation: m.get("replica_generation") };
     });
-  /** An organization with two members; `dan` joins after the point that `restore` goes back to. */
-  async function restored(readable = true) {
+  /** Starts it again, until it keeps the generation of now: the tests before moved that of every object. */
+  const known = async (home: Home) => {
+    await evictDurableObject(home);
+    await home.replicaStatus();
+    const now = await runInDurableObject(home, async (_i, s) => (await s.storage.getCurrentBookmark()).split("-")[0]!);
+    await until(() => kept(home), (k) => k.generation === now, 15_000);
+    await until(() => home.replicaStatus(), (s) => s.targets.every((t) => t.dead || !t.pending) && !(s as unknown as { next: number | null }).next, 15_000);
+  };
+  /** An organization with two members; `near`: the restore is one step of the generation away, as a start after some idle minutes is. `dan` joins after the point that `restore` goes back to. */
+  async function restored(readable = true, near = false) {
     const w = await world();
+    if (near) await known(w.home);
     const [bea, cid] = [await w.join(), await w.join()];
     await until(() => members(w.org), (m) => m.length === 3, 15_000);
     await sent(w.home, w.org);
@@ -233,6 +242,39 @@ describe.each([1, SUBS_SHARDS])("N = %i", (N) => {
     bookmark.silent = false;
     await w.leave(w.cid);
     expect((await until(() => kept(w.home), (k) => k.generation !== before, 15_000)).generation).not.toBe(before);
+  }, 60_000);
+
+  it("a restore within one step of the generation: one organization's shard shows it, though it got nothing of its own since", async () => {
+    const w = await restored(true, true);
+    const warn = vi.mocked(console.warn);
+    await w.home.replicaStatus();
+    const rows = [w.owner, w.bea, w.cid].sort();
+    expect(await until(() => members(w.org), (m) => !m.includes(w.dan), 15_000)).toEqual(rows);
+    expect(warn.mock.calls.map((c) => String(c[0])).filter((l) => l.includes("resyncing"))).toEqual([expect.stringContaining("holds a change that this object does not know")]);
+  }, 60_000);
+
+  it("the generation moves by one with no restore: no organization is resynced, and what is written while one is asked arrives", async () => {
+    const w = await world();
+    const [bea, cid] = [await w.join(), await w.join()];
+    await until(() => members(w.org), (m) => m.length === 3, 15_000);
+    await sent(w.home, w.org);
+    await known(w.home);
+    const before = await kept(w.home);
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    for (const gone of [bea, cid]) {
+      bookmark.by++;
+      await evictDurableObject(w.home);
+      await w.leave(gone); // its call starts the object
+      expect(await until(() => members(w.org), (m) => !m.includes(gone), 15_000)).not.toContain(gone);
+    }
+    const after = await kept(w.home);
+    expect([after.resync, after.generation]).toEqual([before.resync, (parseInt(before.generation!, 16) + 2).toString(16).padStart(before.generation!.length, "0")]);
+    // Two steps at once never came by themselves: nobody is asked.
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    bookmark.by += 2;
+    await evictDurableObject(w.home);
+    await w.home.replicaStatus();
+    expect((await until(() => kept(w.home), (k) => k.resync > after.resync, 15_000)).resync).toBeGreaterThan(after.resync);
   }, 60_000);
 
   it("with no restore, no start asks for a resync", async () => {

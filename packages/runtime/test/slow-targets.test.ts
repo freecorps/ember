@@ -23,6 +23,8 @@ const until = async (ok: () => boolean) => {
   while (!ok() && Date.now() - t0 < CAP) await new Promise((r) => setTimeout(r, 10));
   return Date.now() - t0;
 };
+/** The deliveries to an organization's shard, but for those that only tell it a number (#1011). */
+const got = (o: string) => probes.replicaDeliveries.filter((d) => d.target === `org:${o}` && !("rows" in d.args && d.args.rows?.every((r) => r.id === ""))).length;
 const setup = (sql: SqlStorage, orgs: string[]) => {
   sql.exec(`CREATE TABLE IF NOT EXISTS _ember_replica_journal (seq INTEGER PRIMARY KEY AUTOINCREMENT, model TEXT NOT NULL, row_id NOT NULL, event TEXT NOT NULL, org, user_id, at INTEGER NOT NULL)`);
   sql.exec(`CREATE TABLE organization (id TEXT PRIMARY KEY, name TEXT)`);
@@ -34,7 +36,6 @@ it("an organization's shard hangs: the other organizations' changes", async () =
   const box = env.REPLICA_BOX.get(env.REPLICA_BOX.idFromName(`slow-${crypto.randomUUID()}`)) as unknown as DurableObjectStub & ReplicaBoxInstance;
   const orgs = Array.from({ length: HEALTHY }, (_, i) => `ok${i}`);
   await runInDurableObject(box, (_b, s) => setup(s.storage.sql, [...orgs, "hangs"]));
-  const got = (o: string) => probes.replicaDeliveries.filter((d) => d.target === `org:${o}`).length;
   probes.replicaDeliveries.length = 0;
   await box.handle("hangs"); // the first turn: every organization's snapshot
   await until(() => [...orgs, "hangs"].every((o) => got(o) > 0));
@@ -69,7 +70,6 @@ it("one Auth DO, profile sync's app shard hangs: an organization's change", asyn
 it("a target that takes 3 s is served, though its call is cut when the alarm returns; the others are not held by it", async () => {
   const box = env.REPLICA_BOX.get(env.REPLICA_BOX.idFromName(`slow-${crypto.randomUUID()}`)) as unknown as DurableObjectStub & ReplicaBoxInstance;
   await runInDurableObject(box, (_b, s) => setup(s.storage.sql, ["ok", "slow"]));
-  const got = (o: string) => probes.replicaDeliveries.filter((d) => d.target === `org:${o}`).length;
   probes.replicaDeliveries.length = 0;
   await box.handle("slow");
   await until(() => got("ok") > 0 && got("slow") > 0);

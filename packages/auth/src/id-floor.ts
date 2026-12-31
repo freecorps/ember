@@ -11,8 +11,9 @@
  * - A restore to an earlier time takes the floors back too. So a boot compares the first field of the object's bookmark
  *   with the one it kept, and skips a number of ids (`GAP`) for each step between them: two restores to one time go on from
  *   two places. **This rests on an assumption:** that a restore moves that field up, by one or more. Cloudflare documents
- *   only that bookmarks compare in the order of time. The field was also seen to move without a restore, how often is not
- *   measured, and each step costs the gap.
+ *   only that bookmarks compare in the order of time. The field also moves by one at each start after the
+ *   object was dropped from memory (contracts.md, #1011), and each step costs the gap: no shard is told of these ids, so
+ *   none can say that there was no restore, and a row can be created before one could be asked.
  */
 import type { BetterAuthOptions } from "better-auth";
 import { REPLICA_JOURNAL_TABLE, tableSpecs, USER_JOURNAL_TABLE, usesNumericIds, type SqlLike, type TableSpec } from "./ddl.ts";

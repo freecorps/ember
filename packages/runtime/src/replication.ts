@@ -28,6 +28,7 @@ import { guarded, GUARD_DDL, storageKey } from "@freecorps/ember-server/turn-gua
 import { getEmberConfig, isValidShardName, type EmberEnv } from "./config.ts";
 import type { Shard } from "./shard.ts";
 import { batchBytes, keepOpen, openUntil, roomFor, settled, within, type Late, type OpenSend, type SendKind } from "./slow-sends.ts";
+import { askedUpTo, witnessAsk, witnessSays, type WitnessRow } from "./restore-witness.ts";
 import { shardStub } from "./stubs.ts";
 
 /** The internal mutation every shard has (createEmberWorker registers it). */
@@ -49,7 +50,7 @@ export const REPLICATION_DDL = [
 /** One change for one target, as the source records it. `doc`: the replicated fields (upserts). */
 export type ReplicaChange = { target: string; table: string; id: string | number; op: "upsert" | "delete"; doc?: Record<string, unknown> };
 
-/** What the source keeps of its own: `resync_at`, the `at` of its last resync (also the Auth outbox's small values). */
+/** What the source keeps of its own: `resync_at`, the `at` of its last resync; `witness`, its name (also the Auth outbox's small values). */
 export const REPLICATION_META = "_ember_replication_meta";
 const META_DDL = `CREATE TABLE IF NOT EXISTS ${REPLICATION_META} (key TEXT PRIMARY KEY, value TEXT NOT NULL)`;
 
@@ -83,6 +84,11 @@ export interface ReplicationOptions {
   targetsPerTurn?: number;
   /** Deliveries in flight at once (one per target). Default 8. */
   concurrency?: number;
+  /**
+   * #1011: one target is told of every number before another gets it (`restore-witness.ts`), so that `askWitness` can tell a
+   * restore from a start. `unnumbered`: whether a change waits that `snapshot` would read and that has no number yet.
+   */
+  witness?: { row: WitnessRow; unnumbered(sql: SqlStorage): boolean };
   /** Test hook: what delivers one call (default: the target shard's `mutation` RPC). */
   deliver?: (env: EmberEnv, target: string, args: ReplicaApplyArgs) => Promise<ReplicaApplyResult>;
 }
@@ -235,6 +241,65 @@ function nextResyncAt(sql: SqlStorage, above = 0): number {
   return at;
 }
 
+/** The target that is told every number first (`restore-witness.ts`). */
+const witnessOf = (sql: SqlStorage): string | null => {
+  const v = sql.exec(`SELECT value FROM ${REPLICATION_META} WHERE key = 'witness'`).toArray()[0]?.value;
+  return typeof v === "string" ? v : null;
+};
+/** Another witness, or none, in the caller's transaction. The one before is owed a number above all it was told: a restore may go back to its time. */
+function setWitness(sql: SqlStorage, row: WitnessRow, to: string | null): void {
+  const before = witnessOf(sql);
+  if (before === to) return;
+  if (before !== null) enqueueReplica(sql, [{ target: before, ...row, op: "delete" }]);
+  if (to === null) sql.exec(`DELETE FROM ${REPLICATION_META} WHERE key = 'witness'`);
+  else sql.exec(`INSERT INTO ${REPLICATION_META} (key, value) VALUES ('witness', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, to);
+}
+/** Before a turn that tells no witness: the next move of the generation counts as a restore. */
+export function dropWitness(storage: DurableObjectStorage, row: WitnessRow): void {
+  const { sql, transaction } = guarded(storage, "the Auth object");
+  if (witnessOf(sql) !== null) transaction(() => setWitness(sql, row, null));
+}
+
+/** How long the witness has to answer. */
+const ASK_MS = 2_000;
+/**
+ * The generation moved: asks the witness whether there was a restore. Before anything is numbered or sent. Null: there was none,
+ * and the numbers go on above those of the ask, in one transaction with `also`. Else why a restore cannot be ruled out: then
+ * nothing is written here. (An object that dies between the two finds its own ask above its counter: a restore, once.)
+ */
+export async function askWitness(storage: DurableObjectStorage, env: EmberEnv, opts: ReplicationOptions, also: () => void): Promise<string | null> {
+  const { sql, transaction } = guarded(storage, "the Auth object");
+  const name = witnessOf(sql);
+  const t = name === null ? undefined : sql.exec(`SELECT last_seq, snapshot, dead FROM ${REPLICATION_TARGETS} WHERE target = ?`, name).toArray()[0];
+  if (!opts.witness || name === null || !t || Number(t.last_seq) === 0) return "no shard was told of every change";
+  // It may have been restored itself, and asks for its rows.
+  if (t.snapshot || t.dead) return "the shard to ask waits for its own rows";
+  const ask = witnessAsk(opts.witness.row, Number(t.last_seq), currentSeq(sql), HIGHEST);
+  if (!ask) return "the numbers have no room left";
+  const said = await within(settled(() => delivererOf(opts)(env, name, { source: opts.source, ...ask })), Math.min(ASK_MS, opts.timeoutMs ?? ASK_MS));
+  if (!said) return "the shard asked did not answer";
+  if (!said.ok) return `the shard asked failed (${said.error instanceof Error ? said.error.message : String(said.error)})`;
+  const why = witnessSays(ask, said.value);
+  if (why !== null) return why;
+  transaction(() => {
+    raiseSeq(sql, askedUpTo(ask));
+    sql.exec(`UPDATE ${REPLICATION_TARGETS} SET last_seq = ?, delivered_at = ? WHERE target = ?`, askedUpTo(ask), Date.now(), name);
+    // Its mark is above the rows that wait for it now, so it would skip them.
+    if (sql.exec(`SELECT 1 FROM ${REPLICATION_TABLE} WHERE target = ? AND dead = 0 LIMIT 1`, name).toArray().length) requestSnapshot(sql, name);
+    also();
+  });
+  return null;
+}
+
+const delivererOf = (opts: ReplicationOptions): NonNullable<ReplicationOptions["deliver"]> =>
+  opts.deliver ??
+  (async (e, target, args) => {
+    const stub = shardStub(e, getEmberConfig().schema.manifest, target) as unknown as Shard;
+    const out = await stub.mutation(target, REPLICA_APPLY_FN, args, null, true);
+    if (!out.ok) throw new Error(`${out.error.code}: ${out.error.message}`);
+    return out.value as ReplicaApplyResult;
+  });
+
 /** Characters of rows one delivery carries (one row always goes). */
 const BATCH_BYTES = 1024 * 1024;
 /** What a list of rows holds in memory, about: its text, and 200 for each row's objects. */
@@ -304,14 +369,7 @@ export async function drainReplication(storage: DurableObjectStorage, env: Ember
   const cap = opts.backoffMaxMs ?? 5 * 60_000;
   const batch = opts.batch ?? 100;
   const pageSize = opts.pageSize ?? 200;
-  const deliver =
-    opts.deliver ??
-    (async (e: EmberEnv, target: string, args: ReplicaApplyArgs): Promise<ReplicaApplyResult> => {
-      const stub = shardStub(e, getEmberConfig().schema.manifest, target) as unknown as Shard;
-      const out = await stub.mutation(target, REPLICA_APPLY_FN, args, null, true);
-      if (!out.ok) throw new Error(`${out.error.code}: ${out.error.message}`);
-      return out.value as ReplicaApplyResult;
-    });
+  const deliver = delivererOf(opts);
   const now = Date.now();
   type Target = { target: string; last_seq: number; snapshot: number; attempts: number; silent: number };
   const open: Late["open"] = opts.late?.open ?? new Set();
@@ -358,7 +416,9 @@ export async function drainReplication(storage: DurableObjectStorage, env: Ember
   /** `holds`: what the chain holds in memory while this send is out. */
   type Send = (args: ReplicaApplyArgs, holds: number) => Promise<ReplicaApplyResult>;
   const snapshot = async (t: Target, send: Send) => {
-    // Read and cut in one synchronous step: no source write can land between the rows and `cut`.
+    // Read and cut in one synchronous step: no source write can land between the rows and `cut`. Rows that hold a change
+    // with no number yet get one of their own, which the witness is told.
+    if (opts.witness?.unnumbered(sql)) raiseSeq(sql, currentSeq(sql) + 1);
     const cut = currentSeq(sql);
     const rows = opts.snapshot(sql, t.target);
     if (!Array.isArray(rows)) {
@@ -372,6 +432,10 @@ export async function drainReplication(storage: DurableObjectStorage, env: Ember
         waits.push({ target: t.target, n, wait: rows.wait, of: rows.ask.of });
         for (const k of rows.ask.of) if (!runs.has(k)) runs.set(k, rows.ask.run);
       }
+      return false;
+    }
+    if (!(await cover(t.target, cut))) {
+      sql.exec(`UPDATE ${REPLICATION_TARGETS} SET next_at = ? WHERE target = ?`, Date.now(), t.target); // the next turn's
       return false;
     }
     const id = crypto.randomUUID();
@@ -429,6 +493,7 @@ export async function drainReplication(storage: DurableObjectStorage, env: Ember
       const waiting = all.length < batch ? all[all.length - 1]!.seq : sql.exec(`SELECT MAX(seq) AS seq FROM ${REPLICATION_TABLE} WHERE target = ? AND dead = 0`, t.target).one().seq;
       const given = Math.max(t.last_seq, Number(waiting));
       const firstTry = !t.attempts && !t.silent;
+      if (!(await cover(t.target, seqs[seqs.length - 1]!))) return true; // the next turn's
       let res: ReplicaApplyResult;
       try {
         res = await send({
@@ -530,11 +595,71 @@ export async function drainReplication(storage: DurableObjectStorage, env: Ember
     left = keepOpen(late.open, hold(), size, kind, `replication to ${t.target} (${opts.source})`, rest());
   };
 
-  const queue = [...due(false, opts.targetsPerTurn ?? 50), ...due(true, concurrency)];
+  // ---- the witness (#1011, `restore-witness.ts`)
+  /** Up to where numbers may leave for the other targets: what the witness confirmed; all of them when none could be told. */
+  let told = opts.witness ? 0 : Infinity;
+  /** The targets being served, and those that are to be, this turn. */
+  const serving = new Set<string>();
+  let queue: Target[] = [];
+  const HEALTHY = "dead = 0 AND attempts = 0 AND silent = 0 AND next_at <= ?";
+  const healthy = (target: string): Target | undefined => sql.exec(`SELECT target, last_seq, snapshot, attempts, silent FROM ${REPLICATION_TARGETS} WHERE target = ? AND ${HEALTHY}`, target, Date.now()).toArray()[0] as Target | undefined;
+  /** A target that can be one: the last to confirm something, which this turn does not serve. */
+  const candidate = (): string | null => {
+    const all = sql.exec(`SELECT target FROM ${REPLICATION_TARGETS} WHERE ${HEALTHY} ORDER BY snapshot, delivered_at DESC LIMIT ?`, Date.now(), concurrency + 1).toArray();
+    return (all.find((r) => !serving.has(String(r.target)))?.target as string | undefined) ?? null;
+  };
+  /** The witness confirms a number above every one given so far. One that does not is changed for another, once. */
+  const tell = async (row: WitnessRow): Promise<void> => {
+    for (let i = 0; i < 2; i++) {
+      const now = witnessOf(sql);
+      const name = now !== null && healthy(now) ? now : candidate();
+      if (name === null) break;
+      transaction(() => {
+        setWitness(sql, row, name);
+        enqueueReplica(sql, [{ target: name, ...row, op: "delete" }]);
+      });
+      const upTo = currentSeq(sql);
+      queue = queue.filter((t) => t.target !== name);
+      await turnOf(healthy(name)!);
+      const has = sql.exec(`SELECT last_seq FROM ${REPLICATION_TARGETS} WHERE target = ? AND snapshot = 0`, name).toArray()[0];
+      if (has && Number(has.last_seq) >= upTo) return void (told = Number(has.last_seq));
+    }
+    // Nobody waits for a witness that fails: the others get their changes, and the next move of the generation counts as a restore.
+    transaction(() => setWitness(sql, row, null));
+    told = Infinity;
+  };
+  let telling: Promise<void> | null = null;
+  let over = false;
+  /**
+   * Before `target` is sent the number `n`: whether it may be. What the witness itself is sent, it is told by that. A send that
+   * goes on after its turn tells nobody: the next turn does, and two at once would send the witness the same rows.
+   */
+  const cover = async (target: string, n: number): Promise<boolean> => {
+    while (told < n && witnessOf(sql) !== target) {
+      if (over) return false;
+      await (telling ??= tell(opts.witness!.row).finally(() => (telling = null)));
+    }
+    return true;
+  };
+  if (opts.witness) {
+    const name = witnessOf(sql);
+    const w = name === null ? undefined : healthy(name);
+    if (w && !w.snapshot) told = w.last_seq;
+    // Before the others start, so that none of them waits for it on its own time. Nothing to tell when only the witness is served.
+    if (currentSeq(sql) > told && [...due(false, 2), ...due(true, 2)].some((t) => t.target !== name)) await tell(opts.witness.row);
+  }
+
+  queue = [...due(false, opts.targetsPerTurn ?? 50), ...due(true, concurrency)];
   const workers = Array.from({ length: Math.min(concurrency, queue.length) }, async () => {
-    for (let t = queue.shift(); t; t = queue.shift()) if (room(kindOf(t))) await turnOf(t);
+    for (let t = queue.shift(); t; t = queue.shift()) {
+      if (!room(kindOf(t))) continue;
+      serving.add(t.target);
+      await turnOf(t).finally(() => serving.delete(t!.target));
+    }
   });
   await Promise.all(workers);
+  while (telling) await telling;
+  over = true;
   // Those there is no room for wait for the first of the open sends to end.
   const nexts = (room("resync") ? [undefined] : (["first", "retry", "resync"] as const)).flatMap((kind) => {
     const at = nextReplicationAt(sql, kind);
