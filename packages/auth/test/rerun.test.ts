@@ -39,7 +39,7 @@ async function drawAt(kind: string, d: number, make: (i: number) => string, from
 class Browser {
   jar = new Map<string, string>();
   async req(k: number, path: string, o: { body?: unknown; form?: Record<string, string> } = {}) {
-    const headers = new Headers({ origin: ORIGIN, "x-ember-auth-shard": String(k) });
+    const headers = new Headers({ origin: ORIGIN });
     if (this.jar.size) headers.set("cookie", [...this.jar].map(([n, v]) => `${n}=${v}`).join("; "));
     let body: string | null = null;
     if (o.form) {

@@ -19,7 +19,6 @@ import {
   shardOf,
   shardOfBucket,
   withoutRoutingHeaders,
-  withRoutedShard,
   type AuthProbeKind,
   type AuthRoute,
   type AuthRouteBodyFields,
@@ -248,7 +247,8 @@ const dirShard = async (host: RouteHost, kind: string, key: string) => (await pl
 /**
  * Resolves the shard of a `<basePath>/*` request (§3.1): the rule's route keys in order, the first that names a shard
  * wins; none: shard 0 (step 6). A path the table does not list routes by the session tag, else to shard 0. The body is
- * buffered whenever it is read, and the request returned carries it and names the shard (`x-ember-auth-shard`, §2.1).
+ * buffered whenever it is read, and the request returned carries it. What the shard is told of the routing goes beside the
+ * request (`AuthRouteOptions`, §2.1), never in a header.
  */
 export async function routeRequest(host: RouteHost, request: Request, route: string, env: Record<string, unknown>): Promise<Routed> {
   request = withoutRoutingHeaders(request);
@@ -281,9 +281,7 @@ export async function routeRequest(host: RouteHost, request: Request, route: str
     }
   }
   const done = (shard: number, extra: Partial<Routed> = {}, dirKey?: string): Routed => ({
-    // Transitional (#250): still set `x-ember-auth-*` headers beside `opts` for one release so a new Worker works
-    // against an older Auth DO during `ember deploy --gradual`; remove once every DO reads `AuthHandleOptions`.
-    request: withRoutedShard(request, shard, rule.redirect ? dirKey : undefined, extra.activeOrg),
+    request,
     shard,
     route: rule as AuthRoute,
     ...(body ? { body: body.text } : {}),
@@ -418,10 +416,8 @@ export async function sendRouted(
     if (k < 0 || k >= host.n || k === shard) return loop(shard, to);
     shard = k;
     void res.body?.cancel().catch(() => {});
-    const again = fresh();
     // The re-send carries no active-org check (#217 c5b3): the shard it reaches serves, never redirects again.
-    // Transitional (#250): mirror `opts` on headers for older Auth DOs during `ember deploy --gradual`; remove next release.
-    res = await send(withRoutedShard(again, k, r.routeKey), k, routingOf(k));
+    res = await send(fresh(), k, routingOf(k));
     if (res.headers.has(ROUTE_REDIRECT_HEADER)) return loop(shard, res.headers.get(ROUTE_REDIRECT_HEADER)!);
     // The redirect named the active organization's shard: the cookie names it from now on, unless the answer says.
     if (r.activeOrg && !res.headers.has(ORG_SHARD_HEADER)) res = withHeader(res, ORG_SHARD_HEADER, String(k));

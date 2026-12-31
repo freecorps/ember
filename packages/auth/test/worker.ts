@@ -667,6 +667,8 @@ const touch = {
       await c.context.internalAdapter.updateSession(c.context.session.session.token, { activeTeamId: `touch-${Date.now()}` });
       return c.json({ ok: true });
     }),
+    /** The internal headers that a request still has when Better Auth gets it. */
+    headers: createAuthEndpoint("/test/headers", { method: "GET", requireHeaders: true }, async (c) => c.json([...c.headers.keys()].filter((h) => h.startsWith("x-ember-auth")))),
     // #407 round 2: the session's own row written (a refresh reset), then an AUTH_BUSY a library swallows, or throws.
     touchBusy: createAuthEndpoint("/test/touch-busy", { method: "POST", use: [sessionMiddleware] }, async (c) => {
       await c.context.internalAdapter.updateSession(c.context.session.session.token, { activeTeamId: `busy-${Date.now()}` });
@@ -933,9 +935,8 @@ export default {
       const forward = new Request(new URL(to, url), { method, headers: request.headers, body: method === "GET" ? null : await request.arrayBuffer() });
       forward.headers.delete("x-deliver-path");
       forward.headers.delete("x-deliver-method");
-      forward.headers.set("x-ember-auth-shard", String(k));
       const paths = shardsRefreshPaths(url.searchParams.get("isolate") ?? undefined);
-      const res = await paths.send(forward, k, env as unknown as Record<string, unknown>, ctx, undefined);
+      const res = await paths.send(forward, k, env as unknown as Record<string, unknown>, ctx, undefined, { shard: k });
       // The shard's path's counters after it, for the test to read.
       const out = new Response(res.body, res);
       out.headers.set("x-test-stats", JSON.stringify(paths.pathOf(k).stats));

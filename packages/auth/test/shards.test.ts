@@ -36,7 +36,7 @@ const sessionsOn = async (k: number, userId: string) =>
 async function signUpOn(k: number, email = `${rnd()}@shards.test`) {
   const request = new Request(`${ORIGIN}/api/auth/sign-up/email`, {
     method: "POST",
-    headers: { "content-type": "application/json", origin: ORIGIN, "x-ember-auth-shard": String(k) },
+    headers: { "content-type": "application/json", origin: ORIGIN },
     body: JSON.stringify({ email, password: "password-123456", name: "S" }),
   });
   const res = await shardStub(k).handle(request);
@@ -111,8 +111,7 @@ describe("33-character session tokens (§2.2, §15 row 1)", () => {
 });
 
 describe("the shard self-check (§2.1)", () => {
-  it("refuses a request the Worker routed to another index, with AuthMisrouted (both options and old-Worker headers)", async () => {
-    // New Worker path: routing shard passed via `AuthHandleOptions`.
+  it("refuses a request the Worker routed to another index, with AuthMisrouted; what a header says counts for nothing (#436)", async () => {
     const viaOpts = await shardStub(1).handle(new Request(`${ORIGIN}/api/auth/ok`), undefined, { shard: 2 });
     expect(viaOpts.status).toBe(500);
     expect(await viaOpts.json()).toMatchObject({ code: "AuthMisrouted" });
@@ -122,19 +121,13 @@ describe("the shard self-check (§2.1)", () => {
       expect(r.status).toBe(500);
       expect(await r.json()).toMatchObject({ code: "AuthMisrouted" });
     }
-    // Disagreement between `opts.shard` and an old-Worker header is refused as misrouted.
-    const disagree = await shardStub(1).handle(new Request(`${ORIGIN}/api/auth/ok`, { headers: { "x-ember-auth-shard": "2" } }), undefined, { shard: 1 });
-    expect(disagree.status).toBe(500);
-    expect(await disagree.json()).toMatchObject({ code: "AuthMisrouted" });
-    // Old-Worker-new-DO compatibility: headers alone are still honored and checked.
-    const res = await shardStub(1).handle(new Request(`${ORIGIN}/api/auth/ok`, { headers: { "x-ember-auth-shard": "2" } }));
-    expect(res.status).toBe(500);
-    expect(await res.json()).toMatchObject({ code: "AuthMisrouted" });
-    // Its own index, or no header/option (an internal call), is served.
-    expect((await shardStub(1).handle(new Request(`${ORIGIN}/api/auth/ok`, { headers: { "x-ember-auth-shard": "1" } }))).status).toBe(200);
+    // Without an index (an internal call) it is served.
     expect((await shardStub(1).handle(new Request(`${ORIGIN}/api/auth/ok`))).status).toBe(200);
-    // A malformed index is another index.
-    expect((await shardStub(1).handle(new Request(`${ORIGIN}/api/auth/ok`, { headers: { "x-ember-auth-shard": "x" } }))).status).toBe(500);
+    // A header neither refuses a request nor lets one pass.
+    for (const says of ["2", "1", "x"]) {
+      const to = (shard: number) => shardStub(1).handle(new Request(`${ORIGIN}/api/auth/ok`, { headers: { "x-ember-auth-shard": says } }), undefined, { shard });
+      expect([says, (await to(1)).status, (await to(2)).status]).toEqual([says, 200, 500]);
+    }
   });
 
   it("refuses a session lookup for another shard's token or session id", async () => {
@@ -225,7 +218,7 @@ describe("API keys at N = 4 (D-71)", () => {
     }
     // Shard 0 holds no row of it: a call or a request that reaches it is refused, never answered "not found".
     expect(await shardStub(0).api("verifyApiKey", { body: { key } })).toMatchObject({ ok: false, error: { status: 500, code: "AuthMisrouted" } });
-    const onZero = await shardStub(0).handle(new Request(`${ORIGIN}/api/auth/get-session`, { headers: { origin: ORIGIN, "x-api-key": key, "x-ember-auth-shard": "0" } }));
+    const onZero = await shardStub(0).handle(new Request(`${ORIGIN}/api/auth/get-session`, { headers: { origin: ORIGIN, "x-api-key": key } }), undefined, { shard: 0 });
     expect(onZero.status).toBe(500);
     expect(await onZero.json()).toMatchObject({ code: "AuthNotRoutable", message: expect.stringContaining("not routed here by that API key") });
   });

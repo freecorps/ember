@@ -33,7 +33,7 @@ beforeAll(async () => {
     const res = await authStub<AuthRpc>(bindings, "AUTH_SHARDS", "auth", { shard: k }).handle(
       new Request(`${ORIGIN}/api/auth/sign-up/email`, {
         method: "POST",
-        headers: { "content-type": "application/json", origin: ORIGIN, "x-ember-auth-shard": String(k) },
+        headers: { "content-type": "application/json", origin: ORIGIN },
         body: JSON.stringify({ email: `${i % 3 ? "plain" : "found"}-${rnd()}@users.test`, password: "password-123456", name: `U${i}` }),
       }),
     );
