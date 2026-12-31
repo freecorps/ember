@@ -460,6 +460,21 @@ const BEFORE_MID = /^(auth_expired|unauthenticated|auth_unavailable|reauth_requi
 /** A send of it had no answer, or it is an earlier session's (whose sends nobody knows). */
 const mayHaveRun = (p: Pending): boolean => !!p.open || p.restored === true;
 
+/**
+ * `auth` frames of a socket up to the marker that tells whether the shard took them. With a channel there is one behind each;
+ * with none, nobody has to know yet, and they share the one that the first channel asks for.
+ */
+interface ClaimsAsk {
+  mark: string | undefined;
+  /** The claims (`accessKey`) of the last ones, and how many in a row had them. */
+  key: string;
+  sent: number;
+  /** A refusal may be of one before those. */
+  earlier: boolean;
+  refused: number;
+  error?: EmberError;
+}
+
 interface Conn {
   /** RUM: when the current socket was created (until its `ready`), and when the last heartbeat ping went (until its pong). */
   rumOpenAt?: number | undefined;
@@ -606,11 +621,11 @@ interface Conn {
   /** The server refused `lastToken` and the source had nothing newer: any other token goes out as soon as it is known. */
   tokenRefused?: boolean;
   /**
-   * From an `auth` of the same user with other claims until the shard has answered every `auth` sent since, and took the
-   * last: those that are out, in order, with the marker behind each (none before a channel wants to know, or another `auth`
-   * goes). Refused, the shard goes on with the claims before (#807): no channel is in on those. `error`: that refusal.
+   * From an `auth` of the same user with other claims until the shard is known to run with those of the last one. It goes
+   * on with the claims before when it refuses one (#807): no channel is in on those. `runs`: the claims it took last, as
+   * far as it has answered (undefined: one of several). `asks`: what it has not answered. `error`: it refused the last one.
    */
-  claims?: { asks: Array<{ mark: string | undefined; refused?: EmberError }>; error?: EmberError | undefined } | undefined;
+  claims?: { runs: string | undefined; asks: ClaimsAsk[]; error?: EmberError | undefined } | undefined;
   /** The last token refused here, how often in a row, and until when it is not tried again (`accepted`). */
   bad?: { token: string; times: number; until: number } | undefined;
   /** `authGen` when the current attempt to connect began: whose source its token was asked of. */
@@ -2166,7 +2181,8 @@ export class EmberClient {
     } else if (this.foreign(conn)) {
       // The new source's token is the one it has.
       conn.authGen = this.authGen;
-      this.chans.onAuth(conn.shard);
+      if (conn.claims?.error) this.chans.keepOut(conn.shard, conn.claims.error);
+      else this.chans.onAuth(conn.shard);
       this.sendRefused(conn);
       this.askAgain(conn);
     }
@@ -2217,7 +2233,8 @@ export class EmberClient {
     const subs = kept || was === null ? [] : this.takeSubs(conn);
     const change = !kept && token !== null;
     // Who may read a channel may depend on any claim: another org of the same user is someone else to it.
-    const other = !kept || (renewal && accessKey(conn.lastToken ?? null) !== accessKey(token));
+    const [before, key] = [accessKey(conn.lastToken ?? null), accessKey(token)];
+    const other = !kept || (renewal && before !== key);
     conn.fence = change && (was !== null || conn.unsure) ? this.marker(conn) : undefined;
     // Signed out first: whatever the shard then says of the token, the socket is not the user before's any more.
     const out = change && was !== null;
@@ -2234,20 +2251,25 @@ export class EmberClient {
     const first = renewal ? this.pending.filter((p) => p.record.shard === conn.shard && (p.out || conn.first?.has(p))) : [];
     conn.first = new Set(first);
     const { gen } = conn;
-    const claims = renewal && (other || conn.claims) ? (conn.claims ?? { asks: unsure && this.chans.has(conn.shard) ? [{ mark: this.marker(conn) }] : [] }) : undefined;
-    // (So that a refusal is told apart from one of the next. The first marker is of the renewals before.)
-    if (claims) this.markClaims(conn);
+    const claims = renewal && (other || conn.claims) ? (conn.claims ?? { runs: before, asks: [] }) : undefined;
+    const watched = claims && this.chans.has(conn.shard);
+    // (So that a refusal is told apart from one of the next, or of the renewals before.)
+    if (watched && conn.claims) this.markClaims(conn);
+    else if (watched && unsure) claims.asks.push({ mark: this.marker(conn), key: before, sent: Infinity, earlier: false, refused: 0 });
     if (out) this.send(conn, { t: "auth", token: null });
     this.send(conn, { t: "auth", token });
     // (Whether a renewed token is good, nothing else says: no write waits for it.)
     const proof = renewal && this.options.retryRefusedAuth;
-    const mark = proof || (claims && (conn.claims || this.chans.has(conn.shard))) || first.some((p) => p.out) ? this.marker(conn) : undefined;
+    const mark = proof || watched || first.some((p) => p.out) ? this.marker(conn) : undefined;
     conn.past = mark;
     conn.proof = proof ? [mark!, token] : undefined;
     // (A tab's socket through its leader closes itself instead, for another user's.)
     if (gen !== conn.gen) return;
     if (claims) {
-      claims.asks.push({ mark });
+      const last = claims.asks.at(-1);
+      if (!last || last.mark) claims.asks.push({ mark, key, sent: 1, earlier: !watched && !conn.claims && unsure === true, refused: 0 });
+      else if (last.key === key) Object.assign(last, { mark, sent: last.sent + 1 });
+      else Object.assign(last, { mark, key, sent: 1, earlier: true });
       claims.error = undefined;
     }
     conn.claims = claims;
@@ -2363,18 +2385,34 @@ export class EmberClient {
     if (last) last.mark ??= this.marker(conn);
   }
 
-  /** The marker behind an `auth` of `Conn.claims`: the shard has taken that one by now, or refused it. The last one counts. */
+  /** The marker of the first of `Conn.claims`: the shard has taken those by now, or refused them. */
   private claimsAnswered(conn: Conn, id: string): boolean {
-    const { claims } = conn;
-    if (claims?.asks[0]?.mark !== id) return false;
-    const { refused } = claims.asks.shift()!;
-    if (claims.asks.length) return true;
-    if (refused) this.chans.keepOut(conn.shard, (claims.error = refused));
-    else {
-      conn.claims = undefined;
-      this.chans.onAuth(conn.shard, true);
-    }
+    if (conn.claims?.asks[0]?.mark !== id) return false;
+    this.settleClaims(conn, conn.claims);
     return true;
+  }
+
+  private settleClaims(conn: Conn, claims: NonNullable<Conn["claims"]>): void {
+    const ask = claims.asks.shift()!;
+    // One at least of the last ones was taken; or there is no telling; or each was refused.
+    const taken = ask.refused < ask.sent;
+    const unclear = !taken && ask.earlier;
+    if (taken || unclear) claims.runs = taken ? ask.key : undefined;
+    if (claims.asks.length) return;
+    // A source that was replaced since: its channels wait for the next one's token, whatever became of this.
+    const { shard } = conn;
+    const now = this.chans.has(shard) && !this.foreign(conn);
+    if (unclear) {
+      // Which of them was refused, nobody knows: a channel that has to has the last one sent again.
+      if (now) this.sendAuth(conn, conn.lastToken!);
+      else claims.asks.push({ ...ask, mark: undefined });
+    } else if (claims.runs === accessKey(conn.lastToken!)) {
+      conn.claims = undefined;
+      if (now) this.chans.onAuth(shard, true);
+    } else {
+      claims.error = ask.error;
+      if (now) this.chans.keepOut(shard, ask.error!);
+    }
   }
 
   /** The shard refused the token of an `auth`. */
@@ -2384,8 +2422,11 @@ export class EmberClient {
     // (In order: the answers to the ones before it are here.)
     const { claims } = conn;
     const ask = claims?.asks[0];
-    if (ask) ask.refused = err;
-    if (claims && ask && !ask.mark) claims.error = claims.asks.pop()!.refused;
+    if (ask) {
+      ask.refused++;
+      ask.error = err;
+      if (!ask.mark && !ask.earlier && ask.refused === ask.sent) this.settleClaims(conn, claims!);
+    }
     const asked = conn.next;
     conn.next = conn.proof = undefined;
     if (asked) conn.unsure = false;

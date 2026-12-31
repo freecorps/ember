@@ -110,6 +110,8 @@ interface Entry {
   asked: { ref: number; state: { v: unknown } | undefined } | null;
   status: ChannelStatus;
   error: EmberError | null;
+  /** It is `refused` because the shard refused the token (`keepOut`), not the channel. */
+  tokenRefused: boolean;
   self: string | null;
   byId: Map<string, { id: string; user: string | null; state: unknown }>;
   members: readonly ChannelMember[];
@@ -174,7 +176,7 @@ export class Channels {
     const key = `${shard}\u0000${name}`;
     let e = this.entries.get(key);
     if (!e) {
-      e = { shard, name, handles: 0, state: undefined, accepted: undefined, asked: null, status: "connecting", error: null, self: null, byId: new Map(), members: EMPTY, before: EMPTY, listeners: new Set(), watchers: new Set(), retry: null, sentGen: null };
+      e = { shard, name, handles: 0, state: undefined, accepted: undefined, asked: null, status: "connecting", error: null, tokenRefused: false, self: null, byId: new Map(), members: EMPTY, before: EMPTY, listeners: new Set(), watchers: new Set(), retry: null, sentGen: null };
       this.entries.set(key, e);
       let set = this.byShard.get(shard);
       if (!set) this.byShard.set(shard, (set = new Set()));
@@ -264,7 +266,7 @@ export class Channels {
     const r = this.host.ready(e.shard);
     if (!r) return;
     if (!r.ephemeral) return this.unsupported(e);
-    if (r.refused) return this.refuse(e, r.refused);
+    if (r.refused) return this.refuse(e, r.refused, true);
     // It would go out as the user before: `onAuth` sends it.
     if (r.foreign) return this.host.ask(e.shard);
     const ref = this.nextRef++;
@@ -289,10 +291,11 @@ export class Channels {
   }
 
   /** Not in, for `error`. */
-  private refuse(e: Entry, error: EmberError): void {
+  private refuse(e: Entry, error: EmberError, tokenRefused = false): void {
     if (e.status === "refused" && e.error === error) return;
     e.status = "refused";
     e.error = error;
+    e.tokenRefused = tokenRefused;
     e.self = null;
     e.byId.clear();
     e.members = EMPTY;
@@ -307,8 +310,16 @@ export class Channels {
     for (const e of [...(this.byShard.get(shard) ?? [])]) {
       if (e.status === "closed" || e.status === "unsupported") continue; // (left by who was told of another one)
       this.host.send(shard, { t: "leave", ch: e.name });
-      this.refuse(e, error);
+      this.refuse(e, error, true);
     }
+  }
+
+  /** Another token, or another socket, is tried: what the shard said of the one before is over. True if it had said so. */
+  private triedAgain(e: Entry): boolean {
+    if (e.status !== "refused" || !e.tokenRefused) return false;
+    e.status = "connecting";
+    e.error = null;
+    return true;
   }
 
   /** Too many joins at once: again a second later (and then every second until the shard's socket is ready again). */
@@ -363,10 +374,9 @@ export class Channels {
     this.floors.delete(shard);
     for (const e of this.byShard.get(shard) ?? []) {
       e.asked = null;
-      if (e.status === "joined") {
-        e.status = "connecting";
-        this.notify(e);
-      }
+      if (e.status === "joined") e.status = "connecting";
+      else if (!this.triedAgain(e)) continue;
+      this.notify(e);
     }
   }
 
@@ -379,8 +389,8 @@ export class Channels {
     for (const e of this.entries.values()) {
       e.before = e.members;
       e.asked = null;
-      if (e.status !== "joined") continue;
-      e.status = "connecting";
+      if (e.status === "joined") e.status = "connecting";
+      else if (!this.triedAgain(e)) continue;
       out.push(e);
     }
     return () => out.forEach((e) => this.notify(e));
@@ -407,8 +417,9 @@ export class Channels {
   /**
    * The socket runs with the token of now: an `auth` went out (one with other claims of the same user: and the shard took
    * it), or the one it had is the new source's too. Refused channels try again, those that waited for it (`pause`) join,
-   * and a refusal of a join still waiting for its answer is tried again when it comes. `other`: it runs as someone else (or nobody) from this `auth` on. Every channel joins again, and
-   * what the shard sent before it ran the `auth` is not taken: it may be for the user before only.
+   * and a refusal of a join still waiting for its answer is tried again when it comes. `other`: it runs as someone else (or
+   * nobody) from this `auth` on. Every channel joins again, and what the shard sent before it ran the `auth` is not taken:
+   * it may be for the user before only.
    */
   onAuth(shard: string, other = false): void {
     this.gen++;
@@ -418,10 +429,9 @@ export class Channels {
     if (other) this.empty(all);
     for (const e of all) {
       if (e.status === "closed") continue; // (left by who was told of another one)
-      if (other) {
-        this.sendJoin(e);
-        this.notify(e);
-      } else if (e.status === "refused" || (e.status === "connecting" && !e.asked)) this.sendJoin(e);
+      const tell = this.triedAgain(e) || other;
+      if (other || e.status === "refused" || (e.status === "connecting" && !e.asked)) this.sendJoin(e);
+      if (tell) this.notify(e);
     }
   }
 

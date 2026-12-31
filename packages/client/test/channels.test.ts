@@ -436,11 +436,12 @@ describe("client.channel()", () => {
 
     describe("other claims of the same user that the shard refuses (#807)", () => {
       /** The shard knows the claims of `takes`; Ana is in `room:1` with those of org "a", and Zoe hears what is said there. */
-      async function inOrg(takes: Set<string>, authorize: (org: unknown) => boolean = () => true) {
+      async function inOrg(takes: Set<string>, revoked = false) {
         const claims = (t: string) => JSON.parse(Buffer.from(t.split(".")[1]!, "base64url").toString()) as { sub: string; org: string };
         const s = server({
           verify: (t) => (takes.has(claims(t).org) ? { subject: claims(t).sub, claims: { org: claims(t).org } } : null),
-          ephemeral: { authorize: (id) => authorize((id as { claims?: { org?: unknown } } | null)?.claims?.org) },
+          revoked: (t) => revoked && !takes.has(claims(t).org),
+          ephemeral: { authorize: () => true },
         });
         const errors: string[] = [];
         const a = makeClient(s, { auth: () => jwt({ org: "a" }), onError: (e) => void errors.push(e.code) });
@@ -588,6 +589,126 @@ describe("client.channel()", () => {
             expect([ch.publish("as org c?"), heard, out(ws, from).filter((x) => x.startsWith("join"))]).toEqual([false, [], []]);
           }
         }
+      });
+
+      it("the refusal of a source replaced since says nothing to its channels: they wait for the next one", async () => {
+        // (The last: the very token that the shard refused, as revoked.)
+        for (const next of ["c", "d", "b"]) {
+          const { a, ch, others, ws, from } = await inOrg(new Set(["a", "c"]), next === "b");
+          const seen: string[] = [];
+          ws.hold();
+          a.setAuth(() => sub("b"));
+          await until(() => out(ws, from).some((x) => x.startsWith("auth")));
+          let answer!: (t: string) => void;
+          a.setAuth(() => new Promise<string>((r) => (answer = r)));
+          const late = a.channel("room:2");
+          for (const c of [ch, late]) c.onChange(() => seen.push(c.status()));
+          expect(ws.held!.some((x) => x.includes("unauthenticated"))).toBe(true);
+          ws.release();
+          await tick(5);
+          expect([ch, late].map((c) => [c.status(), c.error()])).toEqual([["connecting", null], ["connecting", null]]);
+          expect(seen).not.toContain("refused");
+          answer(sub(next));
+          const end = next === "c" ? "joined" : "refused";
+          await until(() => ch.status() === end && late.status() === end);
+          await until(() => others.members().length === (next === "c" ? 2 : 1));
+        }
+      });
+
+      it("the refusal goes as another token is tried, and the listeners hear of it", async () => {
+        for (const how of ["another source", "the same source", "another socket"]) {
+          const takes = new Set(["a", "c"]);
+          const { s, a, ch, ws } = await inOrg(takes);
+          let token = sub("b");
+          a.setAuth(() => token);
+          await until(() => ch.status() === "refused");
+          const late = a.channel("room:2");
+          const seen: unknown[] = [];
+          for (const c of [ch, late]) c.onChange(() => seen.push([c.name, c.status(), c.error()?.code]));
+          ws.hold();
+          token = sub("c");
+          if (how === "another source") a.setAuth(() => token);
+          else if (how === "another socket") ws.drop();
+          else void (a as unknown as { reauthAll(): Promise<void> }).reauthAll();
+          if (how === "another source") expect([ch.status(), late.status()]).toEqual(["connecting", "connecting"]);
+          await until(() => seen.length >= 2);
+          expect(seen.slice(0, 2)).toEqual([["room:1", "connecting", undefined], ["room:2", "connecting", undefined]]);
+          if (how !== "another socket") {
+            await until(() => ws.sent.some((m) => typeof m === "object" && m.t === "auth" && m.token === token));
+            await tick(5);
+            expect([ch, late].map((c) => [c.status(), c.error(), c.publish("x" as never)])).toEqual([["connecting", null, false], ["connecting", null, false]]);
+            ws.release();
+          }
+          await until(() => ch.status() === "joined" && late.status() === "joined");
+          expect(seen.some((x) => (x as string[])[1] === "refused")).toBe(false);
+          expect(s.open().length).toBeGreaterThan(0);
+        }
+      });
+
+      it("a socket with no channel asks nothing of the shard about it", async () => {
+        const { a, ch, ws, from } = await inOrg(new Set(["a", "b"]));
+        ch.leave();
+        a.subscribe(unsafeRef<"query">("messages:list"), { channel: "x" }, {}, () => {});
+        const auths = () => out(ws, from).filter((x) => x.startsWith("auth")).length;
+        for (const [i, org] of ["b", "b", "b", "a", "a"].entries()) {
+          a.setAuth(() => jwt({ org, iat: i }));
+          await until(() => auths() === i + 1);
+          await tick();
+        }
+        expect(ws.sent.slice(from).filter((m) => typeof m === "object" && m.t === "sub" && m.fn === "$auth")).toEqual([]);
+      });
+
+      // Three tokens in a row, of any org, each taken or not (an odd `iat`), the channel opened at any moment, and the
+      // answers held back or not: each of the 2160 ways, many side by side.
+      it("whatever the shard took and whenever a channel is opened: in on the current claims, or refused", { timeout: 60_000 }, async () => {
+        const kinds = ["a", "b", "c"].flatMap((org) => [{ org, ok: true }, { org, ok: false }]);
+        const wrong: string[] = [];
+        const way = async (n: number) => {
+          const tokens = [n % 6, Math.floor(n / 6) % 6, Math.floor(n / 36) % 6].map((i) => kinds[i]!);
+          const opens = Math.floor(n / 216) % 5;
+          const held = n >= 1080;
+          const s = server({
+            ephemeral: { authorize: () => true },
+            verify: (t) => {
+              const c = JSON.parse(Buffer.from(t.split(".")[1]!, "base64url").toString()) as { org: string; iat: number };
+              return c.iat % 2 ? null : { subject: "ana", claims: { org: c.org } };
+            },
+          });
+          const a = makeClient(s, { auth: () => jwt({ org: "a", iat: 0 }), onError: () => {} });
+          a.subscribe(unsafeRef<"query">("messages:list"), { channel: "x" }, {}, () => {});
+          let ch: ReturnType<typeof a.channel> | undefined;
+          const seen: string[] = [];
+          const runs = () => (s.open()[0]!.identity as { claims?: { org?: string } } | null)?.claims?.org;
+          const start = () => {
+            ch = a.channel("room:1");
+            ch.onChange(() => void (ch!.status() === "joined" && !held && ch!.publish("x") && runs() !== now && seen.push(`in as ${runs()}, not ${now}`)));
+          };
+          let now = "a";
+          const ws = () => s.open()[0]!;
+          await until(() => ws()?.identity);
+          if (opens === 0) start();
+          await tick();
+          if (held) ws().hold();
+          for (const [i, { org, ok }] of tokens.entries()) {
+            now = org;
+            a.setAuth(() => jwt({ org, iat: 2 * (i + 1) + (ok ? 0 : 1) }));
+            await until(() => out(ws()).filter((x) => x.startsWith("auth")).length >= i + 1);
+            if (opens === i + 1) start();
+            if (!held) await tick();
+          }
+          if (held) ws().release();
+          await tick();
+          if (opens === 4) start();
+          for (let i = 0; i < 6; i++) await tick();
+          const end = runs() === now ? "joined" : "refused";
+          // (Refused last, with other tokens gone out before there was a channel: it may not know that the shard runs the
+          // same claims by one of those. Contracts.)
+          const unsure = !tokens[2]!.ok && opens > 0 && ch!.status() === "refused";
+          if ((ch!.status() !== end && !unsure) || seen.length) wrong.push(`${tokens.map((t) => `${t.org}${t.ok ? "" : " refused"}`).join(", ")}; opened at ${opens}${held ? ", held" : ""}: ${ch!.status()}, the shard runs ${runs()} ${seen.join()}`);
+          a.close();
+        };
+        for (let n = 0; n < 2160; n += 120) await Promise.all(Array.from({ length: 120 }, (_, i) => way(n + i)));
+        expect(wrong).toEqual([]);
       });
     });
 
