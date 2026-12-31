@@ -337,7 +337,7 @@ describe("reregister: a resume after a deploy that succeeded (#368 m3)", () => {
       // The deploy's time, not the resume's an hour later.
       expect((await w.facts()).rows).toMatchObject([{ loss: 1, cause: "bump:1", deployedAt: T0 + 30_000 }]);
       expect(w.rt.s.losses!.rows).toMatchObject([{ loss: 1, cause: "bump:1", deployedAt: T0 + 30_000 }]);
-      expect(w.log.some((l) => /version v2, deployed by the earlier run, already carries generation 1 at 100%: not deployed again/.test(l))).toBe(true);
+      expect(w.log.some((l) => /version v2, which is live, already carries generation 1 at 100%: not deployed again/.test(l))).toBe(true);
       // The next bump is new, and deploys.
       expect(await reregisterCommand(w.deps, { yes: true, buckets: [1] })).toEqual({ gen: 2, loss: 2 });
       expect(w.deploys).toHaveLength(2);
@@ -346,6 +346,7 @@ describe("reregister: a resume after a deploy that succeeded (#368 m3)", () => {
 
   const doubts: Array<[string, (w: Awaited<ReturnType<typeof setup>>) => unknown]> = [
     ["a newer version was uploaded", (w) => w.cf.addVersion(WORKER, [])],
+    ["it was rolled back since", (w) => w.cf.deployNow(WORKER, [{ version_id: "v1", percentage: 100 }])],
     ["the deployed version shares traffic", (w) => w.cf.deployNow(WORKER, [{ version_id: "v2", percentage: 90 }, { version_id: "v1", percentage: 10 }])],
     ["the version has no dir_deployments row", (w) => w.reg.exec("DELETE FROM dir_deployments WHERE version_id = 'v2'")],
     ["its row is another incarnation's", (w) => w.reg.exec("UPDATE dir_deployments SET incarnation = 'other' WHERE version_id = 'v2'")],

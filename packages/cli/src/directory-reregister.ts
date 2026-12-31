@@ -186,7 +186,7 @@ export async function reregisterCommand(deps: ReregisterDeps, o: { yes?: boolean
     log(`${where}: loss ${loss} (bump:${g}) recorded and sent to the directory root (its occupancy rebuild starts)`);
     // A crashed run may have died after its deploy and before the loss's `deployed_at`: that deploy is taken, not repeated.
     const live = resuming && prior ? await bumpAlreadyLive(deps, { incarnation: inc, n, gen: g, scope, allocatedAt: Number(prior.at) }) : null;
-    if (live !== null) log(`${where}: version ${live}, deployed by the earlier run, already carries generation ${g} at 100%: not deployed again (if that run reported a failed step after the deploy, run \`ember deploy --env ${env}\` afterwards)`);
+    if (live !== null) log(`${where}: version ${live}, which is live, already carries generation ${g} at 100%: not deployed again (if its deploy reported a failed step after the deploy, run \`ember deploy --env ${env}\` afterwards)`);
     else await deps.deployBump({ holder: lock.holder, bundleHash });
     // Its deployment time: the deployed version's `dir_deployments` row (the holding period's anchor, §4.4), else D1's now.
     const v = live ?? (await deps.versions()).deployed;
