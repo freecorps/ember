@@ -784,10 +784,11 @@ export default defineConfig({ test: { server: { deps: { inline: [/better-auth/, 
     after 80 s or more in which nothing ran in the object. Measured on Cloudflare: an object called every two minutes
     changed at each of 67 calls, and one that also had an alarm every 30 s at none of 332. So while an `Auth` object
     with organizations to keep up to date is in use, Ember sets it an alarm every 30 s, until 10 to 15 minutes after the
-    last call. That costs well under a dollar a month for an object in use all the time ($0.2 to $0.35 by Cloudflare's
-    prices, about twice that for each of several Auth shards), nothing for one that nobody uses, and there is none in
-    `ember dev`. **What is left is the first call after a longer pause**: then each organization's shard is sent its
-    rows once more. Where nothing was wrong **no copied row changes and no trigger on one runs**, but it is not free:
+    last call. That costs $0.2 to $0.35 a month for an object in use all the time by Cloudflare's prices, however many
+    organizations there are ($0.5 to $0.65 for each of several Auth shards), nothing for one that nobody uses, and there
+    is none in `ember dev`. **What is left is the first call after a longer pause**: then each organization's shard is
+    sent its rows once more. Where nothing was wrong **no copied row changes and no trigger on one runs**, but it is not
+    free:
     - One delivery for each organization (a few for a large one), which wakes its shard: 1 with one organization, 2,000
       with 2,000.
     - In each shard, a live query runs again when it calls `ctx.db.replicaStatus` or reads a whole table copied from the

@@ -286,6 +286,135 @@ describe("replication outbox", () => {
     });
   });
 
+  describe("who waits is found without a look at the others (#1011: an alarm asks twice a minute)", () => {
+    /** The tables as 0.13 made them, and what it asked them. */
+    const DDL_0_13 = [
+      `CREATE TABLE IF NOT EXISTS _ember_replication (seq INTEGER PRIMARY KEY AUTOINCREMENT, target TEXT NOT NULL, tbl TEXT NOT NULL, sid TEXT NOT NULL, op TEXT NOT NULL, doc TEXT, created_at INTEGER NOT NULL, dead INTEGER NOT NULL DEFAULT 0)`,
+      `CREATE INDEX IF NOT EXISTS _ember_replication_by_target ON _ember_replication (target, dead, seq)`,
+      `CREATE TABLE IF NOT EXISTS _ember_replication_targets (target TEXT PRIMARY KEY, last_seq INTEGER NOT NULL DEFAULT 0, snapshot INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL DEFAULT 0, dead INTEGER NOT NULL DEFAULT 0, last_error TEXT, delivered_at INTEGER, silent INTEGER NOT NULL DEFAULT 0)`,
+    ];
+    const WAITS_0_13 = "(snapshot = 1 OR EXISTS (SELECT 1 FROM _ember_replication r WHERE r.target = t.target AND r.dead = 0))";
+    const KINDS_0_13 = { all: "1", first: "attempts = 0 AND silent = 0 AND snapshot = 0", retry: "(attempts > 0 OR silent > 0) AND snapshot = 0", resync: "snapshot = 1" };
+    const next013 = (sql: SqlStorage) => Object.values(KINDS_0_13).map((k) => sql.exec(`SELECT MIN(next_at) AS at FROM _ember_replication_targets t WHERE ${k} AND ${WAITS_0_13}`).one().at);
+    const next = (sql: SqlStorage) => [undefined, "first" as const, "retry" as const, "resync" as const].map((k) => nextReplicationAt(sql, k));
+    const due013 = (sql: SqlStorage, failed: boolean, limit: number) =>
+      sql.exec(`SELECT target FROM _ember_replication_targets t WHERE ${failed ? "(attempts > 0 OR silent > 0)" : "attempts = 0 AND silent = 0"} AND next_at <= ? AND ${WAITS_0_13} ORDER BY t.dead, next_at LIMIT ?`, Date.now(), limit).toArray().map((r) => String(r.target));
+    const indexes = (sql: SqlStorage) => sql.exec(`SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL AND tbl_name LIKE '_ember_replication%' ORDER BY name`).toArray().map((r) => r.name);
+    const NOW = ["_ember_replication_targets_resync", "_ember_replication_waiting"];
+    /** The rows that `f` reads and writes. */
+    const cost = async (storage: DurableObjectStorage, f: () => unknown) => {
+      const { sql } = storage;
+      const real = sql.exec.bind(sql);
+      const cursors: Array<{ rowsRead: number; rowsWritten: number }> = [];
+      const spy = vi.spyOn(sql, "exec").mockImplementation(((q: string, ...p: SqlStorageValue[]) => { const c = real(q, ...p); cursors.push(c); return c; }) as never);
+      await f();
+      spy.mockRestore();
+      return { read: cursors.reduce((n, c) => n + c.rowsRead, 0), written: cursors.reduce((n, c) => n + c.rowsWritten, 0) };
+    };
+    const targets = (sql: SqlStorage, from: number, to: number) => {
+      for (let i = from; i < to; i++) sql.exec(`INSERT INTO _ember_replication_targets (target, last_seq, next_at) VALUES (?, ?, 1)`, `org:${String(i).padStart(5, "0")}`, i);
+    };
+
+    it("a turn with nothing due reads as much with 2,000 targets as with 3, also when each has parked rows", async () => {
+      const t = fakeTargets();
+      await runInDurableObject(box(), async (_i, { storage }) => {
+        const { sql } = storage;
+        ensureReplicationTables(sql);
+        targets(sql, 0, 3);
+        const turn = () => cost(storage, async () => expect(await drainReplication(storage, env as never, opts(t))).toMatchObject({ next: null }));
+        await turn(); // the first makes the tables
+        const few = await turn();
+        targets(sql, 3, 2_000);
+        for (let i = 0; i < 2_000; i++) sql.exec(`INSERT INTO _ember_replication (target, tbl, sid, op, created_at, dead) SELECT target, 't', '1', 'delete', 1, 1 FROM _ember_replication_targets WHERE last_seq = ?`, i);
+        expect(await turn()).toEqual(few);
+        expect(few.read).toBeLessThan(30);
+        // One that waits costs its own look, however long its queue is.
+        enqueueReplica(sql, Array.from({ length: 500 }, (_, i) => ({ target: "org:01000", table: "auth:member", id: `m${i}`, op: "delete" as const })), Date.now() + 60_000);
+        sql.exec("UPDATE _ember_replication_targets SET next_at = ? WHERE target = 'org:01000'", Date.now() + 60_000);
+        const one = await cost(storage, () => expect(nextReplicationAt(sql)).toBeGreaterThan(Date.now()));
+        expect(one.read).toBeLessThan(30);
+      });
+    });
+
+    it("finds the same targets, in the same order and for the same time, as a look at all of them did", async () => {
+      let seed = 1011;
+      const random = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+      await runInDurableObject(box(), async (_i, { storage }) => {
+        const { sql } = storage;
+        ensureReplicationTables(sql);
+        for (let round = 0; round < 150; round++) {
+          sql.exec("DELETE FROM _ember_replication");
+          sql.exec("DELETE FROM _ember_replication_targets");
+          const now = Date.now();
+          for (let i = 0; i < 12; i++) {
+            const target = `org:${String.fromCharCode(97 + ((i * 7) % 12))}`;
+            // Few times, so that many are equal; one in four is not due yet.
+            sql.exec(`INSERT INTO _ember_replication_targets (target, snapshot, attempts, silent, dead, next_at) VALUES (?, ?, ?, ?, ?, ?)`, target, +!random(4), random(3) ? 0 : 1, random(4) ? 0 : 1, random(4) ? 0 : 1, now + (random(4) ? -1_000 * (1 + random(3)) : 60_000));
+            for (let r = random(4); r > 0; r--) sql.exec(`INSERT INTO _ember_replication (target, tbl, sid, op, created_at, dead) VALUES (?, 't', '"x"', 'delete', 1, ?)`, target, random(2));
+          }
+          expect(next(sql), `round ${round}`).toEqual(next013(sql));
+          const want = [...due013(sql, false, 50), ...due013(sql, true, 1)];
+          const served: string[] = [];
+          await drainReplication(storage, env as never, { ...opts(fakeTargets()), concurrency: 1, deliver: async (_e, target) => (served.at(-1) !== target && served.push(target), Promise.reject(new Error("down"))) });
+          expect(served, `round ${round}`).toEqual(want);
+        }
+      });
+    });
+
+    it("an object of 0.13 gets the indexes at its start with what waits and what is parked kept, a rollback works with them, and so does the next upgrade", async () => {
+      const t = fakeTargets();
+      await runInDurableObject(box(), async (_i, { storage }) => {
+        const { sql } = storage;
+        for (const q of DDL_0_13) sql.exec(q);
+        const change = (target: string, dead = 0) => {
+          sql.exec(`INSERT INTO _ember_replication (target, tbl, sid, op, created_at, dead) VALUES (?, 'auth:member', '"m"', 'delete', 1, ?)`, target, dead);
+          sql.exec(`INSERT INTO _ember_replication_targets (target, next_at) VALUES (?, 1) ON CONFLICT DO NOTHING`, target);
+        };
+        change("org:a");
+        change("org:parked", 1);
+        sql.exec(`INSERT INTO _ember_replication_targets (target, snapshot, next_at) VALUES ('org:s', 1, 5)`);
+        const asked = next013(sql);
+        ensureReplicationTables(sql);
+        expect(indexes(sql)).toEqual(NOW);
+        expect(next(sql)).toEqual(asked);
+        // A rollback: its own DDL at the start, its questions, its writes.
+        for (const q of DDL_0_13) sql.exec(q);
+        change("org:b");
+        sql.exec(`UPDATE _ember_replication_targets SET snapshot = 0 WHERE target = 'org:s'`);
+        sql.exec(`UPDATE _ember_replication_targets SET snapshot = 1, next_at = 7 WHERE target = 'org:parked'`);
+        expect(due013(sql, false, 50)).toEqual(["org:a", "org:b", "org:parked"]);
+        ensureReplicationTables(sql);
+        expect(indexes(sql)).toEqual(NOW);
+        await drainReplication(storage, env as never, opts(t));
+        expect(t.calls.map((c) => c.target).sort()).toEqual(["org:a", "org:b", "org:parked"]);
+        expect(nextReplicationAt(sql)).toBeNull();
+        expect(replicationOutbox(sql)).toMatchObject({ depth: 0, parked: 1 });
+      });
+    });
+
+    it("a change costs the rows it did, and a resync a few more", async () => {
+      const rows = async (old: boolean) => {
+        const t = fakeTargets();
+        return runInDurableObject(box(), async (_i, { storage }) => {
+          const { sql } = storage;
+          ensureReplicationTables(sql);
+          if (old) for (const q of [...NOW.map((n) => `DROP INDEX ${n}`), ...DDL_0_13]) sql.exec(q);
+          sql.exec("INSERT INTO _ember_replication_targets (target, next_at) VALUES ('org:a', 1)");
+          const drain = () => drainReplication({ sql, transactionSync: (f: () => unknown) => storage.transactionSync(f) } as never, env as never, opts(t));
+          // The drain of a storage it has not seen makes the tables: not here.
+          await drain();
+          if (old) for (const q of [...NOW.map((n) => `DROP INDEX IF EXISTS ${n}`), ...DDL_0_13]) sql.exec(q);
+          const change = await cost(storage, async () => (enqueueReplica(sql, [{ target: "org:a", table: "auth:member", id: "m", op: "delete" }]), await drain()));
+          const resync = await cost(storage, async () => (requestSnapshot(sql, "org:a"), await drain()));
+          return { change: change.written, resync: resync.written };
+        });
+      };
+      const [before, now] = [await rows(true), await rows(false)];
+      expect(now.change).toBe(before.change);
+      expect(now.resync - before.resync).toBeLessThanOrEqual(2);
+    });
+  });
+
   describe("the source is back at an earlier time (#602)", () => {
     const GAP = 2 ** 32;
     const member = (id: string) => ({ table: "auth:member", id, doc: { role: "member" } });

@@ -14,6 +14,8 @@ const MINUTE = 60_000;
 type World = {
   start(): void;
   call(): Promise<void>;
+  /** An alarm turn, with what happens in it; it fails when that does. */
+  turn(during: () => Promise<void>): Promise<void>;
   /** Time goes on, and the alarm runs each time it is due, on a new instance as it mostly is in production. Answers when each ran. */
   pass(ms: number): Promise<number[]>;
   storage: DurableObjectStorage;
@@ -43,6 +45,11 @@ const world = (run: (w: World) => Promise<void>) =>
       storage, alarm, worth,
       start: () => void ((sql = { ...counted } as unknown as SqlStorage), (awake = make())),
       call: () => awake.called(storage, sql),
+      async turn(during) {
+        awake.turn(sql);
+        await during();
+        await awake.alarmed(storage, sql);
+      },
       async pass(ms) {
         const [ran, end] = [[] as number[], Date.now() + ms];
         while (alarm.at !== null && alarm.at <= end) {
@@ -119,6 +126,44 @@ describe("an object in use", () => {
       await w.call();
       expect(w.alarm.at).toBe(Date.now() + 30_000);
       expect(w.cost()).toMatchObject({ rows: 1, alarms: 1 });
+    }));
+
+  it("a call during an alarm turn leaves the alarm to the turn: one that then fails is tried again as soon as the platform would", () =>
+    world(async (w) => {
+      // (The platform's own next try is not an alarm that the object sees.)
+      await expect(w.turn(async () => (await w.call(), Promise.reject(new Error("a part failed"))))).rejects.toThrow("a part failed");
+      expect(w.alarm.at).toBeNull();
+      await w.call();
+      expect(w.alarm.at).toBeNull();
+      // The next try ends well: the call before it is remembered.
+      await w.turn(async () => {});
+      expect(w.alarm.at).toBe(Date.now() + 30_000);
+      // Between the turn's end and the alarm's, which may stay open for slow sends, a call sets it itself.
+      w.alarm.at = null;
+      w.start();
+      await w.turn(async () => {});
+      w.alarm.at = null;
+      await w.call();
+      expect(w.alarm.at).toBe(Date.now() + 30_000);
+    }));
+
+  it.each([["far ahead", () => String(Date.now() + 24 * 60 * MINUTE)], ["no number", () => "soon"]])("a stored time that is %s keeps nothing awake, and the next call corrects it", (_what, value) =>
+    world(async (w) => {
+      await w.call();
+      const put = () => w.storage.sql.exec("UPDATE _ember_replication_meta SET value = ? WHERE key = 'awake_until'", value());
+      put();
+      expect(await w.pass(MINUTE)).toHaveLength(1);
+      expect(w.alarm.at).toBeNull();
+      put();
+      w.start();
+      await w.call();
+      expect((await w.pass(60 * MINUTE)).length).toBe(30);
+      // By the instance that made the call before a clock went back.
+      await w.call();
+      vi.setSystemTime(Date.now() - 24 * 60 * MINUTE);
+      w.alarm.at = null;
+      await w.call();
+      expect((await w.pass(60 * MINUTE)).length).toBe(30);
     }));
 
   it("that has nobody to tell has no alarm, and stops when it has nobody left", () =>

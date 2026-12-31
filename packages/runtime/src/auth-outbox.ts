@@ -1127,6 +1127,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
           });
         }
         async alarm(info?: AlarmInvocationInfo) {
+          awake.turn(dbOf(this.ctx.storage).sql);
           // The alarm this handler runs for, and whether the turns below set another: the Auth class's own alarm then
           // keeps theirs when it is earlier, rather than reading it as the running one (#217 c2, review A-2). Only when
           // that alarm has work (the uniqueness directory on an Auth shard): at N = 1 nothing more is read.
@@ -1341,7 +1342,8 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
           value: function (this: Base, ...a: unknown[]) {
             const r = orig.apply(this, a);
             // A method that answers at once is the object's own helper: the call it serves looks when it ends.
-            return r instanceof Promise ? r.finally(() => armForWrites(this).then(() => keepAwake(this, "called"))) : r;
+            // Another Auth shard's `queryKey` is no use of the object: it is asked by that one's daily audit, in the alarm.
+            return r instanceof Promise ? r.finally(() => armForWrites(this).then(() => (name === "queryKey" ? undefined : keepAwake(this, "called")))) : r;
           },
         });
       }

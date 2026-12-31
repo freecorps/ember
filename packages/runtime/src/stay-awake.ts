@@ -31,26 +31,38 @@ export interface StayAwakeOptions {
 export function stayAwake({ meta, worth, armAt }: StayAwakeOptions) {
   /** When this instance looks again; before that a call costs nothing. */
   const lookAt = new WeakMap<SqlStorage, number>();
-  const until = (sql: SqlStorage) => Number(sql.exec(`SELECT value FROM ${meta(sql)} WHERE key = ?`, AWAKE_KEY).toArray()[0]?.value ?? 0);
+  /** The objects in an alarm turn, or whose last one failed: the platform is to run that again. */
+  const inTurn = new WeakSet<SqlStorage>();
+  /** 0: none. So is one that no clock of now can have written (it went back since), or no number: such an alarm would not end. */
+  const until = (sql: SqlStorage, now: number) => {
+    const at = Number(sql.exec(`SELECT value FROM ${meta(sql)} WHERE key = ?`, AWAKE_KEY).toArray()[0]?.value ?? 0);
+    return at <= now + STAY_MS ? at : 0;
+  };
   return {
+    /** An alarm turn begins. It is over once `alarmed`. */
+    turn: (sql: SqlStorage) => void inTurn.add(sql),
     /** A call ended. One row at most every `STAY_MS - LOOK_MS`. */
     async called(storage: DurableObjectStorage, sql: SqlStorage): Promise<void> {
       const now = Date.now();
-      if (now < (lookAt.get(sql) ?? 0)) return;
+      const next = lookAt.get(sql) ?? 0;
+      if (now < next && next <= now + STAY_MS - LOOK_MS) return;
       if (!worth(sql)) return void lookAt.set(sql, now + STAY_MS - LOOK_MS);
-      let end = until(sql);
+      let end = until(sql, now);
       if (end < now + LOOK_MS) {
         end = now + STAY_MS;
         sql.exec(`INSERT INTO ${meta(sql)} (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, AWAKE_KEY, String(end));
       }
       lookAt.set(sql, end - LOOK_MS);
+      // The turn sets it as it ends. Were it to fail, an alarm set here would take the place of the platform's next try, which is sooner.
+      if (inTurn.has(sql)) return;
       // Also when there was nothing to write: an alarm that failed at every try of the platform's left none.
       await armAt(storage, now + STEP_MS);
     },
     /** The alarm's other work is done: the next one, while the object is in use. */
     async alarmed(storage: DurableObjectStorage, sql: SqlStorage): Promise<void> {
       const now = Date.now();
-      if (worth(sql) && until(sql) > now) await armAt(storage, now + STEP_MS);
+      inTurn.delete(sql);
+      if (worth(sql) && until(sql, now) > now) await armAt(storage, now + STEP_MS);
     },
   };
 }

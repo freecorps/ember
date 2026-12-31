@@ -268,7 +268,7 @@ describe.each([1, SUBS_SHARDS])("N = %i", (N) => {
   it("in use, it has an alarm in 30 s that writes nothing but the next one and calls nobody, until some minutes after the last call", async () => {
     const w = await inUse();
     const before = await kept(w.home);
-    const turn = await runInDurableObject(w.home, async (i, s) => {
+    const idle = () => runInDurableObject(w.home, async (i, s) => {
       const seen = { rows: 0, read: 0, alarms: 0 };
       const { sql } = s.storage;
       const [exec, setAlarm] = [sql.exec.bind(sql), s.storage.setAlarm.bind(s.storage)];
@@ -288,9 +288,22 @@ describe.each([1, SUBS_SHARDS])("N = %i", (N) => {
       for (const c of cursors) ((seen.rows += c.rowsWritten), (seen.read += c.rowsRead));
       return { ...seen, calls };
     });
+    const turn = await idle();
     // (`setAlarm` is one row. An Auth shard sets two more: as it starts, and for the directory's daily audit.)
     expect(turn).toMatchObject({ rows: 0, alarms: N === 1 ? 1 : 3, calls: 0 });
-    expect(turn.read).toBeLessThan(10_000);
+    expect(turn.read).toBeLessThan(5_000);
+    // The one that its start set is replaced: no second turn follows.
+    expect(await alarmIn(w.home)).toBeGreaterThan(5_000);
+    // It reads as much with 2,000 organizations that were ever sent something.
+    const extra = (q: string) => runInDurableObject(w.home, (_i, s) => void s.storage.sql.exec(q));
+    await extra("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000) INSERT INTO _ember_replication_targets (target, last_seq, next_at) SELECT 'org:extra-' || i, 1, 1 FROM n");
+    try {
+      const many = await idle();
+      expect(many).toMatchObject({ rows: 0, calls: 0 });
+      expect(many.read - turn.read).toBeLessThan(50);
+    } finally {
+      await extra("DELETE FROM _ember_replication_targets WHERE target LIKE 'org:extra-%'");
+    }
     // It stops, and the next call begins again.
     await awake(w.home, -1);
     await evictDurableObject(w.home);
@@ -330,7 +343,7 @@ describe.each([1, SUBS_SHARDS])("N = %i", (N) => {
   it("another part of the alarm that fails is the platform's to try again: this one sets nothing over it, and its own failure stops no part", async () => {
     const w = await inUse();
     vi.spyOn(console, "error").mockImplementation(() => {});
-    const turn = (fail: string) =>
+    const turn = (fail: string, call = false) =>
       runInDurableObject(w.home, async (i, s) => {
         const { sql } = s.storage;
         const exec = sql.exec.bind(sql);
@@ -339,14 +352,29 @@ describe.each([1, SUBS_SHARDS])("N = %i", (N) => {
           if (q.includes(fail) || p.includes(fail)) throw new Error("injected");
           return exec(q, ...p);
         }) as never);
-        const failed = await (i as unknown as { alarm(): Promise<void> }).alarm().then(() => false, () => true);
+        const [failed] = await Promise.all([(i as unknown as { alarm(): Promise<void> }).alarm().then(() => false, () => true), call && (i as unknown as AuthRpc).lookupSession({ token: w.token })]);
         spy.mockRestore();
         return { failed, alarm: await s.storage.getAlarm() };
       });
     expect(await turn("FROM _ember_replication ")).toEqual({ failed: true, alarm: null });
+    // Nor does a call that comes meanwhile, on an instance that has not looked yet.
+    await evictDurableObject(w.home);
+    expect(await turn("FROM _ember_replication ", true)).toEqual({ failed: true, alarm: null });
     const own = await turn("awake_until");
     expect(own.failed).toBe(false);
     expect(own.alarm === null || own.alarm > Date.now() + 30_000).toBe(true);
+  }, 60_000);
+
+  it("the check of another Auth shard's daily audit is no use of the object", async () => {
+    const w = await inUse();
+    const asked = async (call: (a: AuthRpc) => Promise<unknown>) => {
+      await runInDurableObject(w.home, (_i, s) => void s.storage.sql.exec("DELETE FROM _ember_replication_meta WHERE key = 'awake_until'"));
+      await evictDurableObject(w.home);
+      await call(w.home).catch(() => undefined);
+      return (await awake(w.home)) > 0;
+    };
+    expect(await asked((a) => a.queryKey({ kind: "email", key: "nobody@example.test", r: "r" }))).toBe(false);
+    expect(await asked((a) => a.lookupSession({ token: w.token }))).toBe(true);
   }, 60_000);
 
   it("no such alarm where nothing may be sent, where the generation never moved, or where no organization is", async () => {

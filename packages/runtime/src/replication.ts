@@ -41,12 +41,29 @@ export const REPLICATION_DDL = [
   `CREATE TABLE IF NOT EXISTS ${REPLICATION_TABLE} (
     seq INTEGER PRIMARY KEY AUTOINCREMENT, target TEXT NOT NULL, tbl TEXT NOT NULL, sid TEXT NOT NULL, op TEXT NOT NULL,
     doc TEXT, created_at INTEGER NOT NULL, dead INTEGER NOT NULL DEFAULT 0)`,
-  `CREATE INDEX IF NOT EXISTS ${REPLICATION_TABLE}_by_target ON ${REPLICATION_TABLE} (target, dead, seq)`,
+  // `dead` first, so that who waits is found without a look at the parked rows, which stay (`WAITING`). Before #1011 it was
+  // `(target, dead, seq)`: one index either way, so a change costs the same rows.
+  `CREATE INDEX IF NOT EXISTS ${REPLICATION_TABLE}_waiting ON ${REPLICATION_TABLE} (dead, target, seq)`,
+  `DROP INDEX IF EXISTS ${REPLICATION_TABLE}_by_target`,
   `CREATE TABLE IF NOT EXISTS ${REPLICATION_TARGETS} (
     target TEXT PRIMARY KEY, last_seq INTEGER NOT NULL DEFAULT 0, snapshot INTEGER NOT NULL DEFAULT 0,
     attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL DEFAULT 0, dead INTEGER NOT NULL DEFAULT 0,
     last_error TEXT, delivered_at INTEGER, silent INTEGER NOT NULL DEFAULT 0)`,
+  // Written only for a resync: a delivery of changes leaves `snapshot` at 0, which this index does not have.
+  `CREATE INDEX IF NOT EXISTS ${REPLICATION_TARGETS}_resync ON ${REPLICATION_TARGETS} (target) WHERE snapshot = 1`,
 ];
+/**
+ * `waiting(target)`: the targets with something to send, a resync or a change that is not parked. Every look at who is due
+ * begins here and not at the table of targets, which has a row for each organization there ever was (#1011: an alarm looks four
+ * times, twice a minute). One index seek for each target that waits, whatever the length of its queue, and none for the others.
+ */
+const WAITING = `WITH RECURSIVE
+  queued(target) AS (
+    SELECT MIN(target) FROM ${REPLICATION_TABLE} WHERE dead = 0
+    UNION ALL SELECT (SELECT MIN(r.target) FROM ${REPLICATION_TABLE} r WHERE r.dead = 0 AND r.target > queued.target) FROM queued WHERE queued.target IS NOT NULL),
+  waiting(target) AS (SELECT target FROM ${REPLICATION_TARGETS} WHERE snapshot = 1 UNION SELECT target FROM queued WHERE target IS NOT NULL)`;
+/** Their rows; `CROSS JOIN` so that SQLite takes the two in this order. */
+const WAITING_TARGETS = `waiting w CROSS JOIN ${REPLICATION_TARGETS} t ON t.target = w.target`;
 
 /** One change for one target, as the source records it. `doc`: the replicated fields (upserts). */
 export type ReplicaChange = { target: string; table: string; id: string | number; op: "upsert" | "delete"; doc?: Record<string, unknown> };
@@ -244,7 +261,7 @@ const kindOf = (t: { snapshot: number; attempts: number; silent: number }): Send
 export function nextReplicationAt(sql: SqlStorage, kind?: SendKind): number | null {
   const r = sql
     .exec(
-      `SELECT MIN(next_at) AS at FROM ${REPLICATION_TARGETS} t WHERE ${kind ? `${OF_KIND[kind]} AND` : ""} (snapshot = 1 OR EXISTS (SELECT 1 FROM ${REPLICATION_TABLE} r WHERE r.target = t.target AND r.dead = 0))`,
+      `${WAITING} SELECT MIN(next_at) AS at FROM ${WAITING_TARGETS} ${kind ? `WHERE ${OF_KIND[kind]}` : ""}`,
     )
     .toArray()[0];
   return r && r.at !== null ? Number(r.at) : null;
@@ -313,7 +330,7 @@ export async function drainReplication(storage: DurableObjectStorage, env: Ember
   // One without room is not read, so it takes no other's place. The parked ones are the last of them (but see `queue`).
   const due = (failed: boolean, limit: number, parked = false) => sql
     .exec(
-      `SELECT target, last_seq, snapshot, attempts, silent, dead FROM ${REPLICATION_TARGETS} t WHERE ${failed ? "(attempts > 0 OR silent > 0)" : "attempts = 0 AND silent = 0"} ${room("resync") ? "" : "AND snapshot = 0"} AND next_at <= ? AND (snapshot = 1 OR EXISTS (SELECT 1 FROM ${REPLICATION_TABLE} r WHERE r.target = t.target AND r.dead = 0)) ${parked ? "AND t.dead = 1" : ""} ORDER BY t.dead, next_at LIMIT ?`,
+      `${WAITING} SELECT t.target, last_seq, snapshot, attempts, silent, dead FROM ${WAITING_TARGETS} WHERE ${failed ? "(attempts > 0 OR silent > 0)" : "attempts = 0 AND silent = 0"} ${room("resync") ? "" : "AND snapshot = 0"} AND next_at <= ? ${parked ? "AND t.dead = 1" : ""} ORDER BY t.dead, next_at, t.rowid LIMIT ?`,
       now, limit,
     )
     .toArray() as Target[];
