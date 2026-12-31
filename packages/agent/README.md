@@ -529,10 +529,11 @@ is found only in the thread it is given with, so a check of the thread is enough
   that ends.
 - **Two agents that answer one prompt, and both ask for approval**: when the first one's text comes before the second
   one's result, `listUIMessages` (and `toUIMessages`) gives two UI messages, as in Convex. The first has the second call
-  still as `approval-requested`, though it was approved and ran; the second has its output, without its input. So a
-  client that reads the query itself shows a call that waits for nobody. An answer sent from there is refused ("was
-  already handled"), and nothing runs twice. `useUIMessages` joins the two messages, and shows both calls with their
-  outputs.
+  still as `approval-requested`, though it was answered; the second has its output, without its input, and a
+  `dynamic-tool` part without a name that carries the answer. So a client that reads the query itself shows a call that
+  waits for nobody. An answer sent from there is refused ("was already handled"), and nothing runs twice. Use
+  `useUIMessages`, which joins the two messages and shows both calls with their outputs. Without it, take a request as
+  open only if no later part has its `approval.id` with `approved` set.
 
 The save that ends a reply deletes its stream, in the same transaction. The hooks read messages and streams by two
 queries, and show a reply once and never shorter than it was, whichever of the two answers first, also after a reconnect.
