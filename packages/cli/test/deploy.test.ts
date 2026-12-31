@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { defineApp, v } from "@freecorps/ember-server";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { projectFrom, validateConfig, type EmberConfigFile } from "../src/config.ts";
 import { buildMetadata, deploy, desiredExports, loadDeployments, MigrationRefusedError, MissingEnvError, missingEnv, NEW_MODULE_REGISTRY_DEFAULT_DATE, planDeploy, waitForShards, workerCompatibilityFlags, workerForm, workerObservability, type DeployOptions, type ShardStatus } from "../src/deploy/index.ts";
 import { TMP } from "./helpers.ts";
@@ -474,6 +474,94 @@ describe("ember deploy (mocked Cloudflare API)", () => {
     expect(err.message).toMatch(/global:main: MigrationRefused: messages\.mandatory/);
 
     await expect(run(cf.fetchImpl, { wait: true, adminToken: "" })).rejects.toThrow(/admin token/);
+  });
+
+  it("the token of the environment's own variable goes up before EMBER_ADMIN_TOKEN (#1076)", async () => {
+    const uploaded = async () => {
+      const cf = fakeCloudflare({ exists: true, classes: ["Shard", "System"] });
+      await run(cf.fetchImpl);
+      return cf.calls.find((c) => c.path.endsWith("/versions"))!.metadata.bindings.find((b: { name: string }) => b.name === "EMBER_ADMIN_TOKEN")?.text;
+    };
+    try {
+      vi.stubEnv("EMBER_ADMIN_TOKEN", "any");
+      expect(await uploaded()).toBe("any");
+      vi.stubEnv("EMBER_ADMIN_TOKEN__PROD", "live");
+      expect(await uploaded()).toBe("live");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  describe("--wait and the version of the code (#1142)", () => {
+    const V = prebuilt.schemaVersion;
+    /** Status answers, one a poll (the last one again and again): the version of the Worker, and of `global:main`. The schema is the new one in all. */
+    const answers = (polls: Array<[worker: string | undefined, shard: string | undefined, over?: Partial<ShardStatus>]>) => {
+      let n = 0;
+      const fetch = (async () => {
+        const [worker, shard, over] = polls[Math.min(n++, polls.length - 1)]!;
+        const s: ShardStatus = { shard: "global:main", expectedVersion: V, ...(shard ? { codeVersion: shard } : {}), schemaVersion: V, ready: true, staged: [], migrationError: null, lastMigrationError: null, version: 1, databaseSize: 1, ...over };
+        return Response.json({ ok: true, expectedVersion: V, ...(worker ? { codeVersion: worker } : {}), shards: [s] });
+      }) as unknown as typeof globalThis.fetch;
+      return { fetch, asked: () => n };
+    };
+    const waits = async (polls: Parameters<typeof answers>[0], active: string | null = null) => {
+      const a = answers(polls);
+      const lines: string[] = [];
+      let t = 0;
+      const end = await waitForShards({ url: "https://x.workers.dev", adminToken: "t", expectedVersion: V, code: { version: "new-version", active: async () => active }, fetch: a.fetch, sleep: async () => {}, now: () => t++, timeoutMs: 10, log: (l) => lines.push(l) }).then(() => "ready", (e: Error) => e.message);
+      return { end, asked: a.asked(), lines: lines.join("\n") };
+    };
+
+    it("goes on until the Worker and the shard both run what was uploaded, though the schema is the same", async () => {
+      const r = await waits([["old-version", "old-version"], ["new-version", "old-version"], ["new-version", undefined], ["new-version", "new-version"]]);
+      expect([r.end, r.asked]).toEqual(["ready", 4]);
+      expect(r.lines).toContain("waiting for the new version to serve requests (version old-vers still live)");
+      expect(r.lines).toContain("global:main: still runs the code of version old-vers");
+      expect(r.lines).toContain("global:main: still runs the code of an older version");
+      expect((await waits([["new-version", "old-version"]])).end).toBe("Timed out waiting for shards (global:main): global:main: still runs the code of version old-vers");
+    });
+
+    it("a runtime that does not say its version is waited for by its schema alone, as before", async () => {
+      expect(await waits([[undefined, undefined]])).toMatchObject({ end: "ready", asked: 1 });
+    });
+
+    it("a version that came after it has its code too: a secret written since makes one", async () => {
+      expect(await waits([["with-a-secret", "with-a-secret"]], "with-a-secret")).toMatchObject({ end: "ready", asked: 1 });
+    });
+
+    it("what a shard on the older code refused is not this deploy's refusal", async () => {
+      const refused = { ready: false, migrationError: { at: 1, fromVersion: "x", toVersion: V, code: "MigrationRefused", message: "no" } };
+      expect(await waits([["new-version", "old-version", refused], ["new-version", "new-version"]])).toMatchObject({ end: "ready", asked: 2 });
+      expect((await waits([["new-version", "new-version", refused]])).end).toMatch(/Schema migration refused on 1 shard/);
+    });
+
+    /** `ember deploy --wait` over a Worker whose list of deployments has `active` once the new one is out. */
+    const deployed = async (polls: Parameters<typeof answers>[0], o: Partial<DeployOptions> = {}, listed = ["old-version"]) => {
+      const cf = fakeCloudflare({ exists: true, classes: ["Shard", "System"] });
+      const a = answers(polls);
+      let out = false;
+      const fetchImpl = (async (input: any, init?: RequestInit) => {
+        const u = new URL(String(input));
+        if (u.hostname.endsWith("workers.dev")) return a.fetch(input, init);
+        if (init?.method === "POST" && u.pathname.endsWith("/deployments")) out = true;
+        else if (out && u.pathname.endsWith("/deployments")) return Response.json({ success: true, errors: [], result: { deployments: [{ versions: [{ version_id: listed.length > 1 ? listed.shift() : listed[0], percentage: 100 }] }] } });
+        return cf.fetchImpl(input, init);
+      }) as typeof fetch;
+      const sleep = async () => {
+        if (a.asked() > 5) throw new Error("--wait still waits after 5 answers");
+      };
+      await run(fetchImpl, { adminToken: "tok", wait: true, sleep, ...o });
+      return a.asked();
+    };
+
+    it("a deploy asks for the version it uploaded, and does not take the one before it for a later one while the list lags", async () => {
+      expect(await deployed([["new-version", "old-version"], ["new-version", "new-version"]])).toBe(2);
+      expect(await deployed([["later", "later"]], {}, ["old-version", "later"])).toBe(2);
+    });
+
+    it("a gradual deploy compares no version: its shards may stay on the one before", async () => {
+      expect(await deployed([["old-version", "old-version"]], { gradual: 10 })).toBe(1);
+    });
   });
 
   it("waitForShards: admin disabled, wrong token and timeout are errors", async () => {

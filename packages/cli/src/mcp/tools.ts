@@ -9,7 +9,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { limitWarnings, queryFunctionStats, type FunctionStats } from "@freecorps/ember-dashboard/metrics-sql";
 import { codegen as runCodegen, type CodegenResult, type FunctionManifest } from "../codegen/index.ts";
 import { sourcesHash } from "../codegen/current.ts";
-import { envConfig, resolveEnv, workerName, type Project } from "../config.ts";
+import { adminTokenOf, envConfig, resolveEnv, workerName, type Project } from "../config.ts";
 import { CfClient, resolveToken } from "../deploy/cf.ts";
 import { DEFAULT_METRICS_DATASET } from "../deploy/plan.ts";
 import { devUrl } from "../dev.ts";
@@ -90,8 +90,8 @@ const sameList = (a: readonly string[], b: readonly string[]) => a.length === b.
 export function emberTools(o: EmberMcpOptions): McpTool[] {
   const { project } = o;
   const gen = o.codegen ?? runCodegen;
-  const adminToken = () => {
-    const t = o.adminToken ?? process.env.EMBER_ADMIN_TOKEN;
+  const adminToken = (env?: string) => {
+    const t = adminTokenOf(env, o.adminToken);
     if (!t) throw new ToolError("This tool calls the project's admin endpoints: start the MCP server with EMBER_ADMIN_TOKEN set (for the local `ember dev`, start it with the same EMBER_ADMIN_TOKEN).");
     return t;
   };
@@ -149,7 +149,7 @@ export function emberTools(o: EmberMcpOptions): McpTool[] {
       }
     }
     try {
-      return { env: name, url: resolveBaseUrl(project, { env: name }), local: false, adminToken: adminToken(), headers: { [EXPECT_ENV_HEADER]: name } };
+      return { env: name, url: resolveBaseUrl(project, { env: name }), local: false, adminToken: adminToken(name), headers: { [EXPECT_ENV_HEADER]: name } };
     } catch (e) {
       throw new ToolError((e as Error).message);
     }

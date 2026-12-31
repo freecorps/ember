@@ -423,6 +423,25 @@ export function targetEnv(project: Project, env: string | undefined, command: st
 }
 
 /**
+ * The shell variable with the admin token of one environment: `EMBER_ADMIN_TOKEN__` + its name upper-cased, `-` as `_` (`preview-feat-x`:
+ * `EMBER_ADMIN_TOKEN__PREVIEW_FEAT_X`), as the dashboard names its token of a Worker (`adminTokenKey`). A name has no `_` of its own
+ * (`NAME`), so no two environments share a variable.
+ */
+export const adminTokenVar = (env: string): string => `EMBER_ADMIN_TOKEN__${env.toUpperCase().replaceAll("-", "_")}`;
+
+/**
+ * The admin token of a command: the one given (`--admin-token`), else the environment's own variable, else EMBER_ADMIN_TOKEN. `env`: the
+ * environment the command names or takes by itself; none when it acts on `ember dev` or on an address alone. A variable of the environment
+ * that is empty (a secret that CI does not have) is an error: the token of another environment must not go there in its place (#1076).
+ */
+export function adminTokenOf(env: string | null | undefined, given?: string): string | undefined {
+  if (given !== undefined) return given;
+  const own = env ? process.env[adminTokenVar(env)] : undefined;
+  if (own === "") throw new ConfigError(`${adminTokenVar(env!)} is set and empty: give it the admin token of "${env}", or unset it to use EMBER_ADMIN_TOKEN`);
+  return own ?? process.env.EMBER_ADMIN_TOKEN;
+}
+
+/**
  * Ephemeral preview environments (`ember deploy --preview <branch>`): `preview-<slug>`, never declared in ember.json,
  * derived from `environments.preview` (vars, account, auth overrides but its `url`, limits, placement). Every resource
  * name derives from the environment (`ember-<project>-preview-<slug>`: the Worker, its Durable Objects, R2 bucket,

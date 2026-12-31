@@ -12,7 +12,7 @@ import { deployOrigins, originsOf } from "../origins.ts";
 import { embeddedJwksNote, embeddedJwksOf, type JwksAnswer } from "../auth-jwks.ts";
 import { buildWorker, dueRuntimeProblem, globalRuntimeProblem, projectionRuntimeProblem, projectionsOf, retainRuntimeProblem, runtimeAdminHost, runtimeVersion, type WorkerBuild, type WorkerModule } from "../build.ts";
 import { codegen, storesBlobs } from "../codegen/index.ts";
-import { authSettings, isDerivedPreview, queuePartitions, resolveDirectory, resolveEnv, SESSION_LOOKUP_SECRET_DEFAULT, workerName, workersDevAdminOnly, workerSettings, type Project } from "../config.ts";
+import { adminTokenOf, authSettings, isDerivedPreview, queuePartitions, resolveDirectory, resolveEnv, SESSION_LOOKUP_SECRET_DEFAULT, workerName, workersDevAdminOnly, workerSettings, type Project } from "../config.ts";
 import { CfClient, CloudflareApiError, listed, resolveToken, UnlistedError } from "./cf.ts";
 import { createR2Credentials, ensureFilesResources, filesBucketName, filesQueueName, wireFilesQueue, type FilesState } from "./files.ts";
 import { componentQueues, deleteComponentQueues, ensureComponentQueues, loadComponentQueueState, queueBindings, saveComponentQueueState, wireComponentQueues } from "./queues.ts";
@@ -427,7 +427,7 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
   const ai = planAiResources(prepared.schema ?? { tables: {} }, c.project, env.name);
   const hasAi = ai.vectorize.length + ai.aiSearch.length > 0;
   const aiPrune = hasAi || loadAiState(project, env.name).length > 0;
-  const adminToken = opts.adminToken ?? process.env.EMBER_ADMIN_TOKEN ?? undefined;
+  const adminToken = adminTokenOf(env.name, opts.adminToken);
   const wait = opts.wait === true ? {} : opts.wait || undefined;
   if (wait && !adminToken && !opts.dryRun) throw new Error("--wait needs an admin token: set EMBER_ADMIN_TOKEN (or pass --admin-token).");
   // An explicit --url for --wait is checked before the upload, not after it. A dry run sends nothing.
