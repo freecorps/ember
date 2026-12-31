@@ -314,8 +314,8 @@ export class SqliteBackend implements OfflineBackend {
   /**
    * After `clear()`, where the file of a shard stays: SQLite overwrites nothing that it deletes, so the text of the rows is in the bytes of the
    * file still. The full-text indexes are made anew (a deleted row leaves its words in them), then `VACUUM` writes the database without its free
-   * pages, and the checkpoint cuts the WAL to nothing. It costs by what is left, which is nothing: 10 ms after 40,000 rows, and a few pages of
-   * the disk. (`secure_delete` instead makes the commit itself write more, so that `clear()` fails on a disk with less room, and leaves those words.)
+   * pages, and the checkpoint cuts the WAL to nothing. It costs by what is left: 10 ms after 40,000 rows where that is
+   * nothing, but the rows of a table that left the schema, or of another storage in the same file, are written again by each `clear()`. (`secure_delete` instead makes the commit itself write more, so that `clear()` fails on a disk with less room, and leaves those words.)
    * A rollback journal gets the old pages, and `PERSIST`, or a connection with `locking_mode = EXCLUSIVE`, leaves them in it, as does a connection in
    * `MEMORY` mode with the journal of one before it: so all of it is done in `TRUNCATE` mode, and then the mode is as it was.
    * It deletes no file and takes no shard off the list. Never throws: the rows are gone from every query, and what fails now (a full disk, the file
