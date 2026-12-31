@@ -20,6 +20,8 @@ with a comment that says its rule in full: read that before you change it.
    does not count.
 5. **The work grows with the app, not with its square.** A rule asks `Analysis`'s index for the references of a name (`named`, `refsOf`), and never walks the
    project for each function. `test/migrate-scale.test.ts` counts walks and symbol lookups on two sizes of an app.
+   A question that goes from a function to those it calls keeps its answers, or its work doubles with each step. In a circle an answer may hold only for the
+   way that led there: `Analysis.hashStays` says which it keeps, and why.
 6. **It fails on one file, not on the app.** `Analysis.at` says which file a throw is about, and `left-out.ts` starts again without it.
 
 ## Where to start
