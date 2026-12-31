@@ -122,6 +122,7 @@ through a custom domain (`ember domains add`) or a server of yours with a servic
 - Another project that signs in with this one (SSO) must have `auth.from` as a URL: by name it is resolved to the `workers.dev` address. The deploy
   stops, and says which, when one in service was.
 - Files served by the Worker (no R2 credentials) get relative URLs, which the client joins to its own. If you need them absolute, set the var `EMBER_PUBLIC_URL`.
+  The var `EMBER_FILES_MODE: "proxy"` serves them so though the deploy could make R2 credentials: it makes none then, and leaves those that are there.
 - A preview environment has only its `workers.dev` address: give `environments.preview` its own `"workersDev": "public"`.
 - It needs a runtime of the same release. A version from before the setting answers everything: during a `--gradual` deploy, or put back in
   service outside `ember deploy`. So does the Worker after you rename the account's `workers.dev` subdomain, until the next deploy.

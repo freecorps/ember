@@ -560,12 +560,15 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
     // Any generation counts (`ember keys rotate --files` adds EMBER_STORAGE_SECRET_R<n> and may drop generation 0).
     if (!(current.secrets ?? []).some((n) => /^EMBER_STORAGE_SECRET(_R\d+)?$/.test(n))) secrets.EMBER_STORAGE_SECRET = randomBytes(32).toString("base64url");
     let credentials: FilesCreds = "none";
+    // `EMBER_FILES_MODE: "proxy"` in the environment's `vars`: the Worker signs with no credential, so none is made (#1076). One it already has
+    // stays, for a deploy without the variable; an environment that never had one gets it then.
+    const proxied = vars.EMBER_FILES_MODE === "proxy";
     const envKey = process.env.EMBER_R2_ACCESS_KEY_ID;
     const envSecret = process.env.EMBER_R2_SECRET_ACCESS_KEY;
     let creds = opts.r2Credentials ?? (envKey && envSecret ? { accessKeyId: envKey, secretAccessKey: envSecret } : undefined);
     if (creds) credentials = "provided";
     else if (has("EMBER_R2_ACCESS_KEY_ID") && has("EMBER_R2_SECRET_ACCESS_KEY")) credentials = "kept";
-    else if (client) {
+    else if (client && !proxied) {
       creds = (await createR2Credentials(client, filesNames!.bucket, worker)) ?? undefined;
       if (creds) credentials = "created";
     }
@@ -993,9 +996,10 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
       log(`  warning: auth.sessionLookup is on but ${worker} has no ${secret}: sensitive calls are refused until \`ember env set ${secret} --env ${env.name}\``);
     }
   }
-  const filesMode: "s3" | "proxy" = filesCreds === "none" ? "proxy" : "s3";
+  const filesProxied = input.vars?.EMBER_FILES_MODE === "proxy";
+  const filesMode: "s3" | "proxy" = filesProxied || filesCreds === "none" ? "proxy" : "s3";
   if (filesOn) {
-    log(`  files: ${filesMode === "s3" ? `presigned R2 URLs (S3 credentials ${filesCreds})` : "proxy mode (no S3 credentials: set EMBER_R2_ACCESS_KEY_ID/EMBER_R2_SECRET_ACCESS_KEY for presigned URLs)"}`);
+    log(`  files: ${filesMode === "s3" ? `presigned R2 URLs (S3 credentials ${filesCreds})` : filesProxied ? `proxy mode (EMBER_FILES_MODE in ember.json; S3 credentials ${filesCreds}${filesCreds === "none" ? "" : ", not used"})` : "proxy mode (no S3 credentials: set EMBER_R2_ACCESS_KEY_ID/EMBER_R2_SECRET_ACCESS_KEY for presigned URLs)"}`);
   }
   let filesState: FilesState | null = null;
   let aiState: AiState | null = null;

@@ -343,6 +343,30 @@ describe("ember deploy: files resources (mocked)", () => {
     expect(r.files).toMatchObject({ mode: "s3", credentials: "created" });
   });
 
+  it("EMBER_FILES_MODE=proxy: no credential is made, one the Worker has stays, and direct mode gets one again (#1076)", async () => {
+    const proxied = projectFrom(root, { ...config, environments: { prod: { vars: { EMBER_FILES_MODE: "proxy" } } } });
+    const deployed = async (p: typeof project, secrets: string[]) => {
+      const cf = fakeCloudflare({ workerExists: true, bucket: true, queue: true, consumer: true, notification: true, canCreateTokens: true, secrets: ["EMBER_STORAGE_SECRET", ...secrets] });
+      const lines: string[] = [];
+      const r = await deploy(p, { env: "prod", token: "t", fetch: cf.fetchImpl, prebuilt, registry: false, log: (l) => lines.push(l) });
+      const { bindings, keep_bindings } = cf.calls.find((c) => c.method === "POST" && c.path === "/workers/scripts/ember-pics-prod/versions")!.metadata;
+      return {
+        files: [r.files!.mode, r.files!.credentials],
+        tokens: cf.calls.filter((c) => c.path.startsWith("/tokens")).map((c) => c.method),
+        sent: bindings.map((b: { name: string }) => b.name).filter((n: string) => /^EMBER_R2_.*KEY/.test(n)),
+        kept: keep_bindings.includes("secret_text"),
+        deleted: cf.calls.filter((c) => c.method === "DELETE").length,
+        said: lines.find((l) => l.includes("proxy mode")),
+      };
+    };
+    const KEYS = ["EMBER_R2_ACCESS_KEY_ID", "EMBER_R2_SECRET_ACCESS_KEY"];
+    expect(await deployed(proxied, [])).toEqual({ files: ["proxy", "none"], tokens: [], sent: [], kept: true, deleted: 0, said: "  files: proxy mode (EMBER_FILES_MODE in ember.json; S3 credentials none)" });
+    expect(await deployed(proxied, KEYS)).toEqual({ files: ["proxy", "kept"], tokens: [], sent: [], kept: true, deleted: 0, said: "  files: proxy mode (EMBER_FILES_MODE in ember.json; S3 credentials kept, not used)" });
+    // Back to direct mode: the kept one signs again, and an environment without one gets its own.
+    expect(await deployed(project, KEYS)).toMatchObject({ files: ["s3", "kept"], tokens: [], sent: [] });
+    expect(await deployed(project, [])).toMatchObject({ files: ["s3", "created"], tokens: ["GET", "POST"], sent: KEYS });
+  });
+
   it("dry run lists the files steps without API calls", async () => {
     const lines: string[] = [];
     const r = await deploy(project, { env: "prod", dryRun: true, prebuilt, registry: false, log: (l) => lines.push(l) });

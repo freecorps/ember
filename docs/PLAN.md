@@ -251,7 +251,7 @@ Implemented ✅ (details in `docs/design/contracts.md`, section "Files"; real E2
 - **`ember deploy`** (`resources.files`) idempotently creates and configures:
   - the `ember-<project>-<env>` bucket with CORS and lifecycle;
   - the queue, consumer, and event notifications;
-  - `EMBER_STORAGE_SECRET` and S3 credentials, taken from environment (`EMBER_R2_ACCESS_KEY_ID` / `EMBER_R2_SECRET_ACCESS_KEY`), preserved if already present, or minted from a bucket-scoped API token when the Cloudflare token allows it (wrangler's OAuth token does not).
+  - `EMBER_STORAGE_SECRET` and S3 credentials, taken from environment (`EMBER_R2_ACCESS_KEY_ID` / `EMBER_R2_SECRET_ACCESS_KEY`), preserved if already present, or minted from a bucket-scoped API token when the Cloudflare token allows it (wrangler's OAuth token does not) and `EMBER_FILES_MODE` is not `proxy`.
 - **Client:** `client.files.upload(blob | bytes, {shard, mutation})` uses only `fetch` (browser and RN), switches to multipart above 32 MiB, and calls `confirm`.
 - **Offline:** files download on demand and are cached (Expo FileSystem or OPFS). Preloading is optional and explicit.
 
