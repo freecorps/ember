@@ -6028,6 +6028,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // Outside of the transaction, and before each one that may delete a file: the engine notices what 0.11 left once, at its first call, and that
     // may have been in a transaction that was rolled back (an import's call, a job).
     this.importNow();
+    // A commit of the same turn changed a file, and the version is about to go past the mark (file-changes.ts).
+    if (this.filesUntold) this.flushMovedRows();
     return this.driver.guard.commit((this.version + 1) % ringSize(this.cfg), fn);
   }
 
@@ -6504,8 +6506,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    */
   private filesMoved(ids: readonly string[], version: number): void {
     for (const id of ids) this.rowMoved(FILES_TABLE, id);
+    if (ids.length) this.filesUntold = true;
     this.fileChanges.changed(version);
   }
+  /** Files are in `movedRows`. */
+  private filesUntold = false;
   private readonly fileChanges = new FileChanges({
     getMeta: (k) => this.getMeta(k),
     setMeta: (k, v) => this.setMeta(k, v),
@@ -6515,6 +6520,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private flushMovedRows(): void {
     const rows = [...this.movedRows.values()];
     this.movedRows.clear();
+    this.filesUntold = false;
     // (Also what a nested query read of them, which no subscription may have now.)
     if (rows.length) this.memoGen++;
     if (!rows.length || (!this.queries.size && !this.gates.size)) return;
