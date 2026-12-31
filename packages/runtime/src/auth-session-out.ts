@@ -141,6 +141,9 @@ export function auditSessions(sql: StorageSql, src: SessionSource, target: strin
   return { sent: users.length, next: users.length === limit ? { after: Number(users.at(-1)!.pseq), until, ...(from === 0 ? { all: true } : {}) } : null };
 }
 
+/** Whether `pruneSessions` has anything to do: one index seek. */
+export const sessionsToPrune = (sql: StorageSql, now: number): boolean => sql.exec(`SELECT 1 FROM "${SESSION_SEV_TABLE}" WHERE "gone_at" IS NOT NULL AND "gone_at" < ? LIMIT 1`, now - SESSION_GONE_MS).toArray().length > 0;
+
 /**
  * The deleted users past their retention go, but for the last row to a target: the next one's `prev` is read from it, and
  * a lower one would tell that app shard this numbering went back. It is looked at again a retention later.

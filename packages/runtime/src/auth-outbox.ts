@@ -15,14 +15,15 @@ import { guarded, GUARD_DDL } from "@freecorps/ember-server/turn-guard";
 import { alarmTime } from "./alarm-time.ts";
 import { authReplicaReader, replicaTablesOfSpec, type AuthReplicaSpec } from "./auth-replicas.ts";
 import { getEmberConfig, isValidShardName, type EmberEnv, type ReplicationSourceRpc } from "./config.ts";
-import { drainReplication, ensureReplicationTables, nextReplicationAt, REPLICATION_META, replicationOutbox, replicationTargets, replicationWaits, requestSnapshot, resyncRestored, type ReplicationOptions, type ReplicationOutbox, type ReplicationTargetRow } from "./replication.ts";
+import { drainReplication, ensureReplicationTables, nextReplicationAt, REPLICATION_META, REPLICATION_TARGETS, replicationOutbox, replicationTargets, replicationWaits, requestSnapshot, resyncRestored, type ReplicationOptions, type ReplicationOutbox, type ReplicationTargetRow } from "./replication.ts";
 import type { Shard } from "./shard.ts";
+import { stayAwake } from "./stay-awake.ts";
 import { holdWhileAlone, keepOpen, OPEN_SENDS, openUntil, SEND_WAIT_MS, settled, within, type Late, type OpenSends } from "./slow-sends.ts";
 import { shardStub, singletonStub } from "./stubs.ts";
 import { announceLineage, ANNOUNCE_PAGE, APP_SYNC, AUDIT_PAGE, auditUsers, drainTargets, lastOutboxSeq, outboxDDL, plainUser, PROFILE_QUEUE, recordSync, SYNC_OUT_DDL, type AppSyncRead, type AppSyncShard, type AuditCursor, type AuditPage, type DrainPace, type LineageEnd, type OutQueue } from "./auth-sync-out.ts";
 import { LINEAGE_EPOCH, type InboxAnswer, type InboxLineage, type LineageWhy, type SyncRowArgs } from "./auth-inbox.ts";
 import type { ResyncReason, SessionRowArgs } from "./auth-session-inbox.ts";
-import { auditSessions, convertSessions, pruneSessions, resyncSessions, SESSION_CONVERT_PAGE, SESSION_EVENTS, SESSION_JOURNAL_TABLE, SESSION_OUT_DDL, SESSION_OUTBOX, SESSION_QUEUE, SESSION_SEV_TABLE, type SessionSource } from "./auth-session-out.ts";
+import { auditSessions, convertSessions, pruneSessions, resyncSessions, sessionsToPrune, SESSION_CONVERT_PAGE, SESSION_EVENTS, SESSION_JOURNAL_TABLE, SESSION_OUT_DDL, SESSION_OUTBOX, SESSION_QUEUE, SESSION_SEV_TABLE, type SessionSource } from "./auth-session-out.ts";
 import { recordLineageEvent } from "./metrics.ts";
 import { knownShardKinds } from "./shard-name.ts";
 
@@ -606,6 +607,24 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
     const cur = await storage.getAlarm();
     if (cur === null || cur > at) await storage.setAlarm(alarmTime(at));
   };
+  /** #1011: while the object is in use, an alarm keeps the platform from moving its bookmark's generation. */
+  const awake = stayAwake({
+    meta: (sql) => (ensureMeta(sql), META),
+    armAt,
+    worth(sql) {
+      const movedOnce = (gen: unknown) => parseInt(String(gen), 16) > 0;
+      const holds = (table: string) => sql.exec(`SELECT 1 FROM "${table}" LIMIT 1`).toArray().length > 0;
+      if (reader) {
+        ensureReplication(sql);
+        if (movedOnce(sql.exec(`SELECT value FROM ${META} WHERE key = ?`, GENERATION).toArray()[0]?.value) && holds(REPLICATION_TARGETS)) return true;
+      }
+      const lanes = [sessionsReady.has(sql) && SESSIONS, isShardedAuth(sql) && isEnabled() && PROFILE];
+      return lanes.some((lane) => {
+        const stored = lane ? readLineage(sql, lane) : null;
+        return lane && stored && "epoch" in stored && movedOnce(stored.gen) && holds(lane.queue.sev);
+      });
+    },
+  });
   /** Journal rows waiting (or a bootstrap not done): wake up when the conversion may run. */
   const armForJournal = async (storage: DurableObjectStorage) => {
     const { sql } = dbOf(storage);
@@ -634,7 +653,8 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
       console.warn(`ember: auth replication (${sourceOf(sql)}): the bookmark generation went from ${gen.from} to ${gen.to}, so this object may have been restored to an earlier time: resyncing ${n} organization shards`);
     }
     replicaConversion.run(sql, () => {
-      transaction(() => reader!.bootstrap(sql));
+      // (Not begun for nothing: this turn runs twice a minute while the object is in use, and a transaction that writes costs 2 rows.)
+      if (!bootstrapped(sql)) transaction(() => reader!.bootstrap(sql));
       // Journal → outbox in bounded transactions (each one atomic: journal rows out, outbox rows in).
       for (let i = 0; i < 20 && transaction(() => reader!.convert(sql)) > 0; i++);
     });
@@ -694,7 +714,8 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
     sessionConversion.run(sql, () => {
       for (let i = 0; i < 20 && transaction(() => convertSessions(sql, src, Date.now())) === SESSION_CONVERT_PAGE; i++);
     });
-    transaction(() => pruneSessions(sql, Date.now()));
+    const now = Date.now();
+    if (sessionsToPrune(sql, now)) transaction(() => pruneSessions(sql, now));
     const manifest = getEmberConfig().schema.manifest;
     const r = await deliverLane<SessionRowArgs>(SESSIONS, storage, env, {
       self: src.self,
@@ -970,6 +991,17 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
       console.error("ember: auth outbox: the alarm for what a call wrote could not be set (it waits for the next call or start)", e);
     }
   };
+  /** #1011: the end of a call, for `stay-awake.ts`; and of the alarm's own work. Never the failure of either. */
+  const keepAwake = async (o: { ctx: DurableObjectState }, what: "called" | "alarmed") => {
+    try {
+      const { storage } = o.ctx;
+      // Not where the alarm may send nothing: it sets its own there, minutes apart (`alarmOnce`), or none.
+      const held = o as { [AUTH_STOPPED]?: () => string | null; [AUTH_FIELDS]?: () => Promise<void> | null };
+      if (!held[AUTH_STOPPED]?.() && !held[AUTH_FIELDS]?.()) await awake[what](storage, dbOf(storage).sql);
+    } catch (e) {
+      console.error("ember: auth outbox: the alarm that keeps the object awake could not be set (the next call sets it)", e);
+    }
+  };
 
   /** The Auth class's "my alarm has work" method (`@freecorps/ember-auth`'s `OWN_ALARM`, the same registered symbol). */
   const OWN_ALARM = Symbol.for("ember.auth.ownAlarm");
@@ -1116,6 +1148,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
           // Org data written since the replication turn ended: by that alarm (D-94's backfill), or by a request while it
           // ran, which leaves an alarm already due as it is, and that alarm then replaces it with its own next one (#584).
           if (reader && hasWork) await armForJournal(storage);
+          await keepAwake(this, "alarmed");
           // Still out: the app shards slower than a second, and a waiting snapshot's asks (one per home, each bounded),
           // which never hold the turns above (re-check C m-1). The alarm stays open for them until something is due
           // (#597): the next alarm waits for this one to end, and so does what it would deliver.
@@ -1308,7 +1341,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
           value: function (this: Base, ...a: unknown[]) {
             const r = orig.apply(this, a);
             // A method that answers at once is the object's own helper: the call it serves looks when it ends.
-            return r instanceof Promise ? r.finally(() => armForWrites(this)) : r;
+            return r instanceof Promise ? r.finally(() => armForWrites(this).then(() => keepAwake(this, "called"))) : r;
           },
         });
       }

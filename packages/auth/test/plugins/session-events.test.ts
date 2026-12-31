@@ -415,6 +415,30 @@ describe.each(HOSTS)("$name", (h) => {
     }
   });
 
+  it("in use, an Auth object that has app shards to tell of a restore is kept awake for each queue alone, once its generation moved (#1011)", async () => {
+    const u = await signUp(h);
+    const stub = authOf(h, homeOf(h, u.userId));
+    await got(SHARD, u.userId, 1);
+    await drained(h, homeOf(h, u.userId));
+    /** Whether a call sets the time, with each lineage minted under the generation `gens` says. */
+    const kept = async (gens: Record<string, string>) => {
+      await evictDurableObject(stub);
+      return inDO(stub, async (i, s) => {
+        await s.blockConcurrencyWhile(async () => {});
+        const q = s.storage.sql;
+        const was = q.exec(`SELECT key, value FROM _ember_replication_meta WHERE key IN ('session_epoch', 'outbox_epoch')`).toArray();
+        const put = (key: unknown, value: unknown) => void q.exec(`UPDATE _ember_replication_meta SET value = ? WHERE key = ?`, String(value), String(key));
+        for (const r of was) put(r.key, JSON.stringify({ ...JSON.parse(String(r.value)), gen: gens[String(r.key)] ?? "00000000" }));
+        await (i as unknown as { lookupSession(q: { token: string }): Promise<unknown> }).lookupSession({ token: u.json.token });
+        for (const r of was) put(r.key, r.value);
+        return q.exec(`DELETE FROM _ember_replication_meta WHERE key = 'awake_until' RETURNING 1`).toArray().length > 0;
+      });
+    };
+    expect(await kept({})).toBe(false);
+    expect(await kept({ session_epoch: "00000001" })).toBe(true);
+    expect(await kept({ outbox_epoch: "00000001" })).toBe(h.n > 1);
+  });
+
   // Last: the generation it fakes is over with its instance, which every queue then takes for a restore too.
   it("the Auth object restored: the session events' queue notices by itself, the app gets the sessions as they are, and what follows applies", async () => {
     const u = await signUp(h);
