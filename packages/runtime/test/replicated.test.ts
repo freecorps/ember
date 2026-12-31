@@ -706,6 +706,39 @@ describe(".replicated() source (global:main)", () => {
       });
     });
 
+    it("a rollback to a version that does not keep what it sent, and a new deploy: a target that has more tells it, so no copy", async () => {
+      await world(async (w) => {
+        w.fx("one");
+        await w.settle();
+        const sent = () => w.driver.exec("SELECT v FROM _ember_bcast_meta WHERE k = 'sent'").rows[0]!.v as string;
+        const kept = sent();
+        w.fx("by the earlier version");
+        await w.settle();
+        w.fx("and one that it could not confirm");
+        await w.diesUnconfirmed();
+        w.driver.exec("UPDATE _ember_bcast_meta SET v = ? WHERE k = 'sent'", kept);
+        w.restart();
+        w.fx("next");
+        await w.settle();
+        expect([w.same(), w.copies(), sent()]).toEqual([yes, [], String(w.seq())]);
+      });
+    });
+
+    it("a copy counts as sent, a parked target's too", async () => {
+      await world(async (w) => {
+        const sent = () => Number(w.driver.exec("SELECT v FROM _ember_bcast_meta WHERE k = 'sent'").rows[0]!.v);
+        const lasts = () => broadcastStatus(w.driver).targets.map((t) => t.last_seq);
+        for (let i = 0; i < 3; i++) w.plan(`p${i}`);
+        resyncAllTargets(w.driver, schema.manifest);
+        await w.settle();
+        expect([lasts(), sent()]).toEqual([[4, 4, 4], 4]);
+        w.plan("one");
+        w.driver.exec("UPDATE _ember_bcast_targets SET snapshot = 1, dead = 1, next_at = 0");
+        await (await w.drain()).parked;
+        expect([lasts(), sent()]).toEqual([[5, 5, 5], 5]);
+      });
+    });
+
     it("a `global:main` of a version that did not keep what it sent, and stopped before it wrote that its targets had it: no copy", async () => {
       await world(async (w) => {
         w.fx("one");

@@ -77,11 +77,12 @@ export const replicatedSet = (m: Pick<SchemaManifest, "tables">): ReadonlySet<st
 
 /** What this start of the object knows (#853). A restore of the object starts it again. */
 interface Start {
-  /** The log's last number then. */
-  began: number;
-  /** No object before this one sent a target a row above it: `SENT` then, or the log's last number where a version before it ran. */
+  /**
+   * No object before this one sent a target a row above it: `SENT` then, or the log's last number if a version that does not
+   * keep it ran last. No `last_seq` was above it.
+   */
   from: number;
-  /** `SENT` now. Null: a version before it ran, and the first turn writes `from`. */
+  /** `SENT` now. Null: not kept, or not by the last version that ran, and the first turn writes `from`. */
   sent: number | null;
   /**
    * The last row of each delivery of this start that a target has not confirmed. A delivery is applied whole or not at all, so
@@ -94,19 +95,24 @@ interface Start {
   askedAll: boolean;
 }
 const starts = new WeakMap<Db, Start>();
-/** The meta row with a number that no row sent to a target is above. Written before the first of them goes out, once a turn as a rule. */
+/**
+ * The meta row with a number that no row sent to a target is above, and no target's `last_seq`. Written before the first new
+ * row of a turn goes out, and before a copy counts: once a turn as a rule.
+ */
 const SENT = "sent";
 /** Taken before the first row of this start, by its first commit or turn. */
 function startOf(db: Db): Start {
   let s = starts.get(db);
   if (!s) {
     const v = rows(db, `SELECT v FROM ${BROADCAST_META} WHERE k = '${SENT}'`)[0]?.v;
-    const began = currentSeq(db);
-    starts.set(db, (s = { began, from: v === undefined ? began : Number(v), sent: v === undefined ? null : Number(v), tried: new Map(), copying: new Set(), askedAll: false }));
+    // A target that has more: an earlier version ran since (a rollback), so the number says nothing of what that one sent.
+    const sent = v === undefined || rows(db, `SELECT 1 AS x FROM ${BROADCAST_TARGETS} WHERE last_seq > ? LIMIT 1`, Number(v)).length ? null : Number(v);
+    starts.set(db, (s = { from: sent ?? currentSeq(db), sent, tried: new Map(), copying: new Set(), askedAll: false }));
   }
   return s;
 }
 function keepSent(db: Db, start: Start, seq: number): void {
+  if (start.sent !== null && seq <= start.sent) return;
   db.exec(`INSERT INTO ${BROADCAST_META} (k, v) VALUES ('${SENT}', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v`, String(seq));
   start.sent = seq;
 }
@@ -228,7 +234,8 @@ export function resyncAllTargets(db: Db, m: Pick<SchemaManifest, "tables">, now 
 /**
  * `global:main` is back at an earlier time: every target is resynced, and in the same transaction the numbers go up above
  * those of the erased time (`above`: one that a target answered). A delivery of that time that is still under way then finds
- * the target's mark above it, and is skipped; and if this restore is undone outside Ember, no number is given twice.
+ * the target's mark above it, and is skipped; and if this restore is undone outside Ember, the marks show it. Not between two
+ * of these from the same point: both go on at the same number.
  */
 export function resyncRestoredMain(db: Db, m: Pick<SchemaManifest, "tables">, above = 0): number {
   return db.transaction(() => {
@@ -458,6 +465,7 @@ export async function drainBroadcast(db: Db, m: Pick<SchemaManifest, "tables">, 
     if (!sent.ok) throw sent.error;
     const cut = sent.value;
     start.tried.delete(t.target);
+    keepSent(db, start, cut);
     db.exec(`UPDATE ${BROADCAST_TARGETS} SET snapshot = 0, last_seq = ?, scan_seq = ?, attempts = 0, last_error = NULL, delivered_at = ? WHERE target = ?`, cut, cut, Date.now(), t.target);
     out.snapshots++;
     return { ...t, snapshot: 0, attempts: 0, last_seq: cut, scan_seq: cut };
@@ -486,7 +494,9 @@ export async function drainBroadcast(db: Db, m: Pick<SchemaManifest, "tables">, 
         // (What `sendCopy` cuts at: nothing is awaited before it does.)
         state.cut = currentSeq(db);
         const cut = await sendCopy(t, deliver);
-        db.exec(`UPDATE ${BROADCAST_TARGETS} SET snapshot = 0, dead = 0, last_seq = ?, scan_seq = ?, attempts = 0, next_at = 0, last_error = NULL, delivered_at = ? WHERE target = ? AND dead = 1`, cut, cut, Date.now(), t.target);
+        keepSent(db, start, cut);
+        const { rowsWritten } = db.exec(`UPDATE ${BROADCAST_TARGETS} SET snapshot = 0, dead = 0, last_seq = ?, scan_seq = ?, attempts = 0, next_at = 0, last_error = NULL, delivered_at = ? WHERE target = ? AND dead = 1`, cut, cut, Date.now(), t.target);
+        if (rowsWritten) start.tried.delete(t.target);
       } catch (e) {
         const err = e instanceof Error ? e.message : String(e);
         console.error(`ember: replicated tables: resync of ${t.target} failed ${t.attempts + 1} times, still parked: ${err}`);
@@ -568,8 +578,8 @@ export async function drainBroadcast(db: Db, m: Pick<SchemaManifest, "tables">, 
       let res: ReplicaApplyResult;
       try {
         // Rows of this start that its kind does not receive may have taken the numbers past its mark, so that it would skip nothing: it
-        // is asked for its mark, which is the answer to no rows. Once: then its `last_seq` is above `began`.
-        if (fresh && fresh.seq > sent + 1 && t.last_seq <= start.began) {
+        // is asked for its mark, which is the answer to no rows. Once: then its `last_seq` is above `from`.
+        if (fresh && fresh.seq > sent + 1 && t.last_seq <= start.from) {
           const { seq } = await opts.deliver(t.target, { source: REPLICATED_SOURCE, prev: t.last_seq, rows: [] });
           if (restored) return;
           if (!given(seq)) return neverGiven(t, seq, `holds seq ${seq}, which it cannot have been given`);
