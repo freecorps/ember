@@ -127,6 +127,109 @@ describe("replication outbox", () => {
     });
   });
 
+  describe("a parked target (#854)", () => {
+    const HOUR = 60 * 60_000;
+    /** `org:down` refuses everything until its resync is parked too. */
+    const parked = async (run: (w: { sql: SqlStorage; t: ReturnType<typeof fakeTargets>; drain(o?: Partial<ReplicationOptions>): ReturnType<typeof drainReplication>; due(): void; down(): ReturnType<typeof replicationTargets>[number]; tries(): number; add(target: string): void }) => Promise<void>) => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const t = fakeTargets();
+      t.failing.add("org:down");
+      await runInDurableObject(box(), async (_i, state) => {
+        const sql = state.storage.sql;
+        ensureReplicationTables(sql);
+        const add = (target: string) => void enqueueReplica(sql, [{ target, table: "auth:member", id: "m1", op: "upsert", doc: { role: "member" } }]);
+        const drain = (o: Partial<ReplicationOptions> = {}) => drainReplication(state.storage, env as never, { ...opts(t, () => [{ table: "auth:member", id: "m1", doc: { role: "now" } }]), ...o });
+        const due = () => void sql.exec(`UPDATE _ember_replication_targets SET next_at = 0 WHERE target = 'org:down'`);
+        const down = () => replicationTargets(sql, { target: "org:down" })[0]!;
+        add("org:down");
+        // Two refusals of the batch, two of its resync (`maxAttempts`).
+        for (let i = 0; i < 4; i++) {
+          due();
+          await drain();
+        }
+        expect(down()).toMatchObject({ dead: 1, snapshot: 1, attempts: 2 });
+        t.calls.length = 0;
+        await run({ sql, t, drain, due, down, add, tries: () => t.calls.filter((c) => c.target === "org:down").length });
+      });
+    };
+    const inAnHour = (at: number | null, since = Date.now()) => {
+      expect(at! - since).toBeGreaterThan(HOUR - 60_000);
+      expect(at! - since).toBeLessThanOrEqual(HOUR);
+    };
+
+    it("gets one more try an hour, stays listed as parked, and has the source's rows once one passes", async () => {
+      await parked(async (w) => {
+        inAnHour(nextReplicationAt(w.sql));
+        for (let i = 0; i < 3; i++) await w.drain();
+        expect(w.tries()).toBe(0);
+        for (const n of [1, 2]) {
+          w.due();
+          for (let i = 0; i < 3; i++) await w.drain();
+          expect(w.tries()).toBe(n);
+          expect(w.down()).toMatchObject({ dead: 1, snapshot: 1, attempts: 2 + n, last_error: "org:down is down" });
+          inAnHour(nextReplicationAt(w.sql));
+        }
+        // A change meanwhile waits, and brings no try of its own.
+        w.add("org:down");
+        await w.drain();
+        expect(w.tries()).toBe(2);
+        // The shard is well again.
+        w.t.failing.delete("org:down");
+        w.due();
+        await w.drain();
+        expect(w.down()).toMatchObject({ dead: 0, snapshot: 0, attempts: 0, last_error: null, pending: 0 });
+        expect(w.t.state.get("org:down")!.rows).toEqual(new Map([["auth:member/m1", { role: "now" }]]));
+        expect(nextReplicationAt(w.sql)).toBeNull();
+        // What fails after that is a first failure again.
+        w.t.failing.add("org:down");
+        w.add("org:down");
+        await w.drain();
+        expect(w.down()).toMatchObject({ dead: 0, attempts: 1 });
+        expect(w.down().next_at - Date.now()).toBeLessThanOrEqual(10_000);
+      });
+    });
+
+    it("a change that fails right after the try that passed is a first failure, with the short wait", async () => {
+      await parked(async (w) => {
+        w.due();
+        await w.drain({
+          deliver: async (e, target, args) => {
+            if (!("snapshot" in args)) throw new Error("refused");
+            w.t.failing.delete(target);
+            const r = await w.t.deliver(e, target, args);
+            w.add(target); // above the resync's cut: sent in the same turn
+            return r;
+          },
+        });
+        expect(w.down()).toMatchObject({ dead: 0, snapshot: 0, attempts: 1, pending: 1, last_error: "refused" });
+        expect(w.down().next_at - Date.now()).toBeLessThanOrEqual(10_000);
+      });
+    });
+
+    it("a try without an answer keeps the hour too", async () => {
+      await parked(async (w) => {
+        for (const silent of [1, 2]) {
+          w.due();
+          await w.drain({ timeoutMs: 1, deliver: () => new Promise(() => {}) });
+          expect(w.down()).toMatchObject({ dead: 1, silent, attempts: 2 });
+          inAnHour(nextReplicationAt(w.sql));
+        }
+      });
+    });
+
+    it("the others that failed go first", async () => {
+      await parked(async (w) => {
+        w.add("org:up");
+        w.sql.exec(`UPDATE _ember_replication_targets SET attempts = 1, next_at = 1 WHERE target = 'org:up'`);
+        w.due();
+        await w.drain({ concurrency: 1 });
+        expect(w.t.calls.map((c) => c.target)).toEqual(["org:up"]);
+        await w.drain({ concurrency: 1 });
+        expect(w.tries()).toBe(1);
+      });
+    });
+  });
+
   it("a target that answers resync (gap) gets a snapshot; deltas up to its cut are dropped, later ones apply", async () => {
     const t = fakeTargets();
     await runInDurableObject(box(), async (_i, state) => {
