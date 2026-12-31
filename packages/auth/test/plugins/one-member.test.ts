@@ -202,6 +202,15 @@ describe.each([1, 4])("N = %i", (N) => {
       expect(await load(rows)).toEqual({ ok: true, imported: {}, skipped: 2 });
     });
 
+    it('existing: "refuse": the same rows again are skipped; with another one among them, nothing is written on any shard', async () => {
+      const refuse = (member: Data[]) => (w.stub(shard) as unknown as AuthRpc).importAuthTables({ tables: { member }, existing: "refuse" });
+      const [a, b] = [row(await w.userOn(1), "owner"), row(await w.userOn(3))];
+      expect(await refuse([a])).toEqual({ ok: true, imported: { member: 1 }, skipped: 0 });
+      expect(await refuse([b, { ...a, role: "member" }])).toEqual({ ok: false, error: expect.stringContaining(`: member "${a.id}". `) });
+      expect([await w.rowOf("member", b.id), (await w.rowOf("member", a.id))?.role]).toEqual([undefined, "owner"]);
+      expect(await refuse([b, a])).toEqual({ ok: true, imported: { member: 1 }, skipped: 1 });
+    });
+
     it("the same person twice in it: nothing is written, and the refusal names the rows", async () => {
       const [user, other] = [await w.userOn(1), await w.userOn(1)];
       const [first, second] = [row(user), row(user, "owner")];

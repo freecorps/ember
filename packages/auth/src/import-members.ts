@@ -1,18 +1,21 @@
 /**
  * What an import checks about its rows. Of those skipped, since their id is there: which look like another row
- * (`maybeAnother`, #1145). Of its `member` rows, before it writes any (#611): `one-member.ts` refuses the second row of a
+ * (`maybeAnother`, #1145), and with `existing: "refuse"`, before it writes any, which are not the row there (`refusedIds`, #1184). Of its `member` rows, before it writes any (#611): `one-member.ts` refuses the second row of a
  * person in an organization, and here is which rows those are. Not in that file: a config file reaches it (`defineAuth`),
  * and `adapter.ts` must stay out of its imports (test/node/config-entry.test.ts).
  */
 import type { DBAdapter } from "@better-auth/core/db/adapter";
 import type { BetterAuthOptions } from "better-auth";
 import { ALL_ROWS } from "./adapter.ts";
+import type { ColumnSpec } from "./ddl.ts";
 
 type Row = Record<string, unknown>;
 type Reads = Pick<DBAdapter<BetterAuthOptions>, "findOne" | "findMany">;
 const list = (ids: string[]) => ids.map((x) => JSON.stringify(x)).join(", ");
-/** Pairs a refusal names; the rest are counted. */
+/** Pairs, or ids of a model, that a refusal names; the rest are counted. */
 const NAMED = 20;
+const named = (ids: Record<string, string[]>) =>
+  Object.entries(ids).map(([model, of]) => `${model} ${list(of.slice(0, NAMED))}${of.length > NAMED ? ` and ${of.length - NAMED} more` : ""}`).join("; ");
 
 /**
  * Why these `member` rows cannot be imported as they are, or null: two of them, or one and a row there already, make the
@@ -69,8 +72,30 @@ export function maybeAnother(model: string, row: Row, there: Row): boolean {
   return (KEYS[model] ?? []).some((k) => row[k] != null && there[k] != null && String(row[k]).toLowerCase() !== String(there[k]).toLowerCase());
 }
 
-/** What the log says of them. */
-export const maybeTakenLine = (taken: Record<string, string[]>) =>
-  `ember: auth: an import skipped rows whose id is there already, on a row with other keys that is not known to be made at the same time: ${Object.entries(taken)
-    .map(([model, ids]) => `${model} ${list(ids.slice(0, NAMED))}${ids.length > NAMED ? ` and ${ids.length - NAMED} more` : ""}`)
-    .join("; ")}. Each may be the same one with, say, a changed email, or somebody else who got the id after a restore: then the imported rows that name it are theirs now`;
+/** What the log says of them, and of the rows that the import has for them (`dependents`). */
+export const maybeTakenLine = (taken: Record<string, string[]>, dependents: Record<string, string[]>) =>
+  `ember: auth: an import skipped rows whose id is there already, on a row with other keys that is not known to be made at the same time: ${named(taken)}. ` +
+  `Each may be the same one with, say, a changed email, or somebody else who got the id after a restore: then the imported rows that name it are theirs now${Object.keys(dependents).length ? `: ${named(dependents)}` : ""}`;
+
+/** One value of a column, as the import gives it or as the adapter reads it: an id is a number in one and text in the other. */
+const plain = (v: unknown) => (v == null ? null : v instanceof Date ? v.getTime() : typeof v === "object" ? JSON.stringify(v) : String(v));
+
+/**
+ * `existing: "refuse"` (#1184): why these rows cannot be imported, or null. Each whose id is there has to be the same row, in
+ * every column that the import gives: a call made again because its answer was lost finds its own. Read before anything is
+ * written, in the transaction that writes. The refusal has models and ids alone, none of the values.
+ */
+export async function refusedIds(db: Pick<Reads, "findOne">, models: readonly { model: string; columns: readonly ColumnSpec[]; rows: readonly Row[] }[]): Promise<string | null> {
+  const others: Record<string, string[]> = {};
+  for (const { model, columns, rows } of models) {
+    const given = new Map<string, Row>();
+    for (const row of rows) {
+      const id = String(row.id);
+      const there = given.get(id) ?? (await db.findOne<Row>({ model, where: [{ field: "id", value: row.id as string }] }));
+      if (!there) given.set(id, row);
+      else if (columns.some((c) => row[c.field] !== undefined && plain(row[c.field]) !== plain(there[c.field]))) (others[model] ??= []).push(id);
+    }
+  }
+  if (!Object.keys(others).length) return null;
+  return `these ids are there already on a row with other values (or twice in the call), so nothing was imported, as existing: "refuse" asks: ${named(others)}. Somebody else may have the id, or the row changed since it was imported. Look at each: leave out the ones that are the same, and give the others another id, in the rows that name them too`;
+}

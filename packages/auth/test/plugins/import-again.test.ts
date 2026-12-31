@@ -1,6 +1,6 @@
 // The same rows imported again (`importAuthTables`; a delta import, a seed script): they are skipped and the new rows of the
 // call go in, whatever changed since, in the source or here (#1145). With integer ids the answer names those that look like
-// another row (`maybeTaken`); a text id never goes to somebody else.
+// another row (`maybeTaken`); a text id never goes to somebody else. With `existing: "refuse"` such a call is refused (#1184).
 import { env, runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AuthRpc } from "../../src/worker.ts";
@@ -68,5 +68,55 @@ describe.each(["text", "integer"] as const)("%s ids", (kind) => {
     const told = named && kind === "integer";
     expect(await load(rows)).toEqual({ ok: true, imported: { user: 1 }, skipped: 1, ...(told ? { maybeTaken: { [model]: [String(first.id)] } } : {}) });
     expect(warned.mock.calls.filter(([m]) => /an import skipped/.test(String(m)))).toHaveLength(told ? 1 : 0);
+  });
+
+  describe('existing: "refuse" (#1184)', () => {
+    const refuse = (tables: Record<string, Row[]>) => stub.importAuthTables({ tables, existing: "refuse" });
+    const stored = (model: string, r: Row) => runInDurableObject(stub, (_i, s) => s.storage.sql.exec(`SELECT * FROM "${model}" WHERE "id" = ?`, r.id as string).toArray()[0]);
+
+    it("a call made again as it was finds its own rows, of any table, and goes on with what is new", async () => {
+      const [u, o] = [user({ image: null, createdAt: Date.parse(T0), emailVerified: 0 }), organization({ metadata: '{"plan":"x"}' })];
+      const rows = {
+        user: [u],
+        organization: [o],
+        account: [{ ...account(), userId: u.id, accountId: String(u.id), createdAt: now() }],
+        session: [{ ...session(), userId: u.id, createdAt: now() }],
+        member: [{ ...member(), userId: u.id, organizationId: o.id, createdAt: now() }],
+        team: [team({ organizationId: o.id })],
+        verification: [verification()],
+      };
+      const first = await refuse(rows);
+      expect(first).toEqual({ ok: true, imported: Object.fromEntries(Object.keys(rows).map((k) => [k, 1])), skipped: 0 });
+      expect(await refuse(rows)).toEqual({ ok: true, imported: {}, skipped: 7 });
+      expect(await refuse({ ...rows, user: [u, u, user()] })).toEqual({ ok: true, imported: { user: 1 }, skipped: 8 });
+    });
+
+    it("one row with other values under its id: nothing of the call is written, and the error has the ids alone", async () => {
+      const [mine, theirs] = [user(), user({ name: "Zed" })];
+      expect(await refuse({ user: [mine, theirs] })).toMatchObject({ ok: true });
+      const before = await stored("user", theirs);
+      const [fresh, imported] = [user(), { ...theirs, name: "S", email: `old-${rnd()}@example.test`, createdAt: LATER }];
+      const accounts = [fresh, imported].map((u: Row) => ({ ...account(), id: id(), userId: u.id, accountId: String(u.id), createdAt: T0 }));
+      const r = await refuse({ user: [fresh, mine, imported], account: accounts });
+      const error = expect.stringMatching(new RegExp(`nothing was imported, as existing: "refuse" asks: user "${theirs.id}"\\. `));
+      expect(r).toEqual({ ok: false, error });
+      expect(JSON.stringify(r)).not.toMatch(/@example|Zed/);
+      for (const [model, row] of [["user", fresh], ["account", accounts[0]!], ["account", accounts[1]!]] as const) expect(await stored(model, row)).toBeUndefined();
+      expect(await stored("user", theirs)).toEqual(before);
+      expect(await stub.importUsers({ users: [fresh, imported], existing: "refuse" })).toEqual({ ok: false, error });
+      expect(await stored("user", fresh)).toBeUndefined();
+      // The same id twice in the call, once with other values.
+      expect(await refuse({ user: [fresh, { ...fresh, name: "B" }] })).toEqual({ ok: false, error: expect.stringContaining(`user "${fresh.id}"`) });
+      expect(await stored("user", fresh)).toBeUndefined();
+    });
+
+    it("it names twenty ids of a table and counts the rest; another word than the two is refused", async () => {
+      const users = Array.from({ length: 23 }, () => user());
+      expect(await refuse({ user: users })).toMatchObject({ ok: true });
+      const r = await refuse({ user: users.map((u) => ({ ...u, name: "B" })) });
+      expect(r).toEqual({ ok: false, error: expect.stringContaining(`"${users[19]!.id}" and 3 more. `) });
+      expect(JSON.stringify(r)).not.toContain(String(users[20]!.id));
+      expect(await stub.importAuthTables({ tables: { user: [user()] }, existing: "refused" as never })).toEqual({ ok: false, error: 'existing must be "skip" or "refuse"' });
+    });
   });
 });
