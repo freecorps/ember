@@ -277,8 +277,8 @@ describe("what an accepted shard copies from others", () => {
     await stop(shard);
     await put(2);
     const target = () => inside("global:main", (_i, s) => s.storage.sql.exec("SELECT attempts, dead, snapshot FROM _ember_bcast_targets WHERE target = ?", shard).one());
-    const park = () => inside("global:main", (_i, s) => void s.storage.sql.exec("UPDATE _ember_bcast_targets SET dead = 1, attempts = 10, snapshot = 0 WHERE target = ?", shard));
-    // As after ten failed deliveries. Twice: a delivery that was running when the first one came ends by writing its own state.
+    const park = () => inside("global:main", (_i, s) => void s.storage.sql.exec("UPDATE _ember_bcast_targets SET dead = 1, attempts = 10, snapshot = 1, next_at = ? WHERE target = ?", Date.now() + 3_600_000, shard));
+    // As after ten failed deliveries, and ten failed resyncs: its next try is an hour away. Twice: a delivery that was running when the first one came ends by writing its own state.
     await until(async () => Number((await target()).attempts)).toBeGreaterThan(0);
     await park();
     await evictDurableObject(shardStub("global:main"));

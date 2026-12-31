@@ -6,7 +6,7 @@ import { env, runInDurableObject } from "cloudflare:test";
 import { createEngine, defineSchema, defineShard, defineTable, mutationGeneric, v, type ReplicaApplyArgs, type ReplicaApplyResult, type RowChange } from "@freecorps/ember-server";
 import { describe, expect, it } from "vitest";
 import { DoSqlDriver, drainBroadcast, ensureBroadcastTables, listDirectory, logReplicated, nextBroadcastAt, registerShard, resyncAllTargets, syncBroadcastTargets, broadcastStatus, type BroadcastOptions } from "../src/index.ts";
-import { replicatedSet } from "../src/replicated.ts";
+import { replicatedSet, resyncTarget } from "../src/replicated.ts";
 
 const box = () => env.OUTBOX.get(env.OUTBOX.idFromName(`replicated-${crypto.randomUUID()}`));
 
@@ -253,7 +253,7 @@ describe(".replicated() source (global:main)", () => {
     });
   });
 
-  describe("a target parked for an id of a table number it did not know (#803)", () => {
+  describe("a parked target (#854; #803 for an id of a table number it did not know)", () => {
     const HOUR = 60 * 60_000;
     /** Parks `org:b`, which refuses with `why`, beside a healthy `org:a`. */
     const parked = async (state: DurableObjectState, why: () => string | null) => {
@@ -281,8 +281,8 @@ describe(".replicated() source (global:main)", () => {
     };
     const REFUSED = "ValidationError: replicaApply: x is not an id of fxRates";
 
-    for (const why of [REFUSED, `Document for plans is invalid: owner: Expected Id<"customers">, got an id of no table`, "Document for plans is invalid: owner: Value matches no member of the union (string)"]) {
-      it(`gets one more try an hour, and is well again once it passes: ${why.slice(0, 40)}…`, async () => {
+    for (const why of [REFUSED, "org:b is down"]) {
+      it(`gets one more try an hour, and is well again once it passes: ${why}`, async () => {
         await runInDurableObject(box(), async (_i, state) => {
           let error: string | null = why;
           const w = await parked(state, () => error);
@@ -326,86 +326,31 @@ describe(".replicated() source (global:main)", () => {
       });
     });
 
-    it("a try that fails for another reason does not end the tries, and says both", async () => {
+    it("whatever each try fails with, there is a next one, and the last error is the one shown", async () => {
       await runInDurableObject(box(), async (_i, state) => {
         let error: string | null = REFUSED;
         const w = await parked(state, () => error);
-        error = "org:b is down";
-        for (let i = 0; i < 2; i++) {
+        for (error of ["Network connection lost.", "Unavailable: ember: org:b is not registered in the shard catalog yet", "ValidationError: Document for fxRates is invalid: rate: Expected number"]) {
           w.due();
           await w.drain();
-          expect(w.b()).toMatchObject({ dead: 1, last_error: `${REFUSED} | last try: org:b is down` });
+          expect(w.b()).toMatchObject({ dead: 1, last_error: error });
+          expect(nextBroadcastAt(w.driver)! - Date.now()).toBeGreaterThan(HOUR - 60_000);
         }
-        error = null;
-        w.due();
-        await w.drain();
-        expect(w.b()).toMatchObject({ dead: 0, last_error: null });
       });
     });
 
-    it("a target parked for any other reason waits for a resync, as before: no try, no alarm", async () => {
+    it("a resync asked for while its try is out is not lost when that try fails", async () => {
       await runInDurableObject(box(), async (_i, state) => {
-        const w = await parked(state, () => "org:b is down");
-        w.due();
-        expect(nextBroadcastAt(w.driver)).toBeNull();
-        await w.drain();
-        expect(w.tries()).toBe(0);
-        expect(w.b()).toMatchObject({ dead: 1, last_error: "org:b is down" });
-      });
-    });
-
-    it("an id error of the app's own code on the target is another reason", async () => {
-      await runInDurableObject(box(), async (_i, state) => {
-        const w = await parked(state, () => "ValidationError: db.get(): x is not an id of fxRates");
-        w.due();
-        expect(nextBroadcastAt(w.driver)).toBeNull();
-      });
-    });
-
-    it("what an earlier version left parked gets its resync once, whatever the error says, and once the target can be reached", async () => {
-      await runInDurableObject(box(), async (_i, state) => {
-        const meta = () => state.storage.sql.exec(`SELECT k FROM _ember_bcast_meta WHERE k = 'parked_once'`).toArray().length;
-        const boot = () => syncBroadcastTargets(source(state.storage).driver, schema.manifest);
-        let error: string | null = "Network connection lost.";
-        const { driver } = source(state.storage);
-        syncBroadcastTargets(driver, schema.manifest);
-        // Nothing parked: nothing written.
-        const rows = driver.rowsWritten;
-        expect([syncBroadcastTargets(driver, schema.manifest), driver.rowsWritten - rows, meta()]).toEqual([0, 0, 0]);
-        const w = await parked(state, () => error);
-        expect(nextBroadcastAt(w.driver)).toBeNull();
-        boot();
-        expect([meta(), nextBroadcastAt(w.driver)]).toEqual([1, w.b().next_at]);
-        expect(w.b()).toMatchObject({ dead: 1, last_error: "Network connection lost. | to be tried once more" });
-        // Still not reached: the try is to come, an hour later.
-        await w.drain();
-        await w.drain();
-        expect([w.tries(), nextBroadcastAt(w.driver)! > Date.now() + HOUR - 60_000]).toEqual([1, true]);
-        // Nor does it count that the shard could not take anything (its catalog gate).
-        error = "Unavailable: ember: org:b is not registered in the shard catalog yet";
+        let asks = false;
+        const w = await parked(state, () => {
+          if (asks) resyncTarget(source(state.storage).driver, schema.manifest, "org:b");
+          return "org:b is down";
+        });
+        asks = true;
         w.due();
         await w.drain();
-        expect([w.tries(), nextBroadcastAt(w.driver)! > Date.now() + HOUR - 60_000]).toEqual([2, true]);
-        // It answers with another refusal: that was the try, and no later start gives one more.
-        error = "ValidationError: Document for fxRates is invalid: rate: Expected number";
-        w.due();
-        await w.drain();
-        expect([w.tries(), nextBroadcastAt(w.driver), w.b().last_error]).toEqual([3, null, `Network connection lost. | last try: ${error}`]);
-        boot();
-        expect([w.tries(), nextBroadcastAt(w.driver)]).toEqual([3, null]);
-      });
-    });
-
-    it("and one that is well by then has its copy", async () => {
-      await runInDurableObject(box(), async (_i, state) => {
-        let error: string | null = "Network connection lost.";
-        syncBroadcastTargets(source(state.storage).driver, schema.manifest);
-        const w = await parked(state, () => error);
-        syncBroadcastTargets(w.driver, schema.manifest);
-        error = null;
-        await w.drain();
-        expect(w.b()).toMatchObject({ dead: 0, last_error: null });
-        expect(w.t.state.get("org:b")!.rows.size).toBe(1);
+        expect(w.b()).toMatchObject({ dead: 0, snapshot: 1, attempts: 0, last_error: null });
+        expect(nextBroadcastAt(w.driver)).toBeLessThanOrEqual(Date.now());
       });
     });
 
