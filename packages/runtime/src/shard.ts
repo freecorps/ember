@@ -3124,7 +3124,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * none set, it sets one (absolute, persisted, armed on the alarm) when the bucket's `need(b)` from `EMBER_DIR_GEN` is
    * above the generation it recorded (`dir_gen`: a lower one, a rollback's, is ignored), at `now + hash(name) mod W`;
    * or, for a legacy shard (`catalog_registered` and no `dir_registered`), once at `now + hash(name) mod 24 h` (the
-   * fixed spread, D-53). The successful re-registration deletes it in the same meta write (`persistDirAck`).
+   * fixed spread, D-53). A bump that comes while that spread still waits for longer than the bump's window sets the time
+   * anew, within the window (F10, #368); the wait after a failure stays as it is (m10). The successful re-registration
+   * deletes it in the same meta write (`persistDirAck`).
    */
   private reregDue(): boolean {
     const rec = this.bucketLayout();
@@ -3132,10 +3134,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (!rec || !name) return false;
     const now = dirNow();
     const at = this.getMeta("dir_rereg_at");
-    if (at !== null) return now >= Number(at);
+    if (at !== null && now >= Number(at)) return true;
     const b = bucketOf(name, rec.n);
     const gen = dirGenOf(this.env);
-    const spread = dirNeed(gen, b) > Number(this.getMeta("dir_gen") ?? "0") ? dirWindowS(gen, b) * 1000 : this.getMeta("dir_registered") === null && this.getMeta("catalog_registered") !== null ? LEGACY_SPREAD_MS : null;
+    const window = dirNeed(gen, b) > Number(this.getMeta("dir_gen") ?? "0") ? dirWindowS(gen, b) * 1000 : null;
+    if (at !== null && (window === null || Number(at) <= now + window || this.getMeta("dir_rereg_fail") !== null)) return false;
+    const spread = window ?? (this.getMeta("dir_registered") === null && this.getMeta("catalog_registered") !== null ? LEGACY_SPREAD_MS : null);
     if (spread === null) return false;
     const due = now + (stableHash(`ember-rereg:${name}`) % spread);
     this.setMeta("dir_rereg_at", String(due));
