@@ -2441,8 +2441,9 @@ export class Database {
       if (ts.isConditionalExpression(y)) return [y.whenTrue, y.whenFalse].flatMap(namesIn);
       if (ts.isBinaryExpression(y)) return [y.left, y.right].flatMap(namesIn);
       if (ts.isCallExpression(y)) {
+        // (Not `JSON.parse(JSON.stringify(row))`: that is a copy.)
         const on = ofLibrary(y.expression)[0];
-        return [...namesIn(y.expression), ...(on && this.isLibrary(a.declOf(on)) ? y.arguments.flatMap(namesIn) : [])];
+        return [...namesIn(y.expression), ...(on && /^(Object|Array)$/.test(on.text) && this.isLibrary(a.declOf(on)) ? y.arguments.flatMap(namesIn) : [])];
       }
       if (isWrittenTo(y) || ts.isAwaitExpression(y) || ts.isSpreadElement(y)) return namesIn(y.expression);
       const d = ts.isIdentifier(y) ? a.declOf(y) : undefined;
