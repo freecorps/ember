@@ -88,9 +88,13 @@ function ShardPicker({ project, env, current, section, rest }: { project: string
   const names = useMemo(() => {
     const typed = q.trim();
     // Filtered here too: the server's answer may be for an older (debounced) term.
-    const found = (answer?.shards ?? []).map((s) => s.shard).filter((n) => n.includes(typed)).slice(0, 12);
+    const lower = typed.toLowerCase();
+    const found = (answer?.shards ?? []).map((s) => s.shard).filter((n) => n.toLowerCase().includes(lower));
+    if (!typed.includes(":")) return found.slice(0, 12);
     // A typed full name is that shard, first: also when the catalog has not heard of it, and never a longer (larger) one.
-    return typed.includes(":") ? [typed, ...found.filter((n) => n !== typed)] : found;
+    // Only a shard that the catalog has, and that differs only in case, comes before a name that it does not have.
+    const sameButCase = found.includes(typed) ? [] : found.filter((n) => n.toLowerCase() === lower);
+    return [...new Set([...sameButCase, typed, ...found])].slice(0, 13);
   }, [answer, q]);
   useShortcuts({ "/": () => input.current?.focus() });
   const go = (shard: string) => {

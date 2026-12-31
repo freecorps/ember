@@ -17,6 +17,8 @@ export interface PaletteItem {
   label: string;
   hint?: string;
   href: string;
+  /** A shard's name as typed, which the catalog's answer does not have. */
+  typed?: true;
 }
 
 export const PALETTE_GROUPS = [
@@ -39,8 +41,9 @@ const DEBOUNCE_MS = 200;
 
 /**
  * Items whose label (or hint) contains every typed word, case-insensitive; ranked by group, then the label that is
- * exactly what was typed, then by where the first word matched (a prefix first), then by length. A function's name is
- * written as a shard's (`messages:send`): when it starts with what was typed, the functions come before the shards. Pure.
+ * exactly what was typed (an existing one that differs only in case before a name only typed), then by where the first
+ * word matched (a prefix first), then by length. A function's name is written as a shard's (`messages:send`): when it
+ * starts with what was typed, and no shard is known by that exact name, the functions come before the shards. Pure.
  */
 export function rankItems(items: PaletteItem[], query: string): PaletteItem[] {
   const exact = query.trim();
@@ -54,12 +57,16 @@ export function rankItems(items: PaletteItem[], query: string): PaletteItem[] {
       at: words.length ? item.label.toLowerCase().indexOf(words[0]!) : 0,
     });
   }
-  const fn = exact.includes(":") && items.some((i) => i.group === "Functions" && i.label.startsWith(exact));
+  const fn =
+    exact.includes(":") &&
+    items.some((i) => i.group === "Functions" && i.label.startsWith(exact)) &&
+    !items.some((i) => i.group === "Shards" && i.label === exact && !i.typed);
+  const same = (i: PaletteItem) => (i.typed ? 1 : i.label === exact ? 3 : i.label.toLowerCase() === exact.toLowerCase() ? 2 : 0);
   const order = (g: PaletteGroup) => (fn && g === "Functions" ? PALETTE_GROUPS.indexOf("Shards") - 0.5 : PALETTE_GROUPS.indexOf(g));
   scored.sort(
     (a, b) =>
       order(a.item.group) - order(b.item.group) ||
-      Number(b.item.label === exact) - Number(a.item.label === exact) ||
+      same(b.item) - same(a.item) ||
       (a.at < 0 ? 1e6 : a.at) - (b.at < 0 ? 1e6 : b.at) ||
       a.item.label.length - b.item.label.length,
   );
@@ -231,6 +238,7 @@ function PaletteBody({
           group: "Shards",
           label: typed,
           hint: "open this shard",
+          typed: true,
           href: href({ ...s, section: "shards", shard: typed }),
         });
       for (const t of schema.data?.tables ?? [])

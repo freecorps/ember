@@ -376,6 +376,29 @@ describe.skipIf(!hasBrowser)("dashboard in Chromium", () => {
         reg.db.exec("DELETE FROM shards WHERE shard = 'org:7' OR shard LIKE 'org:71%'");
       }
     });
+
+    it("a shard of the catalog comes before a name only typed that differs in case, and before the functions when the name is its own", async () => {
+      reg.db.exec("INSERT INTO shards VALUES ('chat', 'prod', 'org:Twin', 'org', 'Twin', 'abc', 1, 1, 1), ('chat', 'prod', 'org:twin', 'org', 'twin', 'abc', 9000000, 1, 1), ('chat', 'prod', 'messages:s', 'messages', 's', 'abc', 1, 1, 1)");
+      try {
+        const { page, close } = await open("#/p/chat/prod/shards");
+        await page.getByRole("table", { name: "Shards" }).waitFor();
+        for (const box of boxes)
+          for (const [typed, shard, also] of [["ORG:beta", "org:beta", /^ORG:beta/], ["org:Twin", "org:Twin", /^org:twin$/], ["messages:s", "messages:s", box.name === "palette" ? /^messages:send/ : /^messages:s$/]] as const)
+            for (const when of ["pending", "answered"]) {
+              const what = `${box.name}, ${typed}, ${when}`;
+              const held = await search(page, box, typed);
+              await held.asked;
+              if (when === "answered") await held.answer();
+              await expect.poll(() => box.options(page).allTextContents(), { message: what }).toContainEqual(expect.stringMatching(also));
+              expect(await opened(page), what).toBe(`Shard ${shard}`);
+              held.release();
+              await page.unrouteAll({ behavior: "wait" });
+            }
+        await close();
+      } finally {
+        reg.db.exec("DELETE FROM shards WHERE shard IN ('org:Twin', 'org:twin', 'messages:s')");
+      }
+    });
   });
 
   it("keyboard: section keys, shard search, row navigation; destructive restore needs the typed name", async () => {
