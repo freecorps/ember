@@ -15,6 +15,7 @@ import type { CleanedWhere, CustomAdapter, JoinConfig } from "@better-auth/core/
 import type { BetterAuthOptions } from "better-auth";
 import type { DBAdapter } from "@better-auth/core/db/adapter";
 import { APIError } from "better-auth/api";
+import { getAuthTables } from "better-auth/db";
 import { SSO_PROVIDER_ID_IN_USE, tableSpecs, usesNumericIds } from "./ddl.ts";
 import { organizationRefusal, signInAsMember } from "./one-member.ts";
 import { notRoutable } from "./routing.ts";
@@ -255,6 +256,41 @@ async function routedJoins(rows: Record<string, unknown>[], join: JoinConfig, ro
   return rows;
 }
 
+/** What Better Auth turns into text and numbers on its way to SQLite, and back when it reads. */
+const FORMS = { supportsNumericIds: true, supportsUUIDs: false, supportsJSON: false, supportsDates: false, supportsBooleans: false, supportsArrays: false } as const;
+
+/**
+ * A row as a `create` would store it and a read would give it back, without a write: the adapter's own way in (default,
+ * `transform.input`, type), the column's type, and the way out. So a `transform` that encrypts, with another result each
+ * time, comes back the same. Only the columns that the row gives; not a null that a function's default replaces, since
+ * nobody can tell what it gave the first time. A `transform.input` that nothing undoes, and that gives another value each time (a salted hash),
+ * never comes out the same.
+ */
+export function storedForm(options: BetterAuthOptions): (model: string, row: Record<string, unknown>) => Promise<Record<string, unknown>> {
+  const no = (): never => { throw new Error("only create"); };
+  const integers = new Map(tableSpecs(options).map((t) => [t.name, new Set(t.columns.filter((c) => c.sqlType === "INTEGER").map((c) => c.name))]));
+  const stored = (model: string, column: string, v: unknown) => {
+    const x = toSqlValue(v);
+    return integers.get(model)?.has(column) && typeof x === "string" && x.trim() !== "" && Number.isFinite(Number(x)) ? Number(x) : x;
+  };
+  const dry = createAdapterFactory({
+    config: { adapterId: "do-sqlite-dry", usePlural: false, ...FORMS, transaction: false },
+    adapter: () => ({
+      create: async ({ model, data }) => Object.fromEntries(Object.entries(data).map(([k, v]) => [k, stored(model, k, v)])) as never,
+      findOne: no, findMany: no, count: no, update: no, updateMany: no, delete: no, deleteMany: no, incrementOne: no, consumeOne: no,
+    }),
+  })(options);
+  const tables = getAuthTables(options);
+  return async (model, row) => {
+    const out = (await dry.create({ model, data: { ...row }, forceAllowId: true })) as Record<string, unknown>;
+    const made = (k: string) => {
+      const f = tables[model]?.fields[k];
+      return row[k] === null && f?.required === true && typeof f.defaultValue === "function";
+    };
+    return Object.fromEntries(Object.entries(out).filter(([k]) => row[k] !== undefined && !made(k)));
+  };
+}
+
 export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterConfig = {}) => {
   let lazyOptions: BetterAuthOptions | null = null;
   // The `WHOLE_TABLE_MODELS` tables whose rows `create` inserts first (text ids; a numeric id is the rowid itself).
@@ -296,12 +332,7 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
         adapterName: "Durable Object SQLite",
         usePlural: false,
         debugLogs: config.debugLogs ?? false,
-        supportsNumericIds: true,
-        supportsUUIDs: false,
-        supportsJSON: false,
-        supportsDates: false,
-        supportsBooleans: false,
-        supportsArrays: false,
+        ...FORMS,
         ...(config.placement ? { customIdGenerator: config.placement.generateId } : {}),
         transaction:
           !inTransaction && exec.transaction

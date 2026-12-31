@@ -18,8 +18,8 @@ import { isAPIError } from "better-auth/api";
 import { getAuthTables, parseSessionOutput, parseUserOutput } from "better-auth/db";
 import type { JSONWebKeySet } from "jose";
 import { guarded, type GuardedStorage } from "@freecorps/ember-server/turn-guard";
-import { doSqliteAdapter, sqlStorageExecutor, type SqlExecutor } from "./adapter.ts";
-import { doubledMembers, maybeAnother, maybeTakenLine, refusedIds } from "./import-members.ts";
+import { doSqliteAdapter, sqlStorageExecutor, storedForm, type SqlExecutor } from "./adapter.ts";
+import { doubledMembers, inexact, maybeAnother, maybeTakenLine, refusedIds, rowToWrite } from "./import-members.ts";
 import { activeOrgDDL } from "./active-org.ts";
 import { organizationGuardDDL } from "./one-member.ts";
 import { migrate, replicaJournalDDL, replicaJournalDropDDL, schemaFingerprint, ssoGuardDDL, ssoGuardDropDDL, tableSpecs, USER_JOURNAL_TABLE, userJournalDDL, userJournalDropDDL, usesNumericIds, type MigrateOptions } from "./ddl.ts";
@@ -387,7 +387,8 @@ export type AuthImport = { users: Record<string, unknown>[]; accounts?: Record<s
 /**
  * What an import does with a row whose id is there already. `"skip"` (the default) leaves it out, whoever has the id.
  * `"refuse"`, for a first import, or one made again after a restore: nothing of the call is written unless each such row is
- * the same one, in every column given; that one is skipped. The error names the others by model and id.
+ * the same one, in every column given; that one is skipped. The error names the others by model and id. It looks at the rows
+ * of the call alone: accounts or members whose user is not in the call are written, whoever has that user's id here.
  */
 export type ImportExisting = "skip" | "refuse";
 /**
@@ -3000,6 +3001,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           if (typeof row !== "object" || row === null || Array.isArray(row)) return { ok: false, error: `${a(model)} row that is not an object` };
           const id = (row as Record<string, unknown>).id;
           if ((typeof id !== "string" || id === "") && typeof id !== "number") return { ok: false, error: `${a(model)} row without an id` };
+          const lost = inexact(byKey.get(model)!.columns, row as Record<string, unknown>);
+          if (lost) return { ok: false, error: `${a(model)} row (id ${JSON.stringify(String(id))}) whose ${lost} is a number that JavaScript cannot hold exactly (above 2^53): it is rounded already, so read it from the source as text` };
         }
       }
       // Parents before children (a member references its organization and its user), else Better Auth's order.
@@ -3014,15 +3017,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         order.push(key);
       };
       for (const t of specs) if (t.key in tables) visit(t.key, new Set());
-      const convert = (spec: (typeof specs)[number], row: Record<string, unknown>) => {
-        const out: Record<string, unknown> = { ...row };
-        for (const c of spec.columns) {
-          const v = out[c.field];
-          if (c.kind === "date" && (typeof v === "string" || typeof v === "number")) out[c.field] = new Date(v);
-          if (c.kind === "boolean" && typeof v === "number") out[c.field] = v !== 0;
-        }
-        return out;
-      };
+      // Each table's rows as they are handed to the adapter.
+      const toWrite = new Map(order.map((model) => [model, tables[model]!.map((row) => rowToWrite(byKey.get(model)!.columns, row))]));
       const result = { ok: true as const, imported: {} as Record<string, number>, skipped: 0 };
       const journaled = this.#db.sql.exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`, USER_JOURNAL_TABLE).toArray().length > 0;
       const importedUsers: string[] = [];
@@ -3030,17 +3026,17 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const numeric = usesNumericIds(this.options);
       let taken: Record<string, string[]> = {};
       let dependents: Record<string, string[]> = {};
+      const takenIn = new Map<string, Set<string>>(); // the same ids, by table
       const subscriptionsCopied = !!(config as EmberAuthConfig).ember?.replicate?.subscription;
       // Auth shards: the keys of every row are reserved before the transaction, owned by the row's id (§5.2).
       const wanted: Array<{ kind: string; key: string; owner: string }> = [];
-      for (const [model, list] of Object.entries(tables)) {
+      for (const [model, list] of toWrite) {
         const spec = byKey.get(model)!;
         for (const ks of this.#directory?.keys ?? []) {
           if (ks.table !== spec.name) continue;
           for (const row of list) {
-            // The row as the import writes it (`convert`), so the key is the one the commit trigger will compare.
-            const written = convert(spec, row);
-            const key = keyOf(ks, Object.fromEntries(spec.columns.map((c) => [c.name, written[c.field]])));
+            // The row as the import writes it, so the key is the one the commit trigger will compare.
+            const key = keyOf(ks, Object.fromEntries(spec.columns.map((c) => [c.name, row[c.field]])));
             if (key !== null) wanted.push({ kind: ks.kind, key, owner: String(row.id) });
           }
         }
@@ -3055,7 +3051,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       };
       // One transaction: a failed row leaves nothing half imported.
       try {
-        const doubled = await doubledMembers(ctx.adapter, tables.member ?? []);
+        const doubled = await doubledMembers(ctx.adapter, toWrite.get("member") ?? []);
         if (doubled) return { ok: false, error: doubled };
         await run(() => ctx.adapter.transaction(async (tx: typeof ctx.adapter) => {
           // Auth shards run it again when a row needs another shard's answer: what an earlier run counted was rolled back.
@@ -3063,17 +3059,21 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           importedUsers.length = 0;
           taken = {};
           dependents = {};
-          const refused = existing === "refuse" ? await refusedIds(tx, order.map((model) => ({ model, columns: byKey.get(model)!.columns, rows: tables[model]!.map((r) => convert(byKey.get(model)!, r)) }))) : null;
+          takenIn.clear();
+          const refused = existing === "refuse" ? await refusedIds(tx, storedForm(this.options), toWrite) : null;
           if (refused) throw new Error(refused);
           const given = new Map<string, Record<string, unknown>>(); // of this model: a row sent to another shard is not there to be read yet
-          for (const model of order) {
+          for (const [model, list] of toWrite) {
             const spec = byKey.get(model)!;
             given.clear();
-            for (const row of tables[model]!) {
+            for (const row of list) {
               const id = String(row.id);
               const there = given.get(id) ?? ((await tx.findOne({ model, where: [{ field: "id", value: row.id as string }] })) as Record<string, unknown> | null);
               if (there) {
-                if (numeric && maybeAnother(model, row, there)) (taken[model] ??= []).push(id);
+                if (numeric && maybeAnother(model, row, there)) {
+                  (taken[model] ??= []).push(id);
+                  takenIn.set(spec.name, (takenIn.get(spec.name) ?? new Set()).add(id));
+                }
                 result.skipped++;
                 continue;
               }
@@ -3082,10 +3082,9 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
               if (twin && subscriptionsCopied && (await tx.findOne({ model: twin, where: [{ field: "id", value: row.id as string }] }))) {
                 throw new Error(`a user and an organization would both have the id ${JSON.stringify(row.id)}: with ember.replicate.subscription, a subscription's referenceId must say which one it is of. Give one of the two another id, in the rows that name it too, and import again`);
               }
-              await tx.create({ model, data: convert(spec, row), forceAllowId: true });
+              await tx.create({ model, data: { ...row }, forceAllowId: true });
               result.imported[model] = (result.imported[model] ?? 0) + 1;
-              const ofTaken = (c: (typeof spec.columns)[number]) => Object.entries(taken).some(([parent, ids]) => byKey.get(parent)!.name === c.references?.table && ids.includes(String(row[c.field])));
-              if (spec.columns.some(ofTaken)) (dependents[model] ??= []).push(id);
+              if (spec.columns.some((c) => c.references && takenIn.get(c.references.table)?.has(String(row[c.field])))) (dependents[model] ??= []).push(id);
               if (model === "user") importedUsers.push(id);
             }
           }

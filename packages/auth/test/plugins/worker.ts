@@ -194,6 +194,14 @@ export class ShardsCommandsAuth extends shardsCommands.Auth {
 export const tenantCommands: { system?: string[]; userShard?: string; orgMemberUsers?: boolean } = {};
 export const tenantHooks: { /** Better Auth's own hooks before somebody joins. */ joining?: ((by: "accept" | "addMember") => void | Promise<void>) | undefined; /** Better Auth's own hooks around a member's removal. */ removing?: ((when: "before" | "after") => void | Promise<void>) | undefined; on?: ((model: string, op: string, row: Record<string, unknown>) => unknown) | undefined; /** The app's `beforeUpdateTeam`. */ updatingTeam?: (() => unknown) | undefined; /** Before each call an Auth shard gets from another one. */ remote?: ((op: string, model: string) => Promise<void>) | undefined; down?: number | undefined; /** Each `applyCommands` call goes through it: `abort` resets the Auth shard it reached, its storage kept. */ apply?: ((call: { run(): Promise<AuthCommandOut[]>; abort(): void }) => Promise<AuthCommandOut[]>) | undefined } = {};
 const tenantHooksOf = (model: string) => Object.fromEntries(["create", "update", "delete"].map((op) => [op, { before: async (row: Record<string, unknown>) => tenantHooks.on?.(model, op, row) }]));
+/** Columns whose values are stored in another form than they are given (`import-again.test.ts`). */
+const storedForms = {
+  prefs: { type: "json", required: false },
+  tags: { type: "string[]", required: false },
+  // Encrypted, as it were: another text each time, and the same one read back.
+  sealed: { type: "string", required: false, transform: { input: (v: unknown) => (typeof v === "string" ? `${crypto.randomUUID()}:${v}` : v), output: (v: unknown) => (typeof v === "string" ? v.slice(37) : v) } },
+  salted: { type: "string", required: false, transform: { input: (v: unknown) => (typeof v === "string" ? crypto.randomUUID() : v) } },
+};
 const tenantOptions = {
   emailAndPassword: { enabled: true },
   baseURL: ORIGIN,
@@ -205,7 +213,7 @@ const tenantOptions = {
     if (ember.readAfter) await getSessionFromCtx(ctx);
   }) },
   emailVerification: { sendVerificationEmail: async () => {} },
-  user: { deleteUser: { enabled: true }, additionalFields: { locale: { type: "string", required: false }, tier: { type: "string", required: false, input: false }, vault: { type: "string", required: false, returned: false } } },
+  user: { deleteUser: { enabled: true }, additionalFields: { locale: { type: "string", required: false }, tier: { type: "string", required: false, input: false }, vault: { type: "string", required: false, returned: false }, ...storedForms } },
   plugins: [
     organization({
       teams: { enabled: true },

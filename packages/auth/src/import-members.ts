@@ -77,23 +77,49 @@ export const maybeTakenLine = (taken: Record<string, string[]>, dependents: Reco
   `ember: auth: an import skipped rows whose id is there already, on a row with other keys that is not known to be made at the same time: ${named(taken)}. ` +
   `Each may be the same one with, say, a changed email, or somebody else who got the id after a restore: then the imported rows that name it are theirs now${Object.keys(dependents).length ? `: ${named(dependents)}` : ""}`;
 
-/** One value of a column, as the import gives it or as the adapter reads it: an id is a number in one and text in the other. */
+const kindOf = (c: ColumnSpec) => (c.kind === "date" || c.kind === "boolean" || c.kind === "number" || c.kind === "json" ? c.kind : c.kind?.endsWith("[]") ? "list" : "text");
+
+/**
+ * A row as the import hands it to the adapter: dates as `Date`, 0/1 as booleans, and what is no text as text where the
+ * column holds text. SQLite would store the number 12345 there as `12345.0`, which no sign-in finds.
+ */
+export function rowToWrite(columns: readonly ColumnSpec[], row: Row): Row {
+  const out: Row = { ...row };
+  for (const c of columns) {
+    const [v, kind] = [out[c.field], kindOf(c)];
+    if (kind === "date" && (typeof v === "string" || typeof v === "number" || typeof v === "bigint")) out[c.field] = new Date(typeof v === "bigint" ? Number(v) : v);
+    else if (kind === "boolean" && typeof v === "number") out[c.field] = v !== 0;
+    else if ((kind === "text" || kind === "json") && c.sqlType === "TEXT" && (typeof v === "number" || typeof v === "bigint" || typeof v === "boolean")) out[c.field] = String(v);
+  }
+  return out;
+}
+
+/** The column of an id or a text whose number JavaScript cannot hold exactly: it was another one in the source. */
+export const inexact = (columns: readonly ColumnSpec[], row: Row): string | undefined =>
+  columns.find((c) => {
+    const v = row[c.field];
+    return kindOf(c) === "text" && typeof v === "number" && (Number.isInteger(v) ? !Number.isSafeInteger(v) : !Number.isFinite(v));
+  })?.field;
+
+const same = (a: unknown, b: unknown) => plain(a) === plain(b);
 const plain = (v: unknown) => (v == null ? null : v instanceof Date ? v.getTime() : typeof v === "object" ? JSON.stringify(v) : String(v));
 
 /**
  * `existing: "refuse"` (#1184): why these rows cannot be imported, or null. Each whose id is there has to be the same row, in
- * every column that the import gives: a call made again because its answer was lost finds its own. Read before anything is
+ * every column that the import gives: a call made again because its answer was lost finds its own. Compared as they are read
+ * back (`stored`: `storedForm`), since many a value is stored in another form than it is given. Read before anything is
  * written, in the transaction that writes. The refusal has models and ids alone, none of the values.
  */
-export async function refusedIds(db: Pick<Reads, "findOne">, models: readonly { model: string; columns: readonly ColumnSpec[]; rows: readonly Row[] }[]): Promise<string | null> {
+export async function refusedIds(db: Pick<Reads, "findOne">, stored: (model: string, row: Row) => Promise<Row>, tables: ReadonlyMap<string, readonly Row[]>): Promise<string | null> {
   const others: Record<string, string[]> = {};
-  for (const { model, columns, rows } of models) {
+  for (const [model, rows] of tables) {
     const given = new Map<string, Row>();
     for (const row of rows) {
       const id = String(row.id);
-      const there = given.get(id) ?? (await db.findOne<Row>({ model, where: [{ field: "id", value: row.id as string }] }));
+      const before = given.get(id);
+      const there = before ? await stored(model, before) : await db.findOne<Row>({ model, where: [{ field: "id", value: row.id as string }] });
       if (!there) given.set(id, row);
-      else if (columns.some((c) => row[c.field] !== undefined && plain(row[c.field]) !== plain(there[c.field]))) (others[model] ??= []).push(id);
+      else if (Object.entries(await stored(model, row)).some(([k, v]) => !same(v, there[k]))) (others[model] ??= []).push(id);
     }
   }
   if (!Object.keys(others).length) return null;

@@ -70,6 +70,22 @@ describe.each(["text", "integer"] as const)("%s ids", (kind) => {
     expect(warned.mock.calls.filter(([m]) => /an import skipped/.test(String(m)))).toHaveLength(told ? 1 : 0);
   });
 
+  it("a number for a text column is stored as that text, so a sign-in finds the account; one that is rounded already is refused", async () => {
+    const [u, o] = [user({ prefs: true }), organization()];
+    const provider = n + 583_231_000;
+    const [mine, active]: Row[] = [{ ...account(), userId: u.id, providerId: "github", accountId: provider }, { ...session(), userId: u.id, activeOrganizationId: 42 }];
+    expect(await load({ user: [u], organization: [o], account: [mine!], session: [active!] })).toMatchObject({ ok: true, skipped: 0 });
+    const [found, stored] = await runInDurableObject(stub, async (i, s) => {
+      const { internalAdapter } = await (i as unknown as { auth: { $context: Promise<{ internalAdapter: { findAccountOwnerByKey(k: Row): Promise<{ kind: string; user: Row } | null> } }> } }).auth.$context;
+      const owner = await internalAdapter.findAccountOwnerByKey({ providerId: "github", accountId: String(provider) });
+      return [owner && [owner.kind, String(owner.user.id)], s.storage.sql.exec(`SELECT "accountId", (SELECT "activeOrganizationId" FROM "session" WHERE "token" = ?) AS org, (SELECT "prefs" FROM "user" WHERE "id" = "userId") AS prefs FROM "account" WHERE "providerId" = 'github'`, active!.token as string).one()] as const;
+    });
+    expect(found).toEqual(["owned", String(u.id)]);
+    expect(stored).toEqual({ accountId: String(provider), org: "42", prefs: "true" });
+    const rounded: Row = { ...mine, id: id(), accountId: 2 ** 60 };
+    expect(await load({ account: [rounded] })).toEqual({ ok: false, error: expect.stringContaining(`an account row (id "${rounded.id}") whose accountId is a number that JavaScript cannot hold exactly`) });
+  });
+
   describe('existing: "refuse" (#1184)', () => {
     const refuse = (tables: Record<string, Row[]>) => stub.importAuthTables({ tables, existing: "refuse" });
     const stored = (model: string, r: Row) => runInDurableObject(stub, (_i, s) => s.storage.sql.exec(`SELECT * FROM "${model}" WHERE "id" = ?`, r.id as string).toArray()[0]);
@@ -89,6 +105,36 @@ describe.each(["text", "integer"] as const)("%s ids", (kind) => {
       expect(first).toEqual({ ok: true, imported: Object.fromEntries(Object.keys(rows).map((k) => [k, 1])), skipped: 0 });
       expect(await refuse(rows)).toEqual({ ok: true, imported: {}, skipped: 7 });
       expect(await refuse({ ...rows, user: [u, u, user()] })).toEqual({ ok: true, imported: { user: 1 }, skipped: 8 });
+    });
+
+    const cases: Array<[what: string, given: () => Row, other: Row]> = [
+      ["a username with capitals", () => ({ username: `Alice_${++n}` }), { username: "bob" }],
+      ["null where a default goes in", () => ({ emailVerified: null }), { emailVerified: true }],
+      ["null where the time goes in", () => ({ createdAt: null }), { name: "B" }],
+      ["1 as text for a boolean", () => ({ emailVerified: "1" }), { emailVerified: false }],
+      ["a bigint date", () => ({ createdAt: BigInt(Date.parse(T0)) }), { createdAt: T0.replace("123Z", "124Z") }],
+      ["a number in a text column", () => ({ locale: 12345 }), { locale: 12346 }],
+      ["a boolean in a text column", () => ({ locale: true }), { locale: false }],
+      ["json as text with spaces", () => ({ prefs: '{ "a": 1 }' }), { prefs: '{ "a": 2 }' }],
+      ["json that is true", () => ({ prefs: true }), { prefs: false }],
+      ["json that is a number", () => ({ prefs: 5 }), { prefs: 6 }],
+      ["json with a date without milliseconds", () => ({ prefs: { at: "2024-03-01T10:20:30Z" } }), { prefs: { at: "2024-03-01T10:20:31Z" } }],
+      ["a list as text with spaces", () => ({ tags: '["a", "b"]' }), { tags: '["a", "c"]' }],
+      ["a list", () => ({ tags: ["a", "b"] }), { tags: ["b", "a"] }],
+      ["a column that is encrypted anew each time", () => ({ sealed: "x" }), { sealed: "y" }],
+    ];
+    it.each(cases)("%s: the same call passes again, another value does not", async (_what, given, other) => {
+      const row = user(given());
+      expect(await refuse({ user: [row, row] })).toEqual({ ok: true, imported: { user: 1 }, skipped: 1 });
+      expect(await refuse({ user: [row] })).toEqual({ ok: true, imported: {}, skipped: 1 });
+      expect(await refuse({ user: [{ ...row, ...other }] })).toEqual({ ok: false, error: expect.stringContaining(`: user "${row.id}". `) });
+    });
+
+    it("a column whose value nothing gives back, another each time, is refused again: leave it out", async () => {
+      const row = user({ salted: "x" });
+      expect(await refuse({ user: [row] })).toMatchObject({ ok: true });
+      expect(await refuse({ user: [row] })).toMatchObject({ ok: false });
+      expect(await refuse({ user: [(({ salted: _, ...r }) => r)(row)] })).toMatchObject({ ok: true, skipped: 1 });
     });
 
     it("one row with other values under its id: nothing of the call is written, and the error has the ids alone", async () => {
