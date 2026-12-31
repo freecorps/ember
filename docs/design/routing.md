@@ -389,7 +389,7 @@ by `EMBER_DIR_GEN`, which wakes no idle shard.
      in the first 30 s, where 20 did. **This is accepted:** most of these cases were slow before, too, in the two that were not the p90 stays under 1 s, and what the shorter time is for, a few buckets that hang, is as it should be.
    - **One lost call while other buckets hang (#864).** Two of the rules above can hold back the second attempt to a bucket that is well: a run
      starts none in its last 10 s, which only a call that hangs makes it have, and none goes before its 10 s are over while calls without an answer hold 5 connections. In the simulation, a call lost at
-     each second of 90, with 6 connections (all of it is in `test:model:gidx-sender`, with these numbers as limits), its key took to arrive:
+     each second of 90, with 6 connections (all of it is in `test:model:gidx-sender`, with limits a little above these numbers), its key took to arrive:
 
      | Buckets that hang, and for how long each call to them | over 3 s, of 90 | mean | longest |
      |---|---|---|---|
