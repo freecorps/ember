@@ -1,6 +1,10 @@
 // When a file last changed with no commit that says so (#887): its upload was confirmed or refused, or it was deleted or collected. The live
 // queries that read it run again (`Shard.filesMoved`). This is for the clients that were away: they come back with the version of what they
 // hold (`resume`), and the change log knows documents only. So the shard's meta says up to which version an answer that read files may be old.
+//
+// The rule: the mark is never lower than a version at which a client can hold the old answer. A client holds all its values as of the newest
+// version that it was sent, whatever that patch was about. So who is subscribed hears of a file before the version goes past its mark:
+// `Shard.committing`, through which every commit goes, first sends what is not told yet.
 
 /** `<version> <deploy>/<rule>` in `_ember_rt_meta`. A runtime that does not know it leaves it alone. */
 const FILES_CHANGED = "files_changed";
@@ -24,15 +28,17 @@ export class FileChanges {
   /**
    * At each start: `from` is the deploy that the shard ran under until now, `to` the one from now on, in whose transaction this is. What is
    * stored counts only if the runtime of `from` kept it. An older one (before an upgrade, or for the time of a rollback) wrote nothing here, and
-   * its files may have changed at any version up to `version`, the shard's own. One row written for each deploy.
+   * its files may have changed at any version up to `version`, the shard's own. One row written for each deploy. `null`: the Worker has no
+   * `EMBER_VERSION`, so nothing tells whether an older release ran since the last start: what is stored never counts, and no row is written
+   * for a start.
    */
   start(from: string | null, to: string | null, version: number): void {
     const [at, tag] = (this.host.getMeta(FILES_CHANGED) ?? "").split(" ");
-    const kept = tag !== undefined && tag === this.tagOf(from);
+    const kept = from !== null && tag === this.tagOf(from);
     this.tag = this.tagOf(to);
     this.floor = kept ? Number(at) : version;
     this.at = undefined;
-    if (!kept || tag !== this.tag) this.host.setMeta(FILES_CHANGED, `${this.floor} ${this.tag}`);
+    if (tag !== this.tag || (to !== null && !kept)) this.host.setMeta(FILES_CHANGED, `${this.floor} ${this.tag}`);
   }
 
   /** In the transaction of the change. `version`: the last one at which somebody may still have got the answer from before. */

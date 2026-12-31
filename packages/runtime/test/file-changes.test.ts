@@ -2,12 +2,12 @@
 // is subscribed to a query that read it is told, a new query gets the new answer, and a client that comes back is not told that its own still holds.
 import { evictDurableObject, runInDurableObject, SELF } from "cloudflare:test";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { defineApp, type UploadTicket } from "@freecorps/ember-server";
+import { defineApp, EmberError, seededRandom, type UploadTicket } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
 import { FileChanges } from "../src/file-changes.ts";
 import type { ServerMessage } from "../src/protocol.ts";
 import { Shard } from "../src/shard.ts";
-import { alarmOver, runAlarm } from "./alarms.ts";
+import { alarmOver, alwaysByHand, runAlarm } from "./alarms.ts";
 import { api, type Client, connect, hello, is, shardStub, SOON } from "./helpers.ts";
 import { config } from "./worker.ts";
 
@@ -30,6 +30,12 @@ const query = async (shard: string, fn: string, args: unknown) => (await call("q
 const commit = (shard: string) => mutate(shard, "messages:send", { channel: "a", body: "x" });
 const inside = <T>(shard: string, f: (i: Shard, s: DurableObjectState) => T | Promise<T>) => runInDurableObject(shardStub(shard), f);
 const upload = async (shard: string) => ((await mutate(shard, "files:generate", { contentType: "text/plain", size: 5 })) as UploadTicket).storageId;
+/** One that the app lets go if no document ever names it. */
+const abandoned = async (shard: string) => {
+  const sha256 = [...crypto.getRandomValues(new Uint8Array(32))].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const r = await shardStub(shard).fileRegister(shard, { sha256, size: 5, contentType: "text/plain", etag: "e", collect: "abandoned" });
+  return (r as unknown as { value: string }).value;
+};
 const ready = async (shard: string, id: string) => expect(await shardStub(shard).fileReady(shard, id, { size: 5, etag: "e" })).toMatchObject({ ok: true });
 /** The wait of the file is over, and the alarm runs. */
 async function collect(shard: string, id: string): Promise<void> {
@@ -277,6 +283,213 @@ describe("who runs again, and what it costs", () => {
   });
 });
 
+type Answer = { ok: boolean; value?: unknown; unchanged?: boolean; version: number; epoch: string; ik: string };
+/** The object, for what one turn of it does: calls that commit one after the other, with no task between them. */
+type Inner = {
+  shardName?: string;
+  drain(): void;
+  logReplicatedWrite(changes: readonly unknown[], ...a: unknown[]): boolean;
+  mutation(shard: string, fn: string, args: unknown, identity: null): Promise<{ ok: boolean }>;
+  query(shard: string, fn: string, args: unknown, identity: null, internal?: boolean, o?: { resume?: Held }): Promise<Answer>;
+  fileReady: Shard["fileReady"];
+  fileFail: Shard["fileFail"];
+  fileDelete: Shard["fileDelete"];
+  fileChanges: FileChanges;
+};
+const evicted = (shard: string) =>
+  evictDurableObject(shardStub(shard)).catch((e: unknown) => {
+    if (!/not currently running/.test(String(e))) throw e;
+  });
+/** What a client has had, after each frame: it may go after any of them. All its values are as of the newest version it was sent. */
+function holdings(c: Client): Array<{ qid: number; version: number; value: unknown }> {
+  const now = new Map<number, unknown>();
+  const seen = new Map<string, { qid: number; version: number; value: unknown }>();
+  // (`raw`: what `waitFor` gave is no longer in `frames`.)
+  for (const m of c.raw.map((text) => JSON.parse(text) as ServerMessage)) {
+    if (m.t === "snap") now.set(m.qid as number, (m as Snap).value);
+    else if (m.t !== "patch") continue;
+    else
+      for (const x of m.changes as Array<{ qid: number; value?: unknown }>) {
+        expect(x, "whole values, for a client without the features of the diffs").toHaveProperty("value");
+        now.set(x.qid, x.value);
+      }
+    for (const [qid, value] of now) if (qid !== MESSAGES) seen.set(JSON.stringify([qid, m.version, value]), { qid, version: m.version, value });
+  }
+  return [...seen.values()];
+}
+/** The subscription to the messages, of which each `messages:send` sends a patch: so the client has the version of each such commit. */
+const MESSAGES = 99;
+async function watching(shard: string): Promise<Client> {
+  const c = await connect(shard);
+  await hello(c);
+  c.send({ t: "sub", qid: MESSAGES, fn: "messages:list", args: { channel: "a" } });
+  await c.waitFor(is("snap", (m) => m.qid === MESSAGES), SOON.timeout);
+  return c;
+}
+async function subscribe(c: Client, qid: number, id: string): Promise<void> {
+  c.send({ t: "sub", qid, fn: "files:meta", args: { id } });
+  await c.waitFor(is("snap", (m) => m.qid === qid), SOON.timeout);
+}
+/** A commit of more than so many rows is refused, as the cap of the replicated tables refuses one (`isCapError`): the group is split. */
+const capped = (i: Inner, rows: number, refused: () => void = () => undefined) =>
+  void (i.logReplicatedWrite = (changes) => {
+    if (changes.length <= rows) return false;
+    refused();
+    throw new EmberError("LimitExceeded", "test: the cap");
+  });
+const turnOf = <T>(shard: string, f: (i: Inner, s: DurableObjectState) => T | Promise<T>) => inside(shard, (i, s) => f(i as unknown as Inner, s));
+
+describe("the version moves on before a file's patch", () => {
+  const sends = (i: Inner, shard: string, n: number) => Array.from({ length: n }, () => i.mutation(shard, "messages:send", { channel: "a", body: "x" }, null));
+  /** Whoever goes after some frame with an answer of before is not told that it still holds. */
+  async function everyoneHears(shard: string, id: string, c: Client): Promise<void> {
+    const { value, epoch, ik } = (await call("query", shard, "files:meta", { id })) as Answer;
+    await expect.poll(() => holdings(c).at(-1)?.value, SOON).toEqual(value);
+    const old = holdings(c).filter((h) => JSON.stringify(h.value) !== JSON.stringify(value));
+    expect(old.length).toBeGreaterThan(0);
+    await allGone(shard, c);
+    for (const { version } of old) {
+      const again = await backWith(shard, "files:meta", { id }, { version, epoch, ik });
+      expect([version, again.unchanged, again.value]).toEqual([version, undefined, value]);
+    }
+  }
+  /** Nobody is left, and it is a new instance: a live query knows by itself when its value changed (`unbumpedAt`), and hides a mark that is too low. */
+  const allGone = async (shard: string, c: Client) => {
+    c.close();
+    await evicted(shard);
+    await expect.poll(() => inside(shard, (_i, s) => s.getWebSockets().length), SOON).toBe(0);
+    await evicted(shard);
+  };
+  const watched = async (shard: string) => {
+    under("allow");
+    const id = await upload(shard);
+    await ready(shard, id);
+    const c = await watching(shard);
+    await subscribe(c, 1, id);
+    return { id, c };
+  };
+
+  it.each([["first", 0], ["in the middle", 1], ["last", 3]] as const)("a group that is split, with the delete %s", async (_where, at) => {
+    const shard = `org:changed-split-${at}`;
+    const { id, c } = await watched(shard);
+    let refused = 0;
+    await turnOf(shard, (i) => {
+      capped(i, 2, () => refused++);
+      const calls = [...sends(i, shard, at), i.mutation(shard, "files:deleteFile", { id }, null), ...sends(i, shard, 3 - at)];
+      i.drain();
+      return Promise.all(calls);
+    });
+    expect(refused).toBe(1);
+    await everyoneHears(shard, id, c);
+  });
+
+  it.each(["an upload that is refused", "a delete by an action", "a delete of an abandoned file"])("%s, and commits in the same turn", async (what) => {
+    under("allow");
+    const shard = `org:changed-turn-${what.length}`;
+    // (The collector would take the file at once, and raise the mark.)
+    alwaysByHand(shardStub(shard));
+    const id = await (what === "a delete of an abandoned file" ? abandoned : upload)(shard);
+    if (what === "a delete by an action") await ready(shard, id);
+    const c = await watching(shard);
+    await subscribe(c, 1, id);
+    await turnOf(shard, (i) => {
+      const calls: Promise<unknown>[] = sends(i, shard, 1);
+      calls.push(what === "an upload that is refused" ? i.fileFail(shard, id) : i.fileDelete(shard, id, what === "a delete by an action" ? undefined : { only: "abandoned" }));
+      i.drain();
+      calls.push(...sends(i, shard, 1));
+      i.drain();
+      return Promise.all(calls);
+    });
+    await everyoneHears(shard, id, c);
+  });
+
+  it.each(["refuse", "allow"] as const)("deleteInUse %s: a random walk, with groups that are split, several commits in a turn, jobs, the collector and hibernations", async (rule) => {
+    under(rule);
+    const seen = { split: 0, old: 0, held: 0 };
+    for (let seed = 1; seed <= 12; seed++) {
+      const random = seededRandom(seed);
+      const n = (below: number) => Math.floor(random() * below);
+      const shard = `org:changed-walk-${rule}-${seed}`;
+      const c = await watching(shard);
+      const ids: string[] = [];
+      const log: string[] = [];
+      const add = async () => {
+        ids.push(await (n(2) ? upload : abandoned)(shard));
+        if (n(2)) await mutate(shard, "files:add", { title: "cat", file: ids.at(-1)! });
+        await subscribe(c, ids.length, ids.at(-1)!);
+        log.push("add");
+      };
+      await add();
+      await add();
+      const one = () => ids[n(ids.length)]!;
+      for (let step = 0; step < 14; step++) {
+        const what = n(10);
+        if ((what === 0 || what === 3) && ids.length < 8) await add();
+        else if (what === 1) await evicted(shard);
+        else if (what === 2) {
+          await turnOf(shard, async (_i, s) => {
+            s.storage.sql.exec("UPDATE _files SET zero_since = 1 WHERE refcount = 0");
+            await s.storage.setAlarm(Date.now());
+          });
+          await runAlarm(shardStub(shard));
+        } else {
+          let jobs = false;
+          await turnOf(shard, (i) => {
+            const cap = n(3);
+            capped(i, cap || Infinity, () => seen.split++);
+            const calls: Promise<unknown>[] = [];
+            const send = (fn: string, args: unknown) => (log.push(`${fn}(${ids.indexOf((args as { id?: string }).id ?? "") + 1})`), calls.push(i.mutation(shard, fn, args, null)));
+            for (let k = 1 + n(3); k > 0; k--) {
+              const id = one();
+              const op = n(5);
+              if (op === 0) calls.push(i.fileReady(shard, id, { size: 5, etag: "e" }));
+              else if (op === 1) calls.push(i.fileFail(shard, id));
+              else if (op === 2) calls.push(i.fileDelete(shard, id, n(2) ? { only: "abandoned" } : undefined));
+              else
+                for (let m = 1 + n(4); m > 0; m--) {
+                  const which = n(6);
+                  if (which === 0) send("files:deleteFile", { id: one() });
+                  else if (which === 1) send("files:deleteAndFail", { id: one() });
+                  else if (which === 2) (jobs = true), send("files:deleteLater", { ids: [one(), one()] });
+                  else send("messages:send", { channel: "a", body: "x" });
+                }
+              log.push(op < 3 ? `${["ready", "fail", "delete"][op]}(${ids.indexOf(id) + 1})` : `drain/${cap}`);
+              i.drain();
+            }
+            return Promise.all(calls);
+          });
+          if (jobs) await runAlarm(shardStub(shard));
+        }
+        if (what === 1 || what === 2) log.push(["evict", "collect"][what - 1]!);
+        // Who stayed knows the answers of now, and the mark is not below a version at which somebody had an older one. (By the mark itself: with
+        // somebody subscribed, the live query knows that its value changed, and with a later change the mark is higher.)
+        const story = `seed ${seed}: ${log.join(" ")}`;
+        const [now, mark] = await turnOf(shard, async (i) => [await Promise.all(ids.map((id) => i.query(shard, "files:meta", { id }, null))), i.fileChanges.last()] as const);
+        const last = () => ids.map((_, k) => holdings(c).filter((h) => h.qid === k + 1).at(-1)!.value);
+        await expect.poll(last, { ...SOON, message: story }).toEqual(now.map((a) => a.value));
+        const old = holdings(c).filter((h) => JSON.stringify(h.value) !== JSON.stringify(now[h.qid - 1]!.value));
+        expect(old.filter((h) => h.version > mark), `${story}: the mark is ${mark}`).toEqual([]);
+        seen.old += old.length;
+      }
+      // And so it is for who comes back to a new instance. (What a client holds after these commits, it may keep.)
+      for (let k = 0; k < 2; k++) await commit(shard);
+      await expect.poll(() => holdings(c).filter((h) => h.version === holdings(c).at(-1)!.version).length, SOON).toBeGreaterThanOrEqual(ids.length);
+      const held = holdings(c);
+      await allGone(shard, c);
+      for (const [k, id] of ids.entries()) {
+        const now = await turnOf(shard, (i) => i.query(shard, "files:meta", { id }, null));
+        for (const { version, value } of held.filter((h) => h.qid === k + 1)) {
+          const { unchanged } = await turnOf(shard, (i) => i.query(shard, "files:meta", { id }, null, false, { resume: { ...now, version } }));
+          if (unchanged) seen.held++;
+          expect(unchanged && JSON.stringify(value) !== JSON.stringify(now.value), `seed ${seed}: ${log.join(" ")}: file ${k + 1} at ${version}`).toBeFalsy();
+        }
+      }
+    }
+    // It went where it had to: answers that are old, some that still hold, and groups that were split.
+    for (const [what, times] of Object.entries(seen)) expect(times, what).toBeGreaterThan(10);
+  });
+});
+
 describe("resume, and what no instance of this version saw", () => {
   it("a mutation that writes and deletes: who has its commit may not have heard of the file", async () => {
     under("allow");
@@ -314,6 +527,41 @@ describe("resume, and what no instance of this version saw", () => {
     expect(await backWith(shard, "files:meta", { id }, fresh)).toMatchObject({ unchanged: true });
   });
 
+  it("a Worker without EMBER_VERSION: a rollback, and the same Worker again", async () => {
+    under("allow");
+    const shard = "org:changed-unbound";
+    const P = Shard.prototype as unknown as { bootCurrent(...a: unknown[]): Promise<void>; env: Record<string, unknown> };
+    const real = P.bootCurrent;
+    P.bootCurrent = function (this: typeof P, ...a) {
+      this.env = { ...this.env, EMBER_VERSION: undefined };
+      return real.apply(this, a);
+    };
+    try {
+      const id = await upload(shard);
+      await ready(shard, id);
+      await commit(shard);
+      const held = await leaveWith(shard, "files:meta", { id });
+      expect(await backWith(shard, "files:meta", { id }, held)).toMatchObject({ unchanged: true });
+      // A file that 0.13.5 deleted: it leaves the mark as it was.
+      await inside(shard, async (_i, s) => {
+        expect(s.storage.sql.exec("SELECT v FROM _ember_rt_meta WHERE k = 'deploy_version'").toArray()).toEqual([]);
+        s.storage.sql.exec("DELETE FROM _files WHERE id = ?", id);
+        await s.storage.sync();
+      });
+      await evictDurableObject(shardStub(shard));
+      const again = await backWith(shard, "files:meta", { id }, held);
+      expect([again.unchanged, again.value]).toEqual([undefined, null]);
+      // From the next commit on it confirms, until the shard starts again.
+      await commit(shard);
+      const fresh = await leaveWith(shard, "files:meta", { id });
+      expect(await backWith(shard, "files:meta", { id }, fresh)).toMatchObject({ unchanged: true });
+      await evictDurableObject(shardStub(shard));
+      expect((await backWith(shard, "files:meta", { id }, fresh)).unchanged).toBeUndefined();
+    } finally {
+      P.bootCurrent = real;
+    }
+  });
+
   it("FileChanges: what a deploy keeps, and what it does not", () => {
     const meta = new Map<string, string>();
     let rule = "refuse";
@@ -343,8 +591,17 @@ describe("resume, and what no instance of this version saw", () => {
     c.changed(15);
     for (const [k, v] of saved) meta.set(k, v);
     expect(c.last()).toBe(12);
-    // Without a version of the deploy (a runtime that is not told one).
+    // Without a version of the deploy (a Worker that has no EMBER_VERSION): never trusted, whatever is stored, and no row for a start.
     meta.clear();
-    expect([start(null, null, 4).last(), start(null, null, 6).last()]).toEqual([4, 4]);
+    wrote();
+    expect([start(null, null, 4).last(), wrote()]).toEqual([4, 1]);
+    const d = start(null, null, 6);
+    expect([d.last(), wrote()]).toEqual([6, 0]);
+    d.changed(7);
+    expect([d.last(), start(null, null, 9).last(), wrote()]).toEqual([7, 9, 1]);
+    // Nor by a deploy after it that has one, also where the one before it had one too.
+    expect(start(null, "d", 10).last()).toBe(10);
+    start("d", "d", 10).changed(11);
+    expect([start(null, null, 12).last(), start("d", "d", 13).last()]).toEqual([12, 13]);
   });
 });
