@@ -76,7 +76,8 @@ describe("an app whose Better Auth organizations are replicated", () => {
     expect(Object.keys(gen.schema.tables)).toEqual(expect.arrayContaining(["auth:member", "auth:organization"]));
     expect(gen.manifest.schema.version).not.toBe(running); // the app's own tables: what the generated files have
     const w = world();
-    const r = await w.run({ wait: { timeoutMs: 0 } });
+    // Ready at the first look: a wait that has to sleep compares with another version than the Worker's.
+    const r = await w.run({ wait: true, sleep: () => Promise.reject(new Error("--wait had to look again")) });
     expect(r.shards).toMatchObject([{ shard: "global:main", schemaVersion: running, ready: true }]);
     expect(w.sql("SELECT schema_version FROM environments WHERE env = 'prod'")).toEqual([{ schema_version: running }]);
   }, 120_000);
