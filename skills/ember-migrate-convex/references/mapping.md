@@ -52,7 +52,7 @@ may stay, or go once you see that `x` is a value.
 | `defineTable`, `.index`, `.searchIndex`, `.withIndex`, `.withSearchIndex`, `.paginate` | the same names and shapes | yes |
 | `v.id("_storage")`, `Id<"_storage">` | `v.file()`, `FileId` | yes |
 | `ctx.storage.generateUploadUrl()` gives a URL, and the client sends the file with `fetch` | a mutation gives a ticket; the client calls `client.files.upload(file, { mutation: api.files.generateUploadUrl })` and gets `{ storageId }` | item |
-| `ctx.storage.getUrl(id)`: one URL for good | a signed URL that ends after an hour, or `{ expiresIn }` seconds (7 days at most). Do not store it | no |
+| `ctx.storage.getUrl(id)`: one URL for good | a signed URL that ends after an hour, or `{ expiresIn }` seconds (7 days at most). Who is subscribed to the query gets a new one in time. Do not store it | no |
 | `ctx.storage.get(id)` in an action gives a `Blob` | a `StoredFile` (`size`, `contentType`, `body`, `text()`, `arrayBuffer()`, `blob()`), whose bytes are read once | yes |
 | `.vectorIndex(...)`, `ctx.vectorSearch("t", "ix", { vector, filter: (q) => q.eq("lang", "pt") })` | the same names, `filter: { lang: "pt" }`. It is Cloudflare Vectorize: a new row is found after a minute or so, and it is billed | item |
 | Convex's limits (32,000 documents read) | lower defaults; the command writes `limits` in `ember.config.ts` to have Convex's | yes |

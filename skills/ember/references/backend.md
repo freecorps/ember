@@ -125,7 +125,7 @@ export const receiptUrl = query({
   args: { id: v.id("orders") },
   handler: (ctx, { id }) => {
     const receipt = ctx.db.get(id)?.receipt;
-    return receipt ? ctx.storage.getUrl(receipt) : null; // a signed link that expires
+    return receipt ? ctx.storage.getUrl(receipt) : null; // a signed link that ends; useQuery gets a new one in time
   },
 });
 ```
