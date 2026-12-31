@@ -1297,9 +1297,10 @@ export class Caches {
     const and = ts.isBinaryExpression(p) && p.left === x && p.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken;
     if (!t && !or && !and) return "";
     const y = skipOuter(take);
-    const ask = c.slot ? `Compare it with \`undefined\`` : `Ask \`${c.name}.has(key)\``;
+    const ask = c.slot ? `Compare it with \`undefined\`` : this.askFor(c);
     // Whatever the results are, `cache.has(key)` tells. (Their type does not: `row!`, and `rows[0]` of an `Item[]`, are an `Item` that may not be there.)
     const exact = !c.slot;
+    if (exact && this.held.unsure(c)) return { why: `\`${norm(p, 50)}\` (${this.a.where(p)}) asks by its value whether an entry is there. ${ask}` };
     if (exact && t?.strict === "null") return { why: `\`${norm(t.node, 50)}\` (${this.a.where(t.node)}) compares it with \`null\`, which it never was in Convex and can be once synchronous. ${ask}` };
     if ((!v || v.maybeUndefined) && !exact) return { why: this.unknownWhy(c, take) };
     if (!exact && v && !v.maybeUndefined && (v.truthy || t?.strict === "undefined")) return "";
@@ -1310,6 +1311,11 @@ export class Caches {
     if (!or) return { why: `\`${norm(p, 50)}\` (${this.a.where(p)}) uses a missing entry as a value. ${ask}` };
     if (ts.isCallExpression(y) ? !repeatable(this.a, y.arguments[0]!) || !repeatable(this.a, (skipOuter(y.expression) as ts.PropertyAccessExpression).expression) : !repeatable(this.a, y)) return { why: `\`${norm(or, 50)}\` (${this.a.where(or)}) asks for ${c.slot ? "a field of an object" : "a key"} that is computed there. Put ${c.slot ? "the object" : "the key"} in a \`const\`${c.slot ? "" : ` and ask \`${c.name}.has(key)\``}` };
     return { node: or, to: "or" };
+  }
+  /** How to ask a cache whether an entry is there. */
+  askFor(c: Cache): string {
+    const e = c.slot ? null : this.held.unsure(c);
+    return `${e ? `\`${norm(e, 40)}\` (${this.a.where(e)}) is not known to be a Promise, and where it is \`undefined\` its key is there and no entry is: put only Promises in \`${c.name}\`, \`delete\` the key instead, and ask` : "Ask"} \`${c.name}.has(key)\``;
   }
   /** What the results of a cache are called where `take` reads it (`Item | null`), when its type is written in that file. */
   typeText(c: Cache, take: ts.Expression): string | undefined {
@@ -1423,7 +1429,7 @@ export class Caches {
       if (k) return { ...k, why: `${this.what(c)}, also used at ${this.a.where(at)} by ${k.why}` };
     }
     const { at, isTest } = this.asPromise(c);
-    const why = isTest ? `asks by its value whether an entry of it is there: a Promise always counts as there, and once synchronous a result with nothing in it does not. Ask \`${c.name}.has(key)\`` : "may need an entry of it to be a Promise, and once synchronous it is the value. `await` the entry there, and use what it gives";
+    const why = isTest ? `asks by its value whether an entry of it is there: a Promise always counts as there, and once synchronous a result with nothing in it does not. ${this.askFor(c)}` : "may need an entry of it to be a Promise, and once synchronous it is the value. `await` the entry there, and use what it gives";
     if (at) return { k: "promise", why: `${this.what(c)}, which stays one of Promises: \`${norm(at, 60)}\` (${this.a.where(at)}) ${why}`, root: { kind: "promise-cache", at: c.at } };
     return undefined;
   }
@@ -1685,6 +1691,8 @@ export function repeatable(a: Analysis, e: ts.Expression): boolean {
   if (ts.isIdentifier(x) || ts.isLiteralExpression(x) || x.kind === ts.SyntaxKind.ThisKeyword) return true;
   if (ts.isPropertyAccessExpression(x)) return !a.references.isGetter(x) && to(x.expression);
   if (ts.isTemplateExpression(x)) return x.templateSpans.every((s) => to(s.expression));
+  // (`(run.items ??= new Map())`: the second time it is there.)
+  if (ts.isBinaryExpression(x) && x.operatorToken.kind === ts.SyntaxKind.QuestionQuestionEqualsToken) return to(x.left) && ts.isNewExpression(skipOuter(x.right)) && !(skipOuter(x.right) as ts.NewExpression).arguments?.length && (skipOuter(x.right) as ts.NewExpression).expression.getText() === "Map";
   if (ts.isBinaryExpression(x)) return x.operatorToken.kind === ts.SyntaxKind.PlusToken && to(x.left) && to(x.right);
   if (ts.isElementAccessExpression(x)) return !a.references.isGetter(x) && to(x.expression) && to(x.argumentExpression);
   return false;

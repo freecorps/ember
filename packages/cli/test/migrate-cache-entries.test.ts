@@ -187,3 +187,106 @@ describe.each(LOADS)("a test of an entry whose load gives %s", (_, type, body) =
     }
   });
 });
+
+/** A handler with a cache of rows. `more`: a function beside it. */
+const inHandler = (body: string, { map = "Map<Id, Promise<Item | null>>", more = "" } = {}) => `import { query, type QueryCtx } from "./_generated/server";
+type Id = string & { __tableName: "items" };
+type Item = { _id: Id; title: string };
+type Kit = { items: ${map} };
+async function loadOf(ctx: QueryCtx, id: Id): Promise<Item> { const row = (await ctx.db.get(id)) as Item | null; return row!; }
+${more}
+export const f = query({ args: {}, handler: async (ctx: QueryCtx, { id }: { id: Id }) => { const map: ${map} = new Map(); const a = "items:a" as Id; const none = "items:none" as Id; ${body} } });
+`;
+const PUT = "map.set(id, loadOf(ctx, id)); await map.get(id); ";
+
+describe("an entry that may be set to nothing", () => {
+  const OPEN = { map: "Map<Id, Promise<Item | null> | undefined>" };
+  const PEEK = { more: "function peek(map: Map<Id, Promise<Item | null>>, id: Id): Promise<Item | null> { return map.get(id)!; }" };
+  it.each<[string, string, unknown, Parameters<typeof inHandler>[1]?]>([
+    ["`undefined`", `${PUT}map.set(id, undefined); const k = map.get(id); return k ? 1 : 0;`, 0, OPEN],
+    ["`undefined`, asked with `===`", `${PUT}map.set(id, undefined); const k = map.get(id); return k === undefined;`, true, OPEN],
+    ["`undefined`, asked by the call", `${PUT}map.set(id, undefined); return map.get(id) ? 1 : 0;`, 0, OPEN],
+    ["a load by a condition", "for (const i of [id, none]) map.set(i, i === id ? undefined : loadOf(ctx, i)); await map.get(none); const k = map.get(id); return k ? 1 : 0;", 0, OPEN],
+    ["`undefined!`", `${PUT}map.set(id, undefined!); const k = map.get(id); return k !== undefined;`, false],
+    ["`undefined as any`", `${PUT}map.set(id, undefined as any); return map.get(id) !== undefined;`, false],
+    ["an entry that is not there", `${PUT}map.set(id, map.get(none)!); const k = map.get(id); return k ? 1 : 0;`, 0],
+    ["an entry that is not there, by a name", `${PUT}const no = map.get(none)!; map.set(id, no); return map.get(id) ? 1 : 0;`, 0],
+    ["what a function gives for one that is not there", `${PUT}map.set(id, peek(map, none)); return map.get(id) ? 1 : 0;`, 0, PEEK],
+    ["a name that a load leaves empty again", `${PUT}let p: Promise<Item> | undefined = loadOf(ctx, id); await p; p = undefined; map.set(id, p!); return map.get(id) ? 1 : 0;`, 0],
+  ])("%s: its key is there and it is not, so the cache stays", async (_, body, value, more) => {
+    const source = inHandler(body, more);
+    expect(await runConvex(load(source, "f"), ARGS, ROWS)).toMatchObject({ value });
+    const { out, said } = migrate(source);
+    expect(out).toMatch(/handler: async \(ctx/);
+    expect(said.join("\n")).toMatch(/is not known to be a Promise, and where it is `undefined` its key is there and no entry is: put only Promises in `map`, `delete` the key instead, and ask `map\.has\(key\)`/);
+  });
+  it.each<[string, string, unknown]>([
+    ["its key is deleted", `${PUT}map.delete(id); const k = map.get(id); return k ? 1 : 0;`, 0],
+    ["both branches load", "map.set(id, id === none ? loadOf(ctx, none) : loadOf(ctx, id)); await map.get(id); const k = map.get(id); return k ? 1 : 0;", 1],
+    ["a name has a load by then", "let p = map.get(id); if (!p) p = loadOf(ctx, id); map.set(id, p); await p; return map.get(id) ? 1 : 0;", 1],
+    ["it is put there again only where it is there", `${PUT}const kept = map.get(id); if (kept) map.set(id, kept); return map.get(id) ? 1 : 0;`, 1],
+  ])("converts where %s", async (_, body, value) => {
+    const source = inHandler(body);
+    const { out, said } = migrate(source);
+    expect(said).toEqual([]);
+    expect(out).toContain("map.has(id) ? 1 : 0");
+    await same(source, out, value);
+  });
+});
+
+describe("a cache that may not be there itself", () => {
+  it.each<[string, unknown, unknown]>([
+    ["return { isCached: KEPT !== undefined };", { isCached: true }, { isCached: false }],
+    ["return { isCached: KEPT != null };", { isCached: true }, { isCached: false }],
+    ["return { isCached: !!KEPT, isCold: !KEPT };", { isCached: true, isCold: false }, { isCached: false, isCold: true }],
+    ["return { isCold: KEPT === undefined };", { isCold: false }, { isCold: true }],
+    ['return (KEPT !== undefined) === false ? "cold" : "warm";', "warm", "cold"],
+    ['return KEPT !== undefined ? "warm" : "cold";', "warm", "cold"],
+    ['if (KEPT !== undefined && id) return "warm"; return "cold";', "warm", "cold"],
+  ])("%s", async (test, there, none) => {
+    const get = "kk?.items.get(id)";
+    for (const body of [`const k = ${get}; ${test.replaceAll("KEPT", "k")}`, test.replaceAll("KEPT", get)]) {
+      const source = inHandler(`${PUT}const kit: Kit = { items: map }; const kk = pick(kit, id); ${body}`, { more: 'function pick(kit: Kit, id: Id): Kit | undefined { return id === "items:a" ? kit : undefined; }' });
+      expect(await runConvex(load(source, "f"), ARGS, ROWS)).toMatchObject({ value: there });
+      expect(await runConvex(load(source, "f"), NO_ROW, ROWS)).toMatchObject({ value: none });
+      const { out, said } = migrate(source);
+      expect(said).toEqual([]);
+      expect(out).toContain("kk?.items.has(id)");
+      await same(source, out);
+    }
+  });
+  it("nor its map: `maps.get(name)?.get(id) !== undefined`", async () => {
+    const source = inHandler(`const maps = new Map<string, Map<Id, Promise<Item>>>(); if (id === a) maps.set("y", new Map()); maps.get("y")?.set(id, loadOf(ctx, id)); await maps.get("y")?.get(id); return { isCached: maps.get("y")?.get(id) !== undefined };`);
+    expect(await runConvex(load(source, "f"), NO_ROW, ROWS)).toMatchObject({ value: { isCached: false } });
+    const { out, said } = migrate(source);
+    expect(said).toEqual([]);
+    await same(source, out);
+  });
+});
+
+describe("a test of an entry by which more is done than to load it, where the row is missing and its type hides that", () => {
+  it.each<[string, string, unknown]>([
+    ["it waits, and gives something else", `${PUT}const k = map.get(id); if (k) { await k; return "there"; } return "cold";`, "there"],
+    ["it loads another", `${PUT}let p = map.get(id); if (!p) p = loadOf(ctx, a); return (await p) ? 1 : 0;`, 0],
+    ["it loads another, by `||`", `${PUT}const k = map.get(id); return (await (k || loadOf(ctx, a))) ? 1 : 0;`, 0],
+    ["it gives it in an object", `${PUT}const k = map.get(id); return k ? { v: (await k) ?? "none" } : null;`, { v: "none" }],
+    ["it counts, and waits", `${PUT}let hits = 0; const k = map.get(id); if (k) { hits++; await k; } return hits;`, 1],
+    ["it counts what it loads", "let loads = 0; for (const i of [id, id]) { let p = map.get(i); if (!p) { loads++; p = loadOf(ctx, i); map.set(i, p); } await p; } return loads;", 1],
+    ["another function loads it for that key", `map.set(id, loadOf(ctx, a)); await map.get(id); map.set(none, loadOf(ctx, none)); const hit = map.get(none); if (hit) return (await hit) ?? "none"; const made = loadOf(ctx, a); map.set(none, made); return await made;`, "none"],
+  ])("%s", async (_, body, value) => {
+    const source = inHandler(body, { map: "Map<Id, Promise<Item>>" });
+    expect(await runConvex(load(source, "f"), NO_ROW, ROWS)).toMatchObject({ value });
+    const { out, said } = migrate(source);
+    expect(said).toEqual([]);
+    expect(out).toMatch(/map\.has\(/);
+    await same(source, out);
+  });
+  it("the mutation writes its row between two loads", async () => {
+    const source = inHandler('const itemOf = (key: Id) => { let p = map.get(key); if (!p) { p = loadOf(ctx, key); map.set(key, p); } return p; }; const first = (await itemOf(id)) ?? "none"; await ctx.db.patch(id, { title: "late" }); return [first, (await itemOf(id)) ?? "none"];', { map: "Map<Id, Promise<Item>>" })
+      .replace("query, type QueryCtx", "mutation, type MutationCtx as QueryCtx").replace("= query(", "= mutation(").replace("return row!;", 'return row?.title === "late" ? row : undefined!;');
+    expect(await runConvex(load(source, "f"), ARGS, ROWS)).toMatchObject({ value: ["none", "none"] });
+    const { out, said } = migrate(source);
+    expect(said).toEqual([]);
+    await same(source, out);
+  });
+});
