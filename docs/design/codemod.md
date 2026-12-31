@@ -109,6 +109,7 @@ Calls that took turns in Convex run one after the other in Ember. `migrate/touch
 - It also says when an item of a `Promise.all` writes its own row by what it read of it, over a list that may have one id twice: `started.ts` makes that an item to
   review (`test/migrate-shared-rows.test.ts`).
 - What the database gave is data, all the way down: `test/migrate-rows.test.ts`, `migrate-accessor-rows.test.ts`.
+- An object behind a `Proxy` goes by the types that the app says it is, too: by a type guard, a cast, or an `any` that is followed to it (`rename`; `test/migrate-said-types.test.ts`, which also has each function of the language that asks a `Proxy` for something).
 
 | File | What it decides for `touches.ts` |
 |---|---|
