@@ -996,6 +996,15 @@ export class Database {
     const t = checker.getTypeAtLocation(x);
     return this.isLibrary(checker.getResolvedSignature(x)?.declaration) && !partsOf(t).some((y) => isOpen(y) || !!checker.getPropertyOfType(checker.getApparentType(y), "then")) && !x.arguments?.some((e) => ts.isSpreadElement(e) || checker.getTypeAtLocation(e).getCallSignatures().length > 0);
   }
+  /** Whether some code of the app may give the member `x` another value: `desk.rows = rows`, `desk[key] = rows`. */
+  isSetSomewhere(x: ts.PropertyAccessExpression): boolean {
+    const { members, defined } = this.written;
+    const { checker } = this.a;
+    const [of, t] = [checker.getTypeAtLocation(x.expression), checker.getTypeAtLocation(x)];
+    // (`out[id] = hash`, of a text, sets no list.)
+    const isSet = (m: ts.Node): boolean => defined.get(m)?.some((y) => this.isAlike(y, of)) || (isWrittenTo(m) && this.isAlike(checker.getTypeAtLocation(m.expression), of) && this.isAlike(checker.getTypeAtLocation(m), t));
+    return [x.name.text, ANY_NAME].some((k) => members.get(k)?.some(isSet));
+  }
   /** By its type: a text, a number, a function. Nobody changes it. */
   isPlainValue(n: ts.Node): boolean {
     return this.isFixed(this.a.checker.getTypeAtLocation(n));
@@ -2411,7 +2420,11 @@ export class Database {
       for (const { e, from, to } of all) {
         if (isOpen(to)) continue;
         if (!e) say(to, from, undefined, 0, true);
-        else if (!this.isOfConvex(e)) for (const x of this.sources(e)) if (!isOpen(x.t)) say(to, x.t, x, 0, true);
+        else if (!this.isOfConvex(e)) {
+          for (const x of this.sources(e)) if (!isOpen(x.t)) say(to, x.t, x, 0, true);
+          // (`const slot: Slot = by.row` of `const by: any = { row }`)
+          if (from.flags & ts.TypeFlags.Any && !this.isFromOutside(e)) for (const t of this.typesHeldBy(e)) say(to, t, undefined, 0, true);
+        }
       }
     }
     again();
@@ -2422,18 +2435,23 @@ export class Database {
    */
   private typesHeldBy(e: ts.Expression): readonly ts.Type[] {
     const { a } = this;
-    /** The name that `x` is a part of, or is given by. */
-    const nameOf = (x: ts.Expression): ts.Declaration | undefined => {
-      let y = skipOuter(x);
-      while (isWrittenTo(y) || ts.isCallExpression(y) || ts.isAwaitExpression(y) || ts.isSpreadElement(y)) y = skipOuter(y.expression);
-      return ts.isIdentifier(y) ? a.declOf(y) : undefined;
+    /** The names that `x` is a part of, or is given by: `by` and `at` of `c ? by.row : at`, `by` of `Object.values(by)`. */
+    const namesIn = (x: ts.Expression): readonly ts.Declaration[] => {
+      const y = skipOuter(x);
+      if (ts.isConditionalExpression(y)) return [y.whenTrue, y.whenFalse].flatMap(namesIn);
+      if (ts.isBinaryExpression(y)) return [y.left, y.right].flatMap(namesIn);
+      if (ts.isCallExpression(y)) {
+        const on = ofLibrary(y.expression)[0];
+        return [...namesIn(y.expression), ...(on && this.isLibrary(a.declOf(on)) ? y.arguments.flatMap(namesIn) : [])];
+      }
+      if (isWrittenTo(y) || ts.isAwaitExpression(y) || ts.isSpreadElement(y)) return namesIn(y.expression);
+      const d = ts.isIdentifier(y) ? a.declOf(y) : undefined;
+      return d ? [d] : [];
     };
-    const first = nameOf(e);
-    if (!first) return [];
-    const hit = this.heldTypes.get(first);
+    const hit = this.heldTypes.get(e);
     if (hit) return hit;
     const out = new Set<ts.Type>();
-    const names = new Set<ts.Declaration>([first]);
+    const names = new Set<ts.Declaration>(namesIn(e));
     const visit = (n: ts.Node): void => {
       // (An object that is written there is none: what is in it may be.)
       const t = ts.isExpression(n) && !ts.isObjectLiteralExpression(n) && !ts.isArrayLiteralExpression(n) ? a.checker.getTypeAtLocation(n) : undefined;
@@ -2446,8 +2464,7 @@ export class Database {
     const add = (x: ts.Expression | undefined): void => {
       if (!x) return;
       visit(x);
-      const d = nameOf(x);
-      if (d) names.add(d);
+      for (const d of namesIn(x)) names.add(d);
     };
     // (It grows as it goes. Of a function, `mk().at`, what it gives.)
     for (const n of names) {
@@ -2484,7 +2501,7 @@ export class Database {
       }
     }
     const all = [...out];
-    this.heldTypes.set(first, all);
+    this.heldTypes.set(e, all);
     return all;
   }
   private readonly heldTypes = new Map<ts.Node, readonly ts.Type[]>();
@@ -2521,8 +2538,12 @@ export class Database {
     const visit = (n: ts.Node): void => {
       // (`rows.push(...by)`, `[...by]` of an `any`: each of it.)
       if (ts.isSpreadElement(n)) {
-        const [from, to] = [checker.getTypeAtLocation(n.expression), checker.getContextualType(n)];
-        const of = checker.isArrayType(from) ? checker.getTypeArguments(from as ts.TypeReference)[0]! : from;
+        const x = skipOuter(n.expression);
+        const [from, to] = [checker.getTypeAtLocation(x), checker.getContextualType(n)];
+        // (`...all.values()` of a `Map<string, any>`: by what it gives. `...Object.values(by)` says `Row` where a list of rows is asked for, whatever `by` has.)
+        const given = this.isOfLibrary(from) || checker.isArrayType(from) ? checker.getTypeArguments(from as ts.TypeReference) : [];
+        const isAsked = ts.isCallExpression(x) && this.isLibrary(checker.getResolvedSignature(x)?.declaration) ? x.arguments.map((y) => checker.getTypeAtLocation(y)) : [];
+        const of = [...given, ...isAsked].find((t) => t.flags & ts.TypeFlags.Any) ?? from;
         if (to && !isValue(to) && !isOpen(to) && of.flags & ts.TypeFlags.Any) all.push({ e: n.expression, from: of, to, isSpread: true });
       }
       if (ts.isAsExpression(n) || ts.isTypeAssertionExpression(n)) ts.isConstTypeReference(n.type) || put(n.expression, checker.getTypeFromTypeNode(n.type));
@@ -4332,7 +4353,8 @@ export class Database {
     const p = x.parent;
     if (isRegExpCall(p) && p.expression === x) return false;
     if (isWrittenTo(p) && p.expression === x) return false; // (`RegExp.prototype`, `RegExp.escape`: of its own)
-    return !(ts.isBinaryExpression(p) && p.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword) && this.isLibrary(this.a.declOf(n));
+    // (`x instanceof RegExp`, `x.constructor === RegExp`)
+    return !(ts.isBinaryExpression(p) && /^(instanceof|[!=]==?)$/.test(p.operatorToken.getText())) && this.isLibrary(this.a.declOf(n));
   }
   /** Whether `n` makes a regular expression with a `y` and no `g`, or with flags that nothing says. */
   private isSticky(n: ts.Node): boolean {

@@ -98,6 +98,9 @@ describe("a `Proxy` that is said to be a row", () => {
     ["`Object.assign` puts it in an `any`", "", `const by: any = {}; Object.assign(by, { at: ${MADE} }); rows.push(by.at);`],
     ["a function of the app is given both", "const put = (o: any, x: unknown) => { o.at = x; };", `const by: any = {}; put(by, ${MADE}); rows.push(by.at);`],
     ["a function of the app puts it in what it is given", "const fill = (o: any, log: { n: number }) => { o.at = watch({ title: \"a\", save() {} }, log); };", "const by: any = {}; fill(by, log); rows.push(by.at);"],
+    ["the values of an `any`, by a cast", "", `const by: any = { at: ${MADE} }; rows.push(...(Object.values(by) as Row[]));`],
+    ["the values of a `Map` of an `any`", "", `const all = new Map<string, any>(); all.set("a", ${MADE}); rows.push(...all.values());`],
+    ["one of two members of an `any`", "", `const by: any = { at: ${MADE}, to: ${MADE} }; rows.push(log.n === 0 ? by.at : by.to);`],
     ["a function of the app gives an `any` that it is in", "", `const make = (): any => ({ at: ${MADE} }); rows.push(make().at);`],
   ])("stays async where %s", async (_, pre, fill) => stays(ROW(pre, fill), [1, "a"]));
 
@@ -112,6 +115,8 @@ describe("a `Proxy` that is said to be a row", () => {
     ["a member of what was parsed goes there", "", `${READ} const by: any = JSON.parse('{"at":{"title":"a"}}'); rows.push(by.at);`],
     ["all of what was parsed go there", "", `${READ} const by: any = JSON.parse('[{"title":"a"}]'); by.push({ title: "b" }); rows.push(...by);`],
     ["all of a list go there that is logged beside the `Proxy`", "", `const px = ${MADE}; void px.title; const by: any = JSON.parse('[{"title":"a"}]'); console.log(typeof px, by.length); rows.push(...by);`],
+    ["the values of what was parsed go there", "", `${READ} const by: any = JSON.parse('{"at":{"title":"a"}}'); rows.push(...(Object.values(by) as Row[]));`],
+    ["the values of a `Map` of an `any` go there", "", `${READ} const all = new Map<string, any>(); all.set("a", JSON.parse('{"title":"a"}')); rows.push(...all.values());`],
     ["an `any` goes there of which nothing is known", "const made: () => any = () => ({ title: \"a\" });", `${READ} rows.push(made());`],
   ])("converts, and answers the same, where %s", async (_, pre, fill) => converts(ROW(pre, fill), [1, "a"]));
 });

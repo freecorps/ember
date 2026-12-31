@@ -143,6 +143,7 @@ describe("a getter that is put on a row", () => {
     ["under another type, by a function that is given it", "mark(row as unknown as Slot, get);", 'function mark(of: Slot, get: () => string) { Object.defineProperty(of, "title", { get }); }'],
     ["under another type, by a prototype", "Object.setPrototypeOf(row as unknown as Slot, { get turn() { return get(); } });", "", "(row as any).turn"],
     ["under another type, that a name gets by an `any`", 'const slot: Slot = row as any; Object.defineProperty(slot, "title", { get });'],
+    ["under another type, that a name gets out of an `any`", 'const by: any = { row }; const slot: Slot = by.row; Object.defineProperty(slot, "title", { get });'],
     ["by a variable that gets it out of `Object` later", 'let put: typeof Object.defineProperty; ({ defineProperty: put } = Object); put(row, "title", { get });'],
   ])("%s", (_, put, more, read) => stays(turns(put, more, read), TURNS, SHARED));
   it.each([
@@ -184,6 +185,7 @@ describe("a regular expression that both use", () => {
     ["`compile` with no `y`", 'const re = /b/; re.compile("a", "g");', '"aa".replace(re, "b")', "bb"],
     ["one of a list, in an app with no `y`", "const all = [/x/, /a/g];", '[...all].reduce((s, re) => s.replace(re, "b"), "aa")', "bb"],
     ["one of an object, in an app with no `y`", "const by = { a: /a/g } as const;", '"aa".replace(by.a, "b")', "bb"],
+    ["one that is asked for by its constructor, with no `y`", 'const re = new RegExp("a", "gi"); const isRe = (x: object) => x.constructor === RegExp; const mark = (s: string, by: RegExp) => (isRe(by) ? s.replace(by, "b") : s);', 'mark("aa", re)', "bb"],
     ["a parameter, in an app with no `y`", 'const re = new RegExp("a", "gi"); const mark = (s: string, by: RegExp) => s.replace(by, "b");', 'mark("aa", re)', "bb"],
     ["flags that a condition gives, with no `y`", 'const re = new RegExp("a", ids.length > 1 ? "gi" : "g"); const mark = (s: string, by: RegExp) => s.replace(by, "b");', 'mark("aa", re)', "bb"],
   ])("starts again each time: %s", (_, pre, body, value) => converts(twice(pre, body), [["l", value, value], ["r", value, value]]));

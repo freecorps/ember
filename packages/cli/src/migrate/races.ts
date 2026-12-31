@@ -377,7 +377,7 @@ export class Races {
       if (found) return found;
       const early = once((): Early => {
         const { start, mid } = this.beforeOf(c, home);
-        const args = isCallee ? [this.argsOf(c)] : [];
+        const args = isCallee ? [run.isAtOnce ? this.argsAtOnce(c) : this.argsOf(c)] : [];
         const own = given.early();
         // (What it does at its start comes after a wait, when its call does.)
         return isLate ? { mid: [...own.mid, ...own.start, mid, ...args], start: [start] } : { mid: own.mid, start: [...own.start, start, ...args] };
@@ -429,7 +429,8 @@ export class Races {
       if (!home?.body) return [];
       // (Also of a table: `const run = RUNS[name]; await run(ctx, org)`.)
       const isCallee = this.isCalleeOf(c, f);
-      if (this.a.becomesSync(home)) return [{ c, home, isCallee, again: undefined, twins: [], others: [], isLate: this.firstWait(c, home) !== undefined }];
+      // (Its own list is all synchronous. Not so what it started and does not wait for: `void late(plan); return await tag(plan);`.)
+      if (this.a.becomesSync(home)) return [{ c, home, isCallee, again: undefined, twins: [], others: this.startedBefore(c, home), isLate: this.firstWait(c, home) !== undefined }];
       const beside = [...this.beside(c, home), ...this.startedBefore(c, home)];
       return [{ c, home, isCallee, again: isCallee ? this.inLoop(c, home) : c, twins: isCallee ? beside.filter((x) => this.mayCall(x, f)) : [], others: isCallee ? beside.filter((x) => this.calledIn(x) !== f) : beside, isLate: this.firstWait(c, home) !== undefined }];
     }),
@@ -510,7 +511,7 @@ export class Races {
     const { isCallee } = x;
     const i = this.names(f).get(d);
     // (What it changes of `{ row, cache }` is the parts that it changes. Of `await load(id)`, what `load` gives, not what it reads to make that.)
-    for (const e of this.givenFor(d, f, x)) for (const part of isRead || !isCallee ? [e] : this.db.partsOf(e, paramsOf(f)[i!]!)) for (const y of this.db.comesFrom(part)) out.add(y);
+    for (const e of this.givenFor(d, f, x)) for (const part of isRead || !isCallee || i === undefined ? [e] : this.db.partsOf(e, paramsOf(f)[i!]!)) for (const y of this.db.comesFrom(part)) out.add(y);
     if (!this.db.isLeftIn(d, f)) out.add(d);
     return out;
   }
@@ -518,6 +519,8 @@ export class Races {
   private givenFor(d: ts.Node, f: FnNode, { c, isCallee }: Pick<Around, "c" | "isCallee">): readonly ts.Expression[] {
     const i = this.names(f).get(d);
     const callee = skipOuter(c.expression);
+    // (`this`, of a method: `tagger` of `tagger.tag()`.)
+    if (d === f && isCallee) return ts.isPropertyAccessExpression(callee) ? [callee.expression] : [];
     return i === undefined ? [] : isCallee ? this.givenAt(c, f, i) : [...(ts.isPropertyAccessExpression(callee) ? [callee.expression] : []), ...c.arguments.filter((x) => this.a.writtenFn(x) !== f)];
   }
   /** The arguments that the call `c` of `f` has for its parameter at `i`. (After a spread, any may be it.) */
@@ -604,6 +607,22 @@ export class Races {
     for (const x of c.arguments) this.put(x, out);
     return out;
   });
+  /** The same, but for what only names an object: `out`, of `hashInto(chunk, i, out)`, is read and changed in there. */
+  private readonly argsAtOnce = kept((c: ts.CallExpression): Does => {
+    const out = does();
+    for (const x of c.arguments) if (!this.isNaming(x)) this.put(x, out);
+    return out;
+  });
+  private isNaming(e: ts.Expression): boolean {
+    const x = skipOuter(ts.isSpreadElement(e) ? e.expression : e);
+    if (isFnNode(x) || x.kind === ts.SyntaxKind.ThisKeyword) return true;
+    if (this.db.isPlainValue(x) && !ts.isIdentifier(x)) return ts.isLiteralExpression(x);
+    if (ts.isSpreadElement(e)) return false;
+    if (ts.isIdentifier(x)) return !((d) => d && this.a.reassigned(d))(this.a.declOf(x));
+    if (ts.isPropertyAccessExpression(x)) return this.isNaming(x.expression) && !this.db.isSetSomewhere(x);
+    if (ts.isArrayLiteralExpression(x)) return x.elements.every((y) => this.isNaming(y));
+    return ts.isObjectLiteralExpression(x) && x.properties.every((p) => (ts.isPropertyAssignment(p) ? !ts.isComputedPropertyName(p.name) && this.isNaming(p.initializer) : ts.isShorthandPropertyAssignment(p) ? this.isNaming(p.name) : isFnNode(p)));
+  }
   /** What of `home` runs after `at`. */
   private readonly lateOf = kept((at: ts.Node, home: FnNode): Parts => {
     const out: Does[] = [];

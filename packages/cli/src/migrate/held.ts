@@ -249,6 +249,8 @@ function mayThrow(b: ts.Node): boolean {
 const hasLeave = (n: ts.Node): boolean => !isFnNode(n) && (ts.isReturnStatement(n) || ts.isThrowStatement(n) || ts.isBreakStatement(n) || ts.isContinueStatement(n) || !!ts.forEachChild(n, (x) => hasLeave(x) || undefined));
 
 /** What a reference tests, when it asks whether the slot is empty: the expression to replace and its replacement. */
+/** `row` of `row._id`, `row[key]`, and not of `row?._id`. */
+const isMemberOf = (x: ts.Node): boolean => (ts.isPropertyAccessExpression(x.parent) || ts.isElementAccessExpression(x.parent)) && x.parent.expression === x && !x.parent.questionDotToken;
 export function testOf(r: ts.Expression): { node: ts.Expression; to: "empty" | "full"; strict?: "null" | "undefined" } | undefined {
   const x = outer(r);
   const p = x.parent;
@@ -1950,7 +1952,8 @@ export class Held {
       }
       if (!isCaught) {
         // (One that is not found may throw.)
-        if ((ts.isCallExpression(x) && !this.callees(x.expression) && this.isUnseen(x)) || this.isRisky(x)) return void (at = x);
+        // (`super(text)` is of the class above, that `runsAtOnce` goes through where it is the app's.)
+        if ((ts.isCallExpression(x) && x.expression.kind !== ts.SyntaxKind.SuperKeyword && !this.callees(x.expression) && this.isUnseen(x)) || this.isRisky(x)) return void (at = x);
         for (const f of this.runsAtOnce(x)) {
           if (at || seen.has(f)) continue;
           seen.add(f);
@@ -2000,13 +2003,27 @@ export class Held {
   private isRisky(x: ts.Node): boolean {
     const { a } = this;
     if (ts.isCallExpression(x) || ts.isNewExpression(x)) {
-      const name = skipOuter(x.expression).getText();
+      const name = skipOuter(x.expression).getText().replace(/^globalThis\./, "");
       const [text] = x.arguments ?? [];
-      const of = /^(JSON\.parse|BigInt|URL|decodeURI|decodeURIComponent)$/.test(name) && !!text && !ts.isStringLiteralLike(skipOuter(text)) && !ts.isNumericLiteral(skipOuter(text));
-      const by = of ? a.checker.getResolvedSignature(x)?.declaration : undefined;
-      return !!by && !a.inProject(by);
+      const isMade = !text || ts.isStringLiteralLike(skipOuter(text)) || ts.isNumericLiteral(skipOuter(text)) || (name === "JSON.parse" && /^JSON\.stringify\(/.test(skipOuter(text).getText()));
+      const by = /^(JSON\.parse|BigInt|URL|RegExp|atob|decodeURI|decodeURIComponent)$/.test(name) && !isMade ? a.checker.getResolvedSignature(x)?.declaration : undefined;
+      if (by && !a.inProject(by)) return true;
+      // (`go!()`, `Object.keys(row!)`; `idOf(row!)`, where that reads `row._id` and does not ask.)
+      if (this.isSaidToBe(x.expression) || (/^Object\.(keys|values|entries)$/.test(name) && !!text && this.isSaidToBe(text))) return true;
+      return (
+        ts.isCallExpression(x) &&
+        (this.callees(x.expression) ?? []).some((f) => !isAsync(f) && x.arguments.some((e, i) => {
+          const d = paramsOf(f)[i];
+          return !!d && ts.isIdentifier(d.name) && this.isSaidToBe(e) && !a.refsOf(d).some((r) => testOf(r)) && a.refsOf(d).some((r) => isMemberOf(outer(r)));
+        }))
+      );
     }
     if (!(ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x)) || x.questionDotToken) return false;
+    return this.isSaidToBe(x.expression);
+  }
+  /** Whether only the app says that `e` is there: `row!`, `row as Row` of a `Row | null`, `rows[0]`, and a name of one. */
+  private isSaidToBe(of: ts.Expression): boolean {
+    const { a } = this;
     /** A list that may be empty for all that the app asks: `rows.length` is nowhere. */
     const isList = (e: ts.Expression) => {
       const d = a.checker.isArrayType(a.checker.getTypeAtLocation(e)) ? a.declOf(skipOuter(e)) : undefined;
@@ -2028,10 +2045,11 @@ export class Held {
       // (`if (!first) return null;`)
       if (d && (ts.isVariableDeclaration(d) || ts.isBindingElement(d)) && a.refsOf(d).some((r) => testOf(r))) return false;
       if (d && ts.isBindingElement(d) && ts.isArrayBindingPattern(d.parent) && !d.initializer && !d.dotDotDotToken) return ts.isVariableDeclaration(d.parent.parent) && !!d.parent.parent.initializer && isList(d.parent.parent.initializer);
-      const init = a.constInit(y);
-      return !!init && isSaid(init, depth + 1);
+      // (`let it: Row; it = row!;`)
+      const later = d && ts.isVariableDeclaration(d) ? a.refsOf(d).flatMap((r) => ((p) => (ts.isBinaryExpression(p) && p.left === outer(r) && p.operatorToken.kind === ts.SyntaxKind.EqualsToken ? [p.right] : []))(outer(r).parent)) : [];
+      return [a.constInit(y) ?? (d && ts.isVariableDeclaration(d) ? d.initializer : undefined), ...later].some((e) => !!e && isSaid(e, depth + 1));
     };
-    return isSaid(x.expression);
+    return isSaid(of);
   }
   /**
    * What of an element may throw, or do something else, as it is made, before there is a Promise. An `async` function does
