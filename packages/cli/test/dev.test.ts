@@ -17,11 +17,12 @@ let project: Project;
 let session: DevSession;
 const lines: string[] = [];
 /**
- * The files that plain watchers beside the session's hear of: in one process all of them get the same events. Open from the start: on
- * macOS each `watch` begins the process's stream of events anew, and what is written right after it may never be told.
+ * On a Mac outside CI: the files that a plain watcher beside the session's hears of, since in one process all get the same events. Open
+ * from the start: there each `watch` begins the process's stream of events anew, and what is written right after it may never be told.
+ * Only one, since `close()` waits for fseventsd too, for many seconds when that is behind.
  */
 const heard = new Set<string>();
-let plain: FSWatcher[] = [];
+let plain: FSWatcher | null = null;
 
 /** Waits until a log line matches (the watchers debounce 150 ms, then rebuild). */
 async function logged(re: RegExp, from: number, timeoutMs = 20_000) {
@@ -34,16 +35,18 @@ async function logged(re: RegExp, from: number, timeoutMs = 20_000) {
 }
 
 /**
- * Writes a file (null: deletes it), has the session reload for it, and gives what it said. Exactly one reload, whenever the watchers
- * hear of the write: by then it is taken up.
+ * Writes a file (null: deletes it), has the session reload for it, and gives what that reload said. The watchers may hear of the write
+ * whenever they like: by then it is taken up, or, when it failed, tried again after this one, which is not in the answer.
  */
 const save = async (kind: "code" | "config" | "vars", file: string, text: string | null) => {
+  await session.idle();
   const from = lines.length;
   if (text === null) rmSync(join(dir, file));
   else writeFileSync(join(dir, file), text);
   await session.reload(kind);
+  const said = lines.slice(from);
   await session.idle();
-  return lines.slice(from);
+  return said;
 };
 
 const env = async (name: string) => {
@@ -61,13 +64,13 @@ beforeAll(async () => {
   init({ dir, project: "devloop" });
   writeFileSync(join(dir, "ember/hello.ts"), `import { v } from "@freecorps/ember-server";\nimport { action } from "./_generated/server";\nexport const env = action({ args: { name: v.string() }, handler: async (ctx, a) => String(ctx.env[a.name] ?? "") });\n`);
   writeFileSync(join(dir, ".dev.vars"), "GREETING=one\n");
-  plain = [watch(dir, (_event, f) => heard.add(String(f))), watch(join(dir, "ember"), { recursive: true }, (_event, f) => heard.add(`ember/${f}`))];
+  if (process.platform === "darwin" && !process.env.CI) plain = watch(dir, { recursive: true }, (_event, f) => heard.add(String(f)));
   project = loadProject(dir);
   session = await dev(project, { port: 0, persist: false, log: (l) => lines.push(l) });
 });
 afterAll(async () => {
   await session?.close();
-  for (const w of plain) w.close();
+  plain?.close();
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -148,9 +151,12 @@ describe("ember dev", () => {
       heard.clear();
       writeFileSync(join(dir, file), text);
       // A Mac whose fseventsd is behind (a `bun install` elsewhere is enough) gives nobody an event for minutes, or drops it: then
-      // there is nothing to see here. Not in CI, where that would hide a fault.
-      const told = await vi.waitFor(() => expect(heard).toContain(file), 20_000).then(() => true, () => false);
-      if (!told && !process.env.CI && process.platform === "darwin") return ctx.skip(`the system gave a plain fs.watch no event for ${file} in 20 s`);
+      // there is nothing to see here. In CI nothing is measured, and no event is a failure.
+      if (plain && !(await vi.waitFor(() => expect(heard).toContain(file), 20_000).then(() => true, () => false))) {
+        const why = `the system gave a plain fs.watch no event for ${file} in 20 s: fseventsd is behind`;
+        console.warn(`dev.test.ts: the test on the system's watchers is skipped: ${why}`);
+        return ctx.skip(why);
+      }
       await logged(said, from);
       await session.idle();
     }

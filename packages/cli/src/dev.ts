@@ -1,6 +1,6 @@
 // `ember dev`: codegen + bundle + Miniflare, one recursive watcher on ember/ with a debounce, and one on the project
 // root for ember.json (config reloaded, full rebuild) and .dev.vars (vars reloaded, no rebuild). An event only makes the session
-// look: it reloads when the files differ from those it last read (dev-changes.ts). The Worker bundle is incremental: one esbuild
+// look: it reloads when the files differ from those of the version that runs (dev-changes.ts). The Worker bundle is incremental: one esbuild
 // context for the session, disposed on close.
 
 import { mkdirSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
@@ -230,21 +230,24 @@ async function devSession(project: Project, opts: DevOptions, log: (line: string
   let dashboard: DevDashboard | null = null;
   // `current` is the running build and `project` the config it was built from: `.dev.vars` reloads apply both.
   let current = first;
+  let currentVars = dv.vars;
   const apply = async (p: Project, build: WorkerBuild, vars: Record<string, string>, comps: LocalOptions["components"]) => {
     try {
       await local.mf.setOptions(miniflareOptions(p, build, { port: Number(url.port), persist: opts.persist ?? true, vars: sessionVars(vars), ...(remote ? { remote: remote.bindings } : {}), ...(comps ? { components: comps } : {}), ...(dashToken ? { registry: true } : {}), ...directory }));
     } catch (e) {
-      taken.forget("code", "config", "vars"); // What was read does not run.
+      taken.forget(); // Nothing may be running now. (And a restart for an index fails without failing its reload.)
       throw e;
     }
     current = build;
+    currentVars = vars;
     // setOptions() invalidates what getD1Database() returned: the local dashboard gets the new handle.
     if (dashboard) dashboard.setRegistry((await local.mf.getD1Database("EMBER_REGISTRY")) as unknown as DevRegistry);
   };
   // Global indexes and projections: the builds this version needs, as a deploy's last step. A new one restarts the runtime once more, so its
   // build begins before the session says where it answers (#1047), and only the walk over the shards goes on after that.
   const admin = { url: url.origin, adminToken: sessionToken };
-  const restart = () => apply(project, current, devVars().vars, components);
+  // The same version: a .dev.vars saved meanwhile is not read here, but by the reload that checks it.
+  const restart = () => apply(project, current, currentVars, components);
   const settleIndexes = () => indexes.settle(admin, restart, log);
   const begun = await indexes.begin(admin, restart, log);
   lock?.at(url);
@@ -280,6 +283,7 @@ async function devSession(project: Project, opts: DevOptions, log: (line: string
    * `vars`: .dev.vars changed: the Worker gets the new values, nothing is rebuilt (but a build that they had kept out).
    */
   const reloadNow = async (kind: ChangeKind) => {
+    taken.begin();
     try {
       if (kind === "vars" && !refused) {
         const dv = devVars();
@@ -315,6 +319,7 @@ async function devSession(project: Project, opts: DevOptions, log: (line: string
       if (remote && remoteKeys() !== boundKeys) log("warning: the schema's external indexes changed (added, removed or now a different index): restart `ember dev --remote` to bind (and create) them remotely");
       log(kind === "config" ? `${CONFIG_FILE}: reloaded` : "reloaded");
     } catch (e) {
+      taken.failed();
       log(`error: ${(e as Error).message}`);
     } finally {
       typeErrors.tell();
