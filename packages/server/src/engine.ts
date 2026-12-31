@@ -13,7 +13,7 @@ import { rowidAt, rowidOf, rowidOfId, slotOf, storageWith, STORAGE_FORMAT_CONVER
 import { AppError, EmberError, errorInfo, type UnavailableData, type WireError } from "./errors.ts";
 import { BlobBodies, type BlobReader, type MutationBlobs } from "./blob-bodies.ts";
 import { blobPlan, BLOBS_KEPT, BlobStore, newBlobTx, noteBodies, shapeHasRefs, type BlobBacklog, type BlobPlan, type BlobTx } from "./blobs.ts";
-import { collectFiles, FILES_DDL, FILES_TABLE, FileStore, shapeHasFiles, type FileStoreOptions, type StorageReader, type StorageWriter } from "./files.ts";
+import { collectFiles, DEFAULT_URL_TTL_S, FILES_DDL, FILES_TABLE, FileStore, shapeHasFiles, type FileStoreOptions, type GetUrlOptions, type StorageReader, type StorageWriter } from "./files.ts";
 import { passes } from "./filter.ts";
 import { externalChanged, externalClearOnly, isExternalKind, OUTBOX_DDL, outboxEnqueue } from "./external.ts";
 import {
@@ -2527,13 +2527,18 @@ class EngineImpl implements Engine {
     if (at && rowid > at.top && rowid < at.above) this.topRowid.set(table, { top: rowid, above: at.above });
   }
 
+  /** For how many seconds, at least, the URL is good that was asked for so. */
+  private signedFor(o: GetUrlOptions | undefined): number {
+    return o?.expiresIn ?? this.storageOpts.urlTtlSeconds ?? DEFAULT_URL_TTL_S;
+  }
+
   private blobReader(st: { tx: TxState; now: number }): BlobReader {
     return {
       url: (ref, o) => {
         alive(st.tx);
         const url = new BlobBodies(st.tx.exec, this.storageOpts).url(ref, o, st.now);
         // A body never changes, so nobody has to be told. But a value with a URL is not confirmed to a client that comes back.
-        if (url !== null) st.tx.readSet?.push({ ...fileRead(ref.id), signed: true });
+        if (url !== null) st.tx.readSet?.push({ ...fileRead(ref.id), signed: this.signedFor(o) });
         return url;
       },
     };
@@ -2556,7 +2561,7 @@ class EngineImpl implements Engine {
       getUrl: (id, o) => {
         const entry = read(id);
         const url = files().getUrl(id, o ?? {}, now);
-        if (entry && url !== null) entry.signed = true;
+        if (entry && url !== null) entry.signed = this.signedFor(o);
         return url;
       },
       getMetadata: (id) => (read(id), files().getMetadata(id)),

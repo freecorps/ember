@@ -159,6 +159,25 @@ describe.each(["refuse", "allow"] as const)("deleteInUse %s", (rule) => {
     d.close();
   });
 
+  it("a URL that may end before the subscription comes is signed again for it", async () => {
+    const shard = `org:changed-${rule}-brief`;
+    const id = await upload(shard);
+    const doc = await mutate(shard, "files:add", { title: "cat", file: id });
+    await ready(shard, id);
+    await commit(shard);
+    const args = { id: doc, expiresIn: 1 };
+    // A URL is good for what is left of its window too, so it is signed at the end of one.
+    const end = Math.ceil(Date.now() / 300_000) * 300_000;
+    vi.useFakeTimers({ toFake: ["Date"], now: end - 100 });
+    const { value: old } = await call("query", shard, "files:url", args, { warm: true });
+    vi.setSystemTime(end + 2_900);
+    expect((await SELF.fetch(`http://ember${old}`)).status).toBe(403);
+    // It holds a good one, and comes back: what it gets instead is good as well.
+    const again = await backWith(shard, "files:url", args, await leaveWith(shard, "files:url", args));
+    expect(again.value).toMatch(/^\/api\/storage\/get\?/);
+    expect((await SELF.fetch(`http://ember${again.value}`)).status).not.toBe(403);
+  });
+
   it("a client that was away for longer than a URL lives", async () => {
     const shard = `org:changed-${rule}-ended`;
     const id = await upload(shard);

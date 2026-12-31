@@ -524,11 +524,11 @@ const files = {
   remove: mutation({ args: { id: v.id("photos") }, handler: (ctx: M, { id }: any) => ctx.db.delete(id) }),
   /** The permission check is the app's: here only titles not starting with "secret" get a URL. */
   url: query({
-    args: { id: v.id("photos") },
-    handler: (ctx: Q, { id }: any) => {
+    args: { id: v.id("photos"), expiresIn: v.optional(v.number()) },
+    handler: (ctx: Q, { id, expiresIn }: any) => {
       const p = ctx.db.get(id) as any;
       if (!p || p.title.startsWith("secret")) return null;
-      return ctx.storage.getUrl(p.file);
+      return ctx.storage.getUrl(p.file, { expiresIn });
     },
   }),
   meta: query({ args: { id: v.string() }, handler: (ctx: Q, { id }: any) => ctx.storage.getMetadata(id) }),

@@ -28,8 +28,8 @@ export type ReadSetEntry = {
   kind: string;
   filter?: FilterExpr;
   data?: unknown;
-  /** The query was given a signed URL of this file or body. The URL ends by itself, with no change that anybody could be told of. */
-  signed?: true;
+  /** The query was given a signed URL of this file or body, good for this many seconds at least. The URL ends by itself, with no change that anybody could be told of. */
+  signed?: number;
 };
 export type ReadSet = ReadSetEntry[];
 
