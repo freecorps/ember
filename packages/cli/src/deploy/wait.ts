@@ -66,6 +66,8 @@ const describe = (s: ShardStatus) =>
 
 /** How long one question about the versions may take, its retries included: the next poll asks again. */
 const LATER_MS = 15_000;
+/** The longest time a timer takes: a longer one (`--wait-timeout` of 25 days) ends at once. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
 
 export async function waitForShards(o: WaitOptions): Promise<ShardStatus[]> {
   const doFetch = directFetch(o.fetch);
@@ -92,7 +94,7 @@ export async function waitForShards(o: WaitOptions): Promise<ShardStatus[]> {
     let line: string;
     askedLater = false;
     try {
-      const res = await doFetch(endpoint, { headers: { authorization: `Bearer ${o.adminToken}` }, signal: AbortSignal.timeout(Math.max(1, left())) });
+      const res = await doFetch(endpoint, { headers: { authorization: `Bearer ${o.adminToken}` }, signal: AbortSignal.timeout(Math.min(Math.max(1, left()), MAX_TIMER_MS)) });
       const body = (await res.json().catch(() => null)) as (StatusResponse & { error?: { code: string; message: string } }) | null;
       if (res.status === 403 && body?.error?.code === "admin_disabled")
         throw new Error("The Worker has no EMBER_ADMIN_TOKEN: deploy with EMBER_ADMIN_TOKEN set (it is uploaded as a secret) or set the secret by hand.");

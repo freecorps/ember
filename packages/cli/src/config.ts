@@ -438,10 +438,16 @@ export const tokenEnv = (flags: { env?: string | undefined; url?: string | undef
 /**
  * The admin token of a command: the one given (`--admin-token`), else the environment's own variable, else EMBER_ADMIN_TOKEN. `env`: the
  * environment the command names or takes by itself; none when it acts on `ember dev` or on an address alone. A variable of the environment
- * that is empty (a secret that CI does not have) is an error: the token of another environment must not go there in its place (#1076).
+ * that is empty (a secret that CI does not have) is an error: the token of another environment must not go there in its place (#1076). One that no
+ * header can carry is refused here, since the error of `fetch` prints the whole token.
  */
 export function adminTokenOf(env: string | null | undefined, given?: string): string | undefined {
-  if (given !== undefined) return given;
+  const token = given ?? shellAdminToken(env);
+  if (token !== undefined && /[\r\n\0]/.test(token.trim())) throw new ConfigError("The admin token (--admin-token, EMBER_ADMIN_TOKEN or the environment's own variable) has a line break inside, which no request can carry");
+  return token;
+}
+
+function shellAdminToken(env: string | null | undefined): string | undefined {
   const own = env ? process.env[adminTokenVar(env)] : undefined;
   if (own === "") throw new ConfigError(`${adminTokenVar(env!)} is set and empty: give it the admin token of "${env}", or unset it to use EMBER_ADMIN_TOKEN`);
   return own ?? process.env.EMBER_ADMIN_TOKEN;
