@@ -6,8 +6,9 @@ import { env, runInDurableObject } from "cloudflare:test";
 import { createEngine, defineSchema, defineShard, defineTable, mutationGeneric, v, type ReplicaApplyArgs, type ReplicaApplyResult, type RowChange } from "@freecorps/ember-server";
 import { describe, expect, it } from "vitest";
 import { DoSqlDriver, drainBroadcast, ensureBroadcastTables, listDirectory, logReplicated, nextBroadcastAt, registerShard, resyncAllTargets, syncBroadcastTargets, broadcastStatus, type BroadcastOptions } from "../src/index.ts";
-import { replicatedSet } from "../src/replicated.ts";
+import { replicatedSet, resyncTarget } from "../src/replicated.ts";
 
+const HOUR_AHEAD = 60 * 60_000;
 const box = () => env.OUTBOX.get(env.OUTBOX.idFromName(`replicated-${crypto.randomUUID()}`));
 
 const schema = defineSchema({
@@ -44,6 +45,8 @@ function fakeTargets() {
   const state = new Map<string, { seq: number; rows: Map<string, Record<string, unknown>> }>();
   const calls: Array<{ target: string; args: ReplicaApplyArgs }> = [];
   const failing = new Set<string>();
+  /** The `at` of the last copy each target began, as the applier keeps it. */
+  const begun = new Map<string, number>();
   let inFlight = 0;
   let maxInFlight = 0;
   const deliver = async (target: string, args: ReplicaApplyArgs): Promise<ReplicaApplyResult> => {
@@ -56,6 +59,9 @@ function fakeTargets() {
     const s = state.get(target) ?? { seq: 0, rows: new Map() };
     state.set(target, s);
     if ("snapshot" in args && args.snapshot) {
+      const { at = Infinity, first } = args.snapshot;
+      if (first && at < (begun.get(target) ?? 0)) return { seq: s.seq, applied: 0, skipped: 0, stale: true, at: begun.get(target)! };
+      if (first) begun.set(target, at === Infinity ? 0 : at);
       if (args.snapshot.first) s.rows.clear();
       for (const r of args.snapshot.rows) s.rows.set(String(r.id), r.doc);
       if (args.snapshot.end) s.seq = args.snapshot.end.cut;
@@ -71,7 +77,7 @@ function fakeTargets() {
     }
     return { seq: s.seq, applied: d.rows.length, skipped: 0 };
   };
-  return { state, calls, failing, deliver, maxInFlight: () => maxInFlight };
+  return { state, calls, failing, begun, deliver, maxInFlight: () => maxInFlight };
 }
 
 const opts = (t: ReturnType<typeof fakeTargets>, o: Partial<BroadcastOptions> = {}): BroadcastOptions => ({ deliver: t.deliver, maxAttempts: 2, backoffBaseMs: 10_000, ...o });
@@ -253,21 +259,26 @@ describe(".replicated() source (global:main)", () => {
     });
   });
 
-  describe("a target parked for an id of a table number it did not know (#803)", () => {
+  describe("a parked target (#854; #803 for an id of a table number it did not know)", () => {
     const HOUR = 60 * 60_000;
     /** Parks `org:b`, which refuses with `why`, beside a healthy `org:a`. */
-    const parked = async (state: DurableObjectState, why: () => string | null) => {
+    const parked = async (state: DurableObjectState, why: () => string | null | Promise<null>) => {
       const t = fakeTargets();
       const { driver, run } = source(state.storage);
       const id = run("w:put", { table: "fxRates", doc: { base: "USD", rate: 5 } });
       for (const x of ["org:a", "org:b"]) registerShard(driver, schema.manifest, x);
+      /** The call that `why` held back. */
+      let held: ReturnType<BroadcastOptions["deliver"]> | undefined;
       const deliver: BroadcastOptions["deliver"] = async (target, args) => {
         const error = target === "org:b" ? why() : null;
         if (!error) return t.deliver(target, args);
         t.calls.push({ target, args });
+        if (typeof error !== "string") return (held = error.then(() => t.deliver(target, args)));
         throw new Error(error);
       };
-      const drain = (o: Partial<BroadcastOptions> = {}) => drainBroadcast(driver, schema.manifest, opts(t, { deliver, ...o }));
+      const turn = (o: Partial<BroadcastOptions> = {}) => drainBroadcast(driver, schema.manifest, opts(t, { deliver, ...o }));
+      /** A turn, and the tries it began. */
+      const drain = async (o: Partial<BroadcastOptions> = {}) => void (await (await turn(o)).parked);
       const due = () => state.storage.sql.exec(`UPDATE _ember_bcast_targets SET next_at = 0 WHERE target = 'org:b'`);
       const b = () => broadcastStatus(driver, { target: "org:b" }).targets[0]!;
       for (let i = 0; i < 2; i++) {
@@ -277,12 +288,12 @@ describe(".replicated() source (global:main)", () => {
       expect(b()).toMatchObject({ dead: 1, attempts: 2, snapshot: 1 });
       t.calls.length = 0;
       const tries = () => t.calls.filter((c) => c.target === "org:b").length;
-      return { t, driver, run, id, drain, due, b, tries };
+      return { t, driver, run, id, turn, drain, due, b, tries, held: () => held };
     };
     const REFUSED = "ValidationError: replicaApply: x is not an id of fxRates";
 
-    for (const why of [REFUSED, `Document for plans is invalid: owner: Expected Id<"customers">, got an id of no table`, "Document for plans is invalid: owner: Value matches no member of the union (string)"]) {
-      it(`gets one more try an hour, and is well again once it passes: ${why.slice(0, 40)}…`, async () => {
+    for (const why of [REFUSED, "org:b is down"]) {
+      it(`gets one more try an hour, and is well again once it passes: ${why}`, async () => {
         await runInDurableObject(box(), async (_i, state) => {
           let error: string | null = why;
           const w = await parked(state, () => error);
@@ -326,99 +337,141 @@ describe(".replicated() source (global:main)", () => {
       });
     });
 
-    it("a try that fails for another reason does not end the tries, and says both", async () => {
+    it("whatever each try fails with, there is a next one, and the last error is the one shown", async () => {
       await runInDurableObject(box(), async (_i, state) => {
         let error: string | null = REFUSED;
         const w = await parked(state, () => error);
-        error = "org:b is down";
-        for (let i = 0; i < 2; i++) {
+        for (error of ["Network connection lost.", "Unavailable: ember: org:b is not registered in the shard catalog yet", "ValidationError: Document for fxRates is invalid: rate: Expected number"]) {
           w.due();
           await w.drain();
-          expect(w.b()).toMatchObject({ dead: 1, last_error: `${REFUSED} | last try: org:b is down` });
+          expect(w.b()).toMatchObject({ dead: 1, last_error: error });
+          expect(nextBroadcastAt(w.driver)! - Date.now()).toBeGreaterThan(HOUR - 60_000);
         }
-        error = null;
-        w.due();
-        await w.drain();
-        expect(w.b()).toMatchObject({ dead: 0, last_error: null });
       });
     });
 
-    it("a target parked for any other reason waits for a resync, as before: no try, no alarm", async () => {
+    it("a resync asked for while its try is out is not lost when that try fails", async () => {
       await runInDurableObject(box(), async (_i, state) => {
-        const w = await parked(state, () => "org:b is down");
+        let asks = false;
+        const w = await parked(state, () => {
+          if (asks) resyncTarget(source(state.storage).driver, schema.manifest, "org:b");
+          return "org:b is down";
+        });
+        asks = true;
         w.due();
-        expect(nextBroadcastAt(w.driver)).toBeNull();
         await w.drain();
-        expect(w.tries()).toBe(0);
-        expect(w.b()).toMatchObject({ dead: 1, last_error: "org:b is down" });
+        expect(w.b()).toMatchObject({ dead: 0, snapshot: 1, attempts: 0, last_error: null });
+        expect(nextBroadcastAt(w.driver)).toBeLessThanOrEqual(Date.now());
       });
     });
 
-    it("an id error of the app's own code on the target is another reason", async () => {
-      await runInDurableObject(box(), async (_i, state) => {
-        const w = await parked(state, () => "ValidationError: db.get(): x is not an id of fxRates");
-        w.due();
-        expect(nextBroadcastAt(w.driver)).toBeNull();
-      });
-    });
-
-    it("what an earlier version left parked gets its resync once, whatever the error says, and once the target can be reached", async () => {
-      await runInDurableObject(box(), async (_i, state) => {
-        const meta = () => state.storage.sql.exec(`SELECT k FROM _ember_bcast_meta WHERE k = 'parked_once'`).toArray().length;
-        const boot = () => syncBroadcastTargets(source(state.storage).driver, schema.manifest);
-        let error: string | null = "Network connection lost.";
-        const { driver } = source(state.storage);
-        syncBroadcastTargets(driver, schema.manifest);
-        // Nothing parked: nothing written.
-        const rows = driver.rowsWritten;
-        expect([syncBroadcastTargets(driver, schema.manifest), driver.rowsWritten - rows, meta()]).toEqual([0, 0, 0]);
-        const w = await parked(state, () => error);
-        expect(nextBroadcastAt(w.driver)).toBeNull();
-        boot();
-        expect([meta(), nextBroadcastAt(w.driver)]).toEqual([1, w.b().next_at]);
-        expect(w.b()).toMatchObject({ dead: 1, last_error: "Network connection lost. | to be tried once more" });
-        // Still not reached: the try is to come, an hour later.
-        await w.drain();
-        await w.drain();
-        expect([w.tries(), nextBroadcastAt(w.driver)! > Date.now() + HOUR - 60_000]).toEqual([1, true]);
-        // Nor does it count that the shard could not take anything (its catalog gate).
-        error = "Unavailable: ember: org:b is not registered in the shard catalog yet";
-        w.due();
-        await w.drain();
-        expect([w.tries(), nextBroadcastAt(w.driver)! > Date.now() + HOUR - 60_000]).toEqual([2, true]);
-        // It answers with another refusal: that was the try, and no later start gives one more.
-        error = "ValidationError: Document for fxRates is invalid: rate: Expected number";
-        w.due();
-        await w.drain();
-        expect([w.tries(), nextBroadcastAt(w.driver), w.b().last_error]).toEqual([3, null, `Network connection lost. | last try: ${error}`]);
-        boot();
-        expect([w.tries(), nextBroadcastAt(w.driver)]).toEqual([3, null]);
-      });
-    });
-
-    it("and one that is well by then has its copy", async () => {
-      await runInDurableObject(box(), async (_i, state) => {
-        let error: string | null = "Network connection lost.";
-        syncBroadcastTargets(source(state.storage).driver, schema.manifest);
-        const w = await parked(state, () => error);
-        syncBroadcastTargets(w.driver, schema.manifest);
-        error = null;
-        await w.drain();
-        expect(w.b()).toMatchObject({ dead: 0, last_error: null });
-        expect(w.t.state.get("org:b")!.rows.size).toBe(1);
-      });
-    });
-
-    it("the others go first: a turn's places are not taken by parked ones", async () => {
+    it("takes no place of the others in a turn", async () => {
       await runInDurableObject(box(), async (_i, state) => {
         const w = await parked(state, () => REFUSED);
         w.run("w:patch", { id: w.id, doc: { rate: 9 } });
         w.due();
         await w.drain({ targetsPerTurn: 1 });
-        expect(w.t.calls.map((c) => c.target)).toEqual(["org:a"]);
-        await w.drain({ targetsPerTurn: 1 });
-        expect(w.tries()).toBe(1);
+        expect(w.t.calls.map((c) => c.target)).toEqual(["org:a", "org:b"]);
       });
+    });
+
+    /** `org:b` parked, and its try out: it does not answer before `answer()`. */
+    const silent = async (state: DurableObjectState, o: Partial<BroadcastOptions> = {}) => {
+      let answer!: () => void;
+      let why: string | null | Promise<null> = "org:b is down";
+      const w = await parked(state, () => why);
+      why = new Promise<null>((r) => (answer = () => r(null)));
+      w.due();
+      const tries = (await w.turn(o)).parked;
+      expect(tries).not.toBeNull();
+      expect(w.tries()).toBe(1);
+      return { ...w, over: tries!, answer, to: (x: typeof why) => void (why = x) };
+    };
+
+    it("a try without an answer holds nobody: the others get what comes next, and no second try begins", async () => {
+      await runInDurableObject(box(), async (_i, state) => {
+        const w = await silent(state);
+        // Another one is due as well: it waits for this one, and the source does not wake without end for it.
+        state.storage.sql.exec(`INSERT INTO _ember_bcast_targets (target, kind, dead, next_at) VALUES ('org:c', 'org', 1, 0)`);
+        for (const rate of [7, 8]) {
+          w.run("w:patch", { id: w.id, doc: { rate } });
+          expect((await w.turn()).parked).toBeNull();
+          expect(w.t.state.get("org:a")!.rows.get(w.id)).toMatchObject({ rate });
+        }
+        expect(nextBroadcastAt(w.driver)).toBeGreaterThan(Date.now() + 1_000);
+        // Were the object to die now, this one would not be tried again at once.
+        expect(w.b()).toMatchObject({ dead: 1, snapshot: 1 });
+        expect(w.b().next_at - Date.now()).toBeGreaterThan(HOUR - 60_000);
+        expect(w.t.calls.filter((c) => c.target !== "org:a").map((c) => c.target)).toEqual(["org:b"]);
+        w.answer();
+        await w.over;
+        expect(w.t.state.has("org:c")).toBe(true);
+      });
+    });
+
+    it("what is written while its try is out reaches it after the try passes", async () => {
+      await runInDurableObject(box(), async (_i, state) => {
+        const w = await silent(state);
+        // The others read it, and the log would be collected.
+        w.run("w:patch", { id: w.id, doc: { rate: 9 } });
+        await w.turn();
+        w.to(null);
+        w.answer();
+        await w.over;
+        expect(w.b()).toMatchObject({ dead: 0, snapshot: 0, attempts: 0, last_error: null });
+        expect(nextBroadcastAt(w.driver)).toBeLessThanOrEqual(Date.now());
+        await w.turn();
+        expect(w.t.state.get("org:b")!.rows.get(w.id)).toMatchObject({ rate: 9 });
+        expect(nextBroadcastAt(w.driver)).toBeNull();
+        expect(state.storage.sql.exec("SELECT COUNT(*) AS n FROM _ember_bcast_log").one().n).toBe(0);
+      });
+    });
+
+    it("gives up on an answer, and one that comes later changes nothing: not its marks, nor a copy it got since", async () => {
+      await runInDurableObject(box(), async (_i, state) => {
+        const w = await silent(state, { parkedAnswerMs: 20 });
+        await w.over;
+        const given = w.b();
+        expect(given).toMatchObject({ dead: 1, snapshot: 1, last_error: "no answer in 20 ms" });
+        expect(given.next_at - Date.now()).toBeGreaterThan(HOUR - 60_000);
+        // An hour later it is well, and up to date.
+        w.to(null);
+        const eur = w.run("w:put", { table: "fxRates", doc: { base: "EUR", rate: 6 } });
+        w.due();
+        await w.drain();
+        const well = w.b();
+        expect(well).toMatchObject({ dead: 0, snapshot: 0 });
+        // Now the first call runs there, with the rows of then.
+        w.answer();
+        expect(await w.held()).toMatchObject({ stale: true });
+        expect(w.t.state.get("org:b")!.rows.has(eur)).toBe(true);
+        expect(w.b()).toEqual(well);
+      });
+    });
+
+    it("a resync asked for while its try is out is not taken back when that try passes", async () => {
+      await runInDurableObject(box(), async (_i, state) => {
+        const w = await silent(state);
+        resyncTarget(w.driver, schema.manifest, "org:b");
+        w.answer();
+        await w.over;
+        expect(w.b()).toMatchObject({ dead: 0, snapshot: 1 });
+      });
+    });
+  });
+
+  it("a target that began a later copy than the source remembers (the source was restored) gets the one after it", async () => {
+    const t = fakeTargets();
+    await runInDurableObject(box(), async (_i, state) => {
+      const { driver, run } = source(state.storage);
+      run("w:put", { table: "fxRates", doc: { base: "USD", rate: 5 } });
+      registerShard(driver, schema.manifest, "org:a");
+      t.begun.set("org:a", Date.now() + HOUR_AHEAD);
+      await drainBroadcast(driver, schema.manifest, opts(t));
+      expect(broadcastStatus(driver).targets[0]).toMatchObject({ snapshot: 1, attempts: 1, last_error: expect.stringContaining("later resync") });
+      state.storage.sql.exec("UPDATE _ember_bcast_targets SET next_at = 0");
+      await drainBroadcast(driver, schema.manifest, opts(t));
+      expect(t.state.get("org:a")!.rows.size).toBe(1);
     });
   });
 

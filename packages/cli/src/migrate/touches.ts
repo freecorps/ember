@@ -148,6 +148,17 @@ interface Trap {
   isNew: boolean;
   /** What a read of a member runs, where that is known, and is nothing but to give what the target has: not all code. */
   by?: Handler;
+  /** What the app says that it is, by a type guard, a cast or an `any` (`renames`): none of these is checked. */
+  said?: Set<ts.Type>;
+}
+/** A place where a value gets another type, and nothing checks that it is one. */
+interface Said {
+  /** The value; without one, what goes by the type `from`. */
+  e?: ts.Expression;
+  from: ts.Type;
+  to: ts.Type;
+  /** It is no more than an `any` that goes where a type is asked for: `const row: Row = found`. */
+  isPlain?: boolean;
 }
 /** The handler of a `Proxy` that is written with it and does nothing but answer a read (`handlerOf`). */
 interface Handler {
@@ -352,7 +363,7 @@ const DEEP = new Set(["stringify", "structuredClone"]);
 /** These ask an object what it has, and read no member of it: a `Proxy` with a `get` alone is not asked. */
 const LOOKS = new Set(["keys", "hasOwn", "isArray"]);
 /** These too, and one of these may run what a `Proxy` answers by: `Reflect.has(o, key)`, `Object.getOwnPropertyDescriptor(o, key)`. */
-const ASKS_OF = new Set("keys hasOwn has ownKeys getOwnPropertyNames getOwnPropertySymbols getOwnPropertyDescriptor getOwnPropertyDescriptors".split(" "));
+const ASKS_OF = new Set("keys hasOwn has ownKeys getOwnPropertyNames getOwnPropertySymbols getOwnPropertyDescriptor getOwnPropertyDescriptors isFrozen isSealed isExtensible getPrototypeOf isPrototypeOf".split(" "));
 /** How a list or a map is gone over that the language makes at once, and nothing else is run for. */
 const LAZY = /^(Async)?(Iterable|Iterator|IteratorObject|IterableIterator|Generator|IterableIteratorObject)$/;
 /** What runs nothing of its own: all that it does is in its parts, which are read too. */
@@ -2226,7 +2237,128 @@ export class Database {
       for (const t of all.trapped) if (t.by && this.listed.has(t.by)) delete t.by;
       all.handlers.splice(0, Infinity, ...all.handlers.map((h) => (this.listed.has(h) ? { ...h, gives: "any" as const } : h)));
     }
+    if (all.trapped.length) this.rename(all.trapped);
     return all;
+  }
+  /**
+   * What is behind a `Proxy` may be said to be of a type that has nothing of its own: `isRow(it)` of an `(x: unknown): x is Row`,
+   * `it as unknown as Row`, `const row: Row = it` of an `any`. A read of a `Row` may then run its trap. Each of these is asked for what is
+   * given there (`sources`), so one that is given a row, a text that was parsed, or an object of another type says nothing of a `Proxy`.
+   */
+  private rename(trapped: readonly Trap[]): void {
+    const { checker } = this.a;
+    const all = this.renames();
+    // (What was found on the way went by the types that were known then.)
+    const again = (): void => {
+      for (const kept of [this.traps, this.here, this.staying, this.sourced]) kept.clear();
+      this.throwsOnly = this.plainChange = undefined;
+    };
+    for (let isMore = true; isMore; ) {
+      isMore = false;
+      again();
+      const seen = new Map<ts.Type, Set<ts.Type>>();
+      const say = (from: ts.Type, to: ts.Type, x: Source | undefined, depth: number): void => {
+        if (depth > 6 || from === to || (depth && seen.get(from)?.has(to))) return;
+        if (depth) (seen.get(from) ?? seen.set(from, new Set()).get(from)!).add(to);
+        const isAny = isOpen(from);
+        for (const p of partsOf(to)) {
+          // (One that is a function is called, and a call of what is not found is not known already.)
+          if (isValue(p) || this.isAnything(p) || p.getCallSignatures().length) continue;
+          for (const y of this.trapsAt(from, undefined, x?.made, x?.isRow)) if (trapped.includes(y) && !y.said?.has(p) && !y.types.includes(p)) isMore = !!(y.said ??= new Set()).add(p);
+          const ofs = partsOf(from).filter((q) => !isValue(q));
+          for (const q of checker.getIndexInfosOfType(p)) for (const of of ofs) ((t) => t && say(t, q.type, undefined, depth + 1))(isAny ? from : checker.getIndexInfosOfType(of).find((i) => i.keyType === q.keyType)?.type);
+          if (this.isOfLibrary(p)) {
+            const given = (t: ts.Type): readonly ts.Type[] => ((t as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(t as ts.TypeReference) : []);
+            given(p).forEach((q, i) => ofs.forEach((of) => ((t) => t && say(t, q, undefined, depth + 1))(isAny ? from : of.symbol === p.symbol ? given(of)[i] : undefined)));
+          } else for (const q of p.getProperties()) for (const of of ofs) ((m) => (isAny || m) && say(m ? checker.getTypeOfSymbol(m) : from, checker.getTypeOfSymbol(q), undefined, depth + 1))(isAny ? undefined : of.getProperty(q.name));
+        }
+      };
+      for (const { e, from, to, isPlain = false } of all) {
+        if (!e) say(from, to, undefined, 0);
+        else if (!this.isOfConvex(e) && !this.isFromOutside(e) && !this.isHere(e) && !this.isCaught(e))
+          for (const x of this.sources(e)) {
+            // (An `any` that nobody says a word of: only where it is followed to what it is. Most are what a package or a request gave.)
+            if (!isPlain) say(x.t, to, x, 0);
+            else if (!isOpen(x.t) && from.flags & ts.TypeFlags.Any) say(x.t, to, x, 0);
+          }
+      }
+    }
+    again();
+  }
+  /** The ctx, or what Convex has on it: not what the app put there. */
+  private isOfConvex(e: ts.Expression): boolean {
+    const path = this.a.ctxPath(e);
+    return !!path && (path.length === 1 || OF_CONVEX.has(path[1]!));
+  }
+  /** What comes from outside, as data: `JSON.parse(text)`, `structuredClone(row)`, `await res.json()`, `await ctx.runQuery(...)`, what a handler is given. */
+  private isFromOutside(e: ts.Expression): boolean {
+    const { a } = this;
+    let x = skipOuter(e);
+    while (ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x)) x = skipOuter(x.expression);
+    const isWaited = ts.isAwaitExpression(x);
+    if (ts.isAwaitExpression(x)) x = skipOuter(x.expression);
+    if (ts.isCallExpression(x)) {
+      const f = skipOuter(x.expression);
+      if (isWaited && this.isOfConvex(f)) return true;
+      return /^(JSON\.parse|structuredClone|.*\.json)$/s.test(f.getText()) && this.isLibrary(a.checker.getResolvedSignature(x)?.declaration);
+    }
+    const root = ts.isIdentifier(x) ? a.declOf(x) : undefined;
+    const init = ts.isIdentifier(x) ? a.constInit(x) : undefined;
+    if (init) return skipOuter(init) !== x && this.isFromOutside(init);
+    let d: ts.Node | undefined = root;
+    while (d && ts.isBindingElement(d)) d = d.parent.parent;
+    return !!d && ts.isParameter(d) && isFnNode(d.parent) && !a.reassigned(root!) && paramsOf(d.parent)[1] === d && a.candidates.get(d.parent)?.role === "handler";
+  }
+  /** Every such place: a guard, a cast, an `any` that goes where a type is asked for, and a function that says what it gives by nothing that it is given. */
+  private renames(): readonly Said[] {
+    const { a } = this;
+    const { checker } = a;
+    const all: Said[] = [];
+    const put = (e: ts.Expression, to: ts.Type): unknown => all.push({ e, from: checker.getTypeAtLocation(skipOuter(e)), to });
+    const visit = (n: ts.Node): void => {
+      if (ts.isAsExpression(n) || ts.isTypeAssertionExpression(n)) ts.isConstTypeReference(n.type) || put(n.expression, checker.getTypeFromTypeNode(n.type));
+      else if (ts.isCallExpression(n)) {
+        const by = checker.getResolvedSignature(n);
+        const says = by && !this.isLibrary(by.declaration) ? checker.getTypePredicateOfSignature(by) : undefined;
+        const e = says && (says.parameterIndex === undefined ? (isMember(skipOuter(n.expression)) ? (skipOuter(n.expression) as ts.PropertyAccessExpression).expression : undefined) : n.arguments[says.parameterIndex]);
+        if (says?.type && e && !ts.isSpreadElement(e)) put(e, says.type);
+        const f = this.functionOf(n.expression);
+        if (f?.body && !f.asteriskToken && saysMore(f)) for (const r of a.returnsOf(f)) if (r) put(r, checker.getAwaitedType(checker.getTypeAtLocation(n)) ?? checker.getTypeAtLocation(n));
+      } else if (isFnNode(n) && n.type && ts.isTypePredicateNode(n.type) && n.type.type) {
+        // (`all.filter(isRow)`, and one that goes where its calls are not seen.)
+        const of = n.type.parameterName.getText();
+        const d = paramsOf(n).find((q) => ts.isIdentifier(q.name) && q.name.text === of);
+        const lists: ts.Expression[] = [];
+        if (d && (!this.callsOf(d, lists) || lists.length)) all.push({ from: checker.getTypeAtLocation(d), to: checker.getTypeFromTypeNode(n.type.type) });
+      }
+      ts.forEachChild(n, visit);
+    };
+    /** `to<T>(x: unknown): T`, and one with overloads: what it gives is of the type that its caller names. */
+    const saysMore = (f: FnNode): boolean => {
+      const names = (f.typeParameters ?? []).map((q) => q.name.text).filter((name) => !f.parameters.some((q) => q.type && new RegExp(`\\b${name}\\b`).test(q.type.getText())));
+      return names.length > 0 || (ts.isFunctionDeclaration(f) || ts.isMethodDeclaration(f) ? (checker.getSymbolAtLocation(f.name ?? f)?.declarations?.length ?? 1) > 1 : false);
+    };
+    for (const sf of a.program.getSourceFiles()) if (this.isSeen(sf)) visit(sf);
+    this.goes((e, to) => {
+      const from = to && !isValue(to) ? checker.getTypeAtLocation(skipOuter(e)) : undefined;
+      if (to && from && from.flags & ts.TypeFlags.Any) all.push({ e, from, to, isPlain: true });
+    });
+    return all;
+  }
+  /** Each value, and the type that is asked for where it goes: an argument, what a name or a member is given, what a function gives, an element. */
+  private goes(give: (e: ts.Expression, to: ts.Type | undefined) => void): void {
+    const { checker, program } = this.a;
+    const visit = (n: ts.Node): void => {
+      if (ts.isCallExpression(n) || ts.isNewExpression(n)) n.arguments?.forEach((e) => (ts.isSpreadElement(e) ? undefined : give(e, checker.getContextualType(e))));
+      else if ((ts.isVariableDeclaration(n) || ts.isParameter(n) || ts.isPropertyDeclaration(n) || ts.isPropertyAssignment(n)) && n.initializer) give(n.initializer, checker.getContextualType(n.initializer));
+      else if (ts.isShorthandPropertyAssignment(n)) give(n.name, checker.getContextualType(n.name));
+      else if (ts.isReturnStatement(n) && n.expression) give(n.expression, checker.getContextualType(n.expression));
+      else if (ts.isArrowFunction(n) && !ts.isBlock(n.body)) give(n.body, checker.getContextualType(n.body));
+      else if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken) give(n.right, checker.getTypeAtLocation(n.left));
+      else if (ts.isArrayLiteralExpression(n)) n.elements.forEach((e) => (ts.isSpreadElement(e) ? undefined : give(e, checker.getContextualType(e))));
+      ts.forEachChild(n, visit);
+    };
+    for (const sf of program.getSourceFiles()) if (this.isSeen(sf)) visit(sf);
   }
   /** Where a method of every `Map` may get another in its place. */
   changesMaps(): ts.Node | undefined {
@@ -3167,7 +3299,7 @@ export class Database {
     let mine = this.traps.get(t);
     if (!mine) {
       const ps = this.parts(t).filter((p) => !isValue(p));
-      mine = trapped.filter((x) => ps.some((p) => this.isAnything(p) || x.types.some((y) => this.isOneOf(p, y))));
+      mine = trapped.filter((x) => ps.some((p) => this.isAnything(p) || x.types.some((y) => this.isOneOf(p, y)) || [...(x.said ?? [])].some((y) => this.isEither(p, y))));
       this.traps.set(t, mine);
     }
     return mine.filter((x) => (!isRow || !x.isNew || this.mayGiveRow(x, t)) && (!made || !x.made || x.made.has(made)) && (x.name === undefined || !names || names.some((k) => k === undefined || k === ANY_NAME || k === x.name)));
@@ -3228,16 +3360,10 @@ export class Database {
         if (this.parts(checker.getTypeAtLocation(skipOuter(e))).some(isRowLike)) for (const k of kinds) all.add(k!);
       };
       const visit = (n: ts.Node): void => {
-        if (ts.isCallExpression(n) || ts.isNewExpression(n)) n.arguments?.forEach((e) => (ts.isSpreadElement(e) ? undefined : give(e, checker.getContextualType(e))));
-        else if (ts.isAsExpression(n) || ts.isTypeAssertionExpression(n)) give(n.expression, checker.getTypeFromTypeNode(n.type));
-        else if ((ts.isVariableDeclaration(n) || ts.isParameter(n) || ts.isPropertyDeclaration(n) || ts.isPropertyAssignment(n)) && n.initializer) give(n.initializer, checker.getContextualType(n.initializer));
-        else if (ts.isShorthandPropertyAssignment(n)) give(n.name, checker.getContextualType(n.name));
-        else if (ts.isReturnStatement(n) && n.expression) give(n.expression, checker.getContextualType(n.expression));
-        else if (ts.isArrowFunction(n) && !ts.isBlock(n.body)) give(n.body, checker.getContextualType(n.body));
-        else if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken) give(n.right, checker.getTypeAtLocation(n.left));
-        else if (ts.isArrayLiteralExpression(n)) n.elements.forEach((e) => (ts.isSpreadElement(e) ? undefined : give(e, checker.getContextualType(e))));
+        if (ts.isAsExpression(n) || ts.isTypeAssertionExpression(n)) give(n.expression, checker.getTypeFromTypeNode(n.type));
         ts.forEachChild(n, visit);
       };
+      this.goes(give);
       for (const sf of program.getSourceFiles()) if (this.isSeen(sf)) visit(sf);
       this.rowLike = all;
     }
@@ -3862,7 +3988,8 @@ export class Database {
       // (One of the language's calls what it is given, and nothing else.)
       if (x.arguments?.some((e) => this.isUnseen(e))) return all();
       const of = ts.isPropertyAccessExpression(callee) ? callee.expression : undefined;
-      const isStatic = !!of && ts.isIdentifier(of) && this.isLibrary(a.declOf(of)) && /^[A-Z]/.test(of.text);
+      const global = of && this.globalOf(of);
+      const isStatic = !!global;
       // (`tags.map(String)`, `Array.from(tags, String)`: a `toString` of each.)
       for (const e of x.arguments ?? []) {
         const y = skipOuter(e);
@@ -3880,8 +4007,11 @@ export class Database {
       }
       if (by && x.arguments?.[0] && !(ts.isPropertyAccessExpression(by) && (isPure(by.name.text) || by.name.text === "hasOwnProperty"))) this.changed(x.arguments[0], "", own.changes, n);
       // (`f.call(box)`, `Reflect.set(...)`, `eval(...)`, and a generator that was made elsewhere: what runs is not the call's.)
-      if ((of && (isStatic ? of.text === "Reflect" && !isPure(name) : a.checker.getTypeAtLocation(of).getCallSignatures().length > 0 || (LAZY.test(a.checker.getTypeAtLocation(of).symbol?.name ?? "") && (this.written.generates || this.written.iterators.length > 0) && !this.isOwn(of, n)))) || TRAPS.has(name) || RUNS_TEXT.has(name || (ts.isIdentifier(callee) ? callee.text : ""))) return all();
+      if ((of && (isStatic ? global === "Reflect" && !isPure(name) : a.checker.getTypeAtLocation(of).getCallSignatures().length > 0 || (LAZY.test(a.checker.getTypeAtLocation(of).symbol?.name ?? "") && (this.written.generates || this.written.iterators.length > 0) && !this.isOwn(of, n)))) || TRAPS.has(name) || RUNS_TEXT.has(name || (ts.isIdentifier(callee) ? callee.text : ""))) return all();
       this.within(x, of && !isStatic ? of : undefined, name, own, all);
+      // (`Reflect.get(o, "name")`: as `o.name`.)
+      const [o, key] = global === "Reflect" && name === "get" ? (x.arguments ?? []) : [];
+      if (o && !ts.isSpreadElement(o)) this.access("get", o, key && ts.isStringLiteralLike(skipOuter(key)) ? (skipOuter(key) as ts.StringLiteralLike).text : undefined, a.checker.getTypeAtLocation(o), own, all);
       const on = isStatic ? (["assign", "freeze", "seal", "preventExtensions"].includes(name) ? x.arguments?.[0] : undefined) : FILLS_ARGUMENT.has(name) ? x.arguments?.[x.arguments.length - 1] : (of ?? x.arguments?.[0]);
       if (of && (name === "test" || name === "exec") && a.checker.getTypeAtLocation(of).symbol?.name === "RegExp") return this.isStateless(of) ? undefined : this.changes(of, undefined, "", own, n);
       if (isPure(name) || isStatic && !on || ts.isNewExpression(x) || this.isLeftBy(x)) return;
@@ -3911,6 +4041,15 @@ export class Database {
       change(own.changes, of, "");
       (own.at ??= []).push({ of: (callee as ts.PropertyAccessExpression).expression, name: undefined });
     }
+  }
+  /** `Object`, `Reflect`: the name of what the language has under one with a capital, also as `globalThis.Reflect` or by a `const` of it. */
+  private globalOf(e: ts.Expression, depth = 0): string | undefined {
+    const x = skipOuter(e);
+    if (ts.isPropertyAccessExpression(x)) return ts.isIdentifier(x.expression) && GLOBAL.has(x.expression.text) && /^[A-Z]/.test(x.name.text) && this.isLibrary(this.a.declOf(x.name)) ? x.name.text : undefined;
+    if (!ts.isIdentifier(x)) return undefined;
+    if (/^[A-Z]/.test(x.text) && this.isLibrary(this.a.declOf(x))) return x.text;
+    const init = depth < 4 ? this.a.constInit(x) : undefined;
+    return init && this.globalOf(init, depth + 1);
   }
   /** `Object.prototype`: that of a value of the language (`by`: of that one). */
   private isPrototype(x: ts.Expression, by?: string): boolean {
@@ -3959,7 +4098,7 @@ export class Database {
       // (`Object.keys(client)`, `String(client)`; `xs.push(client)` asks it nothing.)
       const inside = new Set<Handler>();
       if (!on && (this.isTrap(y) || (DEEP.has(name) && this.isTrapIn(y, inside)))) return all();
-      if (!on && ASKS_OF.has(name)) this.asked(y, all);
+      if ((!on || name === "isPrototypeOf") && ASKS_OF.has(name)) this.asked(y, all);
       const by = [...new Set([...(this.isCaught(y) ? [] : this.handlersAt(y, t)), ...inside])];
       if (!on && by.length && !READS_ALL.has(name) && !READS_TEXT.has(name) && !LOOKS.has(name)) return all();
       if (!by.length && (this.isData(t) || this.isPlain(y) || ((traps || handlers.length) && this.isHere(y)))) continue;

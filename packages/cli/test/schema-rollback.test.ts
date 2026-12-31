@@ -70,13 +70,13 @@ describe("schema rollback check (ember deploy)", () => {
     expect(e.check).toMatchObject({
       status: "rollback",
       allowed: false,
-      rollback: { target: S1, current: S2, introducedBy: { message: "add topics", versionId: "v0" }, lastRanTarget: { message: "first", versionId: null } },
+      rollback: { target: S1, current: S2, introducedBy: { message: "add topics", versionId: "put-2" }, lastRanTarget: { message: "first", versionId: null } },
     });
     expect(e.message).toContain(`schema rollback: this deploy takes prod back to schema ${S1.slice(0, 12)}, which it left for schema ${S2.slice(0, 12)}`);
     // The deploy that introduced S2, with its time as the registry recorded it.
     const history = await (await registry()).deployHistory("chat", "prod");
     expect(e.check.rollback.introducedBy.at).toBe(history[1]!.at);
-    expect(e.message).toContain(`${S2.slice(0, 12)} (current) was introduced by the deploy of ${new Date(history[1]!.at).toISOString().replace(".000Z", "Z")}, version v0 ("add topics")`);
+    expect(e.message).toContain(`${S2.slice(0, 12)} (current) was introduced by the deploy of ${new Date(history[1]!.at).toISOString().replace(".000Z", "Z")}, version put-2 ("add topics")`);
     expect(e.message).toContain(`${S1.slice(0, 12)} last ran in the deploy of ${new Date(history[0]!.at).toISOString().replace(".000Z", "Z")} ("first")`);
     expect(e.message).toMatch(/no document data is deleted/);
     expect(e.message).toMatch(/MigrationRefused/);

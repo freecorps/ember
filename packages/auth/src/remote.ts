@@ -10,7 +10,7 @@ import type { AuthEnv } from "./define.ts";
 import { countedAddress, REFUSED_PER_MINUTE, RefusedChecks } from "./refused-checks.ts";
 import { createSessionCheck, type SessionLookupSettings } from "./remote-session.ts";
 import { authBasePath } from "./types.ts";
-import { authUnavailable, classifyToken, createVerifier, toSessionInfo, type SessionInfo, type Verifier, type VerifyOptions, type VerifyResult } from "./verify-core.ts";
+import { authUnavailable, classifyToken, createVerifier, JWKS_COPY_MS, toSessionInfo, type SessionInfo, type Verifier, type VerifyOptions, type VerifyResult } from "./verify-core.ts";
 
 export interface SsoSettings {
   /** URL of the identity project (its Worker serves `<from>/api/auth/jwks`). */
@@ -270,10 +270,12 @@ export function remoteAuth(sso: SsoSettings) {
         if (!keys) throw new Error(`auth: ${base}/jwks does not exist (HTTP 404)`);
         return keys;
       },
+      // (What an Ember origin answers. How old another one's answer may be is not known here.)
+      copyMs: JWKS_COPY_MS,
     },
     cookie: null,
     lookupBySessionId: false,
-    lookup: async (q, { sensitive, refused }) => {
+    lookup: async (q, { sensitive, refused, waitUntil }) => {
       if (!("token" in q)) return null;
       const asked = Date.now();
       const end = asked + CHECK_MS;
@@ -299,7 +301,7 @@ export function remoteAuth(sso: SsoSettings) {
         isIt(live!.sessionId);
         return { ...live!, expiresAt: Math.min(live!.expiresAt, asked + NO_EXP_MS) };
       }
-      const v = await inTime("/jwks", end, () => verifier.verify(jwt, { sensitive: false }));
+      const v = await inTime("/jwks", end, () => verifier.verify(jwt, { sensitive: false, ...(waitUntil ? { waitUntil } : {}) }));
       if (!v) throw notValid(jwt);
       served = true;
       const { sid, ...claims } = v.claims ?? {};

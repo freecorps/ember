@@ -7,7 +7,7 @@ import { parseArgs } from "node:util";
 import { limitWarnings, queryFunctionStats } from "@freecorps/ember-dashboard/metrics-sql";
 import { refuseAuthTodos } from "./auth-todo.ts";
 import { codegen } from "./codegen/index.ts";
-import { authSettings, envConfig, findProjectRoot, loadProject, previewEnvName, resolveDirectory, resolveEnv, targetEnv, workerName, workersDevAdminOnly, type Project } from "./config.ts";
+import { adminTokenOf, authSettings, envConfig, findProjectRoot, loadProject, previewEnvName, resolveDirectory, resolveEnv, targetEnv, tokenEnv, workerName, workersDevAdminOnly, type Project } from "./config.ts";
 import { migrateCommand, readMigrateRecord } from "./directory-migrate.ts";
 import { replicasMigrateCommand } from "./replicas-migrate.ts";
 import { dueArmCommand, dueArmOne, dueLs, dueLsLines, dueParked, dueParkedLines, dueRetry, dueTime, type DueOne, environmentShards } from "./due.ts";
@@ -115,7 +115,8 @@ Commands:
          [--no-due-arm | --due-arm-rate N] [--allow-stale-lookups] [--rebuild-index name ...]
          [--require-indexes]
                                           Deploy ember-<project>-<env> through the Cloudflare API. --wait polls
-                                          global:main (+ --shard) until migrated; fails on a refused migration.
+                                          global:main (+ --shard) until they run the new code and have migrated;
+                                          fails on a refused migration.
                                           Stops before uploading when the app schema is one this env already left
                                           for a newer one (registry deploy history) unless --allow-schema-rollback;
                                           --dry-run reports it and exits 1.
@@ -495,6 +496,8 @@ run without it; one that only reads takes prod, else the first. Commands that al
 
 Environment: CLOUDFLARE_API_TOKEN (else \`npx wrangler auth token\`), CLOUDFLARE_ACCOUNT_ID,
 EMBER_ADMIN_TOKEN (uploaded as a Worker secret by deploy; enables GET /api/_ember/status|data|crons and --wait),
+EMBER_ADMIN_TOKEN__<ENV> (the same for one environment, before EMBER_ADMIN_TOKEN: its name in capitals, - as _, so
+EMBER_ADMIN_TOKEN__PROD, or EMBER_ADMIN_TOKEN__PREVIEW_FEAT_X for preview-feat-x; \`ember dev\` reads EMBER_ADMIN_TOKEN alone),
 EMBER_METRICS_DATASET (default ember_metrics), EMBER_ANALYTICS_TOKEN / EMBER_TAIL_TOKEN / EMBER_DASHBOARD_TOKEN (dashboard deploy).
 
 Credentials and --url: commands that send the admin token (restore, import, export, migrations, expo, keys rotate|status,
@@ -573,19 +576,19 @@ const DIRECTORY_USAGE =
 async function shardsDirectory(project: Project, args: string[], values: DirectoryFlags): Promise<number> {
   const sub = args[0];
   if (sub === "ack-loss" ? args.length !== 2 : args.length !== 1 || (sub !== "status" && sub !== "migrate" && sub !== "prune" && sub !== "reregister")) throw new Error(DIRECTORY_USAGE);
-  const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
-  if (!adminToken) throw new Error("ember shards directory uses the admin endpoints: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
   const registry = (env: string) => D1Registry.open(accountClient(project, undefined, env), registryName(values.registry), { create: false });
+  if (sub === "status" && values.quarantine) {
+    // The registry's `dir_migrate.quarantined` (§9.2 H3): names the copy could not hold.
+    const env = resolveEnv(project, values.env).name;
+    const reg = await registry(env);
+    const rec = await readMigrateRecord((sql, ...p) => reg.exec(sql, ...p), project.config.project, env);
+    const q = rec?.quarantined ?? [];
+    console.log(values.json ? JSON.stringify(q, null, 2) : q.length ? q.map((x) => `${JSON.stringify(x.shard)}  rowid ${x.rowId}  registered ${new Date(x.registeredAt).toISOString()}`).join("\n") : "No quarantined names.");
+    return 0;
+  }
+  const adminToken = adminTokenOf(values.env, values["admin-token"]);
+  if (!adminToken) throw new Error("ember shards directory uses the admin endpoints: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
   if (sub === "status") {
-    if (values.quarantine) {
-      // The registry's `dir_migrate.quarantined` (§9.2 H3): names the copy could not hold.
-      const env = resolveEnv(project, values.env).name;
-      const reg = await registry(env);
-      const rec = await readMigrateRecord((sql, ...p) => reg.exec(sql, ...p), project.config.project, env);
-      const q = rec?.quarantined ?? [];
-      console.log(values.json ? JSON.stringify(q, null, 2) : q.length ? q.map((x) => `${JSON.stringify(x.shard)}  rowid ${x.rowId}  registered ${new Date(x.registeredAt).toISOString()}`).join("\n") : "No quarantined names.");
-      return 0;
-    }
     const target = { url: resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(values.env ? { env: resolveEnv(project, values.env).name } : {}) }), adminToken };
     const s = await directoryStatus(target);
     // The bump progress of an unacknowledged `bump:` loss (catalog §4.3, slice 6a′), read from `/shards/buckets`.
@@ -917,10 +920,10 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         const clash = (["dry-run", "wait", "gradual", "message", "wait-timeout", "dashboard", "no-dashboard", "no-due-arm", "due-arm-rate", "allow-stale-lookups", "rebuild-index", "require-indexes"] as const).filter((k) => values[k] !== undefined);
         if (clash.length) throw new Error(`--preflight uploads nothing: it does not take ${clash.map((k) => `--${k}`).join(", ")}`);
         const project = loadProject();
-        const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
-        if (!adminToken) throw new Error("--preflight needs the project's admin token: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
         // --url alone (e.g. `ember dev`) has no registry catalog: global:main and --shard only.
         const env = values.url && !values.env ? null : targetEnv(project, values.env, "deploy --preflight");
+        const adminToken = adminTokenOf(env?.name, values["admin-token"]);
+        if (!adminToken) throw new Error("--preflight needs the project's admin token: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
         const url = resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(env ? { env: env.name } : {}) });
         // One registry for the catalog and the deploy history, opened on first use.
         let reg: Promise<D1Registry> | undefined;
@@ -1097,7 +1100,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       if (which && which.from !== undefined && which.from >= which.to) throw new Error("--from has to be before --to, which is not in the range itself");
       const holdMs = v.for === undefined ? undefined : parseDuration(v.for, "--for");
       const rate = shardsPerSecond(v.rate, "--rate");
-      const adminToken = v["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
+      const adminToken = adminTokenOf(v.env, v["admin-token"]);
       if (!adminToken) throw new Error("ember cold uses the admin endpoints: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
       const project = loadProject();
       const env = v.env ? resolveEnv(project, v.env).name : undefined;
@@ -1128,7 +1131,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         const tables = v.tables?.split(",").map((t) => t.trim()).filter(Boolean);
         if (tables && !tables.length) throw new Error(usage);
         const rate = shardsPerSecond(v.rate, "--rate");
-        const adminToken = v["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
+        const adminToken = adminTokenOf(v.env, v["admin-token"]);
         if (!adminToken) throw new Error("shards upgrade uses the admin endpoints: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
         const project = loadProject();
         const env = v.env ? resolveEnv(project, v.env).name : undefined;
@@ -1166,7 +1169,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         if (values.url) throw new Error("shards ls reads the registry catalog of an environment: pass --env, not --url");
         const env = resolveEnv(project, values.env);
         const kind = "kind" in values && typeof values.kind === "string" && values.kind ? values.kind : undefined;
-        const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
+        const adminToken = adminTokenOf(env.name, values["admin-token"]);
         let listing: ShardListing;
         let opened: ReturnType<typeof D1Registry.open> | null = null;
         const open = () => (opened ??= D1Registry.open(accountClient(project, undefined, env.name), registryName(values.registry), { create: false, ddl: false }));
@@ -1191,7 +1194,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         return 0;
       }
       if ((sub !== "inspect" && sub !== "accept") || !shard || positionals.length > 2) throw new Error("usage: ember shards ls [--env name] [--kind k] [--json] [--admin-token T] | ember shards inspect <kind:key> [--env name | --url URL] [--json] | ember shards accept <kind:key> --by <name> [--env name | --url URL] [--yes] [--json] | ember shards upgrade <kind:key> | --kind k | --all [--dry-run]");
-      const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
+      const adminToken = adminTokenOf(values.env, values["admin-token"]);
       if (!adminToken) throw new Error(`shards ${sub} reads the shard through the admin endpoints: set EMBER_ADMIN_TOKEN (or pass --admin-token)`);
       // Without --env and --url: the local `ember dev`.
       const env = values.env ? resolveEnv(project, values.env).name : undefined;
@@ -1211,7 +1214,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       if (positionals[0] === "shards" && positionals[1] === "restore-place-key") {
         if (positionals.length !== 2 || !values.env || values.kind || values["app-shard"] || values.force || values.inbox || values.json) throw new Error(usage);
         const project = loadProject();
-        const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
+        const adminToken = adminTokenOf(values.env, values["admin-token"]);
         if (!adminToken) throw new Error("ember auth shards restore-place-key reads the Auth shards' boot records through the admin endpoints: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
         const env = resolveEnv(project, values.env).name;
         const url = resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), env });
@@ -1230,7 +1233,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       if (positionals[0] === "shards") {
         if (positionals.length !== 2 || positionals[1] !== "status" || values.kind || values["app-shard"] || values.force) throw new Error(usage);
         const project = loadProject();
-        const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
+        const adminToken = adminTokenOf(values.env, values["admin-token"]);
         if (!adminToken) throw new Error("ember auth shards status uses the admin endpoints: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
         const env = values.env ? resolveEnv(project, values.env).name : undefined;
         const url = resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(env ? { env } : {}) });
@@ -1241,7 +1244,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       if (positionals.length !== 3 || positionals[0] !== "events" || positionals[1] !== "skip" || !positionals[2] || values.inbox) throw new Error(usage);
       if (!values.kind) throw new Error(`ember auth events skip needs --kind\n${usage}`);
       const project = loadProject();
-      const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
+      const adminToken = adminTokenOf(values.env, values["admin-token"]);
       if (!adminToken) throw new Error("ember auth events skip uses the admin endpoints: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
       const env = values.env ? resolveEnv(project, values.env).name : undefined;
       const url = resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(env ? { env } : {}) });
@@ -1258,7 +1261,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       if (!values.env) throw new Error(`ember replicas migrate needs --env\n${usage}`);
       const project = loadProject();
       const env = resolveEnv(project, values.env).name;
-      const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
+      const adminToken = adminTokenOf(values.env, values["admin-token"]);
       if (!adminToken) throw new Error("ember replicas migrate uses the admin endpoints: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
       const client = accountClient(project, undefined, env);
       const reg = await D1Registry.open(client, registryName(values.registry), { create: false });
@@ -1303,7 +1306,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       const limit = values.limit === undefined ? undefined : Number(values.limit);
       if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)) throw new Error("--limit: a positive integer");
       const rate = shardsPerSecond(values.rate, "--rate");
-      const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
+      const adminToken = adminTokenOf(values.env, values["admin-token"]);
       if (!adminToken) throw new Error("ember due uses the admin endpoints: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
       const project = loadProject();
       const env = values.env ? resolveEnv(project, values.env).name : null;
@@ -1361,7 +1364,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       const only = { status: ["json"], lookup: ["json", "cursor", "stdin"], ready: ["accept-missing", "yes"], forget: ["yes"] }[op!]!;
       for (const k of ["json", "cursor", "stdin", "accept-missing", "yes"] as const) if (values[k] !== undefined && !only.includes(k)) throw new Error(`ember index ${op} has no --${k}\n${usage}`);
       const asked = op === "lookup" ? keyOf(values.stdin ? await readSecretValue("the key, a JSON array") : key!) : [];
-      const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
+      const adminToken = adminTokenOf(values.env, values["admin-token"]);
       if (!adminToken) throw new Error("ember index uses the admin endpoints: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
       const project = loadProject();
       const env = values.env ? resolveEnv(project, values.env).name : null;
@@ -1460,7 +1463,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       });
       const project = loadProject();
       const env = values.list ? resolveEnv(project, values.env) : targetEnv(project, values.env, "restore");
-      const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
+      const adminToken = adminTokenOf(tokenEnv(values, env), values["admin-token"]);
       if (!adminToken) throw new Error("restore needs the project's admin token: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
       const url = resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), env: env.name });
       let reg: Promise<D1Registry> | null = null;
@@ -1530,7 +1533,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       if (positionals[0] !== "orphans" || positionals.length > 1) throw new Error("usage: ember files orphans [--env name | --url URL] [--grace 24h] [--delete [--yes]] [--json]");
       const project = loadProject();
       const env = values.env ? resolveEnv(project, values.env) : null;
-      const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
+      const adminToken = adminTokenOf(values.env, values["admin-token"]);
       if (!adminToken) throw new Error("files orphans needs the project's admin token: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
       const url = resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(env ? { env: env.name } : {}) });
       const limit = values.limit === undefined ? undefined : Number(values.limit);
@@ -1598,7 +1601,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         }
       };
       const target = () => {
-        const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
+        const adminToken = adminTokenOf(values.env, values["admin-token"]);
         if (!adminToken) throw new Error("ember import needs the project's admin token: set EMBER_ADMIN_TOKEN (or pass --admin-token; `ember dev` reads EMBER_ADMIN_TOKEN too)");
         return { url: url(), adminToken };
       };
@@ -1693,7 +1696,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       if (sub !== "status" && (!values.table || !values.direction)) throw new Error(`usage: ember e2ee ${sub} --table <table> --direction <direction>`);
       const project = loadProject();
       const env = values.env ? resolveEnv(project, values.env) : null;
-      const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
+      const adminToken = adminTokenOf(values.env, values["admin-token"]);
       if (!adminToken) throw new Error("e2ee needs the project's admin token: set EMBER_ADMIN_TOKEN (or pass --admin-token; for `ember dev`, start it with EMBER_ADMIN_TOKEN set)");
       const url = resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(env ? { env: env.name } : {}) });
       let reg: Promise<D1Registry> | null = null;
@@ -1789,7 +1792,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       const project = loadProject();
       // Without --env and --url: the local `ember dev`.
       const env = values.env ? resolveEnv(project, values.env) : null;
-      const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
+      const adminToken = adminTokenOf(values.env, values["admin-token"]);
       if (!adminToken) throw new Error("migrations needs the project's admin token: set EMBER_ADMIN_TOKEN (or pass --admin-token; for `ember dev`, start it with EMBER_ADMIN_TOKEN set)");
       const url = resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(env ? { env: env.name } : {}) });
       let reg: Promise<D1Registry> | null = null;
@@ -1863,7 +1866,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         if (existsSync(m)) httpPrefix = sentryPrefix((JSON.parse(readFileSync(m, "utf8")) as { schema: { components?: Record<string, { component: string; httpPrefix: string }> } }).schema.components ?? {}, values.component);
       }
       const url = project ? resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(values.env ? { env: values.env } : {}) }) : values.url!;
-      const token = values.token ?? process.env.EMBER_SENTRY_UPLOAD_TOKEN ?? process.env.EMBER_ADMIN_TOKEN;
+      const token = values.token ?? process.env.EMBER_SENTRY_UPLOAD_TOKEN ?? adminTokenOf(values.env);
       if (!token && !values["dry-run"]) throw new Error("sentry sourcemaps upload needs a token: set EMBER_SENTRY_UPLOAD_TOKEN (or EMBER_ADMIN_TOKEN, or pass --token)");
       await uploadSourceMaps(dir, {
         url,
@@ -1907,7 +1910,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       if (!sub || !subs.includes(sub)) throw new Error(`usage: ember expo ${subs.join("|")} (see ember --help)`);
       const project = loadProject();
       const env = values.env ? resolveEnv(project, values.env) : null;
-      const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
+      const adminToken = adminTokenOf(values.env, values["admin-token"]);
       if (!adminToken) throw new Error("expo needs the project's admin token: set EMBER_ADMIN_TOKEN (or pass --admin-token; for `ember dev`, start it with EMBER_ADMIN_TOKEN set)");
       const url = resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(env ? { env: env.name } : {}) });
       const o: ExpoOptions = { url, adminToken, project, ...(values.component ? { component: values.component } : {}), ...(values.json ? { json: true } : {}) };
@@ -1972,10 +1975,10 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       });
       if (!values.out) throw new Error("usage: ember export --out <file.zip> (--shard kind:key ... | --all) [--allow-missing] [--env name | --url URL]");
       const project = loadProject();
-      const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
-      if (!adminToken) throw new Error("ember export needs the project's admin token: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
       // `--all` asks the registry which shards there are, so it is of a deployed environment. Without it: the local `ember dev`.
       const env = values.all ? targetEnv(project, values.env, "export --all") : values.env ? resolveEnv(project, values.env) : null;
+      const adminToken = adminTokenOf(env ? tokenEnv(values, env) : undefined, values["admin-token"]);
+      if (!adminToken) throw new Error("ember export needs the project's admin token: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
       const url = resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(env ? { env: env.name } : {}) });
       let shards = values.shard ?? [];
       if (values.all && env) {
@@ -2048,7 +2051,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         }
         case "get": {
           if (!name) throw new Error("usage: ember env get <NAME> [--env name] [--reveal]");
-          const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
+          const adminToken = values.reveal ? adminTokenOf(tokenEnv(values, env), values["admin-token"]) : undefined;
           const r = await envGet(t, name, {
             ...(adminToken ? { adminToken } : {}),
             ...(values.reveal ? { reveal: true, url: resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), env: env.name }) } : {}),
@@ -2101,7 +2104,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       const env = positionals[0] === "status" ? resolveEnv(project, values.env) : targetEnv(project, values.env, "keys rotate");
       // `--tokens` alone only writes Worker secrets: it asks the deployment nothing.
       const tokensOnly = positionals[0] === "rotate" && values.tokens === true && !values.jwt && !values.files && !values["auth-secret"];
-      const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN ?? "";
+      const adminToken = adminTokenOf(tokenEnv(values, env), values["admin-token"]) ?? "";
       if (!adminToken && !tokensOnly) throw new Error(`keys ${positionals[0]} needs the project's admin token: set EMBER_ADMIN_TOKEN (or pass --admin-token)`);
       const target = { env: env.name, ...(values.url ? { url: values.url } : {}) };
       if (positionals[0] === "status") {

@@ -565,7 +565,14 @@ export class Analysis {
         return undefined;
       }
     }
-    return s?.valueDeclaration ?? s?.declarations?.[0];
+    const d = s?.valueDeclaration ?? s?.declarations?.[0];
+    return this.cut.size && d && this.isCut(d) ? undefined : d;
+  }
+  /** The functions where a chain of them is cut that is too long to follow (chains.ts): their names say nothing of what they are. */
+  cut: ReadonlyMap<FnNode, unknown> = new Map();
+  private isCut(d: ts.Declaration): boolean {
+    const f = isFnNode(d) ? d : (ts.isVariableDeclaration(d) || ts.isPropertyAssignment(d) || ts.isPropertyDeclaration(d)) && d.initializer ? skipOuter(d.initializer) : undefined;
+    return !!f && isFnNode(f) && this.cut.has(f);
   }
   /** Where the loops over files and functions are: what throws there is a fault with that file, which can be left out (left-out.ts). */
   at: ts.Node | undefined;

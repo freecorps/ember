@@ -97,6 +97,43 @@ export function wildcardMatch(pattern: string, sample: string): boolean {
   return re.test(sample);
 }
 
+/** The key of `customRules` that Better Auth applies to `path`: the first that matches it, a glob or the path itself. */
+const customRuleOf = (rules: Record<string, unknown>, path: string): string | undefined =>
+  Object.keys(rules).find((p) => (p.includes("*") ? wildcardMatch(p, path) : p === path));
+
+/**
+ * The routes with one bucket for all values of their parameter (Better Auth 1.7.28): the value is a guess at a secret, or a
+ * provider's name, which anyone can make up to have the route answer without a limit. Only browsers call them, each with one
+ * value or two. A route that one address calls for many users (SCIM, `/scim/v2/Users/:userId`) is not here, nor what
+ * is not known: an endpoint of the app's own or of another plugin.
+ */
+const ONE_BUCKET = new Set([
+  "/reset-password/:token",
+  "/callback/:id",
+  "/callback/:id/oauth-proxy",
+  "/sso/callback/:providerId",
+  "/sso/saml2/sp/acs/:providerId",
+  "/sso/saml2/sp/slo/:providerId",
+  "/sso/saml2/logout/:providerId",
+]);
+
+/**
+ * The bucket of a request (#291). Better Auth's key is `<ip>|<path>`, the path as it came: on a route with path parameters
+ * each value has a bucket of its own, which writes a row and is never full. For `ONE_BUCKET` it is the route's pattern and
+ * the rule that counts (`<ip>|/callback/:id 100/10s`): values under different rules (a function of the app's, a plugin's
+ * `pathMatcher`) share no count. The app's rules match the path as ever: one that names a single path (`/callback/github`)
+ * keeps that path's own bucket, and what a glob of the app's matches is counted apart from the rest of the route.
+ */
+export async function patternKey(key: string, rule: RateLimitRule, patternOf: (path: string) => Promise<string | undefined>, customRules: Record<string, unknown> | undefined): Promise<string> {
+  const at = key.indexOf("|");
+  const path = key.slice(at + 1);
+  const pattern = await patternOf(path);
+  if (pattern === undefined || !ONE_BUCKET.has(pattern)) return key;
+  const name = customRuleOf(customRules ?? {}, path);
+  if (name !== undefined && !name.includes("*")) return key;
+  return `${key.slice(0, at)}|${pattern}${name === undefined ? "" : ` ${name}`} ${rule.max}/${rule.window}s`;
+}
+
 type CustomRuleEntry =
   | false
   | RateLimitRule
@@ -179,7 +216,7 @@ export async function earlyRateLimitCheck(
     }
   }
   if (ctx.rateLimit.customRules) {
-    const matchedKey = Object.keys(ctx.rateLimit.customRules).find((p) => (p.includes("*") ? wildcardMatch(p, path) : p === path));
+    const matchedKey = customRuleOf(ctx.rateLimit.customRules, path);
     if (matchedKey) {
       const customRule = ctx.rateLimit.customRules[matchedKey];
       const resolved = typeof customRule === "function" ? await customRule(req, { window: currentWindow, max: currentMax }) : customRule;

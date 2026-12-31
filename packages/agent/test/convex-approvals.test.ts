@@ -9,7 +9,8 @@ import { beforeEach, describe, expect, test, vi } from "vitest";
 import { z } from "zod/v4";
 import { abortStream, Agent, agent as component, createThread, createTool, fetchContextMessages, isStepCount, listMessages, listStreams, listUIMessages, mockModel, saveMessage, stepCountIs, type AgentComponent, type AgentOptions, type Message, type MessageDoc, type MockLanguageModel, type MockModelArgs } from "../src/convex.ts";
 import { assertAnswered, denyUnresolved, isWaiting, stepWaits } from "../src/convex/approvals.ts";
-import { toUIMessages } from "../src/convex/ui.ts";
+import { combineUIMessages } from "../src/convex/live.ts";
+import { toUIMessages, type UIMessage } from "../src/convex/ui.ts";
 import { harness } from "./harness.ts";
 
 type Content = NonNullable<MockModelArgs["content"]>;
@@ -1571,6 +1572,36 @@ describe("a provider that uses its ids again: an id is of the last call with it,
       expect(await go({ prompt: "c" })).toBe("C");
       expect(pairs(s)).toEqual([[left, `paid ${left}`]]);
     }
+  });
+
+  test("two agents answer one prompt and both ask: the query's two UI messages show the second call as waiting, as in Convex, and the hook's one does not (#671)", async () => {
+    const { s, paid, tools } = start(["ann", "bob"], call("pay", "call_a", '{"to":"ann"}'), call("pay", "call_b", '{"to":"bob"}'), text("Paid a."), text("Paid b."));
+    const go = goer(s, tools, "generateText");
+    const b = s.make("b");
+    await go(s.at);
+    await go(s.at, b);
+    const [ann, bob] = s.ids();
+    await go(s.decide(true, ann!));
+    await go(s.decide(true, bob!), b);
+    const rows = docs(s.threadId).filter((m) => m.message!.role !== "user");
+    expect(rows.map((m) => [m.message!.role, m.text || partsOf(m).map((p) => p.type).join(" + ")])).toEqual([
+      ["assistant", "tool-call + tool-approval-request"],
+      ["assistant", "tool-call + tool-approval-request"],
+      ["tool", "tool-approval-response + tool-result"],
+      ["assistant", "Paid a."],
+      ["tool", "tool-approval-response + tool-result"],
+      ["assistant", "Paid b."],
+    ]);
+    const calls = (messages: UIMessage[]) => messages.map((m) => [m.text, ...(m.parts as unknown as Array<Part & { input?: unknown; state: string }>).filter((p) => p.type === "tool-pay").map((p) => [p.toolCallId, p.state, p.input, p.output])]);
+    const listed = ui(s.threadId).filter((m) => m.role === "assistant");
+    expect(calls(listed)).toEqual([
+      ["Paid a.", ["call_a", "output-available", { to: "ann" }, "paid ann"], ["call_b", "approval-requested", { to: "bob" }, undefined]],
+      ["Paid b.", ["call_b", "output-available", undefined, "paid bob"]],
+    ]);
+    expect(calls(toUIMessages(rows))).toEqual(calls(listed));
+    expect(calls(combineUIMessages(listed))).toEqual([["Paid a. Paid b.", ["call_a", "output-available", { to: "ann" }, "paid ann"], ["call_b", "output-available", { to: "bob" }, "paid bob"]]]);
+    expect(() => s.decide(true, bob!)).toThrow(`Approval ${bob} was already handled`);
+    expect(paid).toEqual(["ann", "bob"]);
   });
 
   /** Two calls with the id, that ask for A and B, and what came after them. */

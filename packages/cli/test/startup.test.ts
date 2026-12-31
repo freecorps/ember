@@ -138,6 +138,20 @@ describe("the CLI as it is published: its launcher and its one file", () => {
     }
   }, 60_000);
 
+  it("only `ember import` needs node:sqlite, which Node has from 22.13 on, and it says so (#978)", async () => {
+    const before = [`data:text/javascript,${encodeURIComponent('import { registerHooks } from "node:module"; registerHooks({ resolve(s, c, next) { if (s === "node:sqlite") throw new Error("No such built-in module: node:sqlite"); return next(s, c); } });')}`];
+    expect(await ember(["--help"], tmp("no-sqlite"), { before })).toMatchObject({ code: 0, err: "" });
+    const project = sampleProject("startup-sqlite");
+    try {
+      writeFileSync(join(project.dir, "import.config.ts"), 'import { defineImport } from "@freecorps/ember-server";\nexport default defineImport({ route: () => "global:main" });\n');
+      expect(await ember(["codegen"], tmp("no-sqlite"), { cwd: project.root, before })).toMatchObject({ code: 0, err: "" });
+      const r = await ember(["import", "convex", "--from-deployment", "https://x.convex.cloud", "--url", "http://127.0.0.1:1"], tmp("no-sqlite"), { cwd: project.root, before, env: { EMBER_ADMIN_TOKEN: "t", CONVEX_DEPLOY_KEY: "k" } });
+      expect([r.code, r.err]).toEqual([1, expect.stringMatching(/^ember: ember import keeps its state with node:sqlite, which this Node \(v[\d.]+\) does not have: use Node 22\.13 or later/)]);
+    } finally {
+      cleanup(project);
+    }
+  }, 60_000);
+
   it("codegen loads TypeScript before the app's code, which may change what TypeScript looks at when it loads", async () => {
     const project = sampleProject("startup-process");
     try {

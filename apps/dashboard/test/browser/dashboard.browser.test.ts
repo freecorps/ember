@@ -237,8 +237,9 @@ describe.skipIf(!hasBrowser)("dashboard in Chromium", () => {
     };
     // A function, by keyboard only. Typing "s" or "f" in the box is text, not a section shortcut.
     await openPalette("Control+k");
-    await box.pressSequentially("send");
-    await dialog.getByRole("option", { name: /messages:send/ }).waitFor();
+    // (A whole one is not taken for the name of a shard.)
+    await box.pressSequentially("messages:send");
+    await dialog.getByRole("option", { name: /^messages:send.*mutation/ }).waitFor();
     expect(await dialog.getByRole("listbox").getAttribute("aria-label")).toBe("Results");
     await page.keyboard.press("Enter");
     await expect.poll(() => page.url()).toContain("/functions/messages%3Asend");
@@ -246,7 +247,7 @@ describe.skipIf(!hasBrowser)("dashboard in Chromium", () => {
 
     // A shard, then a table (opened on the route's shard), arrows move the selection.
     await openPalette("Meta+k");
-    await box.pressSequentially("org:be");
+    await box.pressSequentially("beta");
     const beta = dialog.getByRole("option", { name: /org:beta/ });
     await beta.waitFor();
     await page.keyboard.press("Enter");
@@ -292,6 +293,112 @@ describe.skipIf(!hasBrowser)("dashboard in Chromium", () => {
     await close();
     // The screen it opened ran its queries: the declarative screens' tests below count theirs from zero.
     prod.dashQueries.length = 0;
+  });
+
+  describe("Enter in the shard picker and in the palette (#330)", () => {
+    /** The catalog's answer for `term` waits until the test lets it go. */
+    const hold = async (page: Page, term: string) => {
+      let release!: () => void;
+      const held = new Promise<void>((r) => (release = r));
+      let reached!: () => void;
+      const asked = new Promise<void>((r) => (reached = r));
+      const url = (u: URL) => u.pathname === "/api/shards" && u.searchParams.get("q") === term;
+      await page.route(url, async (route) => (reached(), await held, await route.continue()));
+      const answer = async () => {
+        const answered = page.waitForResponse((r) => url(new URL(r.url())));
+        release();
+        await (await answered).finished();
+      };
+      return { asked, release, answer };
+    };
+    /** Both boxes, each opened with the first shards of the catalog on its list. */
+    const boxes = [
+      { name: "picker", key: "/", options: (page: Page) => page.locator("#shard-options").getByRole("option") },
+      { name: "palette", key: "Control+k", options: (page: Page) => page.getByRole("dialog", { name: "Command palette" }).getByRole("option", { name: /^\w+:/ }) },
+    ];
+    /** Types `text` in the box, with the catalog's answer for it held. */
+    const search = async (page: Page, box: (typeof boxes)[number], text: string) => {
+      await page.keyboard.press("h");
+      await page.getByRole("heading", { name: "Needs attention" }).waitFor();
+      await page.keyboard.press("s");
+      await page.getByRole("table", { name: "Shards" }).waitFor();
+      expect(await detail(page).count()).toBe(0);
+      await page.keyboard.press(box.key);
+      await box.options(page).first().waitFor();
+      const held = await hold(page, text);
+      await page.keyboard.type(text);
+      return held;
+    };
+    const detail = (page: Page) => page.getByRole("complementary", { name: /^Shard / });
+    const opened = async (page: Page) => {
+      await page.keyboard.press("Enter");
+      return await detail(page).getAttribute("aria-label");
+    };
+
+    it("part of a name opens the shard on the list, before the catalog has answered for it too", async () => {
+      const { page, problems, close } = await open("#/p/chat/prod/shards");
+      await page.getByRole("table", { name: "Shards" }).waitFor();
+      for (const box of boxes) {
+        const beta = await search(page, box, "beta");
+        await beta.asked;
+        await expect.poll(() => box.options(page).allTextContents(), { message: box.name }).toEqual(["org:beta"]);
+        expect(await opened(page), box.name).toBe("Shard org:beta");
+        beta.release();
+        await page.unrouteAll({ behavior: "wait" });
+      }
+      expect(problems).toEqual([]);
+      await close();
+    });
+
+    it("a full name opens that shard, never a longer name: small among 600 large ones, not in the catalog, or below a larger one, answered or not", async () => {
+      // More large shards than one answer of the catalog has, all with the small one's name in theirs.
+      reg.db.exec("INSERT INTO shards VALUES ('chat', 'prod', 'org:7', 'org', '7', 'abc', 1, 1, 1)");
+      for (let i = 71_000; i < 71_600; i++) reg.db.exec(`INSERT INTO shards VALUES ('chat', 'prod', 'org:${i}', 'org', '${i}', 'abc', ${2_000_000 - i}, 1, 1)`);
+      reg.db.exec("INSERT INTO shards VALUES ('chat', 'prod', 'org:710009', 'org', '710009', 'abc', 3000000, 1, 1)");
+      try {
+        const { page, close } = await open("#/p/chat/prod/shards");
+        await page.getByRole("table", { name: "Shards" }).waitFor();
+        for (const box of boxes)
+          for (const name of ["org:7", "org:71", "org:71000"])
+            for (const when of ["at once", "pending", "answered"]) {
+              const typed = await search(page, box, name);
+              const what = `${box.name}, ${name}, ${when}`;
+              if (when !== "at once") await typed.asked;
+              if (when === "answered") await typed.answer();
+              // (The name itself, once, and the longer ones after it.)
+              if (when !== "at once") await expect.poll(async () => (await box.options(page).allTextContents()).map((t) => t.replace("open this shard", "")).slice(0, 2), { message: what }).toEqual([name, expect.stringMatching(/^org:71\d{3,}$/)]);
+              expect(await opened(page), what).toBe(`Shard ${name}`);
+              typed.release();
+              await page.unrouteAll({ behavior: "wait" });
+            }
+        await close();
+      } finally {
+        reg.db.exec("DELETE FROM shards WHERE shard = 'org:7' OR shard LIKE 'org:71%'");
+      }
+    });
+
+    it("a shard of the catalog comes before a name only typed that differs in case, and before the functions when the name is its own", async () => {
+      reg.db.exec("INSERT INTO shards VALUES ('chat', 'prod', 'org:Twin', 'org', 'Twin', 'abc', 1, 1, 1), ('chat', 'prod', 'org:twin', 'org', 'twin', 'abc', 9000000, 1, 1), ('chat', 'prod', 'messages:s', 'messages', 's', 'abc', 1, 1, 1)");
+      try {
+        const { page, close } = await open("#/p/chat/prod/shards");
+        await page.getByRole("table", { name: "Shards" }).waitFor();
+        for (const box of boxes)
+          for (const [typed, shard, also] of [["ORG:beta", "org:beta", /^ORG:beta/], ["org:Twin", "org:Twin", /^org:twin$/], ["messages:s", "messages:s", box.name === "palette" ? /^messages:send/ : /^messages:s$/]] as const)
+            for (const when of ["pending", "answered"]) {
+              const what = `${box.name}, ${typed}, ${when}`;
+              const held = await search(page, box, typed);
+              await held.asked;
+              if (when === "answered") await held.answer();
+              await expect.poll(() => box.options(page).allTextContents(), { message: what }).toContainEqual(expect.stringMatching(also));
+              expect(await opened(page), what).toBe(`Shard ${shard}`);
+              held.release();
+              await page.unrouteAll({ behavior: "wait" });
+            }
+        await close();
+      } finally {
+        reg.db.exec("DELETE FROM shards WHERE shard IN ('org:Twin', 'org:twin', 'messages:s')");
+      }
+    });
   });
 
   it("keyboard: section keys, shard search, row navigation; destructive restore needs the typed name", async () => {

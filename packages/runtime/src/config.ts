@@ -101,7 +101,8 @@ export interface EmberAuthHook {
    * and tells `onError`, never 401 (#424); a sensitive mutation over a socket is refused `auth_unavailable`. A socket whose
    * `hello` or `auth` token throws is told `auth_unavailable` and closed (1013): its client keeps the session and comes
    * back, again and again, until there is an answer. A hook that throws on a malformed or invalid token turns every such
-   * request into a 503 and an `onError` report, and such a socket into one that never opens.
+   * request into a 503 and an `onError` report, and such a socket into one that never opens. An error with
+   * `unreported: true` is answered the same, and neither logged nor told to `onError`: for what anyone can bring about.
    * Runs in the Worker (HTTP and WS upgrade) and in the Shard (`hello`/`auth`, sensitive mutations).
    */
   verify(token: string, opts?: EmberAuthVerifyOptions): Promise<Identity | null> | Identity | null;

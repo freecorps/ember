@@ -486,3 +486,175 @@ describe("re-check round 1 (N1, N2): a fill that brings nothing is paced", () =>
     expect(r.calls).toEqual({ signingKey: 1, invalidations: 1, spill: 0, handle: 3 });
   });
 });
+
+describe("#331: the threshold refresh, the stale wait and the fills are paced apart", () => {
+  /** The latest threshold (3A/4). */
+  const LATEST = { random: () => 1 - Number.EPSILON };
+  const reads = () => fake.calls.signingKey + fake.calls.invalidations + fake.calls.spill;
+  /** The DO's feed reads and key answers throw while `down()`. */
+  const failing = (down: () => boolean) => {
+    const { invalidations, signingKey } = fake;
+    fake.invalidations = async (q) => {
+      if (!down()) return invalidations.call(fake, q);
+      if ("from" in q) fake.calls.invalidations++;
+      else fake.calls.spill++;
+      throw new Error("overloaded");
+    };
+    fake.signingKey = async () => {
+      if (!down()) return signingKey.call(fake);
+      fake.calls.signingKey++;
+      throw new Error("overloaded");
+    };
+  };
+  /** A request every 100 ms from `from` to `to` (after P): the times at which the DO was read, and the DO path's calls. */
+  const traffic = async (path: ReturnType<typeof makePath>, grant: string, from: number, to: number) => {
+    const wu = waitUntil();
+    const readAt: number[] = [];
+    const handledAt: number[] = [];
+    for (let t = from; t <= to; t += 100) {
+      clock.t = T0 + t;
+      const before = { reads: reads(), handle: fake.calls.handle };
+      await refresh(path, tokenRequest({ grant }), wu);
+      await wu.settle();
+      for (let i = before.reads; i < reads(); i++) readAt.push(t);
+      if (fake.calls.handle > before.handle) handledAt.push(t);
+    }
+    return { readAt, handledAt };
+  };
+
+  it("F1: one refresh failed at the latest threshold: the first request past A waits for one that serves it, and none takes the DO path", async () => {
+    const path = makePath(fake, clock, LATEST);
+    const grant = await fake.grant(TOKEN);
+    expect((await refresh(path, tokenRequest({ grant }))).minted).toBe(true);
+    failing(() => clock.t < T0 + A);
+    const r = await traffic(path, grant, 100, 14_000);
+    expect(r).toEqual({ readAt: [7_600, 10_100], handledAt: [] });
+  });
+
+  it("F1: a DO that goes on failing is read once per A/2, no more than from the earliest threshold on; a refresh that failed late holds the wait back for A/4", async () => {
+    const early = makePath(fake, clock);
+    const grant = await fake.grant(TOKEN);
+    expect((await refresh(early, tokenRequest({ grant }))).minted).toBe(true);
+    const late = makePath(fake, clock, LATEST);
+    expect((await refresh(late, tokenRequest({ grant }))).minted).toBe(true);
+    const idle = makePath(fake, clock);
+    expect((await refresh(idle, tokenRequest({ grant }))).minted).toBe(true);
+    failing(() => true);
+    expect((await traffic(early, grant, 100, 30_000)).readAt).toEqual([5_100, 10_100, 15_100, 20_100, 25_100]);
+    const r = await traffic(late, grant, 100, 30_000);
+    expect(r.readAt).toEqual([7_600, 10_100, 15_100, 20_100, 25_100]);
+    // Each request past A costs its own call, as without the Worker path.
+    expect(r.handledAt).toHaveLength(200);
+    expect((await traffic(idle, grant, 9_900, 20_000)).readAt).toEqual([9_900, 12_400, 17_400]);
+  });
+
+  const turns = async () => {
+    for (let i = 0; i < 50; i++) await new Promise((r) => setImmediate(r));
+  };
+  /** `n` requests at the same time, `t` ms after P. */
+  const together = async (path: ReturnType<typeof makePath>, grant: string, n: number, t: number, wu?: ReturnType<typeof waitUntil>) => {
+    clock.t = T0 + t;
+    const before = reads();
+    await Promise.all(Array.from({ length: n }, () => refresh(path, tokenRequest({ grant }), wu)));
+    await wu?.settle();
+    return reads() - before;
+  };
+
+  it.each([true, false])("F1: requests at the same time share the read that fails: none starts another after it (`waitUntil`: %s)", async (background) => {
+    const path = makePath(fake, clock, LATEST);
+    const grant = await fake.grant(TOKEN);
+    expect((await refresh(path, tokenRequest({ grant }))).minted).toBe(true);
+    // (A read that is out long enough for the others to join it.)
+    fake.invalidations = async () => {
+      fake.calls.invalidations++;
+      await turns();
+      throw new Error("overloaded");
+    };
+    const wu = background ? waitUntil() : undefined;
+    const made: Array<[number, number]> = [];
+    for (const t of [7_600, 7_700, 10_000, 10_100, 10_200, 15_000, 15_100, 15_200]) {
+      const n = await together(path, grant, 3, t, wu);
+      if (n) made.push([t, n]);
+    }
+    expect(made).toEqual([[7_600, 1], [10_100, 1], [15_100, 1]]);
+    // Nor after one that succeeds.
+    fake = await new FakeAuth(clock).init();
+    clock.t = T0;
+    const well = makePath(fake, clock, LATEST);
+    const next = await fake.grant(TOKEN);
+    expect((await refresh(well, tokenRequest({ grant: next }))).minted).toBe(true);
+    const { invalidations } = fake;
+    fake.invalidations = async (q) => (await turns(), invalidations.call(fake, q));
+    expect(await together(well, next, 3, 7_600, wu)).toBe(1);
+  });
+
+  it("F1: past A, requests that find the background refresh still running, which then fails: no read of their own", async () => {
+    const path = makePath(fake, clock, LATEST);
+    const grant = await fake.grant(TOKEN);
+    expect((await refresh(path, tokenRequest({ grant }))).minted).toBe(true);
+    const held = gate<never>();
+    fake.invalidations = async () => (fake.calls.invalidations++, held.p);
+    const wu = waitUntil();
+    const before = reads();
+    clock.t = T0 + 9_900;
+    expect((await refresh(path, tokenRequest({ grant }), wu)).minted).toBe(true);
+    clock.t = T0 + 10_100;
+    const late = Promise.all([1, 2, 3].map(() => refresh(path, tokenRequest({ grant }), wu)));
+    await turns();
+    held.reject(new Error("overloaded"));
+    expect((await late).map((r) => r.reason)).toEqual(["feed-stale", "feed-stale", "feed-stale"]);
+    await wu.settle();
+    expect(reads() - before).toBe(1);
+  });
+
+  /** A cold isolate on page 5 (its open page only), and a grant on each of the pages 0 to 4. */
+  const onFivePages = async () => {
+    const grants: string[] = [];
+    for (let n = 0; n < 5; n++) {
+      grants.push(await fake.grant(TOKEN));
+      fake.advance(PAGE_SIZE);
+    }
+    const path = makePath(fake, clock);
+    expect((await refresh(path, tokenRequest({ grant: await fake.grant(TOKEN) }))).minted).toBe(true);
+    return { path, grants };
+  };
+
+  it("F2: a page the DO keeps back holds up the grants that need it, for one fill; one above it is filled and served", async () => {
+    const { path, grants } = await onFivePages();
+    fake.withhold.add(1);
+    const first = await herd(path, grants[0]!);
+    expect(first.value).toEqual(["feed-floor"]);
+    // Page 0, then none from 1 on; the head page (a newer snapshot), and page 1 once more under it.
+    expect(first.calls).toEqual({ signingKey: 0, invalidations: 4, spill: 0, handle: 20 });
+    // Page 1 itself: needs the same page, no read.
+    const same = await herd(path, grants[1]!);
+    expect(same.value).toEqual(["feed-floor"]);
+    expect(same.calls).toEqual({ signingKey: 0, invalidations: 0, spill: 0, handle: 20 });
+    // Above it: one read for all of them.
+    const above = await herd(path, grants[2]!);
+    expect(above.value).toEqual([null]);
+    expect(above.calls).toEqual({ signingKey: 0, invalidations: 1, spill: 0, handle: 0 });
+  });
+
+  it("F2: a second page kept back within A/2 holds up every grant: a DO that keeps back page after page is a failing one", async () => {
+    const { path, grants } = await onFivePages();
+    for (const n of [0, 1, 2, 3, 4]) fake.withhold.add(n);
+    const made: number[] = [];
+    for (const g of grants) {
+      const r = await herd(path, g);
+      expect(r.value).toEqual(["feed-floor"]);
+      expect(r.calls.handle).toBe(20);
+      made.push(r.calls.invalidations);
+    }
+    // Two fills (none from the page on, the head page, none again), then nothing for A/2, whatever the page.
+    expect(made).toEqual([3, 3, 0, 0, 0]);
+  });
+
+  it("F2: a DO that fails is read for one grant, whatever page the others need, as before", async () => {
+    const { path, grants } = await onFivePages();
+    failing(() => true);
+    const made: number[] = [];
+    for (const g of grants) made.push((await herd(path, g)).calls.invalidations);
+    expect(made).toEqual([1, 0, 0, 0, 0]);
+  });
+});

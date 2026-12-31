@@ -20,7 +20,7 @@ import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSy
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { checkMeasure, inside, parseMeasure, REPO, type Measure } from "./convex-corpus.ts";
+import { checkMeasure, childEnv, inside, parseMeasure, REPO, type Measure } from "./convex-corpus.ts";
 
 export const MANIFEST = join(REPO, "packages", "cli", "test", "corpus", "manifest.json");
 export const BASELINES = join(REPO, "packages", "cli", "test", "corpus", "baselines.json");
@@ -42,6 +42,8 @@ interface GitHubApp {
   app: string;
   src: string;
   install: Array<{ dir: string; pm: string }>;
+  /** The app imports the package that its repository is, which nothing here builds (`installSelf`). */
+  self?: { dist: string; src: string };
   license: string;
   shape: string;
 }
@@ -191,11 +193,42 @@ export function run(cmd: string, args: string[], cwd: string, what: string, time
   if (r.status !== 0) throw new Error(`${line} exited with ${r.status ?? r.signal}`);
 }
 
+/**
+ * Installs the package that the repository `dir` is into `app`, which imports it by its name, as an app that has it from npm: a copy
+ * in `node_modules`. Nobody built it, so in its `exports` each file under `dist` is the source under `src` that it is built from
+ * (#463); the build itself is code of a third party, which never runs here. The repository's own package.json loses its `exports`: with
+ * them the name means the repository itself for every file in it, before any `node_modules`.
+ */
+export function installSelf(dir: string, app: string, { dist, src }: { dist: string; src: string }): void {
+  const file = join(dir, "package.json");
+  const { exports, ...pkg } = JSON.parse(readFileSync(file, "utf8")) as { name: string; exports?: unknown };
+  let moved = 0;
+  const source = (target: string): string => {
+    const built = /^(.*?)(?:\.d\.ts|\.js)$/.exec(target)?.[1];
+    if (!built?.startsWith(dist)) return target;
+    const base = src + built.slice(dist.length);
+    // (A pattern names no one file.)
+    const found = base.includes("*") ? `${base}.ts` : [".ts", ".tsx"].map((ext) => base + ext).find((f) => existsSync(join(dir, f)));
+    if (found === undefined) return target;
+    moved++;
+    return found;
+  };
+  const walk = (x: unknown): unknown => (typeof x === "string" ? source(x) : x && typeof x === "object" && !Array.isArray(x) ? Object.fromEntries(Object.entries(x).map(([k, v]) => [k, walk(v)])) : x);
+  const sources = walk(exports);
+  if (!moved) throw new Error(`${file}: no export under ${dist} has a source under ${src}`);
+  const at = join(app, "node_modules", pkg.name);
+  rmSync(at, { recursive: true, force: true }); // (the link to the repository that the install made)
+  cpSync(join(dir, src), join(at, src), { recursive: true });
+  writeFileSync(join(at, "package.json"), `${JSON.stringify({ ...pkg, exports: sources }, null, 2)}\n`);
+  writeFileSync(file, `${JSON.stringify(pkg, null, 2)}\n`);
+}
+
 /** Download, check and install one GitHub app into `<work>/<name>`; skipped when a previous run left it ready. */
 async function prepareGitHub(a: GitHubApp, work: string): Promise<string> {
   const dir = join(work, a.name);
   const stamp = join(dir, ".ember-corpus-ready");
-  if (existsSync(stamp) && readFileSync(stamp, "utf8") === a.sha) return join(dir, a.app);
+  const made = JSON.stringify([a.sha, a.self ?? null]);
+  if (existsSync(stamp) && readFileSync(stamp, "utf8") === made) return join(dir, a.app);
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
   const url = `https://codeload.github.com/${a.repo}/tar.gz/${a.sha}`;
@@ -216,7 +249,8 @@ async function prepareGitHub(a: GitHubApp, work: string): Promise<string> {
       run("npx", ["-y", "--cache", join(cache, "npm"), i.pm, "install", "--frozen-lockfile", "--ignore-scripts", "--reporter=silent", "--store-dir", join(cache, "pnpm")], cwd, a.name);
     else throw new Error(`${a.name}: unknown package manager ${i.pm}`);
   }
-  writeFileSync(stamp, a.sha);
+  if (a.self) installSelf(dir, join(dir, a.app), a.self);
+  writeFileSync(stamp, made);
   return join(dir, a.app);
 }
 
@@ -230,11 +264,11 @@ function prepareFixture(a: FixtureApp, work: string): string {
   return dir;
 }
 
-/** Runs scripts/convex-corpus.ts on one app (its raw report to `<reports>/<name>`). */
-function measure(a: CorpusApp, appDir: string, reports: string): { measure: Measure | null; error?: string } {
+/** Runs scripts/convex-corpus.ts on one app (its raw report to `<reports>/<name>`), without this process's environment (`childEnv`). */
+export function measure(a: Pick<CorpusApp, "name" | "src">, appDir: string, reports: string, script = join(REPO, "scripts", "convex-corpus.ts")): { measure: Measure | null; error?: string } {
   const reportDir = join(reports, a.name);
   rmSync(reportDir, { recursive: true, force: true });
-  const r = spawnSync(process.execPath, [join(REPO, "scripts", "convex-corpus.ts"), "--app", appDir, "--src", a.src, "--report-dir", reportDir], { encoding: "utf8" });
+  const r = spawnSync(process.execPath, [script, "--app", appDir, "--src", a.src, "--report-dir", reportDir], { encoding: "utf8", env: childEnv() });
   try {
     return { measure: parseMeasure(r.stdout) };
   } catch {

@@ -2,7 +2,7 @@
 // can diff it against sqlite_master by its exact SQL text; plugin index kinds get create/drop/change migrations
 // without extra code.
 
-import { encodeKey } from "@freecorps/ember-values";
+import { compareBytes, concatBytes, encodeKey } from "@freecorps/ember-values";
 import { FOREIGN_NUMBERS } from "./foreignIds.ts";
 import { FILES_TABLE } from "./files.ts";
 import { JOBS_TABLE } from "./scheduled.ts";
@@ -94,6 +94,29 @@ export function indexKey(doc: Doc, fields: readonly string[], sparse: boolean | 
   if (sparse) for (const f of fields) if (fieldOf(doc, f) === undefined) return null;
   return docKey(doc, fields);
 }
+
+/** Where the stored key of a document is: at `lo`, or (`hi`) somewhere in `[lo, hi)`. */
+export type KeySpan = { lo: Uint8Array; hi?: Uint8Array };
+/**
+ * The key of a document that was read, for matching a change with what queries have read. A stored key is that of the text as it was
+ * written, and half a surrogate pair in it reads as U+FFFD: from there on the key is not known, only that it begins as this one does.
+ */
+export function keySpan(doc: Doc, fields: readonly string[], sparse: boolean | undefined): KeySpan | null {
+  const key = indexKey(doc, fields, sparse);
+  if (key) {
+    for (let i = 0; i < fields.length; i++) {
+      const x = fieldOf(doc, fields[i]!);
+      const at = typeof x === "string" ? x.indexOf("\ufffd") : -1;
+      if (at < 0) continue;
+      // Without the byte that ends the text; none in a text is 0xff.
+      const lo = encodeKey([...fields.slice(0, i).map((f) => fieldOf(doc, f)), (x as string).slice(0, at)]).slice(0, -1);
+      return { lo, hi: concatBytes(lo, Uint8Array.of(0xff)) };
+    }
+  }
+  return key && { lo: key };
+}
+/** Whether a stored key of `k` may be in `[lo, hi)`. */
+export const spanMeets = (k: KeySpan, lo: Uint8Array, hi: Uint8Array): boolean => (k.hi ? compareBytes(lo, k.hi) < 0 : compareBytes(lo, k.lo) <= 0) && compareBytes(k.lo, hi) < 0;
 
 /** A `db` index as a table stores it: the column of the row, and what is in it (`storedKeyOf`). */
 export type StoredKey = { name: string; column: string; fields: string[]; sparse: boolean };
