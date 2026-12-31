@@ -720,6 +720,16 @@ Every change to the codemod, codegen or the server is measured on a corpus of re
 
 Each GitHub app is fetched at CI time from codeload by its full commit SHA, the tarball checked against the SHA-256 in the manifest (nothing third-party is vendored), and its dependencies installed with scripts disabled from its lockfile (`npm ci --ignore-scripts`, `pnpm install --frozen-lockfile --ignore-scripts`). The in-repo fixture is copied out first: the script never writes into this repository. Moving a SHA is a deliberate change: update `sha`, `sha256` and the app's baseline in one commit.
 
+`convex-helpers`, `agent` and `better-auth-react` import the package that their own repository is, and nobody built it here: a build is third-party code, which this job does not run. `self` in the manifest says where that package's `exports` are built (`dist`) and what they are built from (`src`), and the app gets the package in `node_modules` with its sources as the exports. So codegen fails on such an app only for a reason in the converted code. A `self` that no longer fits the package (its folders moved) fails the run.
+
+Codegen evaluates the apps' modules, so this is code of other people that runs in CI. What holds it:
+
+- the commit and the tarball's hash are pinned, installs run no scripts, and the job has `contents: read` and no secret;
+- the job's checkout keeps no token in `.git/config` (`persist-credentials: false`);
+- the process that measures an app, and the one inside it that evaluates its modules, get the variables that `childEnv` in `scripts/convex-corpus.ts` names (`PATH`, `HOME`, the temp dir, `CI`, the locale, Bun's and Node's settings) and no other. Add one there only when a run needs it, never one with a credential.
+
+**Before you pin a new app, or move a SHA, read the top-level code of its Convex modules**, and of the files that they import from the repository (`self` included): that is what runs, on this job and on the machine of whoever runs the corpus, together with the npm packages they import at the versions of the app's lockfile. Do not pin an app whose modules do more than define things when they load (a `fetch`, a file written, a process started).
+
 The `test (convex-corpus)` job runs on pull requests that touch `packages/cli/src/migrate/**`, `packages/cli/src/codegen/**`, `packages/cli/src/build.ts`, `packages/server/src/**`, `packages/values/src/**`, the corpus manifest, baselines or fixture, or the scripts (`scripts/ci-changes.mjs` `CONVEX_CORPUS_PATHS`). It writes each app's numbers and their delta against the baseline to the step summary, and uploads each app's full report (`report.md`, `roots.json`, `files.json`, `verify.json`: public code only) as the `convex-corpus-reports` artifact.
 
 ### The ratchet

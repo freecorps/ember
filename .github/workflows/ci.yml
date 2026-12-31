@@ -256,6 +256,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false # (this job runs code of other repositories, #466)
       - uses: ./.github/actions/setup
       - run: node scripts/ci-passes.mjs lock test_convex_corpus
       - name: Restore the corpus package caches
