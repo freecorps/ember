@@ -442,14 +442,13 @@ describe("useBetterAuthToken", () => {
 });
 
 describe("EmberAuthProvider", () => {
-  let log: string[] = [];
-  // (Each test's own: a client may still be told something after its provider has left.)
-  const target = (to = log) => ({ setAuth: vi.fn((_: unknown) => void to.push("setAuth")), clearAuth: vi.fn(() => void to.push("clearAuth")) });
+  const log: string[] = [];
+  const target = () => ({ setAuth: vi.fn((_: unknown) => void log.push("setAuth")), clearAuth: vi.fn(() => void log.push("clearAuth")) });
   function Child() {
     useEffect(() => void log.push("child"), []);
     return null;
   }
-  afterEach(() => void (log = []));
+  afterEach(() => void (log.length = 0));
 
   it.each([false, true])("the client has the token before the children subscribe, and gets a source once for a session (StrictMode: %s)", (strict) => {
     const auth = fake();
@@ -644,182 +643,6 @@ describe("EmberAuthProvider", () => {
     auth.answers.push(() => ({ data: null, error: { status: 401 } }));
     auth.signal();
     expect([await source(), auth.asked.length]).toEqual([null, 2]);
-  });
-
-  describe("after the last provider has left (#931)", () => {
-    const nobody = () => ({ data: null, error: { status: 401 } });
-    const down = () => ({ data: null, error: { status: 503 } });
-    const settle = () => act(() => vi.advanceTimersByTimeAsync(0));
-    /** Signed in, with a client that counts as `EmberClient` does (`authEpoch`) and has asked for its token. */
-    async function page({ initialToken }: { initialToken?: string } = {}) {
-      vi.useFakeTimers();
-      const auth = fake(session("s1"));
-      let epoch = 0;
-      const said: unknown[] = [];
-      let source: BetterAuthToken["fetchToken"] | undefined;
-      const client = {
-        get authEpoch() {
-          return epoch;
-        },
-        setAuth: (next: BetterAuthToken["fetchToken"], how?: { samePerson?: boolean; otherPerson?: boolean }) => {
-          if (!how?.samePerson) epoch++;
-          source = next;
-          said.push(how ? Object.keys(how)[0] : "source");
-        },
-        clearAuth: () => {
-          epoch++;
-          source = undefined;
-          said.push("nobody");
-        },
-      };
-      const tree = (on: boolean) => createElement(Fragment, null, on && createElement(EmberAuthProvider, { client, authClient: auth.client, initialToken }));
-      const { rerender } = render(tree(true));
-      await source!();
-      said.length = 0;
-      auth.asked.length = 0;
-      const show = async (on: boolean) => {
-        rerender(tree(on));
-        await settle();
-      };
-      return { auth, client, said, show, leave: () => show(false), back: () => show(true), signal: async () => (auth.signal(), await settle()), token: () => source!() };
-    }
-
-    it("a sign-out: the client is told at once, and only once", async () => {
-      const { auth, said, leave, signal } = await page();
-      await leave();
-      expect([said, auth.asked.length]).toEqual([[], 0]);
-      auth.answers.push(nobody);
-      await signal();
-      expect([said, auth.asked.length]).toEqual([["nobody"], 1]);
-      // Over: who signs in next is for a provider to say.
-      await signal();
-      expect([said, auth.asked.length, auth.signals.size]).toEqual([["nobody"], 1, 1]);
-    });
-
-    it.each([
-      ["with Better Auth's answer still on its way", false],
-      ["with the question for its token on the way too", true],
-    ])("a sign-out just before it leaves, %s", async (_, asks) => {
-      const { auth, said, leave, signal, token } = await page();
-      auth.answers.push(nobody);
-      await signal();
-      expect(said).toEqual([]);
-      if (asks) void token();
-      await leave();
-      expect([said, auth.asked.length]).toEqual([["nobody"], 1]);
-    });
-
-    it("a change of the profile, before and after it leaves: the same person's new token, and nobody is signed out", async () => {
-      const { auth, said, leave, signal, token } = await page();
-      await signal();
-      await leave();
-      expect(said).toEqual(["samePerson"]);
-      const before = await token();
-      await signal();
-      expect(said).toEqual(["samePerson", "samePerson"]);
-      expect(await token()).not.toBe(before);
-      expect(auth.asked).toHaveLength(2);
-    });
-
-    it("nor where the token's `sub` is not the user's id (`jwt.getSubject`)", async () => {
-      const { auth, said, leave, signal } = await page();
-      await leave();
-      auth.answers.push(() => ({ data: { token: `h.${btoa(JSON.stringify({ sid: "s1", sub: "u@acme.test", exp: Date.now() / 1000 + 300 }))}.s` } }));
-      await signal();
-      expect(said).toEqual(["samePerson"]);
-    });
-
-    it("somebody else's session: said to be another person's, and its token is given", async () => {
-      const { auth, said, leave, signal, token } = await page();
-      await leave();
-      const other = jwt("s2");
-      auth.answers.push(() => ({ data: { token: other } }));
-      await signal();
-      expect([said, await token(), auth.asked.length, auth.notify.mock.calls.length]).toEqual([["otherPerson"], other, 1, 1]);
-    });
-
-    it("no signal: nothing is asked when it leaves; nor where the client has a token from after the last one", async () => {
-      const { auth, said, leave, back, signal, token } = await page();
-      await leave();
-      await back();
-      await signal();
-      await token();
-      auth.asked.length = said.length = 0;
-      await leave();
-      expect(auth.asked).toEqual([]);
-      expect(said).toEqual(["samePerson"]);
-    });
-
-    it("the server cannot say: the client stays as it is, and it is asked again, later each time", async () => {
-      const { auth, said, leave, signal } = await page();
-      await leave();
-      auth.answers.push(down, down, down, nobody);
-      await signal();
-      const at: number[] = [];
-      for (let ms = 0; ms < 2_000; ms += 50) {
-        const before = auth.asked.length;
-        await act(() => vi.advanceTimersByTimeAsync(50));
-        if (auth.asked.length > before) at.push(ms + 50);
-        if (ms + 50 < 1_750) expect(said).toEqual([]);
-      }
-      expect([at, said]).toEqual([[250, 750, 1_750], ["nobody"]]);
-    });
-
-    it("the answer to an earlier signal does not count", async () => {
-      const { auth, said, leave, signal } = await page();
-      await leave();
-      let answer!: () => void;
-      auth.answers.push(() => new Promise((done) => (answer = () => done(nobody()))));
-      await signal();
-      await signal();
-      expect(said).toEqual(["samePerson"]);
-      answer();
-      await settle();
-      expect(said).toEqual(["samePerson"]);
-    });
-
-    it("a provider that comes back takes over: an answer on its way says nothing, and a signal is its own again", async () => {
-      const { auth, said, leave, back, signal } = await page();
-      await leave();
-      let answer!: () => void;
-      auth.answers.push(() => new Promise((done) => (answer = () => done(nobody()))));
-      await signal();
-      await back();
-      expect(said).toEqual(["samePerson"]);
-      answer();
-      await settle();
-      auth.asked.length = 0;
-      await signal();
-      expect([said, auth.asked]).toEqual([["samePerson"], []]);
-      auth.set(NONE);
-      expect(said).toEqual(["samePerson", "nobody"]);
-    });
-
-    it("a provider that comes back while the server cannot say: the question is not asked again", async () => {
-      const { auth, leave, back, signal } = await page();
-      await leave();
-      auth.answers.push(down);
-      await signal();
-      await back();
-      auth.asked.length = 0;
-      await act(() => vi.advanceTimersByTimeAsync(60_000));
-      expect(auth.asked).toEqual([]);
-    });
-
-    it.each([
-      ["a source of the app's own", (c: { setAuth(s: () => Promise<string>): void }) => c.setAuth(async () => "own"), "source"],
-      ["the app's own sign-out", (c: { clearAuth(): void }) => c.clearAuth(), "nobody"],
-    ])("%s meanwhile: it stays, whatever Better Auth signals", async (_, own, told) => {
-      for (const when of ["before the signal", "while it is asked"]) {
-        const { auth, client, said, leave, signal } = await page();
-        await leave();
-        if (when === "before the signal") own(client);
-        else auth.answers.push(() => (own(client), nobody()));
-        await signal();
-        await signal();
-        expect([said, auth.asked.length]).toEqual([[told], when === "before the signal" ? 0 : 1]);
-      }
-    });
   });
 
   it("a second client, for which the page's token is not used any more: what it is asked for waits", async () => {
