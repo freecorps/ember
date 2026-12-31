@@ -207,7 +207,7 @@ import { SESSION_ASK_PAGE, SESSION_GAP_MS, SESSION_INBOX_DDL, sessionApplied, se
 import { ACCEPT_TRIAL, acceptedOf, acceptedUnusable, acceptHalfSaved, TRIAL_DUE, TRIAL_RUNNING, UPGRADE, VERIFY_SCHEMA, type AcceptAnswer, type AcceptResult, type PartialWriteAccepted } from "./accept.ts";
 import { AHEAD_MARKER_KEY, aheadFinishDecision, isAheadMarker, type AheadMarker, type BookmarkRow, type RestoreCopies, type RestoreFinishInfo, type RestoreOutcome, type RestorePrepared, type RestoreRpc } from "./restore.ts";
 import { settled, within } from "./slow-sends.ts";
-import { BEHIND_JOB_MS, BEHIND_MS, behindError, codeVersionOf } from "./behind.ts";
+import { BEHIND_JOB_MS, BEHIND_MS, BehindWait, behindError, codeVersionOf } from "./behind.ts";
 
 // The module-level `env` of the app's `./_generated/server` reads this isolate's env (module-env.ts).
 installModuleEnv();
@@ -8190,10 +8190,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /**
-   * The current alarm turn's Durable Object RPC budget (catalog §6.1): one invocation, so the action jobs it runs one
-   * after another share the platform's cap.
+   * What the action jobs of the current alarm turn share, which run one after another: the Durable Object RPC budget of
+   * one invocation (catalog §6.1, the platform's cap), and the wait for shards on another version of the app (behind.ts),
+   * since the rest of the turn waits behind them.
    */
-  private alarmBudget: RpcBudget | null = null;
+  private alarmRun: { budget: RpcBudget; behind: BehindWait } | null = null;
 
   /** Actions run from this shard: calls to this shard skip the RPC hop, so they are not counted against the cap. */
   private actionRunner(): ActionRunner {
@@ -8205,7 +8206,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       },
     });
     const raw = (shard: string) => (shard === this.shardName ? self : (shardStub(this.env, this.cfg.schema.manifest, shard) as unknown as ShardApi));
-    return new ActionRunner(this.cfg, this.env, raw, { ...(this.shardName ? { local: this.shardName, misnamed: !isShardId(this.env, this.ctx.id, this.shardName) } : {}), ...(this.alarmBudget ? { budget: this.alarmBudget } : {}) });
+    return new ActionRunner(this.cfg, this.env, raw, { ...(this.shardName ? { local: this.shardName, misnamed: !isShardId(this.env, this.ctx.id, this.shardName) } : {}), ...this.alarmRun });
   }
 
   /** The parts of the alarm's turn: each fails by itself. */
@@ -8222,7 +8223,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.storedAlarm = null;
     this.unarmed = false;
     this.resetAlarmCache();
-    this.alarmBudget = invocationBudget();
+    this.alarmRun = { budget: invocationBudget(), behind: new BehindWait() };
     const { parts } = this;
     parts.beginTurn();
     let commands: Promise<unknown> | undefined;
@@ -8315,7 +8316,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (kind === "normal") this.suspectNext = this.jobKills.read() !== null;
       // Before the alarm is armed: what the send recorded (a backoff, an `onComplete` job) is what it is armed from.
       await commands;
-      this.alarmBudget = null;
+      this.alarmRun = null;
       // The rows of projections that are due, for a second at most: the platform runs this turn again if `map` kills it.
       await parts.run("projections", () => this.proj.turn(retry));
       await parts.run("projectionPulls", () => this.pulls.turn());
@@ -8325,7 +8326,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     } catch (e) {
       console.error("ember: the end of the alarm failed", e);
     }
-    this.alarmBudget = null;
+    this.alarmRun = null;
     // The turn's own arm replaces whatever it, or a call meanwhile, armed.
     this.lastArmed = undefined;
     this.storedAlarm = null;

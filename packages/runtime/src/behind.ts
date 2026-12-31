@@ -8,6 +8,12 @@
 
 import type { UnavailableData, WireError } from "@freecorps/ember-server";
 
+/**
+ * What a client asks for to hear the refusal: which token its socket runs as is known by then, and its writes wait for that (client.ts
+ * `marker`). No app has a function of this name, so its answer is never held.
+ */
+const CLIENT_MARKER = "$auth";
+
 /** Id of the running Worker version (`version_metadata` binding EMBER_VERSION, set by `ember deploy`); null without it. */
 export function codeVersionOf(env: object): string | null {
   const v = (env as { EMBER_VERSION?: { id?: unknown } | null }).EMBER_VERSION;
@@ -35,7 +41,7 @@ export const BEHIND_JOB_MS = 60_000;
  */
 export function behindError(env: object, caller: string | undefined, fn: string): WireError | null {
   const own = codeVersionOf(env);
-  if (!own || !caller || own === caller) return null;
+  if (!own || !caller || own === caller || fn === CLIENT_MARKER) return null;
   return {
     code: "Unavailable",
     message: `Function ${fn} is not in the version of the app that this shard runs, which is not its caller's: a deploy has not reached the shard yet, or two versions are in service. Nothing ran: try again`,
@@ -43,7 +49,7 @@ export function behindError(env: object, caller: string | undefined, fn: string)
   };
 }
 
-/** The tries of one request, or of one run of actions: they share `BEHIND_MS`, counted from the first answer that says so. */
+/** The tries of one request, or of one run of actions (all those of a Queue batch, or of an alarm turn): they share `BEHIND_MS`, counted from the first answer that says so. */
 export class BehindWait {
   private until: number | undefined;
 

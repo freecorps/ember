@@ -248,7 +248,7 @@ export class ActionRunner {
   private readonly budget: RpcBudget;
   private readonly shardApi: (shard: string) => ShardApi;
   /** Of the calls to shards on another version of the app: together they wait no longer than one would (behind.ts). */
-  private readonly behind = new BehindWait();
+  private readonly behind: BehindWait;
 
   constructor(
     private readonly config: EmberConfig,
@@ -257,11 +257,12 @@ export class ActionRunner {
     private readonly rawApi: (shard: string) => ShardApi,
     /**
      * `local`: the shard whose calls are not RPCs (an action job run by its own shard reaches it directly), so they
-     * are not counted. `budget`: an invocation's budget shared by several runners (one alarm running several jobs).
+     * are not counted. `budget`, `behind`: an invocation's, shared by several runners (one alarm running several jobs).
      */
-    private readonly o: { local?: string; budget?: RpcBudget; /** `local` is not the name of the object it runs in. */ misnamed?: boolean } = {},
+    private readonly o: { local?: string; budget?: RpcBudget; behind?: BehindWait; /** `local` is not the name of the object it runs in. */ misnamed?: boolean } = {},
   ) {
     this.budget = o.budget ?? invocationBudget();
+    this.behind = o.behind ?? new BehindWait();
     this.shardApi = (shard) => (shard === o.local ? rawApi(shard) : counted(rawApi(shard), this.budget));
   }
 

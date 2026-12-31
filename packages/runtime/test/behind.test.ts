@@ -10,7 +10,7 @@ import { ActionRunner, type ShardApi } from "../src/actions.ts";
 import { BEHIND_MS, BehindWait } from "../src/behind.ts";
 import { getEmberConfig, setEmberConfig, type CronDef, type EmberConfig, type EmberEnv } from "../src/config.ts";
 import { createEmberWorker, type EmberWorker } from "../src/worker.ts";
-import { runAlarm } from "./alarms.ts";
+import { alwaysByHand, runAlarm } from "./alarms.ts";
 import { catalogued, connect, evicted, hello, is, shardStub } from "./helpers.ts";
 import { input } from "./worker.ts";
 
@@ -26,6 +26,7 @@ const added = {
   count: queryGeneric({ args: {}, cache: { maxAge: 60 }, handler: (ctx: any) => ctx.db.query("messages").collect().length }),
   countInternal: internalQueryGeneric({ args: {}, handler: (ctx: any) => ctx.db.query("messages").collect().length }),
   call: actionGeneric({ args: body, handler: async (ctx: any, a: { body: string }) => (await ctx.runMutation("next:addInternal", a), await ctx.runQuery("next:countInternal", {})) }),
+  send: internalActionGeneric({ args: { to: v.string() }, handler: (ctx: any, { to }: { to: string }) => ctx.onShard(to).runMutation("next:addInternal", { body: "sent" }) }),
   later: internalActionGeneric({ args: { ms: v.number() }, handler: (ctx: any, { ms }: { ms: number }) => ctx.scheduler.runAfter(ms, "next:addInternal", { body: "later" }) }),
 };
 
@@ -183,6 +184,15 @@ describe("a socket", () => {
     expect(await rows(shard)).toBe(1);
   });
 
+  it("the `sub` by which a client learns that its new token was taken is refused at once: later writes wait for it", async () => {
+    const c = await socket(await old("org:behind-marker"));
+    await hello(c, undefined, undefined, ["query"]);
+    c.send({ t: "sub", qid: 1, fn: "$auth", args: {} });
+    c.send({ t: "q", qid: 2, fn: "messages:list", args: { channel: "x" } });
+    await c.waitFor(is("qres"));
+    expect(c.frames).toMatchObject([{ t: "err", qid: 1, code: "FunctionNotFound" }]);
+  });
+
   it("opened by a Worker of the shard's version: at once, as ever", async () => {
     const c = await socket(await old("org:behind-socket-same"), "test-version-1");
     await hello(c);
@@ -212,13 +222,14 @@ describe.concurrent("two versions side by side for longer than that: a clear err
     const runner = new ActionRunner(nextConfig, e, (s) => e.SHARD.get(env.SHARD.idFromName(s)) as unknown as ShardApi);
     const run = () => runner.run("next:call", { body: "a" }, shards[1]!, null, { internal: true });
     expect(await run()).toMatchObject({ ok: false, error: deploying });
-    // (What the first call left of the 10 s, when its next wait was longer than that, goes to the next ones: then each asks once.)
+    // (What the first call left of the 10 s, when its next wait was longer than that, goes to the next ones.)
+    const { until } = (runner as unknown as { behind: { until: number } }).behind;
+    await vi.waitFor(() => expect(Date.now()).toBeGreaterThan(until), { timeout: BEHIND_MS });
     const tries = async () => {
       const before = seen.length;
       expect(await run()).toMatchObject({ ok: false, error: deploying });
       return seen.length - before;
     };
-    while ((await tries()) > 1);
     expect([await tries(), await tries()]).toEqual([1, 1]);
     expect(await rows(shards[1]!)).toBe(0);
   });
@@ -229,16 +240,51 @@ describe.concurrent("two versions side by side for longer than that: a clear err
     c.send({ t: "sub", qid: 1, fn: "next:count", args: {} });
     c.send({ t: "mut", mid: 2, fn: "next:add", args: { body: "a" } });
     c.send({ t: "q", qid: 3, fn: "next:count", args: {} });
+    // A name that nobody has: the shard cannot know that.
+    c.send({ t: "sub", qid: 5, fn: "next:nothing", args: {} });
+    c.send({ t: "mut", mid: 6, fn: "messages:send", args: { channel: "x", body: "after" } });
+    // The mutation after them runs at once.
+    expect(await c.waitFor(is("mres"))).toMatchObject({ mid: 6, ok: true });
     c.send({ t: "q", qid: 4, fn: "messages:list", args: { channel: "x" } });
-    // The last one's answer: the three before it had their turn, and none was answered.
+    // The last one's answer: the others had their turn, and none was answered.
     expect(await c.waitFor(is("qres"))).toMatchObject({ qid: 4, ok: true });
     expect(c.frames).toEqual([]);
     const long = BEHIND_MS + 8_000;
     expect(await c.waitFor(is("err"), long)).toMatchObject({ qid: 1, ...deploying });
     expect(await c.waitFor(is("mres"), long)).toMatchObject({ mid: 2, ok: false, error: deploying });
     expect(await c.waitFor(is("qres"), long)).toMatchObject({ qid: 3, ok: false, error: deploying });
-    expect(await rows(shards[2]!)).toBe(0);
+    expect(await c.waitFor(is("err"), long)).toMatchObject({ qid: 5, ...deploying });
+    expect(await rows(shards[2]!)).toBe(1);
   });
+});
+
+it("the actions that one alarm runs share one wait, and the next alarm has its own", async () => {
+  const to = await old("org:behind-alarm-to");
+  const { dispatchAction: _, ...here } = nextConfig;
+  const from = shardStub("org:behind-alarm");
+  setEmberConfig(here);
+  await from.status("org:behind-alarm");
+  await catalogued("org:behind-alarm");
+  alwaysByHand(from);
+  await runInDurableObject(from, (i) => void ((i as unknown as { env: object }).env = envOf()));
+  // Each asks once here: what the calls of one wait share is the test below.
+  const ask = vi.spyOn(BehindWait.prototype, "ask").mockImplementation((call) => call());
+  try {
+    const waits = async () => {
+      ask.mockClear();
+      for (let i = 0; i < 3; i++) await from.enqueueJob("org:behind-alarm", { fn: "next:send", args: { to }, kind: "action", maxAttempts: 1 });
+      await vi.waitFor(async () => {
+        await runAlarm(from);
+        expect(ask).toHaveBeenCalledTimes(3);
+      }, { timeout: 10_000 });
+      return new Set(ask.mock.contexts);
+    };
+    const [first, second] = [await waits(), await waits()];
+    expect([first.size, second.size, new Set([...first, ...second]).size]).toEqual([1, 1, 2]);
+    expect(await rows(to)).toBe(0);
+  } finally {
+    ask.mockRestore();
+  }
 });
 
 it("BehindWait: calls side by side share one limit, and none waits past it", async () => {
