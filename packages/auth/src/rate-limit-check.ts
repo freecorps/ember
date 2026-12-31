@@ -102,20 +102,36 @@ const customRuleOf = (rules: Record<string, unknown>, path: string): string | un
   Object.keys(rules).find((p) => (p.includes("*") ? wildcardMatch(p, path) : p === path));
 
 /**
- * The bucket of a request to a route with path parameters (#291). Better Auth's key is `<ip>|<path>`, the path as it came: each
- * value of a parameter would be a bucket of its own, which writes a row and is never full. Here it is the route's pattern
- * (`<ip>|/callback/:id`), one bucket for all values. The app's rules still match the path: one that names a single path
- * (`/callback/github`) keeps that path's own bucket, and what a glob of the app's matches is counted apart from the rest of
- * the route, so requests under one rule never fill the bucket of another.
+ * The routes with one bucket for all values of their parameter (Better Auth 1.7.28): the value is a guess at a secret, or a
+ * provider's name, which anyone can make up to have the route answer without a limit. Only browsers call them, each with one
+ * value or two. A route that one address calls for many users (SCIM, `/scim/v2/Users/:userId`) is not here, nor what
+ * is not known: an endpoint of the app's own or of another plugin.
  */
-export async function patternKey(key: string, patternOf: (path: string) => Promise<string | undefined>, customRules: Record<string, unknown> | undefined): Promise<string> {
+const ONE_BUCKET = new Set([
+  "/reset-password/:token",
+  "/callback/:id",
+  "/callback/:id/oauth-proxy",
+  "/sso/callback/:providerId",
+  "/sso/saml2/sp/acs/:providerId",
+  "/sso/saml2/sp/slo/:providerId",
+  "/sso/saml2/logout/:providerId",
+]);
+
+/**
+ * The bucket of a request (#291). Better Auth's key is `<ip>|<path>`, the path as it came: on a route with path parameters
+ * each value has a bucket of its own, which writes a row and is never full. For `ONE_BUCKET` it is the route's pattern and
+ * the rule that counts (`<ip>|/callback/:id 100/10s`): values under different rules (a function of the app's, a plugin's
+ * `pathMatcher`) share no count. The app's rules match the path as ever: one that names a single path (`/callback/github`)
+ * keeps that path's own bucket, and what a glob of the app's matches is counted apart from the rest of the route.
+ */
+export async function patternKey(key: string, rule: RateLimitRule, patternOf: (path: string) => Promise<string | undefined>, customRules: Record<string, unknown> | undefined): Promise<string> {
   const at = key.indexOf("|");
   const path = key.slice(at + 1);
   const pattern = await patternOf(path);
-  if (pattern === undefined) return key;
-  const rule = customRuleOf(customRules ?? {}, path);
-  if (rule !== undefined && !rule.includes("*")) return key;
-  return `${key.slice(0, at)}|${pattern}${rule === undefined ? "" : ` ${rule}`}`;
+  if (pattern === undefined || !ONE_BUCKET.has(pattern)) return key;
+  const name = customRuleOf(customRules ?? {}, path);
+  if (name !== undefined && !name.includes("*")) return key;
+  return `${key.slice(0, at)}|${pattern}${name === undefined ? "" : ` ${name}`} ${rule.max}/${rule.window}s`;
 }
 
 type CustomRuleEntry =

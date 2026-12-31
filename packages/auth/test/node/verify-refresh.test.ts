@@ -424,6 +424,23 @@ describe("made-up kids hold the unknown-kid cooldown (#428)", () => {
   });
 });
 
+describe("a fetch for an unknown kid belongs to the request that started it", () => {
+  it("handed to `waitUntil`: a request that ends early does not cut it short, and the next one has the new key", async () => {
+    // As workerd: what a request started goes on after it only if it was handed to `waitUntil`.
+    const { fetches, impl } = manualFetch();
+    const { v, ctx } = setup(impl);
+    const { waitUntil, handed } = ctx();
+    const ended = v.verify(await k2.sign("eve"), { waitUntil });
+    await vi.waitFor(() => expect(fetches).toHaveLength(1));
+    expect(handed).toHaveLength(1);
+    fetches[0]!.resolve({ keys: [k1.jwk, k2.jwk] });
+    await handed[0];
+    await ended;
+    expect((await v.verify(await k2.sign("ana"), ctx()))?.subject).toBe("ana");
+    expect(fetches).toHaveLength(1);
+  });
+});
+
 describe("verify.ts", () => {
   it("always decodes the cookie cache with Better Auth (a caller's readCookieCache is not taken)", async () => {
     let called = false;

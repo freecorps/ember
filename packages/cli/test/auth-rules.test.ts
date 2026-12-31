@@ -65,7 +65,7 @@ describe("ember.passwordRules / ember.hiddenUserFields in auth.config.ts", () =>
     const b = await buildWorker(project, { outDir: join(project.stateDir, "build", "worker-rules") });
     expect(b.auth?.kind).toBe("local");
     const src = readFileSync(join(project.stateDir, "build", "worker-rules", "entry.mjs"), "utf8");
-    expect(src).toContain(`"worker":{"hasher":"default","passwordRules":{"/vault/unlock":{"verify":{"field":"secret","by":"email"}}},"rateLimit":null}`);
+    expect(src).toContain(`"worker":{"hasher":"default","passwordRules":{"/vault/unlock":{"verify":{"field":"secret","by":"email"}}}}`);
     // The replica spec embedded for the org shards has no hidden field either.
     expect(src).not.toContain("vaultSecret");
   });

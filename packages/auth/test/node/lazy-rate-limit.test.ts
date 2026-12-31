@@ -1,71 +1,66 @@
 /**
- * `emberAuthLazy` asks the Auth DO's limiter before it hashes a password (#288) only where the limiter is on, as `emberAuth`
- * does (#454): with `rateLimit.enabled: false`, or under `ember dev`, it was one call per sign-up that could only say
- * nothing. Plain Node: the Auth DO is a fake binding that notes its calls.
+ * `emberAuthLazy` asks the Auth DO's limiter before it hashes a password (#288). Whether the limiter is on, only the object
+ * says (#454): the build evaluates the config in Node, where `NODE_ENV` and the like are not what the deployed bundle has.
+ * On a path that hashes only (a sign-up), where the check is a call of its own, a limiter that said it is off is not asked
+ * for a while. Plain Node: the Auth DO is a fake binding that notes its calls.
  */
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("cloudflare:workers", () => ({ DurableObject: class {}, env: {} }));
+const SHARDS = vi.hoisted(() => ({ EMBER_AUTH_SHARDS: "2", EMBER_AUTH_PLACE_KEY: "5a".repeat(32) }));
+vi.mock("cloudflare:workers", () => ({ DurableObject: class {}, env: SHARDS }));
 
 const { defineAuth, authStaticSettings } = await import("../../src/index.ts");
 const { emberAuthLazy } = await import("../../src/lazy.ts");
-const { sameStaticSettings } = await import("../../src/settings.ts");
 
 const ORIGIN = "https://app.test";
-const configOf = (enabled: boolean | undefined) => defineAuth({ baseURL: ORIGIN, emailAndPassword: { enabled: true }, ...(enabled === undefined ? {} : { rateLimit: { enabled } }) });
+const configOf = (enabled: boolean, shards = 1) => defineAuth({ baseURL: ORIGIN, emailAndPassword: { enabled: true }, rateLimit: { enabled }, ...(shards > 1 ? { ember: { shards } } : {}) });
 
-function fakeEnv(dev: boolean) {
+/** `limiter`: what the object's own config makes of it, and "old" one from before it says so. */
+function fakeEnv(at: { limiter: "on" | "off" | "old" }) {
   const calls: string[] = [];
   const object = {
-    rateLimitCheck: async () => (calls.push("rateLimitCheck"), null),
+    rateLimitCheck: async () => (calls.push("rateLimitCheck"), at.limiter === "off" ? false : null),
     credentialHash: async (_by: unknown, limited?: unknown) => (calls.push(limited ? "credentialHash+limit" : "credentialHash"), limited ? { hash: null, rateLimitChecked: true } : null),
     handle: async (_request: Request, plan?: { rateLimitChecked?: true }) => (calls.push(plan?.rateLimitChecked ? "handle (counted)" : "handle"), Response.json({})),
   };
-  const env = { AUTH: { idFromName: (name: string) => name, get: () => object }, BETTER_AUTH_SECRET: "lazy-limit-secret-lazy-limit-secret", ...(dev ? { EMBER_LOCAL_DEV: "1" } : {}) };
-  return { env: env as never, calls };
+  const env = { AUTH: { idFromName: (name: string) => name, get: () => object }, BETTER_AUTH_SECRET: "lazy-limit-secret-lazy-limit-secret", ...SHARDS };
+  return { env: env as never, of: async (run: () => Promise<unknown>) => (calls.splice(0), await run(), calls.splice(0)) };
 }
 
 const post = (path: string) =>
   new Request(`${ORIGIN}/api/auth${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ email: "a@b.test", password: "password-1234", name: "A" }) });
 
-const ASKS = { signUp: ["rateLimitCheck", "handle (counted)"], signIn: ["credentialHash+limit", "handle (counted)"] };
-const DOES_NOT = { signUp: ["handle"], signIn: ["credentialHash", "handle"] };
+const ASKED = ["rateLimitCheck", "handle (counted)"];
+afterEach(() => void vi.useRealTimers());
 
-describe("emberAuthLazy: the limiter is asked before the hash only where it is on (#454)", () => {
-  it.each([
-    { enabled: undefined, dev: false, calls: ASKS },
-    { enabled: true, dev: false, calls: ASKS },
-    { enabled: false, dev: false, calls: DOES_NOT },
-    { enabled: undefined, dev: true, calls: DOES_NOT },
-    { enabled: true, dev: true, calls: ASKS },
-    { enabled: false, dev: true, calls: DOES_NOT },
-  ])("rateLimit.enabled $enabled, ember dev $dev", async ({ enabled, dev, calls }) => {
-    const config = configOf(enabled);
-    const auth = emberAuthLazy(async () => ({ default: config }), { project: "limit", static: authStaticSettings(config) });
-    const callsOf = async (path: string) => {
-      const world = fakeEnv(dev);
-      expect((await auth.fetch(post(path), world.env))!.status).toBe(200);
-      return world.calls;
-    };
-    expect({ signUp: await callsOf("/sign-up/email"), signIn: await callsOf("/sign-in/email") }).toEqual(calls);
-    expect(auth.loaded()).toBe(false);
-    // The full `emberAuth` does the same.
-    await auth.load();
-    expect({ signUp: await callsOf("/sign-up/email"), signIn: await callsOf("/sign-in/email") }).toEqual(calls);
+describe("emberAuthLazy: the limiter itself says whether it is on (#454)", () => {
+  it.each([1, 2])("off when the config was built, and on where it runs (`NODE_ENV`): asked before each hash (Auth shards: %s)", async (shards) => {
+    const auth = emberAuthLazy(async () => ({ default: configOf(true, shards) }), { project: "limit", static: authStaticSettings(configOf(false, shards)) });
+    const w = fakeEnv({ limiter: "on" });
+    for (let i = 0; i < 2; i++) expect(await w.of(() => auth.fetch(post("/sign-up/email"), w.env))).toEqual(ASKED);
+    expect((await w.of(() => auth.fetch(post("/sign-in/email"), w.env))).filter((c) => c !== "credentialHash")).toEqual(["credentialHash+limit", "handle (counted)"]);
   });
 
-  it("a build by an older CLI does not say: it asks, and its settings are not taken for others", async () => {
-    const config = configOf(false);
-    const now = authStaticSettings(config)!;
-    const { rateLimit: _, ...worker } = now.worker!;
-    const old = { ...now, worker };
-    const auth = emberAuthLazy(async () => ({ default: config }), { project: "limit", static: old });
-    const world = fakeEnv(false);
-    await auth.fetch(post("/sign-up/email"), world.env);
-    expect(world.calls).toEqual(ASKS.signUp);
-    expect(sameStaticSettings(now, old)).toBe(true);
-    // Two that both say, and differ, are others.
-    expect(sameStaticSettings(now, authStaticSettings(configOf(undefined))!)).toBe(false);
-    expect(sameStaticSettings(now, authStaticSettings(configOf(true))!)).toBe(false);
+  it.each([1, 2])("off: asked by the first sign-up, not by the ones after it, and again after a minute (Auth shards: %s)", async (shards) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const auth = emberAuthLazy(async () => ({ default: configOf(false, shards) }), { project: "limit", static: authStaticSettings(configOf(false, shards)) });
+    const at = { limiter: "off" as "on" | "off" };
+    const w = fakeEnv(at);
+    const signUp = () => w.of(() => auth.fetch(post("/sign-up/email"), w.env));
+    expect([await signUp(), await signUp(), await signUp()]).toEqual([ASKED, ["handle"], ["handle"]]);
+    // Another version of the object (a deploy, a rollback) may have it on: heard within the minute.
+    at.limiter = "on";
+    vi.setSystemTime(Date.now() + 61_000);
+    expect([await signUp(), await signUp()]).toEqual([ASKED, ASKED]);
+  });
+
+  it("an object from before it says so: asked each time", async () => {
+    const auth = emberAuthLazy(async () => ({ default: configOf(false) }), { project: "limit", static: authStaticSettings(configOf(false)) });
+    const w = fakeEnv({ limiter: "old" });
+    for (let i = 0; i < 2; i++) expect(await w.of(() => auth.fetch(post("/sign-up/email"), w.env))).toEqual(ASKED);
+  });
+
+  it("the build's settings do not say", () => {
+    expect(authStaticSettings(configOf(false))!.worker).toEqual({ hasher: "default" });
   });
 });

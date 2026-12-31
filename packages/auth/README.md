@@ -470,10 +470,16 @@ export default defineAuth({
       Ember sets them as `customRules: { <path>: false }`, and a `customRules` key of yours that matches the path wins:
       a `/**` rule of yours also covers `/token`, `/get-session` and `/ok`, so name them `false` before it if they
       should stay exempt. Requests no endpoint serves (unknown paths, CORS preflights) never reach the limiter: they
-      answer 404 and write nothing. A route with a path parameter (`/callback/:id`) has one
-      bucket per address, whatever the value. A rule of yours still matches the path itself: `/callback/github` has a
-      bucket of its own then, and what `/callback/g*` matches is counted apart from the rest. (With
-      `storage: "memory"` each value has a bucket of its own.) Server-side calls (`auth.api`) are never limited.
+      answer 404 and write nothing. Server-side calls (`auth.api`) are never limited.
+    - **Routes with a path parameter.** Better Auth counts each value apart, so made-up values were never refused. Here
+      these have one bucket per address for all values that have the same limit: `/reset-password/:token`,
+      `/callback/:id`, `/callback/:id/oauth-proxy`, and of the SSO plugin `/sso/callback/:providerId`,
+      `/sso/saml2/sp/acs/:providerId`, `/sso/saml2/sp/slo/:providerId` and `/sso/saml2/logout/:providerId`. Every other
+      route keeps a bucket for each value: `/scim/v2/*`, where an identity provider sends many users from one address, and
+      the endpoints of your own plugins (`/x/:id`; limit those where they run, if a value there is a guess).
+      A rule of yours matches the path as it came: `/callback/github` has a bucket of its own then, and what
+      `/callback/g*` matches is counted apart from the rest. With `storage: "memory"` or `"secondary-storage"` each value
+      has a bucket of its own on every route.
     - **The client IP** is Cloudflare's `cf-connecting-ip`, never the client-chosen `x-forwarded-for`.
       `advanced.ipAddress.ipAddressHeaders` replaces it (an empty list counts as unset here, where Better Auth would
       fall back to `x-forwarded-for`). The same option decides `session.ipAddress` and the api-key plugin's request

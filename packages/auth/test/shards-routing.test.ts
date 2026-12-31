@@ -467,8 +467,8 @@ describe("the limiter on Auth shards (D-c9, D-c14)", () => {
     const ip = "198.51.100.90";
     for (let n = 0; n < 8; n++) await new Client().req(`/api/auth/callback/p${n}`, { headers: { "x-auth": "shards-rl", "cf-connecting-ip": ip } });
     const rows = await Promise.all([0, 1, 2, 3].map((k) => rlSql<{ key: string; count: number }>(k, `SELECT "key", "count" FROM "rateLimit" WHERE "key" LIKE ?`, `${ip}|%`)));
-    const own = await dirOf("rl", `${ip}|/callback/:id`, RL_KEY);
-    expect(rows).toEqual([0, 1, 2, 3].map((k) => (k === own ? [{ key: `${ip}|/callback/:id`, count: 8 }] : [])));
+    const own = await dirOf("rl", `${ip}|/callback/:id 100/10s`, RL_KEY);
+    expect(rows).toEqual([0, 1, 2, 3].map((k) => (k === own ? [{ key: `${ip}|/callback/:id 100/10s`, count: 8 }] : [])));
   });
 
   it("a real consume sent to a shard that does not own the key: AuthMisrouted (500, logged), never AUTH_BUSY (Mira r4861249473)", async () => {

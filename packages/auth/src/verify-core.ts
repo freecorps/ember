@@ -83,6 +83,8 @@ export interface VerifierConfig {
     /** Embedded at deploy (`EMBER_AUTH_JWKS`): first verifies need no fetch at all. */
     static?: JSONWebKeySet | null;
     fetch: () => Promise<JSONWebKeySet>;
+    /** How old the set that `fetch` answers may be (`remoteAuth`: the origin's Worker answers a copy). Default 0. */
+    copyMs?: number;
     /** Re-fetch even with known kids after this long (default 15 min). */
     ttlMs?: number;
     /** Minimum gap between fetches triggered by unknown kids (default 30 s). */
@@ -98,7 +100,7 @@ export interface VerifierConfig {
   /** Decoder for (b) (`verify.ts` passes Better Auth's); without one a cookie cache is treated as absent. */
   readCookieCache?: CookieCacheReader;
   /** (c) authoritative lookup. `refused`: called when whoever has the sessions says that this one is none (`VerifyOptions.refused`). */
-  lookup: (q: SessionQuery, o: { sensitive: boolean; refused?: (() => void) | undefined }) => Promise<SessionInfo | null>;
+  lookup: (q: SessionQuery, o: { sensitive: boolean; refused?: (() => void) | undefined; waitUntil?: VerifyOptions["waitUntil"] | undefined }) => Promise<SessionInfo | null>;
   /** Treat every verify as sensitive (always (c)). */
   sensitive?: boolean;
   /**
@@ -217,6 +219,9 @@ function claimsToCheck(token: string, opts: { issuer?: string; audience?: string
 /** What a credential is made of (`verifyDetailed`): visible ASCII, nothing a header could refuse. */
 const VISIBLE_ASCII = /^[\x21-\x7e]+$/;
 
+/** How old a copy `/jwks` is answered from (`publicJwks`): a key rotated in shows in it that much later at most. */
+export const JWKS_COPY_MS = 60_000;
+
 /** A JWKS fetch older than this is taken as lost (its request ended and cut it short): a new one may start. */
 const STUCK_REFRESH_MS = 10_000;
 
@@ -249,12 +254,12 @@ export function until(done: () => boolean, ms: number): Promise<void> {
  * One issuer's key cache: its set (embedded, then fetched), the unknown-kid and TTL refreshes, `publicJwks`. The
  * verifier holds one; on Auth shards (#217 c4a) one per shard, each fetching from its own shard.
  */
-function keyCache(fetchKeys: () => Promise<JSONWebKeySet>, initial: JSONWebKeySet | null, o: { now: () => number; ttl: number; cooldown: number; stats: { jwksFetches: number } }) {
-  const { now, ttl, cooldown, stats } = o;
+function keyCache(fetchKeys: () => Promise<JSONWebKeySet>, initial: JSONWebKeySet | null, o: { now: () => number; ttl: number; cooldown: number; copy: number; stats: { jwksFetches: number } }) {
+  const { now, ttl, cooldown, copy, stats } = o;
   let raw: JSONWebKeySet | null = initial;
   let set = raw ? createLocalJWKSet(raw) : null;
   let fetchedAt = raw ? now() : 0;
-  /** When the fetch that brought `set` began: it has every key published before that. Embedded keys: not known. */
+  /** `set` has every key published before this: when its fetch began, less the age of its answer (`copyMs`). Embedded keys: not known. */
   let askedAt = -Infinity;
   /** The last line about a `kid` that could not be looked up. */
   let toldAt = -Infinity;
@@ -308,7 +313,7 @@ function keyCache(fetchKeys: () => Promise<JSONWebKeySet>, initial: JSONWebKeySe
           set = createLocalJWKSet(next);
           raw = next;
           fetchedAt = now();
-          askedAt = began;
+          askedAt = began - copy;
           fetched = true;
           lastFailed = false;
         }
@@ -361,18 +366,19 @@ function keyCache(fetchKeys: () => Promise<JSONWebKeySet>, initial: JSONWebKeySe
 
   async function verifyJwt(token: string, opts: { issuer?: string; audience?: string }, waitUntil?: (p: Promise<unknown>) => void): Promise<JWTPayload | null> {
     const arrived = now();
-    if (!set) {
-      // No keys yet: the fetch is awaited here, and handed to `waitUntil` too, so that one outliving this request's
-      // wait (or the response) still lands instead of being cancelled with it.
-      const p = refresh();
-      if (waitUntil) {
-        try {
-          waitUntil(p.catch(() => undefined));
-        } catch {
-          // The context is gone: the fetch is only awaited.
-        }
+    // A fetch that is awaited here is handed to `waitUntil` too: one that outlives this request (its wait, its response, a
+    // caller that hung up) still lands, instead of being cut short with it, which would leave everybody without its keys.
+    const owned = (p: Promise<void>): Promise<void> => {
+      try {
+        waitUntil?.(p.catch(() => undefined));
+      } catch {
+        // The context is gone: the fetch is only awaited.
       }
-      await settledWithin(p, STUCK_REFRESH_MS);
+      return settledWithin(p, STUCK_REFRESH_MS);
+    };
+    if (!set) {
+      // No keys yet.
+      await owned(refresh());
     }
     // Stale keys keep verifying while the refresh runs (stale-while-revalidate): a rotated-out key is still published
     // for its grace period, so the old set is never wrong, only possibly missing a new kid (handled below).
@@ -398,12 +404,12 @@ function keyCache(fetchKeys: () => Promise<JSONWebKeySet>, initial: JSONWebKeySe
         // the unknown-kid cooldown does not hold it back, the TTL refresh's own spacing does.
         if (staleRefreshDue()) {
           lastStale = now();
-          await settledWithin(refresh(false), STUCK_REFRESH_MS);
+          await owned(refresh(false));
         } else if (now() - lastAttempt < cooldown) {
           // Within the cooldown of a fetch that failed: the kid could not be looked up (#424); of one that answered: `unknownKid`.
           if (lastFailed) throw authUnavailable("unknown signing key, and the JWKS could not be refreshed");
           return unknownKid(claims, opts, arrived);
-        } else await settledWithin(refresh(), STUCK_REFRESH_MS);
+        } else await owned(refresh());
       }
       try {
         return (await jwtVerify(token, set, opts)).payload;
@@ -460,7 +466,7 @@ export function createVerifier(cfg: VerifierConfig) {
   const cooldown = cfg.jwks.cooldownMs ?? 30_000;
   const stats = { jwksFetches: 0 };
   const shards = cfg.jwks.shards;
-  const opts = { now, ttl, cooldown, stats };
+  const opts = { now, ttl, cooldown, copy: cfg.jwks.copyMs ?? 0, stats };
   /** The embedded keys a cache starts from: at N > 1, the ones whose `kid` names its shard. */
   const initial = (k: number, keys: JSONWebKeySet | null | undefined): JSONWebKeySet | null =>
     !keys ? null : !shards ? keys : { ...keys, keys: keys.keys.filter((j) => shards.shardOfKid(j.kid) === k) };
@@ -481,10 +487,10 @@ export function createVerifier(cfg: VerifierConfig) {
   if (cfg.audience) verifyOpts.audience = cfg.audience;
   const verifyJwt = (token: string, waitUntil?: (p: Promise<unknown>) => void) => cacheOf(token).verifyJwt(token, verifyOpts, waitUntil);
 
-  async function fromSession(q: SessionQuery, sensitive: boolean, expectUser?: string, refused?: () => void): Promise<VerifyResult | null> {
+  async function fromSession(q: SessionQuery, sensitive: boolean, expectUser?: string, o: VerifyOptions = {}): Promise<VerifyResult | null> {
     // From before the question: what is said may be as old as that, and a slow answer must not outlast a newer one.
     const asked = now();
-    const s = await cfg.lookup(q, { sensitive, refused });
+    const s = await cfg.lookup(q, { sensitive, refused: o.refused, waitUntil: o.waitUntil });
     if (!s || s.expiresAt <= now()) return null;
     if (expectUser !== undefined && s.userId !== expectUser) return null;
     const until = cfg.appClaims === undefined ? undefined : Math.floor(asked / 1000) + cfg.appClaims;
@@ -564,7 +570,7 @@ export function createVerifier(cfg: VerifierConfig) {
     }
     const { renewal } = o;
     if (renewal?.sid && cfg.lookupBySessionId !== false) return fromSession({ sessionId: renewal.sid, renewal: renewal.used ? { extend: token } : {} }, sensitive, renewal.subject);
-    return fromSession({ token, ...(renewal && cfg.lookupBySessionId === false ? { renewal } : {}) }, sensitive, renewal?.subject, o.refused);
+    return fromSession({ token, ...(renewal && cfg.lookupBySessionId === false ? { renewal } : {}) }, sensitive, renewal?.subject, o);
   }
 
   /**
@@ -612,7 +618,7 @@ export function createVerifier(cfg: VerifierConfig) {
      * rotation in another isolate shows within a minute): what `<basePath>/jwks` answers in the Worker without a
      * round trip to the Auth DO. Null when the fetch fails or the set has no key yet (Better Auth answers then).
      */
-    async publicJwks(maxAgeMs = 60_000): Promise<JSONWebKeySet | null> {
+    async publicJwks(maxAgeMs = JWKS_COPY_MS): Promise<JSONWebKeySet | null> {
       const maxAge = Math.min(maxAgeMs, ttl);
       if (!shards) {
         const raw = await caches[0]!.current(maxAge);

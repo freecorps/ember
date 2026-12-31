@@ -21,10 +21,10 @@ import { rebuildApiKey } from "./shards/api-key.ts";
 import type { ShardHooks } from "./shards/placement.ts";
 import { deferSend } from "./shards/sends.ts";
 
-import { DEFAULT_BASE_PATH, jwtIssuer, LOCAL_DEV_VAR } from "./settings.ts";
+import { DEFAULT_BASE_PATH, jwtIssuer } from "./settings.ts";
 import { authBasePath } from "./types.ts";
 
-export { DEFAULT_BASE_PATH, jwtIssuer, LOCAL_DEV_VAR };
+export { DEFAULT_BASE_PATH, jwtIssuer };
 export const DEFAULT_JWT_TTL = "5m";
 export const DEFAULT_COOKIE_CACHE_MAX_AGE = 5 * 60;
 
@@ -91,7 +91,7 @@ export interface ResolveOptions {
   rateLimitStorage?: RateLimitStorage;
   /**
    * The pattern of the route with path parameters that serves a path below `basePath` (`authRoutePatterns`): the limiter
-   * counts such a route's requests in one bucket (#291, `patternKey`). Undefined: the path's own bucket.
+   * counts the requests of some such routes in one bucket (#291, `patternKey`). Undefined: the path's own bucket.
    */
   routePattern?: (path: string) => Promise<string | undefined>;
   /**
@@ -134,6 +134,13 @@ export interface CapturedSession {
 export { RATE_LIMIT_IP_HEADERS };
 
 /**
+ * The var only `ember dev` sets (`startLocal`, `packages/cli/src/local.ts`) on its local Worker: Better Auth's rate
+ * limiter defaults to off there. `ember deploy` never uploads it (it refuses it in `ember.json` `vars`, and `ember env`
+ * refuses every `EMBER_*` name); a Worker that embeds the runtime must never set it in production.
+ */
+export const LOCAL_DEV_VAR = "EMBER_LOCAL_DEV";
+
+/**
  * Paths Ember exempts from Better Auth's rate limiter by default (`customRules: { <path>: false }`), relative to
  * `basePath`. `/get-session` and `/token` need a valid session token already (high entropy, nothing to guess) and are
  * what every client, SSR proxy and `remoteAuth` satellite calls to refresh its JWT, often many users behind one address;
@@ -161,15 +168,15 @@ function rateLimitRules(app: RateLimitRules | undefined, routable: ResolveOption
 }
 
 /**
- * The limiter's `customStorage`: Ember's (`rateLimitStorage`) or the app's own, with each key's path as its route's pattern
- * (`patternKey`). Undefined where Better Auth's own storage stays (`"memory"`, or no Auth DO): it gives no way to its keys.
+ * The limiter's `customStorage`: Ember's (`rateLimitStorage`) or the app's own, with the bucket of a route that has
+ * one for all values (`patternKey`). Undefined where Better Auth's own storage stays (`"memory"`, or no Auth DO): it gives no way to its keys.
  */
 function rateLimitStorageOf(app: BetterAuthOptions["rateLimit"], r: ResolveOptions): RateLimitStorage | undefined {
   const own = app?.customStorage as RateLimitStorage | undefined;
   const storage = own ?? ((app?.storage ?? "database") === "database" ? r.rateLimitStorage : undefined);
   const { routePattern } = r;
   if (!storage || !routePattern) return storage;
-  return { consume: async (key, rule) => storage.consume(await patternKey(key, routePattern, app?.customRules), rule) };
+  return { consume: async (key, rule) => storage.consume(await patternKey(key, rule, routePattern, app?.customRules), rule) };
 }
 
 /** The id of the plugin that keeps the app's rule windows visible to Better Auth's prune (`rateLimitWindowsPlugin`). */

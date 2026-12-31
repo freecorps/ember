@@ -35,9 +35,10 @@ import { sendCommands } from "./command-classes.ts";
 import { tellMinted, type Minted } from "./minted.ts";
 import type { AuthEnv } from "./define.ts";
 import { checkRotateOptions, confirmEmergency, type RotatedKeys } from "./refresh/emergency.ts";
+import type { LimiterState } from "./rate-limit-precheck.ts";
 import type { OrderedJwks } from "./refresh/keys.ts";
 import { isDisabledAuthPath } from "./disabled-paths.ts";
-import { checksRateLimitEarly, isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, parseJwksEnv, sameStaticSettings, secretOf, staticIssuer, type AuthStaticSettings } from "./settings.ts";
+import { isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, parseJwksEnv, sameStaticSettings, secretOf, staticIssuer, type AuthStaticSettings } from "./settings.ts";
 import { emptyRefreshStats, withoutInternalHeaders, type RefreshWorkerStats } from "./refresh/wire.ts";
 import type { RefreshPath, ShardedRefresh, WaitUntil } from "./refresh/worker-path.ts";
 import { assertPasswordRules, needsPasswordPlan, PASSWORD_RULES, type PasswordRule } from "./password-rules.ts";
@@ -190,6 +191,7 @@ export function emberAuthLazy(
 
   /** The static settings in use: null after a divergence (this isolate then verifies and routes as `emberAuth`). */
   let active: AuthStaticSettings | null = known ?? null;
+  const limiter: LimiterState = { offUntil: 0 };
   let verifier: Verifier | null = null;
   let full: Promise<EmberAuth> | null = null;
   let isLoaded = false;
@@ -524,14 +526,12 @@ export function emberAuthLazy(
     // A load during the gate (or that import) may have found a divergence (`active` is then null): the runtime
     // config's hasher, past the gate already (no second gate, the token is spent).
     if (!active) return (await loadOnce()).fetchGated(request, env, ctx);
-    // As the full `fetch` does (#454): no question to a limiter that is off.
-    const checkEarly = checksRateLimitEarly(light.rateLimit, env);
     if (routeHost) {
-      return routedFetch(routeHost, request, route, env, (req, lookup, precheck) => preparePasswordPlan(req, route, defaultHasher, lookup, rules, precheck), deliverOf(env, ctx), { early: checkEarly });
+      return routedFetch(routeHost, request, route, env, (req, lookup, precheck) => preparePasswordPlan(req, route, defaultHasher, lookup, rules, precheck), deliverOf(env, ctx), { early: true, limiter });
     }
     const r = routed(request, route);
     const stub = stubOf(env, r.shard);
-    const { request: forward, plan, response } = await preparePasswordPlan(r.request, route, defaultHasher, (by) => stub.credentialHash(by) as Promise<string | null>, rules, checkEarly ? precheckForStub(stub) : undefined);
+    const { request: forward, plan, response } = await preparePasswordPlan(r.request, route, defaultHasher, (by) => stub.credentialHash(by) as Promise<string | null>, rules, precheckForStub(stub, false, { limiter }));
     if (response) return withoutInternalHeaders(response);
     // Same during the planning (body, hashing, credential lookup): a default-hasher plan does not fit the runtime
     // hooks. `forward` still carries the body; past the gate already (and past the limiter if already checked).

@@ -31,7 +31,7 @@ import { hiddenFieldsOf, hiddenUserFieldsOf, withoutHidden } from "./hidden.ts";
 import { EMBER_SESSION_ENDPOINT, LOCAL_DEV_VAR, mintsRoute, ownDeleteUser, RATE_LIMIT_PROBE_PLUGIN, resolveAuthOptions, sessionClaims, sessionFromRow, signsIn, strictSessionRequest, userPasswordHooks, withoutCachedSession, withoutSession, type CapturedSession, type PasswordHooks, type UserChangeEvent } from "./options.ts";
 import { authRoutePatterns, authRoutes, routerBasePath, type RouteTable } from "./routes.ts";
 import { isDisabledAuthPath, workerRefreshOffReason } from "./disabled-paths.ts";
-import { baseSecretOf, checksRateLimitEarly, isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, parseJwksEnv, rotatedSecretsOf, secretOf, staticIssuer, staticSettingsOfResolved, stringEnv, type AuthStaticSettings } from "./settings.ts";
+import { baseSecretOf, isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, parseJwksEnv, rotatedSecretsOf, secretOf, staticIssuer, staticSettingsOfResolved, stringEnv, type AuthStaticSettings } from "./settings.ts";
 import {
   assertPasswordRules,
   defaultHasher,
@@ -2590,6 +2590,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     }
 
     async rateLimitCheck(request: RateLimitRequest): Promise<RateLimitCheckResult> {
+      // The Worker does not know: its build saw the config in Node, and this object's is the one that runs (#454).
+      if (this.options.rateLimit?.enabled === false) return false;
       return bounded(() => this.#checkRateLimit(request));
     }
 
@@ -3213,7 +3215,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     if (rejected) return rejected;
     // #288: check Better Auth's limiter before scrypt unless rate limiting is statically off (`rateLimit.enabled: false`,
     // or `ember dev` without an explicit `enabled: true`).
-    const earlyRateLimit = checksRateLimitEarly(staticSettings.worker?.rateLimit, env);
+    const earlyRateLimit = config.rateLimit?.enabled === true || (config.rateLimit?.enabled !== false && env[LOCAL_DEV_VAR] !== "1");
     // Auth shards (§3): the shard the route names, passed via `AuthHandleOptions` so that shard can check it (§2.1).
     if (routeHost) {
       const deliver = shardedPaths ? (req: Request, k: number, plan: PasswordPlan | undefined, routing: AuthRouteOptions) => shardedPaths.send(req, k, env, ctx, plan, routing) : undefined;
