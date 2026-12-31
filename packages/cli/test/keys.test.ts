@@ -256,6 +256,8 @@ describe("key rotation by secret generation", () => {
     shards?: { missing?: number[]; after?: boolean; lagging?: number; inconsistent?: boolean; noFeature?: boolean; clearsAfter?: number; noLines?: boolean };
     /** What the Auth DO says is encrypted under older generations (#299; default: nothing); null: an older auth package. */
     encrypted?: Record<string, unknown> | null;
+    /** The same once the rotation is through, read by read, the last one from then on. */
+    encryptedAfter?: Array<Record<string, unknown> | null>;
     /** auth/status never answers (a network failure from the first read). */
     statusDown?: boolean;
     /**
@@ -384,7 +386,9 @@ describe("key rotation by secret generation", () => {
         }
         const wrappedUnder = stale > 0 && rotated ? (stale--, newest() - 1) : newest();
         log.push(`status → ${wrappedUnder}${grantKey() === "unreadable" ? " unreadable" : ""}`);
-        const encrypted = o.encrypted === null || !newest() ? {} : { encrypted: { newest: newest(), under: {}, state: "done", ...o.encrypted } };
+        const after = rotated && o.encryptedAfter;
+        const is = after ? (after.length > 1 ? after.shift()! : after[0]!) : o.encrypted;
+        const encrypted = is === null || !newest() ? {} : { encrypted: { newest: newest(), under: {}, state: "done", ...is } };
         if (o.shards) {
           const cleared = o.shards.clearsAfter !== undefined && rotated && postReads++ >= o.shards.clearsAfter;
           const missing = (o.shards.after && !rotated) || cleared ? [] : (o.shards.missing ?? []);
@@ -487,6 +491,7 @@ describe("key rotation by secret generation", () => {
       [{ under: {}, state: "counting" }, /still counting/],
       [{ newest: 1 }, /runs with generation 1 as its newest, not 2/],
       [null, /does not say what is still encrypted under them \(an older/],
+      [{ inCookies: true }, /`account\.storeAccountCookie` is on: .*turn the option off, deploy, wait until the last of these cookies has ended/],
     ];
     for (const [encrypted, why] of cases) {
       const d = deployment({ names: [...R123, "EMBER_STORAGE_SECRET"], encrypted });
@@ -507,6 +512,32 @@ describe("key rotation by secret generation", () => {
     expect(lost.logs[0]).toMatch(/warning: 2 values under EMBER_AUTH_SECRET_R1 .*no bound secret decrypts them/);
   });
 
+  it("#299: --prune-old-generations deletes by a look made with the new generation: what was written under an old one since keeps it bound", async () => {
+    const waiting = (under: Record<string, number>) => ({ under, state: "waiting", movesAt: 1 });
+    const run = async (...encryptedAfter: Array<Record<string, unknown> | null>) => {
+      const d = deployment({ names: R123, encryptedAfter: [waiting({ 2: 5 }), ...encryptedAfter] }); // (the first answer is the confirmation's)
+      const { removed } = (await d.rotate()).authSecret!;
+      const deleted = d.log.filter((l) => l.startsWith("DELETE"));
+      expect([removed, deleted.length, d.names().includes("EMBER_AUTH_SECRET_R1")]).toEqual(removed.length ? [["EMBER_AUTH_SECRET_R1"], 1, false] : [[], 0, true]);
+      return removed.length ? "deleted" : d.logs.find((l) => l.includes("NOT pruned"));
+    };
+    expect(await run(waiting({ 2: 5 }))).toBe("deleted");
+    // An instance from before the rotation, one that has not read every row, one that did not say: asked again.
+    expect(await run({ newest: 2 }, { state: "counting" }, null, waiting({ 2: 5 }))).toBe("deleted");
+    // A token refresh that was under way while its row moved.
+    const line = await run({ state: "counting" }, waiting({ 1: 1, 2: 5 }));
+    expect(line).toMatch(/something was written under them since: 1 value under EMBER_AUTH_SECRET_R1\. EMBER_AUTH_SECRET_R1 stays bound, which is safe/);
+    expect(line).toMatch(/do not run it again now, it would sign everyone out again.*once `ember keys status` shows nothing under them, the next rotation with --prune-old-generations deletes them/);
+    expect(await run({ state: "counting" })).toMatch(/NOT pruned: the Auth object is still counting/);
+    expect(await run({ newest: 2 })).toMatch(/NOT pruned: the Auth object still runs with generation 2/);
+    expect(await run(null)).toMatch(/NOT pruned: the Auth object does not say/);
+    // What nothing decrypted before is no reason, but one more is.
+    for (const [n, removed] of [[2, ["EMBER_AUTH_SECRET_R1"]], [3, []]] as const) {
+      const d = deployment({ names: R123, encrypted: { under: { 1: 2 } }, encryptedAfter: [waiting({ 1: n, 2: 5 })] });
+      expect((await d.rotate()).authSecret!.removed).toEqual(removed);
+    }
+  });
+
   it("#299: keys status says how much is under which generation, and what happens to it", async () => {
     const said = async (encrypted: Record<string, unknown> | null) => {
       const d = deployment({ names: R123, encrypted });
@@ -521,6 +552,7 @@ describe("key rotation by secret generation", () => {
     expect((await said({ under: { 1: 12 }, state: "counting" }))[0]).toEqual([`${what}: still being counted (so far 12 under generation 1)`]);
     expect((await said({}))[0]).toEqual([`${what}: none under another generation than 2`]);
     expect((await said({ under: { 1: 2 } }))[0]).toEqual([`${what}: 2 under generation 1`, "no bound secret decrypts them (a generation was deleted or overwritten): they are left as they are"]);
+    expect((await said({ inCookies: true }))[0]).toEqual([`${what}: none under another generation than 2`, expect.stringMatching(/^the browsers have encrypted OAuth tokens too .*no older generation can be pruned while that is on$/)]);
     expect((await said(null))[0]).toEqual([expect.stringMatching(/^2FA secrets and OAuth tokens: not known under which generation/)]);
   });
 
@@ -805,7 +837,7 @@ describe("key rotation by secret generation", () => {
       const r = await d.rotate();
       expect(r.authSecret).toEqual({ added: `EMBER_AUTH_SECRET_R${n}`, removed });
       expect(r.jwt?.wrappedUnder).toBe(n);
-      expect(d.log).toEqual([`status → ${n - 1}`, `PUT EMBER_AUTH_SECRET_R${n}`, "rotate", "PUT EMBER_AUTH_JWKS", `status → ${n}`, ...removed.map((x) => `DELETE ${x}`)]);
+      expect(d.log).toEqual([`status → ${n - 1}`, `PUT EMBER_AUTH_SECRET_R${n}`, "rotate", "PUT EMBER_AUTH_JWKS", `status → ${n}`, ...removed.flatMap((x) => [`status → ${n}`, `DELETE ${x}`])]);
     }
     expect(d.names().sort()).toEqual(["EMBER_AUTH_JWKS", "EMBER_AUTH_SECRET", "EMBER_AUTH_SECRET_R2", "EMBER_AUTH_SECRET_R3"]);
   });
@@ -814,7 +846,7 @@ describe("key rotation by secret generation", () => {
     const d = deployment({ names: R123, stale: 2 });
     const r = await d.rotate();
     expect(r.authSecret?.removed).toEqual(["EMBER_AUTH_SECRET_R1"]);
-    expect(d.log).toEqual(["status → 2", "PUT EMBER_AUTH_SECRET_R3", "rotate", "PUT EMBER_AUTH_JWKS", "status → 2", "status → 2", "status → 3", "DELETE EMBER_AUTH_SECRET_R1"]);
+    expect(d.log).toEqual(["status → 2", "PUT EMBER_AUTH_SECRET_R3", "rotate", "PUT EMBER_AUTH_JWKS", "status → 2", "status → 2", "status → 3", "status → 3", "DELETE EMBER_AUTH_SECRET_R1"]);
     expect(d.log.filter((l) => l === "rotate")).toHaveLength(1);
   });
 
@@ -865,7 +897,7 @@ describe("key rotation by secret generation", () => {
     const d = deployment({ names: R123, shards: {} });
     const r = await d.rotate();
     expect(r.authSecret).toEqual({ added: "EMBER_AUTH_SECRET_R3", removed: ["EMBER_AUTH_SECRET_R1"] });
-    expect(d.log).toEqual(["status → 2", "capabilities", "keys read", "PUT EMBER_AUTH_SECRET_R3", "rotate", "PUT EMBER_AUTH_JWKS", "status → 3", "DELETE EMBER_AUTH_SECRET_R1"]);
+    expect(d.log).toEqual(["status → 2", "capabilities", "keys read", "PUT EMBER_AUTH_SECRET_R3", "rotate", "PUT EMBER_AUTH_JWKS", "status → 3", "status → 3", "DELETE EMBER_AUTH_SECRET_R1"]);
   });
 
   it("N Auth shards: a shard that does not answer the preflight refuses before any secret is written (nobody signed out)", async () => {
@@ -916,7 +948,7 @@ describe("key rotation by secret generation", () => {
     const d = deployment({ names: R123, shards: { missing: [1], after: true, inconsistent: true, clearsAfter: 1 } });
     const r = await d.rotate();
     expect(r.authSecret).toEqual({ added: "EMBER_AUTH_SECRET_R3", removed: ["EMBER_AUTH_SECRET_R1"] });
-    expect(d.log.filter((l) => l.startsWith("status"))).toEqual(["status → 2", "status → 3", "status → 3"]);
+    expect(d.log.filter((l) => l.startsWith("status"))).toEqual(["status → 2", "status → 3", "status → 3", "status → 3"]); // (the last: what is still encrypted under them)
   });
 
   it("--jwt and --auth-secret at N Auth shards wait for the Worker to serve the EMBER_AUTH_JWKS they wrote; past the bound the run fails, never success (C-1 on #419)", async () => {

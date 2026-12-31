@@ -158,7 +158,7 @@ function mergeEncrypted(shards: AuthShardStatus[]): EncryptedStatus | null {
   for (const e of all) for (const [g, n] of Object.entries(e.under)) under[g] = (under[g] ?? 0) + n;
   const state = (["counting", "waiting", "moving", "done"] as const).find((s) => all.some((e) => e.state === s))!;
   const movesAt = Math.max(...all.map((e) => e.movesAt ?? 0));
-  return { newest: Math.min(...all.map((e) => e.newest)), under, state, ...(movesAt ? { movesAt } : {}) };
+  return { newest: Math.min(...all.map((e) => e.newest)), under, state, ...(movesAt ? { movesAt } : {}), ...(all.some((e) => e.inCookies) ? { inCookies: true } : {}) };
 }
 
 /** `EmberAuthHook.status` at N > 1 (both entry points): every shard's `authStatus()` (`deadline`: a test's gate), merged. */

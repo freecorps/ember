@@ -21,7 +21,7 @@ import { doSqliteAdapter, type SqlExecutor, type SqlValue } from "../../src/adap
 import { migrate, type SqlLike } from "../../src/ddl.ts";
 import { defineAuth } from "../../src/define.ts";
 import { resolveAuthOptions } from "../../src/options.ts";
-import { encryptedFields, GENERATION_META, LOOK, MOVE, Reencryption, SETTLE_MS } from "../../src/reencrypt.ts";
+import { encryptedFields, forgetGeneration, GENERATION_META, LOOK, LOOK_AGAIN_MS, MOVE, Reencryption, SETTLE_MS } from "../../src/reencrypt.ts";
 import { generationOf, secretConfigOf, unwrap, wrap, type SecretConfig } from "../../src/refresh/keys.ts";
 
 const ORIGIN = "https://app.example";
@@ -159,7 +159,7 @@ describe("#299: the pass that moves them to the newest generation", () => {
   /** What a boot of the Auth object with these generations starts. */
   const boot = (store: Store, gens: number[], now: number, transaction = store.transaction) => {
     const r = new Reencryption({ sql: store.sql, transaction, options: optionsOf(store, bound(...gens)), c: configOf(...gens), now });
-    r.count();
+    r.count(now);
     return r;
   };
   /** Its turns, as the alarm runs them, until none is due at `now`. */
@@ -277,7 +277,7 @@ describe("#299: the pass that moves them to the newest generation", () => {
     expect(r.status()).toEqual({ newest: 2, under: {}, state: "done" });
   });
 
-  it("what no bound secret decrypts stays as it is and is counted; what a rolled-back version wrote is found at the next boot", async () => {
+  it("what no bound secret decrypts stays as it is and is counted; what an older package wrote is found by the next day's look", async () => {
     const store = await seeded(1, 1);
     await enroll(store, 1, 0, 1); // before the first rotation: bare hex
     await enroll(store, 1, 2, 2); // its generation is deleted
@@ -293,16 +293,128 @@ describe("#299: the pass that moves them to the newest generation", () => {
     expect([await unwrap(configOf(3), after[0]!), await unwrap(configOf(3), after[1]!)]).toEqual(["s0", "s1"]);
 
     await enroll(store, 1, 1, 4);
-    const next = boot(store, gens, T0 + SETTLE_MS);
+    const day = T0 + SETTLE_MS + LOOK_AGAIN_MS;
+    expect(boot(store, gens, day - 1).status()).toEqual({ newest: 3, under: { 2: 2, 9: 2 }, state: "done" });
+    const next = boot(store, gens, day);
     expect(next.status()).toMatchObject({ under: { 1: 2, 2: 2, 9: 2 }, state: "waiting" });
-    await finish(next, T0 + SETTLE_MS);
+    await finish(next, day);
     expect(next.status()).toEqual({ newest: 3, under: { 2: 2, 9: 2 }, state: "done" });
   });
 
+  /** `n` accounts, each with an access token under `gen`. */
+  const link = async (store: Store, n: number, gen: number) => {
+    const v = await wrap(configOf(gen), "token");
+    store.transaction(() => {
+      for (let i = 0; i < n; i++) store.sql.exec(`INSERT INTO "account" ("id", "accountId", "providerId", "userId", "accessToken", "createdAt", "updatedAt") VALUES (?, ?, 'p', 'u', ?, '2026-01-01', '2026-01-01')`, `a${i}`, `a${i}`, v);
+    });
+  };
+  /** The rows of the app's tables that are read from now on. */
+  const reads = (store: Store) => {
+    const seen = { rows: 0 };
+    const sql: SqlLike = { exec: (q, ...p) => { const r = store.sql.exec(q, ...p); if (!q.includes("_ember_auth_meta")) seen.rows += r.toArray().length; return r; } };
+    return [seen, { ...store, sql }] as const;
+  };
+
+  it("a boot reads no row of the app's tables for a day after a whole look, by the same secrets and columns alone", async () => {
+    const n = 2 * LOOK + 10;
+    const store = await seeded(1, 2);
+    await link(store, n, 2);
+    const whole = 2 * (n + 1); // (both columns of each table)
+    const [seen, watched] = reads(store);
+    const rows = async (gens: number[], at: number) => {
+      seen.rows = 0;
+      const r = boot(watched, gens, at);
+      const turns = await finish(r, at);
+      return [seen.rows, turns, r.status().state];
+    };
+    const day = T0 + LOOK_AGAIN_MS;
+    expect(await rows([1, 2], T0)).toEqual([whole, 4, "done"]);
+    for (const at of [T0, T0 + 30_000, day - 1]) expect(await rows([1, 2], at)).toEqual([0, 0, "done"]);
+    expect(await rows([1, 2], day)).toEqual([whole, 4, "done"]);
+    expect(await rows([1, 2], day + 1)).toEqual([0, 0, "done"]);
+    // A clock that went back, a generation deleted, one more, and columns that another version of the app encrypts.
+    expect((await rows([1, 2], day - 1))[0]).toBe(whole);
+    expect((await rows([2], day))[0]).toBe(whole);
+    expect((await rows([1, 2, 3], day))[0]).toBe(whole);
+    const less = new Reencryption({ sql: watched.sql, transaction: store.transaction, options: optionsOf(store, bound(1, 2, 3), {}), c: configOf(1, 2, 3), now: day });
+    expect(less.status().state).toBe("counting");
+    // A look cut before its end keeps nothing.
+    const cut = new Reencryption({ sql: watched.sql, transaction: store.transaction, options: optionsOf(store, bound(1, 2)), c: configOf(1, 2), now: day });
+    cut.count(day);
+    expect((await rows([1, 2], day))[0]).toBe(whole);
+  });
+
+  it("while values move, no row is read again for the next few of them", async () => {
+    const n = 4 * MOVE;
+    const store = await seeded(0, 1);
+    await link(store, n, 1);
+    const [seen, watched] = reads(store);
+    const r = boot(watched, [1, 2], T0);
+    seen.rows = 0;
+    await finish(r, T0 + SETTLE_MS);
+    expect(r.status()).toEqual({ newest: 2, under: {}, state: "done" });
+    expect(seen.rows).toBe(2 * n + n); // the look (two columns), and each value once more to encrypt it
+  });
+
+  it("a refresh that writes back the token it had read before its row moved: the next day's look finds it, and so does the one of a rotation", async () => {
+    for (const [gens, at] of [[[1, 2], SETTLE_MS + LOOK_AGAIN_MS], [[1, 2, 3], SETTLE_MS + 1]] as const) {
+      const store = await seeded(0, 1);
+      await link(store, 1, 1);
+      const [read] = values(store, "account", "accessToken");
+      await finish(boot(store, [1, 2], T0), T0 + SETTLE_MS);
+      expect(generationOf(values(store, "account", "accessToken")[0]!)).toBe(2);
+      store.sql.exec(`UPDATE "account" SET "accessToken" = ?`, read);
+      expect(boot(store, [1, 2], T0 + SETTLE_MS + 1).status().under).toEqual({});
+      expect(boot(store, [...gens], T0 + at).status().under).toEqual({ 1: 1 });
+    }
+  });
+
+  it("a rollback past the first rotation starts the week again, and keeps no look from before it", async () => {
+    const store = await seeded(1, 0);
+    boot(store, [1], T0);
+    forgetGeneration(store.sql); // a boot with only `EMBER_AUTH_SECRET` (`worker.ts`)
+    await enroll(store, 1, 0, 1);
+    const again = T0 + SETTLE_MS - 1;
+    expect(boot(store, [1], again).status()).toEqual({ newest: 1, under: { 0: 4 }, state: "waiting", movesAt: again + SETTLE_MS });
+  });
+
+  it("OAuth tokens that a plugin's `init` encrypts are counted and moved; without the option, a token that is only hex is not", async () => {
+    const store = await seeded(0, 1);
+    await link(store, 1, 1);
+    const hex = "ab".repeat(60);
+    store.sql.exec(`UPDATE "account" SET "refreshToken" = ?`, hex);
+    const start = (config: Parameters<typeof defineAuth>[0]) => {
+      const r = new Reencryption({ sql: store.sql, transaction: store.transaction, options: optionsOf(store, bound(1, 2), config), c: configOf(1, 2), now: T0 });
+      r.count(T0);
+      return r;
+    };
+    expect(start({ account: { encryptOAuthTokens: true } }).status().under).toEqual({ 0: 1, 1: 1 });
+    const r = start({});
+    expect(r.status().under).toEqual({ 1: 1 });
+    await finish(r, T0 + SETTLE_MS);
+    expect(await unwrap(configOf(2), values(store, "account", "accessToken")[0]!)).toBe("token");
+    expect(values(store, "account", "refreshToken")).toEqual([hex]);
+  });
+
+  it("a value is told by its first characters: a look at tokens of some KB does not go through them", async () => {
+    const store = await seeded(0, 1);
+    await link(store, 1, 1);
+    store.sql.exec(`UPDATE "account" SET "refreshToken" = ?`, "ab".repeat(40) + "no hex from here on");
+    expect(boot(store, [1, 2], T0).status().under).toEqual({ 0: 1, 1: 1 }); // (read whole, it would be no ciphertext)
+  });
+
+  it("the status says when browsers have encrypted tokens too", async () => {
+    const store = await seeded(0, 1);
+    const inCookies = (account: Record<string, unknown>) =>
+      new Reencryption({ sql: store.sql, transaction: store.transaction, options: optionsOf(store, bound(1, 2), { account }), c: configOf(1, 2), now: T0 }).status().inCookies;
+    expect([inCookies({ encryptOAuthTokens: true, storeAccountCookie: true }), inCookies({ encryptOAuthTokens: true }), inCookies({ storeAccountCookie: true })]).toEqual([true, undefined, undefined]);
+  });
+
   it("the columns are those that the app's options encrypt", () => {
-    const fields = (config: Parameters<typeof defineAuth>[0]) => encryptedFields(optionsOf(sqlite(), bound(1), config)).map((f) => `${f.table}.${f.column}`);
+    const fields = (config: Parameters<typeof defineAuth>[0]) => encryptedFields(optionsOf(sqlite(), bound(1), config)).flatMap((f) => (f.table === "account" && !f.bare ? [] : [`${f.table}.${f.column}`]));
     const provider = (options: Record<string, unknown>) => ({ id: "oauth-provider", options, schema: { oauthClient: { modelName: "clients", fields: { clientSecret: { type: "string", required: false, fieldName: "client_secret" } } } } }) as never;
     expect(fields({})).toEqual([]);
+    expect(encryptedFields(optionsOf(sqlite(), bound(1), {}))).toEqual([{ table: "account", column: "accessToken", bare: false }, { table: "account", column: "refreshToken", bare: false }]);
     expect(fields({ account: { encryptOAuthTokens: true, fields: { accessToken: "access_token" } } })).toEqual(["account.access_token", "account.refreshToken"]);
     expect(fields({ plugins: [twoFactor({ twoFactorTable: "second" })] })).toEqual(["second.secret", "second.backupCodes"]);
     expect(fields({ plugins: [twoFactor({ backupCodeOptions: { storeBackupCodes: "plain" } })] })).toEqual(["twoFactor.secret"]);

@@ -83,7 +83,7 @@ import {
   type SecretConfig,
   type SigningKeyMemo,
 } from "./refresh/keys.ts";
-import { Reencryption } from "./reencrypt.ts";
+import { forgetGeneration, Reencryption } from "./reencrypt.ts";
 import { checkRotateOptions, confirmEmergency, type RotatedKeys } from "./refresh/emergency.ts";
 import { refreshOnOf, refreshSettingsOf, rotationDelayForTests } from "./refresh/test-flag.ts";
 import { outputSchemaOf, resolvedGetSessionOffReason, visibleNamesOf } from "./refresh/body-version.ts";
@@ -1717,10 +1717,11 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     async #startReencryption(): Promise<void> {
       try {
         const c = secretConfigOf(this.options);
-        if (typeof c === "string") return;
         const { sql, transaction } = this.#db;
-        const r = new Reencryption({ sql, transaction, options: this.options, c, now: Date.now() });
-        r.count();
+        if (typeof c === "string") return forgetGeneration(sql);
+        const now = Date.now();
+        const r = new Reencryption({ sql, transaction, options: this.options, c, now });
+        r.count(now);
         this.#reencryption = r;
         const next = r.next(Date.now());
         if (next !== null) await this.#armAt(next);

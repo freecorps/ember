@@ -48,6 +48,14 @@ describe.each([["one Auth object", false], ["an Auth shard", true]] as const)("%
       // The alarm that ran was for something else (the outbox's, the directory's): the week's end is still covered.
       expect(await s.storage.getAlarm()).not.toBeNull();
 
+      // A rollback past the first rotation, to a version with `EMBER_AUTH_SECRET` alone: the next one waits a whole week.
+      const mark = () => sql.exec(`SELECT json_extract("value", '$.at') AS at FROM "_ember_auth_meta" WHERE "key" = ?`, GENERATION_META).toArray()[0]?.at;
+      sql.exec(`UPDATE "_ember_auth_meta" SET "value" = json_set("value", '$.at', 0) WHERE "key" = ?`, GENERATION_META);
+      await boot(s, shard);
+      expect(mark()).toBeUndefined();
+      await boot(s, shard, rotated);
+      expect(mark()).toBeGreaterThan(0);
+
       sql.exec(`UPDATE "_ember_auth_meta" SET "value" = ? WHERE "key" = ?`, JSON.stringify({ gen: 1, at: Date.now() - SETTLE_MS }), GENERATION_META);
       const due = await boot(s, shard, rotated);
       expect(await s.storage.getAlarm()).toBeLessThanOrEqual(Date.now() + 1);

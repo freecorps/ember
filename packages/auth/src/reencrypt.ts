@@ -5,10 +5,14 @@
  * it. So each `ember keys rotate --auth-secret` left one more `EMBER_AUTH_SECRET_R<n>` that had to stay bound. Here the
  * Auth object moves these values (`encryptedFields`) to the newest generation, a few on each turn of its alarm.
  *
- * - **Nothing but the rows says how far it is.** Each boot counts from the first row, so an object stopped anywhere, an
- *   object that ran another version meanwhile (a rollback, whose rows are under that version's newest generation), or a
- *   restored one finds what is left. The object is the only writer of its rows and writes under the newest generation:
- *   a count that ended holds until the next boot.
+ * - **Nothing but the rows says how far it is.** A look counts from the first row, so an object stopped anywhere finds what
+ *   is left. What a whole look found is kept (`Look`), and a boot looks again only after a day, or when the bound
+ *   generations or the columns are others: most alarms of an object in use start a new instance (#1011). The kept one is
+ *   as old as the rows after a restore, and a rollback to other secrets makes it void.
+ * - **Within that day it can miss a value.** Better Auth writes under the newest generation, but for one case: a token
+ *   refresh whose provider gives no new refresh token writes back the ciphertext that it read before it asked. A row that
+ *   moved meanwhile is then under the old generation again, until the next look finds it. So nobody deletes a generation by
+ *   a look from before the rotation (`ember keys rotate --prune-old-generations` waits for the one after it).
  * - **A generation is `SETTLE_MS` old before anything moves to it.** Secrets belong to a Worker's version, so one rolled
  *   back to before the rotation has no `R<n>`, and could not read what was moved: nobody would pass two-factor there.
  * - **A turn is bounded** (`LOOK` rows read, `MOVE` values encrypted) and other calls run between two of them. Decrypting
@@ -25,8 +29,15 @@ export const SETTLE_MS = 7 * 86_400_000;
 export const LOOK = 2_000;
 /** Values a turn encrypts at most. */
 export const MOVE = 50;
-/** `_ember_auth_meta` key: `{ gen, at }`, the newest generation the object last booted with, and since when. */
+/** How long a boot takes the last whole look at its word. It is also how long a write of an older package can go unseen. */
+export const LOOK_AGAIN_MS = 86_400_000;
+/** `_ember_auth_meta` key: `Mark`. Deleted by a boot with only `EMBER_AUTH_SECRET` (`forgetGeneration`). */
 export const GENERATION_META = "secret_generation";
+
+/** The newest generation the object last booted with, since when, and what the last whole look found. */
+type Mark = { gen: number; at: number; look?: Look };
+/** `of`: the generations and columns it was made with. `moved`: what `under` has is what a pass left. */
+type Look = { at: number; of: string; under: Record<string, number>; moved: boolean };
 
 /** `AuthKeyStatus.encrypted`: what is encrypted under another generation than the newest. No value is in it. */
 export type EncryptedStatus = {
@@ -37,10 +48,18 @@ export type EncryptedStatus = {
   /** `counting`: `under` is not whole yet. `waiting`: until `movesAt`. `done`: what `under` still has, no bound secret decrypts. */
   state: "counting" | "waiting" | "moving" | "done";
   movesAt?: number;
+  /**
+   * `account.storeAccountCookie` with encrypted tokens: the browsers have ciphertexts too, and Better Auth sets that cookie
+   * again with the same ones as long as the session is used. Nothing here can say when an older generation is out of them.
+   */
+  inCookies?: true;
 };
 
-type Field = { table: string; column: string };
+/** `bare`: what has no `$ba$` can be of generation 0, too. */
+type Field = { table: string; column: string; bare: boolean };
 type Versioned = Exclude<SecretConfig, string>;
+
+type Row = { row: number; gen: number | null };
 
 const qi = (s: string) => `"${s.replaceAll('"', '""')}"`;
 
@@ -50,13 +69,16 @@ const qi = (s: string) => `"${s.replaceAll('"', '""')}"`;
  * secrets of `@better-auth/oauth-provider` where it encrypts them. Not here: `jwks` (`rewrapKeys` has the key that signs,
  * and nothing decrypts a retired one), and what expires by itself (one-time codes and the state of a sign-in in
  * `verification`, a refresh token's replay).
+ *
+ * `account`'s tokens are always looked at: a plugin's `init` can turn the option on, which nobody knows at boot. Without the
+ * option in the config only what says `$ba$` counts there. (What does not is of generation 0, which is never deleted.)
  */
 export function encryptedFields(options: BetterAuthOptions): Field[] {
   const specs = tableSpecs(options);
-  const field = (key: string, name: string): Field[] => {
+  const field = (key: string, name: string, bare = true): Field[] => {
     const t = specs.find((x) => x.key === key);
     const column = t?.columns.find((c) => c.field === name)?.name;
-    return t && column !== undefined ? [{ table: t.name, column }] : [];
+    return t && column !== undefined ? [{ table: t.name, column, bare }] : [];
   };
   const pluginOptions = <T>(id: string) => (options.plugins ?? []).find((p) => p.id === id) as { options?: T } | undefined;
   const out: Field[] = [];
@@ -67,7 +89,8 @@ export function encryptedFields(options: BetterAuthOptions): Field[] {
     const codes = { storeBackupCodes: "encrypted" as unknown, ...twoFactor.options?.backupCodeOptions };
     if (codes.storeBackupCodes === "encrypted") out.push(...field("twoFactor", "backupCodes"));
   }
-  if (options.account?.encryptOAuthTokens) out.push(...field("account", "accessToken"), ...field("account", "refreshToken"));
+  const bare = !!options.account?.encryptOAuthTokens;
+  out.push(...field("account", "accessToken", bare), ...field("account", "refreshToken", bare));
   const provider = pluginOptions<{ storeClientSecret?: unknown; disableJwtPlugin?: boolean }>("oauth-provider");
   if (provider && (provider.options?.storeClientSecret ?? (provider.options?.disableJwtPlugin ? "encrypted" : "hashed")) === "encrypted") {
     out.push(...field("oauthClient", "clientSecret"));
@@ -78,21 +101,33 @@ export function encryptedFields(options: BetterAuthOptions): Field[] {
 /**
  * The generation a stored value names, as far as SQL can tell without its key: `$ba$<n>$…`, or 0 for bare hex as long as
  * the shortest ciphertext (24 bytes of nonce, 16 of tag). Null for anything else, as a token stored before
- * `encryptOAuthTokens` was on, which Better Auth reads as it is.
+ * `encryptOAuthTokens` was on, which Better Auth reads as it is. By its first 80 characters alone: a token can be some KB,
+ * and nothing else runs in the object meanwhile.
  */
-const generationSql = (c: string) =>
-  `CASE WHEN ${c} GLOB '$ba$[0-9]*$*' THEN substr(${c}, 5, 12) WHEN length(${c}) >= 80 AND length(${c}) % 2 = 0 AND ${c} NOT GLOB '*[^0-9a-fA-F]*' THEN '0' END`;
+const generationSql = (c: string, bare: boolean) => {
+  const head = `substr(${c}, 1, 80)`;
+  return `CASE WHEN ${head} GLOB '$ba$[0-9]*$*' THEN substr(${c}, 5, 12)${bare ? ` WHEN length(${head}) = 80 AND ${head} NOT GLOB '*[^0-9a-fA-F]*' THEN '0'` : ""} END`;
+};
+
+/** At a boot with one secret: the week begins again with the next rotation, also after a rollback past the first one. */
+export const forgetGeneration = (sql: SqlLike): void => void sql.exec(`DELETE FROM "_ember_auth_meta" WHERE "key" = ?`, GENERATION_META);
 
 export class Reencryption {
   readonly #sql: SqlLike;
   readonly #transaction: (fn: () => void) => void;
   readonly #c: Versioned;
   readonly #fields: Field[];
-  readonly #movesAt: number;
+  readonly #inCookies: boolean;
+  /** What a kept look has to be of. */
+  readonly #of: string;
+  readonly #mark: Mark;
   #state: EncryptedStatus["state"] = "counting";
   /** The walk: the field it is at, and the last row it has done there. */
   #field = 0;
   #after = Number.MIN_SAFE_INTEGER;
+  /** While values move: the rows read that no turn has come to, and whether they are the field's last. */
+  #ahead: Row[] = [];
+  #isLast = false;
   /** What the count found; while values move, less those that did. */
   #under = new Map<number, number>();
   /** What the walk that moves leaves. */
@@ -103,21 +138,39 @@ export class Reencryption {
     this.#transaction = o.transaction;
     this.#c = o.c;
     this.#fields = encryptedFields(o.options);
-    this.#movesAt = (this.#fields.length ? this.#since(o.now) : o.now) + SETTLE_MS;
+    this.#inCookies = !!(o.options.account?.storeAccountCookie && o.options.account.encryptOAuthTokens);
+    const bound = [...(o.c.legacySecret === undefined ? [] : [0]), ...o.c.keys.keys()].sort((a, b) => a - b);
+    this.#of = JSON.stringify([bound, this.#fields.map((f) => [f.table, f.column, f.bare])]);
+    this.#mark = this.#read() ?? this.#write({ gen: o.c.currentVersion, at: o.now });
+    const { look } = this.#mark;
+    if (look?.of !== this.#of || look.at > o.now || o.now - look.at >= LOOK_AGAIN_MS) return;
+    for (const [gen, n] of Object.entries(look.under)) this.#under.set(Number(gen), n);
+    this.#state = look.moved ? "done" : this.#toMove();
   }
 
-  /** When this object first booted with the generation that is its newest now. */
-  #since(now: number): number {
-    const gen = this.#c.currentVersion;
+  /** What the last boot wrote, if its newest generation is this one's: then the week goes on. */
+  #read(): Mark | null {
     const row = this.#sql.exec(`SELECT "value" FROM "_ember_auth_meta" WHERE "key" = ?`, GENERATION_META).toArray()[0];
     try {
-      const v = JSON.parse(String(row?.value)) as { gen?: unknown; at?: unknown } | null;
-      if (v?.gen === gen && typeof v.at === "number") return v.at;
+      const v = JSON.parse(String(row?.value)) as Mark | null;
+      if (v?.gen === this.#c.currentVersion && typeof v.at === "number") return v;
     } catch {
       // No row yet, or one that cannot be read: from now on.
     }
-    this.#sql.exec(`INSERT OR REPLACE INTO "_ember_auth_meta" ("key", "value") VALUES (?, ?)`, GENERATION_META, JSON.stringify({ gen, at: now }));
-    return now;
+    return null;
+  }
+  #write(mark: Mark): Mark {
+    this.#sql.exec(`INSERT OR REPLACE INTO "_ember_auth_meta" ("key", "value") VALUES (?, ?)`, GENERATION_META, JSON.stringify(mark));
+    return mark;
+  }
+  /** A look at every row has ended. */
+  #looked(now: number, moved: boolean): void {
+    this.#mark.look = { at: now, of: this.#of, under: this.status().under, moved };
+    this.#write(this.#mark);
+  }
+  #toMove = () => ([...this.#under].some(([g, n]) => n > 0 && g < this.#c.currentVersion) ? "waiting" : "done");
+  get #movesAt(): number {
+    return this.#mark.at + SETTLE_MS;
   }
 
   /** When the next turn is due; null once nothing is left to do. */
@@ -128,16 +181,17 @@ export class Reencryption {
 
   status(): EncryptedStatus {
     const under = Object.fromEntries([...this.#under].filter(([, n]) => n > 0).sort(([a], [b]) => a - b));
-    return { newest: this.#c.currentVersion, under, state: this.#state, ...(this.#state === "waiting" ? { movesAt: this.#movesAt } : {}) };
+    return { newest: this.#c.currentVersion, under, state: this.#state, ...(this.#state === "waiting" ? { movesAt: this.#movesAt } : {}), ...(this.#inCookies ? { inCookies: true } : {}) };
   }
 
-  /** One turn that counts: the boot runs the first, which is all of it for a small app. */
-  count(): void {
+  /** One turn that counts, if the kept look will not do: the boot runs the first, which is all of it for a small app. */
+  count(now: number): void {
     for (let room = LOOK; this.#state === "counting" && room > 0; ) {
       const f = this.#fields[this.#field];
       if (!f) {
-        this.#state = [...this.#under.keys()].some((g) => g < this.#c.currentVersion) ? "waiting" : "done";
+        this.#state = this.#toMove();
         this.#field = 0;
+        this.#looked(now, false);
         break;
       }
       const rows = this.#rows(f, room);
@@ -149,33 +203,35 @@ export class Reencryption {
 
   /** One turn. A turn that throws changed nothing, and runs again. */
   async turn(now: number): Promise<void> {
-    if (this.#state === "counting") return this.count();
+    if (this.#state === "counting") return this.count(now);
     if (this.#state === "waiting" && now >= this.#movesAt) this.#state = "moving";
-    if (this.#state === "moving") await this.#move();
+    if (this.#state === "moving") await this.#move(now);
   }
 
-  async #move(): Promise<void> {
+  async #move(now: number): Promise<void> {
     const f = this.#fields[this.#field];
     if (!f) {
       this.#under = this.#left;
       this.#state = "done";
+      this.#looked(now, true);
       return;
     }
     const { currentVersion } = this.#c;
     const [table, column] = [qi(f.table), qi(f.column)];
-    const rows = this.#rows(f, LOOK);
+    if (!this.#ahead.length) {
+      this.#ahead = this.#rows(f, LOOK);
+      this.#isLast = this.#ahead.length < LOOK;
+    }
+    const rows = this.#ahead;
     const moved: Array<{ row: number; gen: number; from: string; to: string }> = [];
     const left: number[] = [];
     let last: number | undefined;
     let tried = 0;
-    let whole = rows.length < LOOK;
+    let done = 0;
     for (const { row, gen } of rows) {
       if (gen !== null && gen > currentVersion) left.push(gen);
       else if (gen !== null && gen < currentVersion) {
-        if (tried === MOVE) {
-          whole = false;
-          break;
-        }
+        if (tried === MOVE) break;
         tried++;
         const from = this.#sql.exec(`SELECT ${column} AS v FROM ${table} WHERE rowid = ?`, row).toArray()[0]?.v;
         // Gone, or written by the app since: that is under the newest generation.
@@ -186,6 +242,7 @@ export class Reencryption {
         }
       }
       last = row;
+      done++;
     }
     if (moved.length) {
       this.#transaction(() => {
@@ -194,14 +251,15 @@ export class Reencryption {
     }
     for (const m of moved) add(this.#under, m.gen, -1);
     for (const g of left) add(this.#left, g, 1);
-    this.#passed(last, whole);
+    this.#ahead = rows.slice(done);
+    this.#passed(last, this.#isLast && !this.#ahead.length);
   }
 
   /** The next rows of `f`, and the generation the value of each names. */
-  #rows(f: Field, limit: number): Array<{ row: number; gen: number | null }> {
+  #rows(f: Field, limit: number): Row[] {
     const c = qi(f.column);
     return this.#sql
-      .exec(`SELECT rowid AS r, ${generationSql(c)} AS g FROM ${qi(f.table)} WHERE rowid > ? ORDER BY rowid LIMIT ?`, this.#after, limit)
+      .exec(`SELECT rowid AS r, ${generationSql(c, f.bare)} AS g FROM ${qi(f.table)} WHERE rowid > ? ORDER BY rowid LIMIT ?`, this.#after, limit)
       .toArray()
       .map((x) => ({ row: Number(x.r), gen: typeof x.g === "string" ? Number.parseInt(x.g, 10) : null }));
   }

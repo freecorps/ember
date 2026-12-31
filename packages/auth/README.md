@@ -867,8 +867,9 @@ export default defineConfig({ test: { server: { deps: { inline: [/better-auth/, 
 - Turnstile on sign-up / sign-in: `ember.json` `auth.turnstile`. Rotating keys: `ember keys rotate`. After
   `--auth-secret`, what Better Auth encrypted under the older secret (2FA secrets and backup codes, tokens under
   `encryptOAuthTokens`, encrypted client secrets of `oauthProvider`) moves to the new one by itself, a week later:
-  until then a rollback to before the rotation still reads it. `ember keys status` says how much is left. What your own
-  code or another plugin encrypts with the auth secret does not move, and needs the older generation.
+  until then a rollback to before the rotation still reads it. `ember keys status` says how much is left, by the object's last count, which can be a day old. What your own
+  code or another plugin encrypts with the auth secret does not move, and needs the older generation. With `account.storeAccountCookie` and `encryptOAuthTokens` the browsers have
+  encrypted tokens too, so older generations cannot be pruned while both are on.
 
 Contracts: [`docs/design/contracts.md`](https://github.com/freecorps/ember/blob/main/docs/design/contracts.md):
 "Auth", "Auth commands", "Session events", "Turnstile in auth", "Key rotation". Examples:

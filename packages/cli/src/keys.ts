@@ -39,8 +39,9 @@
 //                  concurrently (a generation is re-listed right before it is written).
 //   --auth-secret --prune-old-generations --yes
 //                  opt-in: after that confirmation, deletes the generations older than the previous one (generation 0
-//                  stays). Refused before any change while the Auth DO still needs one (`checkPrune`). A warning
-//                  first names what becomes unreadable (`PRUNE_LOSS`). Each
+//                  stays), unless a look that the Auth DO made with the new one finds something under them
+//                  (`stillNeeded`). Refused before any change while the Auth DO still needs one (`checkPrune`). A
+//                  warning first names what becomes unreadable (`PRUNE_LOSS`). Each
 //                  generation is a Worker secret, and Cloudflare caps a Worker at 64 (Free) / 128 (Paid) variables and
 //                  secrets together: a write refused there is reported as such, nothing deleted.
 //
@@ -112,16 +113,17 @@ export function planRotation(secretNames: string[], name: string, keep0 = false)
 export const PRUNE_LOSS =
   "data encrypted under a deleted generation becomes unreadable for good; the Auth object moves two-factor TOTP secrets and backup codes, " +
   "account OAuth tokens stored with `account.encryptOAuthTokens` and the encrypted client secrets of the OAuth provider plugin to the newest generation, " +
-  "and none is deleted while one of these needs it (#299), but it does not know what other plugins, or your own code, encrypt with the auth secret";
+  "and none is deleted while one of these needs it (#299), but it does not know what other plugins, or your own code, encrypt with the auth secret, " +
+  "and a restore of the Auth object to before that move brings back values that need the deleted generation";
 
 /** What else Better Auth encrypted, by generation (`EncryptedStatus` of `@freecorps/ember-auth`, #299). */
-type EncryptedStatus = { newest: number; under: Record<string, number>; state: "counting" | "waiting" | "moving" | "done"; movesAt?: number };
+type EncryptedStatus = { newest: number; under: Record<string, number>; state: "counting" | "waiting" | "moving" | "done"; movesAt?: number; inCookies?: true };
 
 function encryptedOf(v: unknown): EncryptedStatus | undefined {
   const e = v as Partial<EncryptedStatus> | null | undefined;
   if (typeof e !== "object" || e === null || typeof e.newest !== "number" || typeof e.under !== "object" || e.under === null) return undefined;
   if (e.state !== "counting" && e.state !== "waiting" && e.state !== "moving" && e.state !== "done") return undefined;
-  return { newest: e.newest, under: Object.fromEntries(Object.entries(e.under).map(([g, n]) => [g, Number(n)])), state: e.state, ...(typeof e.movesAt === "number" ? { movesAt: e.movesAt } : {}) };
+  return { newest: e.newest, under: Object.fromEntries(Object.entries(e.under).map(([g, n]) => [g, Number(n)])), state: e.state, ...(typeof e.movesAt === "number" ? { movesAt: e.movesAt } : {}), ...(e.inCookies === true ? { inCookies: true } : {}) };
 }
 const day = (ms: number) => `${new Date(ms).toISOString().slice(0, 16)}Z`;
 
@@ -136,6 +138,9 @@ function checkPrune(names: string[], e: EncryptedStatus | undefined, status: str
   const newest = gens[gens.length - 1]!.gen;
   const no = (why: string) => new Error(`--prune-old-generations would delete ${remove.join(", ")}, and ${why}; nothing was changed. Without --prune-old-generations the rotation keeps every generation, which is safe`);
   if (!e) throw no("the Auth object does not say what is still encrypted under them (an older @freecorps/ember-auth or @freecorps/ember-runtime): update both and redeploy");
+  if (e.inCookies) {
+    throw no("`account.storeAccountCookie` is on: the browsers have encrypted OAuth tokens too, Better Auth sets that cookie again with the same ones as long as a session is used, and nobody can count them. To delete them, turn the option off, deploy, wait until the last of these cookies has ended (`session.cookieCache.maxAge`, 5 minutes by default), and run this again");
+  }
   if (e.newest !== newest) throw no(`the Auth object runs with generation ${e.newest} as its newest, not ${newest}: wait for the last version of the Worker to serve, and check ${status}`);
   if (e.state === "counting") throw no(`the Auth object is still counting what is encrypted under them: look again with ${status}`);
   const held = gens.filter((g) => remove.includes(g.name) && (e.under[g.gen] ?? 0) > 0).map((g) => `${values(e.under[g.gen]!)} under ${g.name}`);
@@ -144,6 +149,19 @@ function checkPrune(names: string[], e: EncryptedStatus | undefined, status: str
     throw no(`something still needs them: ${held.join(", ")}. The Auth object moves them to generation ${newest} ${e.state === "waiting" && e.movesAt ? `from ${day(e.movesAt)} on, a week after it was bound` : "now"}: run this again once ${status} shows none`);
   }
   log(`  warning: ${held.join(", ")} (2FA secrets, OAuth tokens): no bound secret decrypts them, so they are lost with or without this deletion, unless a generation that was overwritten is bound again with its old value`);
+}
+
+/**
+ * After the rotation, before the deletion: why `remove` has to stay, or null. The Auth DO looks at every row again once it
+ * runs with the new generation. A look from before says less: a token refresh that was asking its provider while its row
+ * moved writes back what it had read. `before`: what `checkPrune` let pass, which no bound secret decrypts.
+ */
+function stillNeeded(remove: string[], gen: number, e: EncryptedStatus | undefined, before: EncryptedStatus | undefined): { why: string; again: boolean } | null {
+  if (!e) return { why: "the Auth object does not say what is still encrypted under them", again: true };
+  if (e.newest !== gen) return { why: `the Auth object still runs with generation ${e.newest} as its newest`, again: true };
+  if (e.state === "counting") return { why: "the Auth object is still counting what is encrypted under them", again: true };
+  const held = generations(remove, "EMBER_AUTH_SECRET").filter((g) => (e.under[g.gen] ?? 0) > (before?.under[g.gen] ?? 0));
+  return held.length ? { why: `something was written under them since: ${held.map((g) => `${values(e.under[g.gen]!)} under ${g.name}`).join(", ")}`, again: false } : null;
 }
 const values = (n: number) => `${n} value${n === 1 ? "" : "s"}`;
 
@@ -411,7 +429,7 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
     const { fresh, remove: due } = await beforeWrite("auth-secret", "EMBER_AUTH_SECRET", plan.next, true);
     // #299: older generations stay bound unless the operator opts in to deleting them. Both lists from the listing
     // the write is checked against, so every message names the generations bound at write time (Mira 4933239721).
-    const remove = o.pruneOldGenerations ? due : [];
+    let remove = o.pruneOldGenerations ? due : [];
     const older = generations(fresh, "EMBER_AUTH_SECRET").map((g) => g.name);
     if (o.pruneOldGenerations) {
       // The loss warning only when a generation is due for deletion (Gitar 4933191061).
@@ -503,8 +521,22 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
       throw new Error(`keys rotate: the Auth DO has not confirmed generation ${gen} (${why}); ${plan.next} is bound and signs; ${kept}. ${next}`);
     }
     out.jwt = { ...out.jwt!, wrappedUnder: last.wrappedUnder };
-    // Only on --prune-old-generations (#299): `checkPrune` saw nothing under these before the rotation, and nothing writes
-    // under them since.
+    // Only on --prune-old-generations (#299), and only by a look that the Auth DO made with the new generation.
+    let needed: ReturnType<typeof stillNeeded> = null;
+    for (let i = 0; remove.length && i < 20; i++) {
+      if (i) await sleep(1500);
+      const st = await readAuthStatus(f, o.url, o.adminToken);
+      needed = st.ok ? stillNeeded(remove, gen, st.missing.length ? undefined : st.status.encrypted, encrypted) : { why: `auth/status failed: ${st.message}`, again: !st.permanent };
+      if (!needed?.again) break;
+      log(`  auth-secret: ${needed.why}; waiting`);
+    }
+    if (needed) {
+      log(
+        `  warning: auth-secret: NOT pruned: ${needed.why}. ${remove.join(", ")} stay${remove.length === 1 ? "s" : ""} bound, which is safe (older generations only decrypt). ` +
+          `The rotation itself is done: do not run it again now, it would sign everyone out again. The Auth object moves what is left in a week; once ${emberCommand(o.target, "keys status")} shows nothing under them, the next rotation with --prune-old-generations deletes them`,
+      );
+      remove = [];
+    }
     // A failed deletion names what was deleted and what stays bound: the rotation itself is done (Mira 4933239747).
     const pruned: string[] = [];
     for (const n of remove) {
@@ -1067,9 +1099,9 @@ function encryptedLines(e: EncryptedStatus): string[] {
   const under = Object.entries(e.under).filter(([, n]) => n > 0);
   const what = "2FA secrets, OAuth tokens and other encrypted values";
   const left = under.map(([g, n]) => `${n} under generation ${g}`).join(", ");
-  if (e.state === "counting") return [`  ${what}: still being counted${left ? ` (so far ${left})` : ""}`];
-  if (!left) return [`  ${what}: none under another generation than ${e.newest}`];
-  const lines = [`  ${what}: ${left}`];
+  const lines = [`  ${what}: ${e.state === "counting" ? `still being counted${left ? ` (so far ${left})` : ""}` : left || `none under another generation than ${e.newest}`}`];
+  if (e.inCookies) lines.push("    the browsers have encrypted OAuth tokens too (`account.storeAccountCookie`), which nobody can count: no older generation can be pruned while that is on");
+  if (e.state === "counting" || !left) return lines;
   if (e.state === "waiting") lines.push(`    moving to generation ${e.newest} from ${e.movesAt ? day(e.movesAt) : "a week after it was bound"} on: do not delete older generations before`);
   else if (e.state === "moving") lines.push(`    moving to generation ${e.newest} now: do not delete older generations yet`);
   else lines.push("    no bound secret decrypts them (a generation was deleted or overwritten): they are left as they are");

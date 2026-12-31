@@ -51,7 +51,7 @@ Ask first, say what it does in these words, and wait for a yes. A yes for one is
 | `ember restore` | Takes a shard back in time, up to 30 days. What was written since then is gone from the app |
 | `ember import` | Writes rows into a running app. `--fresh` sends everything again, and from a live Convex deployment it also **deletes** rows that the new snapshot does not have |
 | `ember env set`, `ember env rm` | Cloudflare puts a new version live at once |
-| `ember keys rotate` | Replaces signing keys. Some forms sign every user out, or end links already sent. `--prune-old-generations` deletes old auth secrets, and is refused while 2FA secrets or OAuth tokens still need one (`ember keys status`) |
+| `ember keys rotate` | Replaces signing keys. Some forms sign every user out, or end links already sent. `--prune-old-generations` deletes old auth secrets, and is refused while 2FA secrets or OAuth tokens still need one (`ember keys status`), or while `account.storeAccountCookie` is on with `encryptOAuthTokens`; if it ends with `NOT pruned`, the rotation is done and must not be run again at once |
 | `ember deploy --allow-schema-rollback`, `--allow-missing-env`, any other `--allow-` flag | Switches off a check that stopped the deploy for a reason. Read the reason to the user instead |
 | `ember shards accept`, `ember cold erase`, `ember files orphans --delete`, `ember index forget` | An operator's repair or a deletion for good |
 | `ember dev --remote` | Development with the account's real AI and search services: billed, and writes stay |

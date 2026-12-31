@@ -52,14 +52,14 @@ const turns: Record<string, OwnTurn> = {
     run: async (_i, s) => void (await (await booted(authOn(refreshAuth, s))).rotateJwks({ emergency: true })),
   },
   "values encrypted again under the newest secret (#299)": {
-    units: ["alarm", "twoFactor", "alarm", "twoFactor", "alarm"], // each column, and the alarm for the next turn
+    units: ["_ember_auth_meta", "alarm", "twoFactor", "alarm", "twoFactor", "alarm", "alarm", "alarm", "_ember_auth_meta"], // each column (two of `account` have nothing), the alarm for the next turn, and what each whole look found
     stub: box,
     setup: async (_i, s) => {
       await booted(authOn(auth, s, ROTATED));
       const { sql } = s.storage;
       sql.exec(`INSERT INTO "user" ("id", "name", "email", "emailVerified", "createdAt", "updatedAt") VALUES ('u', 'U', 'u@cut.test', 1, '2026-01-01', '2026-01-01')`);
       for (const id of ["a", "b"]) sql.exec(`INSERT INTO "twoFactor" ("id", "secret", "backupCodes", "userId") VALUES (?, ?, ?, 'u')`, id, await wrap(String(bindings.EMBER_AUTH_SECRET), id), await wrap(String(bindings.EMBER_AUTH_SECRET), "[]"));
-      sql.exec(`UPDATE "_ember_auth_meta" SET "value" = json_set("value", '$.at', 0) WHERE "key" = ?`, GENERATION_META);
+      sql.exec(`UPDATE "_ember_auth_meta" SET "value" = json_set(json_remove("value", '$.look'), '$.at', 0) WHERE "key" = ?`, GENERATION_META);
     },
     run: async (_i, s) => {
       const a = await booted(authOn(auth, s, ROTATED));
