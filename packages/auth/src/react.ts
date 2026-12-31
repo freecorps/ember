@@ -41,6 +41,9 @@ function claimsOf(token: string): { sid?: unknown; sub?: unknown; exp?: unknown;
   }
 }
 const statusOf = (error: unknown) => (error as { status?: unknown } | null | undefined)?.status;
+type Said = ReturnType<BetterAuthReactClient["useSession"]>;
+/** Better Auth has said who is signed in (a 401: nobody). The session that it keeps while it asks, or after a failure, may be over. */
+const hasSaid = ({ isPending, isRefetching, error }: Said) => !isPending && !isRefetching && (!error || statusOf(error) === 401);
 /** A token as it is held: `end` is when it ends on this device's clock, which may be wrong (`tokenEnd`, #819). */
 interface Held {
   /** Which session it is of: `now.turn` and `signals`. */
@@ -138,7 +141,7 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
   const doubt = useRef(false);
   const held = useRef(first?.held);
   const calls = useRef(0);
-  const asked = useRef<{ turn: string; fresh: boolean; token: Promise<string | null> } | undefined>(undefined);
+  const asked = useRef<{ turn: string; of: unknown; fresh: boolean; token: Promise<string | null> } | undefined>(undefined);
   useEffect(() => {
     const signal = authClient.$store?.atoms.$sessionSignal as { listen(listener: () => void): () => void } | undefined;
     if (!signals.has(authClient)) {
@@ -171,16 +174,16 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
   }, [data, error, isRefetching]);
 
   const fetchToken = useCallback(
-    async ({ fresh = false }: { fresh?: boolean } = {}): Promise<string | null> => {
+    async ({ fresh = false, of = now.sid, whoever = false }: { fresh?: boolean; of?: unknown; whoever?: boolean } = {}): Promise<string | null> => {
       const signaled = signals.get(authClient) ?? 0;
       const mine = `${now.turn} ${signaled}`;
       const ours = (token: string) => {
         const { sid } = claimsOf(token);
-        return sid === undefined || now.sid === undefined || sid === now.sid;
+        return sid === undefined || of === undefined || sid === of;
       };
       const kept = held.current;
       if (!fresh && kept?.turn === mine && ours(kept.token) && kept.end !== null && kept.end - MARGIN_MS > Date.now()) return kept.token;
-      if (asked.current?.turn === mine && (asked.current.fresh || !fresh)) return asked.current.token;
+      if (!whoever && asked.current?.turn === mine && asked.current.of === of && (asked.current.fresh || !fresh)) return asked.current.token;
       const call = ++calls.current;
       const renews = signaled > (renewed.get(authClient) ?? 0);
       let none = false;
@@ -210,7 +213,7 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
         });
       const tokenOf = (data: unknown) => (data as { token?: unknown } | null | undefined)?.token;
       const reply = async () => {
-        if (fresh || (renews && failed.delete(authClient))) return get(true);
+        if (fresh || whoever || (renews && failed.delete(authClient))) return get(true);
         try {
           const first = await get(false);
           ends = true;
@@ -231,7 +234,7 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
         const got = tokenOf(data);
         if (typeof got === "string") {
           if (renews && ends) renewed.set(authClient, Math.max(signaled, renewed.get(authClient) ?? 0));
-          if (!ours(got)) {
+          if (!whoever && !ours(got)) {
             // Another session is in the cookie by now (a sign-in in another tab): Better Auth asks which.
             // (No doubt of ours: `/token` has just answered, and would be asked in a circle.)
             const before = doubt.current;
@@ -249,8 +252,8 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
         const limited = status === 429 ? { code: "RateLimited", data: later === undefined ? {} : { retryAfterMs: later } } : {};
         throw Object.assign(new Error(`auth: /token ${status ? `answered ${String(status)}` : "gave no token"}`), limited);
       });
-      const ask = { turn: mine, fresh, token };
-      asked.current = ask;
+      const ask = { turn: mine, of, fresh, token };
+      if (!whoever) asked.current = ask;
       try {
         return await token;
       } finally {
@@ -264,12 +267,20 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
   return { isLoading: (isPending || unknown) && !isAuthenticated, isAuthenticated, sessionId: isAuthenticated && typeof now.sid === "string" ? now.sid : undefined, userId: typeof uid === "string" ? uid : undefined, fetchToken };
 }
 
+const sessionIn = (said: Said | undefined) => said?.data?.session as { id?: unknown; userId?: unknown } | null | undefined;
+/** The session id of nobody. */
+const NOBODY = "";
 /** What is used of an `EmberClient`. */
 interface TokenClient {
   setAuth(fetcher: (options?: { fresh?: boolean }) => Promise<string | null>, options?: { samePerson?: boolean; otherPerson?: boolean }): void;
   clearAuth(): void;
 }
 type Source = BetterAuthToken["fetchToken"];
+/**
+ * `of`: the session that the token is to be of, for another one than the provider's. `whoever`: of whoever is signed in now. A token
+ * that is held for `of` will do, and else the answer is to a question of its own, sent now, which no cache answers.
+ */
+type Ask = (options?: { fresh?: boolean; of?: unknown; whoever?: boolean }) => Promise<string | null>;
 
 /** How long a question for a token waits for Better Auth to say who is signed in. The client asks again after that. */
 const WAIT_MS = 10_000;
@@ -293,10 +304,16 @@ function waiting() {
 
 interface Given {
   source: Source | null;
+  /** What the client has: the source, or the one that waited and goes on as it. */
+  held: Source | null;
   /** It waits (`waiting`). */
   answer?(is: Source | null): void;
+  /** It waited, its provider has left, and `/token` has not answered yet. */
+  asks?: boolean;
   /** The provider that gave it. */
   by: object;
+  /** Better Auth's answer that is older than what `/token` has named this session by. */
+  past?: Said | undefined;
   /** Whose it is: the next one of the same session is the same person's. */
   sessionId?: string | undefined;
   /** Whom that session is of: undefined when it does not say. */
@@ -306,6 +323,103 @@ interface Given {
 const given = new WeakMap<object, Given>();
 /** The providers on the page, by client. */
 const mounted = new WeakMap<object, Set<object>>();
+/** What `watch` follows, and its end, by client. */
+const watched = new WeakMap<object, { of: BetterAuthReactClient; end(): void }>();
+
+const sessionOf = (authClient: BetterAuthReactClient) => authClient.$store?.atoms.session as { get(): Said; listen(cb: () => void): () => void } | undefined;
+/** `EmberClient`'s own fields, read as `watchAuth` does. `authWatchers` are told of each `setAuth` and of `close()`. */
+interface Host {
+  readonly authFetcher?: unknown;
+  readonly closed: boolean;
+  authWatchers: Set<() => void> | undefined;
+}
+
+/**
+ * For a client whose last provider has left the page (#931): a sign-out, or another session, still reaches it. The client
+ * keeps the source it has, and only a certain answer touches it: Better Auth's own or, when that could not say, `/token`'s.
+ * While neither has one, everything stays as it is. Of two answers the newer one counts: Better Auth's from when it comes,
+ * `/token`'s from when it was asked, so that it never undoes what Better Auth has said meanwhile. It ends with a sign-out,
+ * with a provider that knows who is signed in, and when the client has a source that is not from here, or none, or is closed.
+ */
+function watch(client: TokenClient, authClient: BetterAuthReactClient, ask: Ask, by: object): void {
+  const host = client as unknown as Host;
+  const session = sessionOf(authClient);
+  let is = given.get(client)!;
+  /** Better Auth's last answer. (What it says while it asks, or when it could not say, is none.) */
+  let last: Said | undefined;
+  if (is.answer) {
+    // The provider has left before Better Auth answered, which may never come: `/token` says who it is.
+    const { answer, held } = is;
+    const alone: Given = {
+      source: async () => {
+        const before = last;
+        const token = await ask({ fresh: true, whoever: true });
+        const newer = last === before ? undefined : last;
+        const first = alone.asks;
+        alone.asks = false;
+        alone.sessionId = token === null ? NOBODY : (claimsOf(token).sid as string | undefined);
+        alone.past = sessionIn(before)?.id === alone.sessionId ? undefined : before;
+        if (!first || given.get(client) !== alone || !watched.has(client)) return token;
+        // (Nobody: what was called meanwhile runs as nobody. A sign-in after it is for a provider to give.)
+        if (token === null && !sessionIn(newer)) end();
+        else {
+          if (newer) act(newer);
+          if (watched.has(client)) look();
+        }
+        return token;
+      },
+      held,
+      by,
+      asks: true,
+    };
+    given.set(client, (is = alone));
+    answer(alone.source);
+  }
+  const ours = () => !host.closed && host.authFetcher === is.held;
+  if (!session || !ours()) return;
+  const nobody = () => {
+    end();
+    given.set(client, { source: null, held: null, by });
+    client.clearAuth();
+  };
+  /** Another session than the client's: from now on nothing is read or written as the one before. */
+  const other = (sessionId: unknown, userId?: unknown) => {
+    // (Neither says which it is: not certain.)
+    if (typeof sessionId !== "string" || is.sessionId === undefined || sessionId === is.sessionId) return;
+    const source: Source = (options) => ask({ ...options, of: sessionId });
+    given.set(client, (is = { source, held: source, by, sessionId, userId: typeof userId === "string" ? userId : undefined }));
+    client.setAuth(source, { otherPerson: true });
+  };
+  const act = (said: Said) => {
+    const now = sessionIn(said);
+    if (now) other(now.id, (said.data!.user as { id?: unknown } | null | undefined)?.id ?? now.userId);
+    else nobody();
+  };
+  let turn = 0;
+  const look = () => {
+    const said = session.get();
+    if (said.isPending || said.isRefetching || said === last) return;
+    const mine = ++turn;
+    if (hasSaid(said)) last = said;
+    // (It waited, and asks `/token` itself: until that has answered, nobody knows whose the client is.)
+    if (is.asks) return;
+    if (hasSaid(said)) return act(said);
+    ask({ of: is.sessionId, whoever: true }).then(
+      (token) => {
+        if (mine !== turn || watched.get(client)?.end !== end) return;
+        if (token === null) nobody();
+        else other(claimsOf(token).sid);
+      },
+      () => undefined,
+    );
+  };
+  const moved = () => void (ours() || end());
+  const off = session.listen(look);
+  const end = () => (off(), host.authWatchers!.delete(moved), void watched.delete(client));
+  (host.authWatchers ??= new Set()).add(moved);
+  watched.set(client, { of: authClient, end });
+  look();
+}
 
 export interface EmberAuthProviderProps {
   client: TokenClient;
@@ -321,12 +435,16 @@ export interface EmberAuthProviderProps {
 /** Below `EmberProvider`, around the app: `client` calls Ember as whoever is signed in to `authClient`. */
 export function EmberAuthProvider({ client, authClient, initialToken, children }: EmberAuthProviderProps): ReactNode {
   const { isLoading, isAuthenticated, sessionId, userId, fetchToken } = useBetterAuthToken(authClient, initialToken);
+  const said = authClient.useSession();
   // Effects run in order: the client has the token before the children subscribe.
-  return createElement(Fragment, null, createElement(Token, { client, source: isLoading ? undefined : isAuthenticated ? fetchToken : null, wait: initialToken !== null, fetchToken, sessionId, userId }), children);
+  return createElement(Fragment, null, createElement(Token, { client, authClient, said, source: isLoading ? undefined : isAuthenticated ? fetchToken : null, wait: initialToken !== null, fetchToken, sessionId, userId }), children);
 }
 
 interface TokenProps {
   client: TokenClient;
+  authClient: BetterAuthReactClient;
+  /** What Better Auth says, as it was rendered. */
+  said: Said;
   /** Null: nobody. Undefined: not known. */
   source: Source | null | undefined;
   /** What is called while it is not known waits, and is not nobody's. */
@@ -335,9 +453,16 @@ interface TokenProps {
   sessionId: string | undefined;
   userId: string | undefined;
 }
-function Token({ client, source, wait, fetchToken, sessionId, userId }: TokenProps) {
+function Token({ client, authClient, said, source, wait, fetchToken, sessionId, userId }: TokenProps) {
   const [me] = useState(() => ({ knew: false }));
+  const news = watched.has(client) ? said : undefined;
   useEffect(() => {
+    // There was none on the page, and this one does not know better (Better Auth has not said, has said something else since
+    // this was rendered, or `/token` was asked after it): what the client has stays, and so does who follows it.
+    // (But for one of another auth client that has its page's token: what the client has is not of its session.)
+    const left = watched.get(client);
+    if (left && (source === undefined || left.of === authClient) && (!hasSaid(said) || sessionOf(authClient)?.get() !== said || given.get(client)?.past === said)) return;
+    left?.end();
     const before = given.get(client);
     if (source === undefined) {
       // What the client has stays: nobody, or the source of a provider that was here before this one.
@@ -345,40 +470,38 @@ function Token({ client, source, wait, fetchToken, sessionId, userId }: TokenPro
       // (A sign-out of this page, maybe, while its first token was in use: that one is over at once.)
       if (before) client.clearAuth();
       const next = waiting();
-      given.set(client, { ...next, by: me });
+      given.set(client, { ...next, held: next.source, by: me });
       return client.setAuth(next.source);
     }
     me.knew = source !== null;
     // Another provider on the page gave its own, and gives the next one too.
     if (source && before?.source && !before.answer && before.by !== me && mounted.get(client)?.has(before.by)) return;
-    given.set(client, { source, by: me, sessionId, userId });
+    given.set(client, { source, held: before && (before.answer || before.source === source) ? before.held : source, by: me, sessionId, userId });
     // The same source goes on: with another one the client would take what was called meanwhile for somebody else's.
     if (before?.answer) return before.answer(source);
     if ((before?.source ?? null) === source) return;
+    const same = sessionId !== undefined && before?.sessionId === sessionId;
     // Somebody else (a sign-in in another tab, say): until the new source answers, the client would else keep the values of the
     // one before up to date, and hand them to whoever asks (#1122).
-    if (source && before?.source && userId !== undefined && before.userId !== undefined && before.userId !== userId) client.setAuth(source, { otherPerson: true });
+    // (`userId` is a token's subject at first, which need not be the user's id: the same session is the same person.)
+    if (source && before?.source && !same && userId !== undefined && before.userId !== undefined && before.userId !== userId) client.setAuth(source, { otherPerson: true });
     // The session says something new (another active organization): the screen stays, but for what its next token changes.
-    else if (source && before?.source && sessionId !== undefined && before.sessionId === sessionId && !doubted.has(source)) client.setAuth(source, { samePerson: true });
+    else if (source && before?.source && same && !doubted.has(source)) client.setAuth(source, { samePerson: true });
     else if (source) client.setAuth(source);
     else client.clearAuth();
-  }, [client, source, wait, me, sessionId, userId]);
+  }, [client, news, source, wait, me, sessionId, userId]);
 
   useEffect(() => {
     const all = mounted.get(client) ?? new Set();
     mounted.set(client, all.add(me));
     return () => {
       all.delete(me);
-      // The last one is gone while it waits: nobody hears Better Auth's answer any more, and `/token` says it too. (Not
-      // when another one is there by now: this one again in StrictMode or with another `fetchToken`, or one in its place.)
+      // The last one is gone. (Not when another one is there by now: this one again in StrictMode or with another
+      // `fetchToken`, or one in its place.)
       queueMicrotask(() => {
-        const before = given.get(client);
-        if (all.size || !before?.answer) return;
-        const alone: Source = () => fetchToken({ fresh: true });
-        given.set(client, { source: alone, by: me });
-        before.answer(alone);
+        if (!all.size && !watched.has(client) && given.get(client)?.source) watch(client, authClient, fetchToken, me);
       });
     };
-  }, [client, fetchToken, me]);
+  }, [client, authClient, fetchToken, me]);
   return null;
 }
