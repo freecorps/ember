@@ -2509,22 +2509,20 @@ class EngineImpl implements Engine {
   }
 
   /**
-   * `files`: the store, built on first use (most calls never touch `ctx.storage`). With `deleteInUse: "allow"` a file goes without a
-   * write of the document that names it, so what a query reads of one is in its read set (`_files` by id), as a job is. Without it, only
-   * a file that was deleted while the app said "allow": a client may still hold the answer from before, at the version of today.
+   * `files`: the store, built on first use (most calls never touch `ctx.storage`). An upload is confirmed or refused, and a file deleted
+   * or collected, without a write of the document that names it, so what a query reads of one is in its read set (`_files` by id), as a
+   * job is. Each file, and not only those that wait for their upload: any may be let go later, and collected (`FileStoreOptions.onChange`).
    */
   private storageReader(files: () => FileStore, tx: TxState, touched: Set<string> | undefined, now: number): StorageReader {
-    const allow = this.storageOpts.deleteInUse === "allow";
-    const record = (id: string) => {
-      touched?.add(FILES_TABLE);
-      const k = docKey({ _id: id } as Doc, ["_id"]);
-      tx.readSet?.push({ table: FILES_TABLE, index: "by_id", lo: k, hi: Uint8Array.from([...k, 0]), kind: "db" });
-    };
     const read = <T>(id: string, of: (store: FileStore) => T | null): T | null => {
-      if (allow && typeof id === "string") record(id);
-      const out = of(files());
-      if (!allow && out === null && typeof id === "string" && files().wasDeleted(id)) record(id);
-      return out;
+      if (typeof id === "string") {
+        touched?.add(FILES_TABLE);
+        if (tx.readSet) {
+          const k = docKey({ _id: id } as Doc, ["_id"]);
+          tx.readSet.push({ table: FILES_TABLE, index: "by_id", lo: k, hi: Uint8Array.from([...k, 0]), kind: "db" });
+        }
+      }
+      return of(files());
     };
     return {
       getUrl: (id, o) => read(id, (store) => store.getUrl(id, o ?? {}, now)),
