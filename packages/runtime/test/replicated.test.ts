@@ -6,7 +6,7 @@ import { env, runInDurableObject } from "cloudflare:test";
 import { createEngine, defineSchema, defineShard, defineTable, mutationGeneric, replicatedSnapshot, v, type ReplicaApplyArgs, type ReplicaApplyResult, type RowChange } from "@freecorps/ember-server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DoSqlDriver, drainBroadcast, ensureBroadcastTables, listDirectory, logReplicated, nextBroadcastAt, registerShard, resyncAllTargets, syncBroadcastTargets, broadcastStatus, type BroadcastOptions } from "../src/index.ts";
-import { replicatedSet, resyncTarget } from "../src/replicated.ts";
+import { replicatedSet, resyncRestoredMain, resyncTarget } from "../src/replicated.ts";
 
 const HOUR_AHEAD = 60 * 60_000;
 const box = () => env.OUTBOX.get(env.OUTBOX.idFromName(`replicated-${crypto.randomUUID()}`));
@@ -528,7 +528,7 @@ describe(".replicated() source (global:main)", () => {
           src = source(storage);
         },
         /** One turn in which every target is due. */
-        settleOnce(how: Outcome | (() => Outcome)) {
+        settleOnce(how: Outcome | ((target: string) => Outcome)) {
           sql.exec("UPDATE _ember_bcast_targets SET next_at = 0");
           return drain(typeof how === "string" ? () => how : how);
         },
@@ -622,6 +622,103 @@ describe(".replicated() source (global:main)", () => {
       });
     });
 
+    it("the first delivery ends at the very number of the marks: all of it was skipped, and none of it was sent before", async () => {
+      await world(async (w) => {
+        const p = w.point();
+        for (let i = 0; i < 3; i++) w.fx(`undone ${i}`);
+        await w.settle();
+        w.restore(p);
+        for (let i = 0; i < 3; i++) w.fx(`new ${i}`);
+        await w.settle();
+        expect([w.same(), w.copies()]).toEqual([yes, ALL]);
+      });
+    });
+
+    it("the same, after deliveries that were refused: a mark where none of them ended shows it", async () => {
+      await world(async (w) => {
+        const gone = w.fx("gone");
+        await w.settle();
+        const p = w.point();
+        w.fx("undone");
+        await w.settle();
+        w.restore(p);
+        w.del(gone);
+        for (let i = 0; i < 4; i++) w.fx(`new ${i}`);
+        await w.settleOnce("refused");
+        w.fx("one more");
+        await w.settleOnce("refused");
+        w.fx("and one");
+        await w.settle();
+        expect([w.same(), w.copies()]).toEqual([yes, ALL]);
+      });
+    });
+
+    it("refused, and then rows that a target does not receive: the mark that it is asked for is where none ended", async () => {
+      await world(async (w) => {
+        const p = w.point();
+        for (let i = 0; i < 4; i++) w.fx(`undone ${i}`);
+        await w.settle();
+        w.restore(p);
+        w.fx("new");
+        await w.settleOnce("refused");
+        for (let i = 0; i < 6; i++) w.plan(`p${i}`);
+        w.fx("one more");
+        await w.settleOnce((target) => (target.startsWith("org:") ? "refused" : "ok"));
+        expect(broadcastStatus(w.driver).targets.map((x) => x.snapshot)).toEqual([1, 1, 1]);
+        await w.settle();
+        expect([w.same(), w.copies()]).toEqual([yes, ALL]);
+      });
+    });
+
+    it("the object stops between changes that pass the marks and their delivery: the next start knows that they were not sent", async () => {
+      await world(async (w) => {
+        const gone = w.fx("gone");
+        await w.settle();
+        const p = w.point();
+        w.fx("undone");
+        await w.settle();
+        w.restore(p);
+        w.del(gone);
+        for (let i = 0; i < 4; i++) w.fx(`new ${i}`);
+        w.restart();
+        await w.settle();
+        expect([w.same(), w.copies()]).toEqual([yes, ALL]);
+      });
+    });
+
+    it("what it costs: one row more in a turn that sends new rows, whatever the targets and changes, and none in a second try", async () => {
+      await world(async (w) => {
+        const written = async (turn: () => Promise<unknown>) => {
+          const before = w.driver.rowsWritten;
+          await turn();
+          return w.driver.rowsWritten - before;
+        };
+        w.fx("the first writes the row");
+        await w.drain();
+        for (const changes of [1, 5]) {
+          for (let i = 0; i < changes; i++) w.fx(`x${i}`);
+          expect(await written(() => w.drain())).toBe(ALL.length + changes + 1);
+        }
+        w.fx("y");
+        expect(await written(() => w.drain(() => "refused"))).toBe(ALL.length + 1);
+        w.driver.exec("UPDATE _ember_bcast_targets SET next_at = 0");
+        expect(await written(() => w.drain())).toBe(ALL.length + 1);
+      });
+    });
+
+    it("a `global:main` of a version that did not keep what it sent, and stopped before it wrote that its targets had it: no copy", async () => {
+      await world(async (w) => {
+        w.fx("one");
+        await w.diesUnconfirmed();
+        w.driver.exec("DELETE FROM _ember_bcast_meta WHERE k = 'sent'");
+        w.restart();
+        for (let i = 0; i < 3; i++) w.plan(`p${i}`);
+        w.fx("next");
+        await w.settle();
+        expect([w.same(), w.copies()]).toEqual([yes, []]);
+      });
+    });
+
     it("rows that a target does not receive take the numbers past its mark: it is asked for the mark first", async () => {
       await world(async (w) => {
         const p = w.point();
@@ -632,6 +729,26 @@ describe(".replicated() source (global:main)", () => {
         w.fx("new");
         // The orgs are down, so the room alone can show it.
         await w.drain((target) => (target.startsWith("org:") ? "refused" : "ok"));
+        expect(broadcastStatus(w.driver).targets.map((x) => x.snapshot)).toEqual([1, 1, 1]);
+        await w.settle();
+        expect([w.same(), w.copies()]).toEqual([yes, ALL]);
+      });
+    });
+
+    it("the same with a copy as the last thing that the targets had, and no row sent before", async () => {
+      await world(async (w) => {
+        expect(resyncAllTargets(w.driver, schema.manifest)).toBe(3);
+        await w.settle();
+        const p = w.point();
+        w.fx("undone");
+        await w.settle();
+        w.t.calls.length = 0;
+        w.restore(p);
+        for (let i = 0; i < 4; i++) w.plan(`p${i}`);
+        w.fx("new");
+        await w.drain((target) => (target.startsWith("org:") ? "refused" : "ok"));
+        expect(broadcastStatus(w.driver).targets.map((x) => x.snapshot)).toEqual([1, 1, 1]);
+        expect(w.t.state.get("room:1")!.seq).toBe(2);
         await w.settle();
         expect([w.same(), w.copies()]).toEqual([yes, ALL]);
       });
@@ -667,6 +784,25 @@ describe(".replicated() source (global:main)", () => {
         await w.settle();
         expect(w.same()).toEqual(yes);
         expect(ALL.map((x) => w.t.state.get(x)!.seq)).toEqual([w.seq(), w.seq(), w.seq()]);
+      });
+    });
+
+    it("a restore by `ember restore` raises the numbers too: undone outside Ember, it still shows", async () => {
+      await world(async (w) => {
+        const p = w.point();
+        for (let i = 0; i < 3; i++) w.fx(`before ${i}`);
+        await w.settle();
+        const q = w.point();
+        w.restore(p);
+        expect(resyncRestoredMain(w.driver, schema.manifest)).toBe(3);
+        // As many changes as the restore undid: the marks would be `q`'s, over other rows.
+        for (let i = 0; i < 3; i++) w.fx(`instead ${i}`);
+        await w.settle();
+        expect([w.same(), w.seq()]).toEqual([yes, 1 + GAP + 3]);
+        w.restore(q);
+        w.fx("next");
+        await w.settle();
+        expect(w.same()).toEqual(yes);
       });
     });
 
@@ -781,6 +917,15 @@ describe(".replicated() source (global:main)", () => {
               ids = [...at];
               write();
               w.fx("after the restore");
+              // (A delivery that ends at the very number of a mark looks like one whose answer was lost.)
+              if (dice(2) && ![...w.t.state.values()].some((s) => s.seq === w.seq())) {
+                steps.push("refused");
+                await w.settleOnce(() => (dice(3) ? "refused" : "ok"));
+                write();
+              } else if (dice(2)) {
+                steps.push("restart");
+                w.restart();
+              }
               await w.settle();
               expect(w.same(), `seed ${seed}: ${steps.join()}`).toEqual(yes);
             }

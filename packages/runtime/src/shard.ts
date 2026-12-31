@@ -183,6 +183,7 @@ import {
   registerShard as registerInDirectory,
   replicatedSet,
   resyncAllTargets,
+  resyncRestoredMain,
   resyncTarget,
   syncBroadcastTargets,
 } from "./replicated.ts";
@@ -10941,7 +10942,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private replicatedAfterRestore(): void {
     if (!this.replicated.size) return;
     if (this.isReplicatedSource) {
-      if (!this.pullLayout) resyncAllTargets(this.driver, this.cfg.schema.manifest);
+      if (!this.pullLayout) resyncRestoredMain(this.driver, this.cfg.schema.manifest);
     } else if (this.shardName && kindReceivesReplicated(this.cfg.schema.manifest, shardKindOf(this.shardName)) && !this.targetPullsOnly) {
       this.ctx.waitUntil(this.registerInCatalog(true));
     }

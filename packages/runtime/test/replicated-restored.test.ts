@@ -96,5 +96,12 @@ it("the shards end with global:main's rows once one of them changes, and a start
     await run("r:put", { base: "next" });
     await settle();
     expect(await Promise.all(TEAMS.map(ratesIn))).toEqual([["kept", "more", "next"], ["kept", "more", "next"]]);
+
+    // `ember restore`'s end asks for the copies and raises the numbers.
+    const seq = async () => ((await (main as unknown as Shard).replicaStatus()) as { seq: number }).seq;
+    const before = await seq();
+    await runInDurableObject(main, (i: Shard) => (i as unknown as { replicatedAfterRestore(): void }).replicatedAfterRestore());
+    expect([(await seq()) - before, (await targets()).map((t) => t.snapshot)]).toEqual([2 ** 32, [1, 1]]);
+    await settle();
   });
 });
