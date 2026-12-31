@@ -89,8 +89,8 @@ function ShardPicker({ project, env, current, section, rest }: { project: string
     const typed = q.trim();
     // Filtered here too: the server's answer may be for an older (debounced) term.
     const found = (answer?.shards ?? []).map((s) => s.shard).filter((n) => n.includes(typed)).slice(0, 12);
-    // A typed full name can be opened even when the catalog has not heard of it yet.
-    return typed.includes(":") && !found.includes(typed) ? [typed, ...found] : found;
+    // A typed full name is that shard, first: also when the catalog has not heard of it, and never a longer (larger) one.
+    return typed.includes(":") ? [typed, ...found.filter((n) => n !== typed)] : found;
   }, [answer, q]);
   useShortcuts({ "/": () => input.current?.focus() });
   const go = (shard: string) => {

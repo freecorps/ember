@@ -17,8 +17,6 @@ export interface PaletteItem {
   label: string;
   hint?: string;
   href: string;
-  /** A shard's name as typed, that the catalog does not have: after the shards that it has. */
-  unknown?: true;
 }
 
 export const PALETTE_GROUPS = [
@@ -40,10 +38,12 @@ export const USER_SEARCH_MIN = 3;
 const DEBOUNCE_MS = 200;
 
 /**
- * Items whose label (or hint) contains every typed word, case-insensitive; ranked by group, what exists before
- * a name only typed, then by where the first word matched (a prefix first), then by length. Pure.
+ * Items whose label (or hint) contains every typed word, case-insensitive; ranked by group, then the label that is
+ * exactly what was typed, then by where the first word matched (a prefix first), then by length. A function's name is
+ * written as a shard's (`messages:send`): when it starts with what was typed, the functions come before the shards. Pure.
  */
 export function rankItems(items: PaletteItem[], query: string): PaletteItem[] {
+  const exact = query.trim();
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   const scored: Array<{ item: PaletteItem; at: number }> = [];
   for (const item of items) {
@@ -54,11 +54,12 @@ export function rankItems(items: PaletteItem[], query: string): PaletteItem[] {
       at: words.length ? item.label.toLowerCase().indexOf(words[0]!) : 0,
     });
   }
-  const order = (g: PaletteGroup) => PALETTE_GROUPS.indexOf(g);
+  const fn = exact.includes(":") && items.some((i) => i.group === "Functions" && i.label.startsWith(exact));
+  const order = (g: PaletteGroup) => (fn && g === "Functions" ? PALETTE_GROUPS.indexOf("Shards") - 0.5 : PALETTE_GROUPS.indexOf(g));
   scored.sort(
     (a, b) =>
       order(a.item.group) - order(b.item.group) ||
-      Number(a.item.unknown ?? false) - Number(b.item.unknown ?? false) ||
+      Number(b.item.label === exact) - Number(a.item.label === exact) ||
       (a.at < 0 ? 1e6 : a.at) - (b.at < 0 ? 1e6 : b.at) ||
       a.item.label.length - b.item.label.length,
   );
@@ -161,6 +162,7 @@ function PaletteBody({
   const foundShards = useSearch(shards, at)?.shards;
   const foundUsers = useSearch(users, at)?.users;
 
+  const typed = q.trim();
   const items = useMemo(() => {
     const out: PaletteItem[] = [];
     for (const p of projects ?? [])
@@ -217,19 +219,19 @@ function PaletteBody({
           label: r.shard,
           href: href({ ...s, section: "shards", shard: r.shard }),
         });
-      // A full shard name the catalog has not heard of can still be opened (as the shard picker does).
+      // A full shard name opens that shard, first on the list (as in the shard picker), also before the catalog's answer
+      // and when it has no such name (it can be behind, or not have the environment's shards at all): never a longer name.
       if (
-        term.includes(":") &&
-        !/\s/.test(term) &&
-        !(foundShards ?? []).some((r) => r.shard === term)
+        typed.includes(":") &&
+        !/\s/.test(typed) &&
+        !(foundShards ?? []).some((r) => r.shard === typed)
       )
         out.push({
-          id: `shard:${term}`,
+          id: `shard:${typed}`,
           group: "Shards",
-          label: term,
+          label: typed,
           hint: "open this shard",
-          unknown: true,
-          href: href({ ...s, section: "shards", shard: term }),
+          href: href({ ...s, section: "shards", shard: typed }),
         });
       for (const t of schema.data?.tables ?? [])
         out.push({
@@ -267,7 +269,7 @@ function PaletteBody({
     fns.data,
     foundUsers,
     shard,
-    term,
+    typed,
   ]);
 
   const results = useMemo(() => rankItems(items, q), [items, q]);
