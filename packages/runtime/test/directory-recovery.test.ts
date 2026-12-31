@@ -296,7 +296,7 @@ describe("a bump while a legacy shard still waits in its 24 h spread (#368 m1, F
   it("re-registers within the bump's window, once", async () => {
     const w = await waiting(18);
     const at = clock + (stableHash(`ember-rereg:${w.name}`) % 3_600_000);
-    expect(await w.due()).toBe(false);
+    expect(await w.due()).toBe(at <= clock); // (an offset of 0 is one of them)
     expect((await meta(w.name, "dir_rereg_at")).dir_rereg_at).toBe(String(at));
     // Its alarm is set for it, and a later check does not move it.
     clock += 1000;

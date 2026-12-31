@@ -357,7 +357,7 @@ by `EMBER_DIR_GEN`, which wakes no idle shard.
 
    **The time for an answer** is 2 s at a lane's first attempt and 10 s from the second one on (#706). Before, a call that did not come back
    held its lane for 10 s, where one takes 0.1 s when all is well (R29: p99 under 0.4 s in the quiet seconds). Now its rows are sent again 2 s and
-   one backoff later, 3 s at most while no other bucket hangs, or one; with more of them it can take longer (the table "One lost call" below). The price is an outage of 3 to 10 s: the second attempt is lost in it, too, and holds the lane for its 10 s. Such a
+   one backoff later, so after 3 s in a shard with a commit a second, while no other bucket hangs, or one. With more of them, or with commits so close that a call is always open, it can take longer: 12 s in the simulation with commits every 50 ms (the table "One lost call" below). The price is an outage of 3 to 10 s: the second attempt is lost in it, too, and holds the lane for its 10 s. Such a
    lane goes on after some 15 s, where it took 11 s before. Sending again is safe, as always: the call that was given up may still arrive, and is a late copy (§4). A bucket
    may also be slow and well, and an object has only 6 connections, so five rules are for that:
    - **A lane that was cut off after 2 s is not hung yet.** Its second attempt, with 10 s, takes one of the 8 slots, after the refused lanes and in the same 6 as they,
@@ -387,8 +387,8 @@ by `EMBER_DIR_GEN`, which wakes no idle shard.
 
      At 12 s, 16 and 24 are mostly faster than before (p50 17 → 8 and 42 → 21, p90 61 → 54 and 105 → 97). With 5 s, a bucket's second attempt is one call more that takes a connection: 24 calls reached the 12 buckets
      in the first 30 s, where 20 did. **This is accepted:** most of these cases were slow before, too, in the two that were not the p90 stays under 1 s, and what the shorter time is for, a few buckets that hang, is as it should be.
-   - **One lost call while other buckets hang (#864).** Two of the rules above can hold back the second attempt to a bucket that is well: a run
-     starts none in its last 10 s, which only a call that hangs makes it have, and none goes before its 10 s are over while calls without an answer hold 5 connections. In the simulation, a call lost at
+   - **One lost call while other buckets hang, or commits never pause (#864).** Two of the rules above can hold back the second attempt to a bucket that is well: a run
+     starts none in its last 10 s, and it only gets there while some call is always open (one that hangs, or the next commit's), and none goes before its 10 s are over while calls without an answer hold 5 connections. In the simulation, one commit a second to 20 buckets that are well, each call 60 ms, and a call lost at
      each second of 90, with 6 connections (all of it is in `test:model:gidx-sender`, with limits a little above these numbers), its key took to arrive:
 
      | Buckets that hang, and for how long each call to them | over 3 s, of 90 | mean | longest |
@@ -400,6 +400,10 @@ by `EMBER_DIR_GEN`, which wakes no idle shard.
      | 2 for 16 s | 23 | 4.0 s | 15.1 s |
      | 3 for 16 s | 50 | 5.5 s | 15.4 s |
      | 4 for 16 s | 69 | 8.4 s | 20.1 s |
+     | none, but a commit every 50 ms without a pause | 20 of 40 | 5.3 s | 12.1 s |
+
+     In the last row the run goes on for its whole 20 s, so a call lost from its second 8 on waits for the next run: 12 s there, less with each second after it. The wait ends sooner when the
+     commits pause: 7.1 s for a call lost at second 8 of commits that stop at second 15. With a commit every 100 ms or more it is 3.0 s, as in the first row.
 
      **This is accepted.** The other way was tried: such a lane may start in the last 10 s, with a time limit that ends with the run, 2 s at least. The shard cannot tell a
      lost call from a bucket that hangs, so each bucket that hangs gets one more call, too, which holds a connection. With 3 for 10 s, 13 of 90 took over 3 s and not 44; but the longest with 4 for 16 s went

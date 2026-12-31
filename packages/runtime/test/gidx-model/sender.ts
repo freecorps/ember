@@ -106,19 +106,19 @@ check(
   61,
 );
 /**
- * #864: a commit each second to buckets that are well, `hung` buckets whose calls end after `hold` ms, and one lost call to yet another bucket that is
- * well, at each second of 90. How long that commit's key took: how many took over 3 s, the mean and the longest.
+ * #864: a commit each second (or `every` ms) to buckets that are well, `hung` buckets whose calls end after `hold` ms, and one lost call to yet another bucket that is
+ * well, at each second of 90 (or `seconds`). How long that commit's key took: how many took over 3 s, the mean and the longest.
  */
 const LOST = 200;
-const lostCall = async (hung: number, hold: number): Promise<[over: number, mean: number, longest: number]> => {
+const lostCall = async (hung: number, hold: number, every = 1000, seconds = 90): Promise<[over: number, mean: number, longest: number]> => {
   const took: number[] = [];
-  for (const at of range(90, 1)) {
+  for (const at of range(seconds, 1)) {
     took.push(await world({ connections: 6, does: (b, n) => (b < hung ? { ms: hold, what: "lose" } : b === LOST && n === 1 ? HANG : WELL) }, async (w) => {
       if (hung) w.commit(...range(hung));
-      for (let i = 0; i < at + 60 && !w.took(LOST).length; i++) {
-        await w.until(1000 * i + 500);
+      for (let i = 0; i < ((at + 60) * 1000) / every && !w.took(LOST).length; i++) {
+        await w.until(every * i + every / 2);
         w.commit(100 + (i % 20));
-        if (i + 1 !== at) continue;
+        if ((i + 1) * every !== 1000 * at) continue;
         await w.until(1000 * at);
         w.commit(LOST);
       }
@@ -139,6 +139,10 @@ for (const [hung, hold, now] of LOST_CALL) {
   const air = hung > 1 ? [5, 0.5, 1.5] : [0, 0.14, 0.14];
   for (const [i, of] of ["how many of 90 took over 3 s", "mean", "longest"].entries()) if (i || hung > 1) check(`one call lost at each second of 90, ${hung} hung for ${hold / 1000} s: ${of}`, got[i]!, s(1000 * (now[i]! + air[i]!)));
 }
+// The same with none that hangs and a commit every 50 ms, so that a call (60 ms) is always open: the run goes on for its 20 s, and a lane that was cut off in its last 10 s
+// waits for the next one. 40 s are two runs.
+const busy = await lostCall(0, 0, 50, 40);
+for (const [i, of] of ["how many of 40 took over 3 s", "mean", "longest"].entries()) check(`one call lost at each second of 40, commits without a pause: ${of}`, busy[i]!, [22, 5.75, 13.5][i]!);
 
 // A call may carry 1 MiB of keys. Its lane waits here for its next one, and the call itself, which has not settled, is needed no more.
 setFlagsFromString("--expose-gc");
