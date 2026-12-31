@@ -4,7 +4,8 @@
 // `environments.rep_layout` (written once the deploy that carried `pull` is recorded, never cleared by a deploy) and,
 // per deploy, whether its schema had `.replicated()` tables (`deployments.replicated`). An existing environment moves
 // only through `ember replicas migrate` (replicas-migrate.ts), whose step-4 deploy carries `migrating`.
-import { CloudflareApiError, type CfClient } from "./cf.ts";
+import { isReplicaKey } from "@freecorps/ember-server";
+import { CloudflareApiError, listed, type CfClient, type CfResponse } from "./cf.ts";
 import { isConflict } from "./files.ts";
 import { apiUrl, checkCredentialUrl } from "../secure-url.ts";
 import { directFetch, Redirected } from "../direct-fetch.ts";
@@ -94,6 +95,77 @@ export async function ensureReplicasBucket(client: CfClient, bucket: string): Pr
     if (isConflict(e)) return "exists";
     if (e instanceof CloudflareApiError) return { unavailable: e.message };
     throw e;
+  }
+}
+
+/** Objects of one listing, and keys of one bulk delete: the most the API takes. */
+const OBJECTS_PAGE = 1000;
+/** Between two of these calls: with their own time, below the API's 1,200 requests in 5 minutes for a whole account. */
+const OBJECTS_PAUSE_MS = 250;
+
+const said = (r: CfResponse) => r.errors.map((e) => e.message).join("; ") || String(r.status);
+
+/**
+ * Empties and deletes a replicas bucket (`ember destroy`, #375: R2 deletes no bucket that holds an object). Its name proves nothing:
+ * `ember-<project>-<env>-replicas` is also the files bucket of an environment `<env>-replicas` (or of a project `<project>-<env>`). So it is
+ * kept whole when the Worker of that name binds it, or when one object of it, on any page, is not the replicated tables' (`isReplicaKey`): all
+ * is listed before the first delete, and only what was listed is deleted, by name. The head goes first, so none ever names an object that is
+ * gone. Whatever stops it leaves a bucket that the same call, made again, goes on with. `kept` is the whole warning.
+ */
+export async function deleteReplicasBucket(client: CfClient, bucket: string, again: string, log: (line: string) => void): Promise<"absent" | "deleted" | { kept: string }> {
+  const kept = (why: string, then: string) => ({ kept: `bucket ${bucket} was kept (${why}): ${then}` });
+  const of = `/r2/buckets/${bucket}/objects`;
+  const keys: string[] = [];
+  let gone = 0;
+  let refused = "";
+  try {
+    const s = await client.request<{ bindings?: Array<{ type: string; bucket_name?: string }> }>("GET", `/workers/scripts/${bucket}/settings`);
+    if (s.success ? !Array.isArray(s.result?.bindings) : s.status !== 404 && !s.errors.some((e) => e.code === 10007)) {
+      return kept(`whether the Worker ${bucket} uses it could not be read${s.success ? "" : `: ${said(s)}`}, so nothing in it was deleted`, again);
+    }
+    if (s.success && s.result.bindings!.some((b) => b.type === "r2_bucket" && b.bucket_name === bucket)) {
+      return kept(`the Worker ${bucket}, which is another environment's, uses it`, "it goes with that environment");
+    }
+
+    const cursors = new Set<string>();
+    for (let cursor: string | undefined; ; ) {
+      const path = `${of}?per_page=${OBJECTS_PAGE}${cursor === undefined ? "" : `&cursor=${encodeURIComponent(cursor)}`}`;
+      const r = await client.request<Array<{ key: string }>>("GET", path);
+      if (r.status === 404 && cursor === undefined) return "absent";
+      if (!r.success) return kept(`its objects could not be listed: ${said(r)}`, again);
+      const page = listed(r.result, `GET ${path}`);
+      for (const { key } of page) {
+        if (typeof key !== "string" || !isReplicaKey(key)) {
+          return kept(`it holds ${JSON.stringify(key)}, which is not an object of the replicated tables, so nothing in it was deleted`, "if nothing else uses it, empty it, then delete it");
+        }
+        keys.push(key);
+      }
+      const { cursor: next, is_truncated: more } = r.resultInfo ?? {};
+      if (more === false || (more === undefined && !next && page.length < OBJECTS_PAGE)) break;
+      if (!next || cursors.has(next)) return kept("the list of its objects has no end that can be told, so nothing in it was deleted", again);
+      cursors.add((cursor = next));
+      await client.sleep(OBJECTS_PAUSE_MS);
+    }
+
+    if (keys.length) log(`  emptying bucket ${bucket} (${keys.length} object${keys.length === 1 ? "" : "s"} of the replicated tables)`);
+    const head = keys.findIndex((k) => k.endsWith("/head.json"));
+    if (head > 0) keys.unshift(...keys.splice(head, 1));
+    for (let i = 0; i < keys.length; i += OBJECTS_PAGE) {
+      if (i) await client.sleep(OBJECTS_PAUSE_MS);
+      const batch = keys.slice(i, i + OBJECTS_PAGE);
+      const r = await client.request("DELETE", of, batch);
+      // 200 without success: one error for each key that stays, or that is gone already (a call made again); the others are deleted.
+      if (!r.success && r.status !== 200) return kept(`${gone} of its ${keys.length} objects were deleted, then: ${said(r)}`, again);
+      const stay = r.errors.filter((e) => e.code !== 10007);
+      gone += batch.length - stay.length;
+      if (stay[0]) refused = `; an object was not deleted: ${stay[0].message}`;
+    }
+    const r = await client.request("DELETE", `/r2/buckets/${bucket}`);
+    if (r.success) return "deleted";
+    if (r.status === 404) return keys.length ? "deleted" : "absent";
+    return kept(`${said(r)}${refused}`, again);
+  } catch (e) {
+    return kept(`${gone ? `${gone} of its ${keys.length} objects were deleted, then: ` : ""}${(e as Error).message}`, again);
   }
 }
 

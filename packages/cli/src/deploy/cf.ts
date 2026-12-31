@@ -12,8 +12,8 @@ export interface CfResponse<T = any> {
   result: T;
   errors: Array<{ code: number; message: string }>;
   messages?: unknown[];
-  /** Pagination of list endpoints (`page`, `per_page`, `count`, `total_count`, `total_pages`), when the API sends it. */
-  resultInfo?: { page?: number; per_page?: number; count?: number; total_count?: number; total_pages?: number };
+  /** Pagination of list endpoints, when the API sends it: by pages, or by `cursor` (R2's objects, with `is_truncated`). */
+  resultInfo?: { page?: number; per_page?: number; count?: number; total_count?: number; total_pages?: number; cursor?: string; is_truncated?: boolean };
   /** An earlier attempt of this call got a 5xx or no answer: it may have been applied, whatever this answer says. */
   earlierUnknown?: boolean;
 }

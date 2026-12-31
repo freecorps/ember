@@ -1,7 +1,7 @@
 // A target that cannot apply what `global:main` publishes (#812, src/pull-failures.ts): what it keeps over a restart, how long a switch that
 // failed waits, and the object an operator reads. The shard and the admin endpoint: replicated-pull-shard.test.ts.
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ReplicaPull, ReplicatedGroup, SqlDriver } from "@freecorps/ember-server";
+import { isReplicaKey, type ReplicaPull, type ReplicatedGroup, type SqlDriver } from "@freecorps/ember-server";
 import { FAILED_KEEP_MS, failingTargets, FAILING_LISTED, MARK_EVERY_MS, PULL_FAIL_AFTER_RESTORE, PullFailures, READS_BEFORE_MARK, SWITCH_WAIT_MAX_MS, sweepFailed, type FailingTarget } from "../src/pull-failures.ts";
 import { encodeLine, encodeObject, HEAD_KEY, type Head, type Lineage, type ReplicaBucket } from "../src/replicated-publish.ts";
 import { HeadSource, Puller, STALENESS_MS, type PullApplyOutcome } from "../src/replicated-pull.ts";
@@ -44,6 +44,7 @@ async function target() {
     told: (): FailingTarget | null => {
       const keys = [...objects.keys()].filter((k) => k.startsWith("rep/v1/failed/"));
       expect(keys.length).toBeLessThan(2);
+      expect(keys.every(isReplicaKey)).toBe(true); // `ember destroy` knows it for one of the bucket's (#375)
       return keys[0] ? (JSON.parse(objects.get(keys[0]) as string) as FailingTarget) : null;
     },
     tick: (ms: number) => void (clock += ms),

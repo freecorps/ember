@@ -46,7 +46,7 @@ Ask first, say what it does in these words, and wait for a yes. A yes for one is
 | Command | What it does |
 |---|---|
 | `ember deploy` | Puts this code live in the user's Cloudflare account. Every shard migrates to this schema. Creates the Worker and, when `ember.json` asks for them, buckets and queues, which are billed |
-| `ember destroy --yes` | **Deletes** the Worker, every shard with all its data, the login data, the bucket and the queues of that environment. There is no undo |
+| `ember destroy --yes` | **Deletes** the Worker, every shard with all its data, the login data and the queues of that environment, and its buckets: the one of files only when it is empty, which a warning says otherwise. There is no undo |
 | `ember restore` | Takes a shard back in time, up to 30 days. What was written since then is gone from the app |
 | `ember import` | Writes rows into a running app. `--fresh` sends everything again, and from a live Convex deployment it also **deletes** rows that the new snapshot does not have |
 | `ember env set`, `ember env rm` | Cloudflare puts a new version live at once |

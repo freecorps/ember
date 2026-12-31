@@ -6,7 +6,8 @@
 // `ember-<project>-<env>__` prefix, the indexing queue), the action queues (`-actions` and every partition
 // `-act-<i>` / `-idx-<i>`, deploy/partitions.ts, found by name in the queue list; one another consumer reads, or whose
 // delete fails, is kept with a warning and the rest goes on), then the files queue / notifications and bucket (the bucket
-// only when it is empty: R2 refuses otherwise, and objects are not deleted here). Resources of other projects or
+// only when it is empty: R2 refuses otherwise, and an app's files are not deleted here), then the bucket of the replicated
+// tables, emptied first (derived data) unless anything in it is not theirs (`deleteReplicasBucket`, #375). Resources of other projects or
 // environments are never matched (see deploy/ai.ts). Right after the Worker's deletion succeeded (or found it gone),
 // the registry forgets the environment's shard catalog (#218 slice 4b3, catalog §7.3: its `shards` rows, sentinels
 // included, `shard_buckets` and `dir_deployments` rows, and its directory, instance, `root_do_id` and `shard_ns_id`
@@ -23,7 +24,7 @@ import { CfClient, resolveToken } from "./deploy/cf.ts";
 import { detachQueueConsumer, findQueue, indexingQueueName, pruneAiResources } from "./deploy/ai.ts";
 import { clearAiState } from "./deploy/index.ts";
 import { filesBucketName, filesQueueName } from "./deploy/files.ts";
-import { replicasBucketName } from "./deploy/replicas.ts";
+import { deleteReplicasBucket, replicasBucketName } from "./deploy/replicas.ts";
 import { deleteComponentQueues, loadComponentQueueState, saveComponentQueueState } from "./deploy/queues.ts";
 import { deleteEnvQueue, detachConsumer, envPartitionQueues } from "./deploy/partitions.ts";
 import { unlinkDashboard } from "./dashboard-link.ts";
@@ -139,9 +140,9 @@ export async function destroy(project: Project, opts: DestroyOptions = {}): Prom
   }
   // The replicated tables' bucket (#220 slice 3), when a deploy created it: derived data, re-published from global:main.
   const replicas = replicasBucketName(c.project, env.name);
-  const r = await client.request("DELETE", `/r2/buckets/${replicas}`);
-  if (r.success) deleted.push(`bucket ${replicas}`);
-  else if (r.status !== 404) warnings.push(`bucket ${replicas} was kept (${r.errors.map((e) => e.message).join("; ") || r.status}): empty it, then delete it`);
+  const r = await deleteReplicasBucket(client, replicas, `run \`ember destroy --env ${env.name} --yes\` again`, log);
+  if (r === "deleted") deleted.push(`bucket ${replicas}`);
+  else if (r !== "absent") warnings.push(r.kept);
   for (const d of deleted) log(`  deleted ${d}`);
   for (const x of warnings) log(`  warning: ${x}`);
   return { deleted, warnings, kept };

@@ -270,6 +270,17 @@ export function replicatedGroupOf(m: Pick<SchemaManifest, "tables">, kind: strin
   return groups.find((x) => x.kinds.includes(kind)) ?? groups.find((x) => x.kinds.includes("*")) ?? null;
 }
 
+/** `head.json`, `snap/<g>/<gen>-<nonce>/<boot>/<seq>-<n>/<i>`, `delta/<g>/<gen>-<nonce>/<boot>/<from>-<to>`, `failed/<kind>/<hash>`. */
+const LINEAGE_KEY = "[0-9a-f]{64}/\\d+-[0-9a-f]{32}/[0-9a-f]{16}";
+const REPLICA_KEY = new RegExp(`^rep/v1/(?:head\\.json|(?:snap/${LINEAGE_KEY}/\\d+-\\d+/\\d+|delta/${LINEAGE_KEY}/\\d+-\\d+)\\.ndjson\\.gz|failed/[^/]+/[0-9a-f]{64}\\.json)$`);
+
+/**
+ * Whether the pull layout writes objects under such a key (the runtime's `replicated-publish.ts` and `pull-failures.ts`, whose tests ask this
+ * of every key they write). `ember destroy` deletes a bucket's objects only when this is true of all of them (#375): a new kind of object goes
+ * here too, or its bucket is kept.
+ */
+export const isReplicaKey = (key: string): boolean => REPLICA_KEY.test(key);
+
 /** Every row of the `.replicated()` tables shards of `kind` receive, as a resync sends them (oldest first). */
 export function replicatedSnapshot(exec: (sql: string, ...params: Array<string | number | null>) => Array<Record<string, unknown>>, m: Pick<SchemaManifest, "tables">, kind: string): ReplicaSnapshotRow[] {
   const out: ReplicaSnapshotRow[] = [];
