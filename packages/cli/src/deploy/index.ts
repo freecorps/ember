@@ -3,7 +3,7 @@
 import { registryShards } from "../catalog.ts";
 import { armDeployed, armedBefore, dueBindingKeys, forgetArmed, parkedIn, parkedLines, stampDeployed, type DueArmOutcome } from "../due.ts";
 import type { AdminTarget } from "../shards.ts";
-import { type Deployment, deployments, deploymentsWith, directoryLosses, latestVersion, type OwnDeployments, putLive, uploadedVersions } from "../directory-losses.ts";
+import { deployments, deploymentsWith, directoryLosses, latestVersion, type OwnDeployments, putLive, uploadedVersions } from "../directory-losses.ts";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -13,7 +13,7 @@ import { embeddedJwksNote, embeddedJwksOf, type JwksAnswer } from "../auth-jwks.
 import { buildWorker, dueRuntimeProblem, globalRuntimeProblem, projectionRuntimeProblem, projectionsOf, retainRuntimeProblem, runtimeAdminHost, runtimeVersion, type WorkerBuild, type WorkerModule } from "../build.ts";
 import { codegen, storesBlobs } from "../codegen/index.ts";
 import { adminTokenOf, authSettings, isDerivedPreview, queuePartitions, resolveDirectory, resolveEnv, SESSION_LOOKUP_SECRET_DEFAULT, workerName, workersDevAdminOnly, workerSettings, type Project } from "../config.ts";
-import { CfClient, CloudflareApiError, listed, resolveToken, UnlistedError } from "./cf.ts";
+import { type CfCallOptions, CfClient, CloudflareApiError, listed, resolveToken, UnlistedError } from "./cf.ts";
 import { createR2Credentials, ensureFilesResources, filesBucketName, filesQueueName, wireFilesQueue, type FilesState } from "./files.ts";
 import { componentQueues, deleteComponentQueues, ensureComponentQueues, loadComponentQueueState, queueBindings, saveComponentQueueState, wireComponentQueues } from "./queues.ts";
 import { ADMIN_HOST_VAR, buildMetadata, componentBindings, LOCAL_DEV_EFFECT, LOCAL_DEV_VAR, workerObservability, DEFAULT_METRICS_DATASET, NEW_VERSION, planDeploy, type MetadataInput, placementName, redactMetadata, type CurrentState, type DeployPlan, type FullObservability, type UploadLimits, type WorkerMetadata } from "./plan.ts";
@@ -285,9 +285,20 @@ export function workerForm(metadata: WorkerMetadata & { logpush?: boolean; tail_
   return fd;
 }
 
+/**
+ * The version that a Script PUT made and put in service: the `deployment_id` of its answer, which is that version's id without the hyphens
+ * (docs/spikes/remote/evidence/r1-exports.json; wrangler reads it so too). Null when the answer has none.
+ */
+function versionOfPut(answer: { deployment_id?: unknown } | null | undefined): string | null {
+  const m = /^([0-9a-f]{8})-?([0-9a-f]{4})-?([0-9a-f]{4})-?([0-9a-f]{4})-?([0-9a-f]{12})$/.exec(String(answer?.deployment_id));
+  return m ? m.slice(1).join("-") : null;
+}
+/** How long the version may be looked up where that answer has none, retries included. */
+const READ_BACK_MS = 15_000;
+
 /** The version an unsplit deployment serves (one GET); null when it cannot tell. */
-async function activeVersion(client: CfClient, worker: string): Promise<string | null> {
-  const d = await client.request<{ deployments: Array<{ versions: Array<{ version_id: string; percentage: number }> }> }>("GET", `/workers/scripts/${worker}/deployments`);
+async function activeVersion(client: CfClient, worker: string, o: CfCallOptions = {}): Promise<string | null> {
+  const d = await client.request<{ deployments: Array<{ versions: Array<{ version_id: string; percentage: number }> }> }>("GET", `/workers/scripts/${worker}/deployments`, undefined, o);
   const versions = d.success ? (d.result?.deployments?.[0]?.versions ?? []) : [];
   return versions.length === 1 ? versions[0]!.version_id : null;
 }
@@ -1031,8 +1042,8 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
   /** The call that puts a version in service. */
   const goLive = (method: string, path: string, body: unknown) => (idx ? idx.goLive((withinMs) => client.call(method, path, body, { withinMs })) : client.call(method, path, body));
   const record = (id: string | null) => registry.recordDeploy({ project: c.project, env: env.name, worker, url, versionId: id, schemaVersion, message, strategy: plan.strategy, bundleHash: build.sha256, replicated: schemaReplicated, ...(replicas.layout === "pull" ? { replicasLayout: "pull" as const } : {}) });
-  /** Versions from before a Script PUT, whose answer does not name the one it makes: the list of deployments may still have one of them on top. */
-  const beforePut = new Set<string>();
+  /** The versions in service before this deploy. */
+  const wasLive = current.activeVersions.map((v) => v.version_id);
   // A migration's deploy (the directory's or the replicated tables'): the lock it runs under and the bundle it ships.
   const locked = opts.directory ?? opts.replicas;
   const verifyDir = () => (live ? dir?.verify() : undefined);
@@ -1101,18 +1112,16 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
         case "upload-script": {
           // A Script PUT resets the script's settings that it does not name (measured: `logpush`). Ember manages neither of these.
           const { logpush, tail_consumers } = current.settings ?? {};
-          if (current.exists) {
-            const uploaded = await uploadedVersions(client, worker).catch(() => new Map<string, number>());
-            for (const id of [...current.activeVersions.map((v) => v.version_id), ...uploaded.keys()]) beforePut.add(id);
-          }
-          await goLive(step.method, step.path, workerForm({ ...metadata, ...(logpush ? { logpush } : {}), ...(tail_consumers ? { tail_consumers } : {}) }, build.code, build.map, build.modules));
+          const answer = await goLive(step.method, step.path, workerForm({ ...metadata, ...(logpush ? { logpush } : {}), ...(tail_consumers ? { tail_consumers } : {}) }, build.code, build.map, build.modules));
           log(`  uploaded ${worker} (${plan.strategy === "settings-change" ? plan.settings.join(", ") : `created ${createdClasses.join(", ") || "no classes"}`})`);
           if (plan.strategy === "exports-change" || plan.strategy === "settings-change" || dueKeys.length || idx) {
-            // The Script PUT already deployed it at 100%. Its version is the active one, recorded like a version
-            // upload's, once the list has one that was not there before; best effort: a failed lookup leaves the id unknown, never fails a
-            // deploy that went out.
-            const made = (all: readonly Deployment[]) => (all[0]?.versions.length === 1 && !beforePut.has(all[0].versions[0]!) ? all[0].versions[0]! : null);
-            versionId = await deploymentsWith(client, worker, (all) => made(all) !== null, opts.sleep).then(made, () => null);
+            // The Script PUT already deployed it at 100%, and its answer has the version. An answer without it: the active one, unless the
+            // list still has the one from before; best effort, a failed lookup leaves the id unknown, never fails a deploy that went out.
+            versionId = versionOfPut(answer);
+            if (!versionId) {
+              const active = await activeVersion(client, worker, { withinMs: READ_BACK_MS }).catch(() => null);
+              versionId = wasLive.includes(active ?? "") ? null : active;
+            }
             log(`  deployed ${versionId ? `${versionId.slice(0, 8)}@100%` : "at 100% (version id not read back)"}`);
           }
           // A Script PUT serves the new code at once (a new Worker, or new exported classes).
@@ -1352,7 +1361,7 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
   /** The versions uploaded after this deploy's (where its id is not known: after those from before it). */
   const laterVersions = async (withinMs: number) => {
     const all = await uploadedVersions(client, worker, { withinMs });
-    const floor = Math.max(...(versionId ? [versionId] : [...beforePut]).flatMap((id) => all.get(id) ?? []));
+    const floor = Math.max(...(versionId ? [versionId] : wasLive).flatMap((id) => all.get(id) ?? []));
     return new Set(Number.isFinite(floor) ? [...all].flatMap(([id, n]) => (n > floor ? id : [])) : []);
   };
   const waitShards = async () => {
@@ -1362,7 +1371,7 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
     log(`waiting for shards to migrate (schema ${schemaVersion.slice(0, 12)})...`);
     // A split keeps shards on the version before it, and a new Worker has none: nothing to compare.
     return waitForShards({
-      ...(!splitDeploy() && (versionId || beforePut.size) ? { code: { version: versionId, later: laterVersions } } : {}),
+      ...(!splitDeploy() && (versionId || wasLive.length) ? { code: { version: versionId, later: laterVersions } } : {}),
       url: base,
       adminToken: adminToken!,
       expectedVersion: schemaVersion,

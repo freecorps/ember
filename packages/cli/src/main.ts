@@ -576,19 +576,19 @@ const DIRECTORY_USAGE =
 async function shardsDirectory(project: Project, args: string[], values: DirectoryFlags): Promise<number> {
   const sub = args[0];
   if (sub === "ack-loss" ? args.length !== 2 : args.length !== 1 || (sub !== "status" && sub !== "migrate" && sub !== "prune" && sub !== "reregister")) throw new Error(DIRECTORY_USAGE);
+  const registry = (env: string) => D1Registry.open(accountClient(project, undefined, env), registryName(values.registry), { create: false });
+  if (sub === "status" && values.quarantine) {
+    // The registry's `dir_migrate.quarantined` (§9.2 H3): names the copy could not hold.
+    const env = resolveEnv(project, values.env).name;
+    const reg = await registry(env);
+    const rec = await readMigrateRecord((sql, ...p) => reg.exec(sql, ...p), project.config.project, env);
+    const q = rec?.quarantined ?? [];
+    console.log(values.json ? JSON.stringify(q, null, 2) : q.length ? q.map((x) => `${JSON.stringify(x.shard)}  rowid ${x.rowId}  registered ${new Date(x.registeredAt).toISOString()}`).join("\n") : "No quarantined names.");
+    return 0;
+  }
   const adminToken = adminTokenOf(values.env, values["admin-token"]);
   if (!adminToken) throw new Error("ember shards directory uses the admin endpoints: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
-  const registry = (env: string) => D1Registry.open(accountClient(project, undefined, env), registryName(values.registry), { create: false });
   if (sub === "status") {
-    if (values.quarantine) {
-      // The registry's `dir_migrate.quarantined` (§9.2 H3): names the copy could not hold.
-      const env = resolveEnv(project, values.env).name;
-      const reg = await registry(env);
-      const rec = await readMigrateRecord((sql, ...p) => reg.exec(sql, ...p), project.config.project, env);
-      const q = rec?.quarantined ?? [];
-      console.log(values.json ? JSON.stringify(q, null, 2) : q.length ? q.map((x) => `${JSON.stringify(x.shard)}  rowid ${x.rowId}  registered ${new Date(x.registeredAt).toISOString()}`).join("\n") : "No quarantined names.");
-      return 0;
-    }
     const target = { url: resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(values.env ? { env: resolveEnv(project, values.env).name } : {}) }), adminToken };
     const s = await directoryStatus(target);
     // The bump progress of an unacknowledged `bump:` loss (catalog §4.3, slice 6a′), read from `/shards/buckets`.

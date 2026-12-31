@@ -84,6 +84,9 @@ function fakeCloudflare(state: { exists: boolean; classes: string[]; versions?: 
   return { calls, fetchImpl };
 }
 
+// The admin tokens of the shell that runs the tests are not theirs.
+for (const k of Object.keys(process.env)) if (k.startsWith("EMBER_ADMIN_TOKEN")) delete process.env[k];
+
 const run = (fetchImpl: typeof fetch, extra: Partial<DeployOptions> = {}) =>
   deploy(project, { env: "prod", token: "test-token", fetch: fetchImpl, prebuilt, registry: false, log: () => {}, ...extra });
 
@@ -510,7 +513,7 @@ describe("ember deploy (mocked Cloudflare API)", () => {
       const a = answers(polls);
       const lines: string[] = [];
       let t = 0;
-      const end = await waitForShards({ url: "https://x.workers.dev", adminToken: "t", expectedVersion: V, code: { version: "new-version", later: async () => new Set(later) }, fetch: a.fetch, sleep: async () => {}, now: () => t++, timeoutMs: 10, log: (l) => lines.push(l) }).then(() => "ready", (e: Error) => e.message);
+      const end = await waitForShards({ url: "https://x.workers.dev", adminToken: "t", expectedVersion: V, code: { version: "new-version", later: async () => new Set(later) }, fetch: a.fetch, sleep: async (ms) => void (t += ms), now: () => t, timeoutMs: 20_000, log: (l) => lines.push(l) }).then(() => "ready", (e: Error) => e.message);
       return { end, asked: a.asked(), lines: lines.join("\n") };
     };
 
@@ -539,10 +542,12 @@ describe("ember deploy (mocked Cloudflare API)", () => {
 
     /**
      * `ember deploy --wait` over a Worker with `old-version` (#2) in service, after `older` (#1). `inService`: what the list of deployments
-     * has on top once the new version is out, one a read (the last one again and again). `versions`: those uploaded, the oldest first.
+     * has on top once the new version is out, one a read (the last one again and again); undefined: a 429 that asks for ten minutes. `versions`: those uploaded, the oldest first.
      */
-    const deployed = async (polls: Parameters<typeof answers>[0], o: Partial<DeployOptions> & { classes?: string[]; inService?: string[]; versions?: string[]; status?: typeof fetch; lookup?: () => Response } = {}) => {
-      const { classes = ["Shard", "System"], inService = ["old-version"], versions = ["older", "old-version", "new-version"], status, lookup, ...opts } = o;
+    const deployed = async (polls: Parameters<typeof answers>[0], o: Partial<DeployOptions> & { classes?: string[]; inService?: string[] | undefined; versions?: string[]; status?: typeof fetch; lookup?: () => Response; deploymentId?: string | null | undefined } = {}) => {
+      const { classes = ["Shard", "System"], versions = ["older", "old-version", "new-version"], status, lookup, deploymentId, ...opts } = o;
+      const inService = "inService" in o ? o.inService : ["old-version"];
+      delete opts.inService;
       const cf = fakeCloudflare({ exists: true, classes });
       const a = answers(polls);
       const slept: number[] = [];
@@ -560,9 +565,11 @@ describe("ember deploy (mocked Cloudflare API)", () => {
           if (lookup) return lookup();
         }
         if (list === "versions") return ok({ items: versions.slice(0, out ? undefined : 2).map((id, i) => ({ id, number: i + 1 })).reverse() });
-        if (list === "deployments" && out) return ok({ deployments: [{ versions: [{ version_id: inService.length > 1 ? inService.shift() : inService[0], percentage: 100 }] }] });
+        if (list === "deployments" && out && !inService) return new Response("{}", { status: 429, headers: { "retry-after": "600" } });
+        if (list === "deployments" && out && inService) return ok({ deployments: [{ versions: [{ version_id: inService.length > 1 ? inService.shift() : inService[0], percentage: 100 }] }] });
         if ((method === "POST" && u.pathname.endsWith("/deployments")) || (method === "PUT" && u.pathname.endsWith("/ember-chat-prod"))) out = true;
-        return cf.fetchImpl(input, init);
+        const res = await cf.fetchImpl(input, init);
+        return method === "PUT" && u.pathname.endsWith("/ember-chat-prod") ? ok({ id: "ember-chat-prod", ...(deploymentId === undefined ? {} : { deployment_id: deploymentId }) }) : res;
       }) as typeof fetch;
       const sleep = async (ms: number) => {
         slept.push(ms);
@@ -585,13 +592,27 @@ describe("ember deploy (mocked Cloudflare API)", () => {
       expect(await deployed([["old-version", "old-version"]], { gradual: 10 })).toMatchObject({ polled: 1, lookups: 0 });
     });
 
-    it("a Script PUT, whose answer has no version: the one before it is not taken for it while the list lags", async () => {
-      const put = { classes: ["Shard"] };
-      const polls: Parameters<typeof answers>[0] = [["old-version", "old-version"], ["new-version", "old-version"], ["new-version", "new-version"]];
-      expect(await deployed(polls, { ...put, inService: ["new-version"] })).toMatchObject({ polled: 3, versionId: "new-version" });
-      expect(await deployed(polls, { ...put, inService: ["old-version", "old-version", "new-version"] })).toMatchObject({ polled: 3, versionId: "new-version" });
-      // It is never read back: the id stays unknown, and what was there before the deploy is still not the new code.
-      expect(await deployed(polls, { ...put, inService: ["old-version"] })).toMatchObject({ polled: 3, versionId: null });
+    describe("a Script PUT", () => {
+      const NEW = "0a8de945-d2b4-4b6a-8ce4-9884fc919ead";
+      const put = { classes: ["Shard"], versions: ["older", "old-version", "between", NEW] };
+      const polls = (was: string): Parameters<typeof answers>[0] => [[was, was], [NEW, was], [NEW, NEW]];
+
+      it("its answer has the version, as Cloudflare gave it (r1-exports.json), whatever the list of deployments says", async () => {
+        // Another upload went in between the snapshot and the PUT, and the list has that one still.
+        expect(await deployed(polls("between"), { ...put, deploymentId: NEW.replaceAll("-", ""), inService: ["between"] })).toMatchObject({ polled: 3, versionId: NEW });
+        expect(await deployed(polls("old-version"), { ...put, deploymentId: NEW })).toMatchObject({ polled: 3, versionId: NEW });
+      });
+
+      it("without it the list is asked, and the version from before is not taken for this one", async () => {
+        for (const deploymentId of [undefined, null, "not-an-id"]) expect(await deployed(polls("old-version"), { ...put, deploymentId, inService: [NEW] })).toMatchObject({ polled: 3, versionId: NEW });
+        expect(await deployed(polls("old-version"), { ...put, inService: ["old-version"] })).toMatchObject({ polled: 3, versionId: null });
+      });
+
+      it("and for a bounded time, whatever Cloudflare asks to wait", async () => {
+        const r = await deployed([[undefined, undefined]], { ...put, inService: undefined });
+        expect(r).toMatchObject({ polled: 1, versionId: null });
+        expect(r.slept.reduce((x, y) => x + y, 0)).toBeLessThan(15_000);
+      });
     });
 
     /** `global:main` and eleven more, all on `code`, behind a Worker of the new version. */
@@ -611,6 +632,38 @@ describe("ember deploy (mocked Cloudflare API)", () => {
       const r = await deployed([], { status: twelve(() => (Math.ceil(++polls / 12) > 1 ? "new-version" : "old-version")), lookup: () => new Response("{}", { status: 429, headers: { "retry-after": "600" } }) });
       expect(r).toMatchObject({ polled: 2, lookups: 1 });
       expect(Math.max(...r.slept)).toBeLessThan(300_000);
+    });
+  });
+
+  describe("--wait ends when its time does", () => {
+    const status = (ready: boolean, codeVersion = "new") => Response.json({ ok: true, expectedVersion: "v", codeVersion, shards: [{ shard: "global:main", expectedVersion: "v", codeVersion, schemaVersion: "v", ready, staged: [] }] });
+    /** 100 ms of it, polled every 2 s; `poll(n)` answers the n-th poll, and `takes` is how long each answer takes. */
+    const timed = async (poll: (n: number) => Response, takes = 0) => {
+      let t = 0, polls = 0, lookups = 0;
+      const slept: number[] = [];
+      const end = await waitForShards({
+        url: "https://x.workers.dev", adminToken: "t", expectedVersion: "v", timeoutMs: 100, intervalMs: 2_000, log: () => {}, now: () => t,
+        sleep: async (ms) => void (slept.push(ms), (t += ms)),
+        code: { version: "new", later: async () => (lookups++, new Set<string>()) },
+        fetch: (async () => ((t += takes), poll(++polls))) as unknown as typeof fetch,
+      }).then(() => "ready", (e: Error) => e.message);
+      return { end, polls, lookups, slept };
+    };
+
+    it("no sleep goes past it, and no poll or lookup begins after it", async () => {
+      expect(await timed((n) => status(n > 1))).toEqual({ end: expect.stringMatching(/^Timed out waiting for shards/), polls: 1, lookups: 0, slept: [100] });
+      expect(await timed((n) => status(true, n > 1 ? "new" : "old"))).toMatchObject({ end: expect.stringMatching(/^Timed out/), polls: 1, lookups: 1 });
+      expect(await timed(() => status(true, "old"), 150)).toEqual({ end: expect.stringMatching(/^Timed out/), polls: 1, lookups: 0, slept: [] });
+    });
+
+    it("an answer that comes after it is not taken; one in time is", async () => {
+      expect(await timed(() => status(true), 150)).toMatchObject({ end: expect.stringMatching(/^Timed out/) });
+      expect(await timed(() => status(true), 50)).toMatchObject({ end: "ready", polls: 1 });
+    });
+
+    it("a request without an answer is given up with it", async () => {
+      const hangs = ((_: unknown, init?: RequestInit) => new Promise((_ok, no) => init?.signal?.addEventListener("abort", () => no(init.signal!.reason)))) as unknown as typeof fetch;
+      await expect(waitForShards({ url: "https://x.workers.dev", adminToken: "t", expectedVersion: "v", timeoutMs: 30, fetch: hangs, log: () => {} })).rejects.toThrow(/^Timed out waiting for shards/);
     });
   });
 

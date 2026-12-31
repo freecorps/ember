@@ -74,14 +74,15 @@ export async function waitForShards(o: WaitOptions): Promise<ShardStatus[]> {
   const now = o.now ?? Date.now;
   const shards = [...new Set(["global:main", ...(o.shards ?? [])])];
   const deadline = now() + (o.timeoutMs ?? 5 * 60_000);
+  const left = () => Math.ceil(deadline - now());
   const qs = new URLSearchParams(shards.map((s) => ["shard", s]));
   const endpoint = apiUrl(checkCredentialUrl(o.url), `/api/_ember/status?${qs}`).href;
   const current = new Set(o.code?.version ? [o.code.version] : []);
   let askedLater = false;
   const isCurrent = async (version: string) => {
-    if (!current.has(version) && !askedLater) {
+    if (!current.has(version) && !askedLater && left() > 0) {
       askedLater = true;
-      for (const id of await o.code!.later(Math.max(1, Math.min(LATER_MS, deadline - now()))).catch(() => [])) current.add(id);
+      for (const id of await o.code!.later(Math.min(LATER_MS, left())).catch(() => [])) current.add(id);
     }
     return current.has(version);
   };
@@ -91,7 +92,7 @@ export async function waitForShards(o: WaitOptions): Promise<ShardStatus[]> {
     let line: string;
     askedLater = false;
     try {
-      const res = await doFetch(endpoint, { headers: { authorization: `Bearer ${o.adminToken}` } });
+      const res = await doFetch(endpoint, { headers: { authorization: `Bearer ${o.adminToken}` }, signal: AbortSignal.timeout(Math.max(1, left())) });
       const body = (await res.json().catch(() => null)) as (StatusResponse & { error?: { code: string; message: string } }) | null;
       if (res.status === 403 && body?.error?.code === "admin_disabled")
         throw new Error("The Worker has no EMBER_ADMIN_TOKEN: deploy with EMBER_ADMIN_TOKEN set (it is uploaded as a secret) or set the secret by hand.");
@@ -112,7 +113,7 @@ export async function waitForShards(o: WaitOptions): Promise<ShardStatus[]> {
         // What an older version refused says nothing of this one.
         const refused = body.shards.filter((s) => s.migrationError && !behind.has(s));
         if (refused.length) throw new MigrationRefusedError(refused);
-        if (!behind.size && body.shards.every((s) => s.ready)) {
+        if (!behind.size && body.shards.every((s) => s.ready) && left() > 0) {
           log(`  shards ready: ${body.shards.map((s) => s.shard).join(", ")}`);
           return body.shards;
         }
@@ -124,9 +125,7 @@ export async function waitForShards(o: WaitOptions): Promise<ShardStatus[]> {
     }
     if (line !== last) log(`  ${line}`);
     last = line;
-    if (now() >= deadline) {
-      throw new Error(`Timed out waiting for shards (${shards.join(", ")}): ${lastShards || line}`);
-    }
-    await sleep(o.intervalMs ?? 2000);
+    if (left() > 0) await sleep(Math.min(o.intervalMs ?? 2000, left()));
+    if (left() <= 0) throw new Error(`Timed out waiting for shards (${shards.join(", ")}): ${lastShards || line}`);
   }
 }

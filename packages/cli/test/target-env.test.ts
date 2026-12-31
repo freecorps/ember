@@ -21,6 +21,7 @@ beforeEach(() => {
   process.chdir(dir);
   asked.length = 0;
   sent.clear();
+  for (const k of Object.keys(process.env)) if (k.startsWith("EMBER_ADMIN_TOKEN__")) vi.stubEnv(k, undefined);
   vi.stubEnv("EMBER_ADMIN_TOKEN", "admin");
   vi.stubEnv("CLOUDFLARE_ACCOUNT_ID", "acct");
   vi.stubEnv("CLOUDFLARE_API_TOKEN", "token");
@@ -118,6 +119,14 @@ it("the variable with the environment's name wins over EMBER_ADMIN_TOKEN, in eve
   environments("prod");
   expect(await tokens(["restore", "--shard", "org:a", "--to=-2h", "--yes", "--url", APP])).toEqual(["Bearer admin"]);
   expect(await tokens(["restore", "--shard", "org:a", "--to=-2h", "--yes", "--env", "prod", "--url", APP])).toEqual(["Bearer live"]);
+});
+
+it("shards directory status --quarantine reads the registry alone, and needs no admin token", async () => {
+  environments("prod");
+  vi.stubEnv("EMBER_ADMIN_TOKEN", undefined);
+  expect(await stopped(["shards", "directory", "status", "--quarantine"])).not.toContain("EMBER_ADMIN_TOKEN");
+  expect(asked.join("\n")).toContain("/d1/database");
+  expect(await stopped(["shards", "directory", "status", "--url", APP])).toContain("set EMBER_ADMIN_TOKEN");
 });
 
 it("a name that no environment can have takes no other's variable: eu_west is not eu-west", async () => {
