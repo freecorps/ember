@@ -175,7 +175,7 @@ describe("a shard left out of the scrub", () => {
     const warn = vi.mocked(console.warn);
     warn.mockClear();
     await w.archiveAll("org:lost");
-    expect(warn.mock.calls.flat()).toEqual(["audit: org:lost holds back 1 old row(s) of mail (title): the archives were scrubbed of that. They stay in its log until mail is purged of it in this shard; if it was purged before, purge it again"]);
+    expect(warn.mock.calls.flat()).toEqual(["audit: org:lost holds back 1 old row(s) of mail (title): the archives were scrubbed of that. They stay in its log until this shard gets the same purge of mail (mode and fields), also if it was purged before"]);
   });
 
   test("only what the scrub took out is held: not a row without it, nor one recorded after (a shard made later, a table decrypted since)", async () => {

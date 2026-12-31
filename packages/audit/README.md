@@ -92,9 +92,11 @@ auditTriggers(components.audit, { tables: { messages: true, outbox: e2eeAuditRed
 > **A shard that you missed** writes none of it back. The scrub first marks the table in one small object of the bucket,
 > `audit-scrubbed/<prefix>.json`, and every shard's archiver reads it: a row that still has what the scrub took out (one
 > of `fields`, a `_bi_*` or an envelope, recorded before the scrub or within an hour of it; after a `"delete"` without
-> `fields`, every row recorded before it) stays in the shard's log. The other rows are archived as ever. The dashboard shows how many rows are held back and of which tables, and the run logs
-> it. Purge that shard, and its next archive run writes them. Do not delete the marks object; a lifecycle rule for
-> `audit/` does not reach it. When it cannot be read, nothing is archived until the next run.
+> `fields`, every row recorded before it) stays in the shard's log. The other rows are archived as ever. The dashboard shows
+> how many rows are held back and of which tables, and the run logs it. Give that shard the same purge: its next archive run
+> writes the rows that are left. After a `"delete"` without `fields`, a shard that was purged holds the rows that it recorded
+> between its purge and the scrub too, until it gets that purge once more. Do not delete the marks object; a lifecycle rule
+> for `audit/` does not reach it. When it cannot be read, nothing is archived until the next run.
 >
 > The mark of a field never expires. If the table's encrypted fields change, old rows that hold a field of an earlier
 > scrub stay held until a purge that names it too: `purgeTable` with the old fields and the new ones. A value stored as

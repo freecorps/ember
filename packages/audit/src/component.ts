@@ -405,7 +405,7 @@ async function archiveOnce(ctx: ActCtx): Promise<ArchiveRunResult> {
       if (!(await ctx.runMutation(holdRef, { id: batch._id, ids: back.map((r) => r._id), gen }))) continue;
       held += back.length;
       for (const t of new Set(back.map((r) => r.table)))
-        console.warn(`audit: ${ctx.shard} holds back ${back.filter((r) => r.table === t).length} old row(s) of ${t} (${scrubbedOf(marks, t)}): the archives were scrubbed of that. They stay in its log until ${t} is purged of it in this shard; if it was purged before, purge it again`);
+        console.warn(`audit: ${ctx.shard} holds back ${back.filter((r) => r.table === t).length} old row(s) of ${t} (${scrubbedOf(marks, t)}): the archives were scrubbed of that. They stay in its log until this shard gets the same purge of ${t} (mode and fields), also if it was purged before`);
     }
     const rows = back.length ? read.rows.filter((r) => !back.includes(r)) : read.rows;
     /** The batch's rows left; with none (all held back) a tombstone takes the key, so no slower run can write them there. */
