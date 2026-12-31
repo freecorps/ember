@@ -2091,7 +2091,8 @@ export class EmberClient {
 
   /** What the source failed with may ask for a wait. (Of two questions that overlapped, the longest one stands.) */
   private limit(error: unknown, fresh: boolean): void {
-    const ms = isRateLimited(error) ? Math.min(MAX_SOURCE_WAIT_MS, Number(error.data?.retryAfterMs)) : 0;
+    // (Whole ms, as timers and the clock are: "10.0005" seconds would end after a timer for them.)
+    const ms = isRateLimited(error) ? Math.min(MAX_SOURCE_WAIT_MS, Math.ceil(Number(error.data?.retryAfterMs))) : 0;
     const left = this.sourceWait();
     fresh ||= left > 0 && this.limited!.fresh;
     if (ms > left) this.limited = { until: Date.now() + ms, ms, error, fresh };
@@ -2107,7 +2108,12 @@ export class EmberClient {
     }
   }
 
-  /** How long the source is not to be asked yet. */
+  /**
+   * How long the source is not to be asked yet. Whoever is turned away meanwhile, or given the token there is, does not ask
+   * again. So while it is `limited` and somebody needs another token, there is a timer for the end of the wait
+   * (`refreshTimer`, or the `retryTimer` of a socket that has none), or the question is owed (`refreshOwed`). A timer that
+   * wakes before that end (they do by a ms, and the clock may be set back) is set again for the rest: `askDue`, `retryIn`.
+   */
   private sourceWait(): number {
     if (!this.limited) return 0;
     const left = this.limited.until - Date.now();
@@ -2130,10 +2136,19 @@ export class EmberClient {
     if (delay > 2 ** 31 - 1 || this.closed) return;
     this.refreshTimer = setTimeout(() => {
       this.refreshTimer = null;
-      // A retry waits for the network and the screen (`onConnectivity`).
-      if (this.refreshMisses && (this.hidden || !this.online)) this.refreshOwed = true;
-      else void this.reauthAll();
+      this.askDue();
     }, delay);
+  }
+
+  /** The source is to be asked now, unless it still said not to. */
+  private askDue(): void {
+    const rest = this.sourceWait();
+    if (rest) {
+      if (!this.refreshTimer) this.askLater(rest);
+    }
+    // A retry waits for the network and the screen (`onConnectivity`).
+    else if (this.refreshMisses && (this.hidden || !this.online)) this.refreshOwed = true;
+    else void this.reauthAll();
   }
 
   /** Fetch a token and send it on every open socket (`{t:"auth"}`; `token: null` when there is none: sign out). */
@@ -4389,20 +4404,31 @@ export class EmberClient {
       conn.attempt++;
     }
     // (Before the backoff, whose jitter spreads those who were refused together.)
-    delay += this.heldFor(conn);
-    conn.forSource = this.sourceWait() > 0 && !this.holds();
+    this.retryIn(conn, delay + this.heldFor(conn));
+    this.emitState();
+  }
+
+  private retryIn(conn: Conn, delay: number): void {
+    conn.forSource = this.tokenWait() > 0;
     conn.state = "waiting";
     this.clearTimer(conn, "retryTimer");
     conn.retryTimer = setTimeout(() => {
       conn.retryTimer = null;
-      void this.connect(conn);
+      // (Not for the Worker's wait: with the clock set back that one has no end of its own.)
+      const rest = this.tokenWait();
+      if (rest) this.retryIn(conn, rest);
+      else void this.connect(conn);
     }, delay);
-    this.emitState();
+  }
+
+  /** How long the source would have no token for a socket. */
+  private tokenWait(): number {
+    return this.holds() ? 0 : this.sourceWait();
   }
 
   /** How long the Worker would still refuse a socket, or the source would have no token for it. */
   private heldFor({ hold }: Conn): number {
-    return Math.max(hold ? Math.min(MAX_HOLD_MS, hold.until - Date.now()) : 0, this.holds() ? 0 : this.sourceWait());
+    return Math.max(hold ? Math.min(MAX_HOLD_MS, hold.until - Date.now()) : 0, this.tokenWait());
   }
 
   /**
@@ -4931,7 +4957,7 @@ export class EmberClient {
       this.online = true;
       if (this.refreshOwed && !this.hidden) {
         this.refreshOwed = false;
-        void this.reauthAll();
+        this.askDue();
       }
       for (const conn of this.conns.values()) {
         if (!this.needed(conn)) {
@@ -4952,13 +4978,7 @@ export class EmberClient {
           conn.quickRetry = true;
           continue;
         }
-        this.clearTimer(conn, "retryTimer");
-        conn.forSource = this.sourceWait() > 0 && !this.holds();
-        conn.state = "waiting";
-        conn.retryTimer = setTimeout(() => {
-          conn.retryTimer = null;
-          void this.connect(conn);
-        }, this.heldFor(conn) + this.spreadDelay());
+        this.retryIn(conn, this.heldFor(conn) + this.spreadDelay());
       }
       this.emitState();
     }

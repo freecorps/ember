@@ -401,6 +401,77 @@ describe("a rate limited token source", () => {
     s.c.close();
   });
 
+  describe("a timer that wakes before the end of the wait (#1168)", () => {
+    /** `during`: what happens 5 s into the wait. */
+    const early: Array<{ why: string; wait: number; during?: () => void; ms?: number }> = [
+      { why: "a header with a fraction", wait: 10.0005 },
+      { why: "the clock set back by less than the wait", wait: 10, during: () => vi.setSystemTime(Date.now() - 3 * S) },
+      { why: "timers that fire 1 ms early", wait: 10, ms: 1 },
+    ];
+    /** Timers of a second or more fire `ms` early. */
+    const hasten = (ms = 0) => {
+      const set = globalThis.setTimeout;
+      globalThis.setTimeout = Object.assign((fn: () => void, delay = 0) => set(fn, delay >= S ? Math.trunc(delay) - ms : delay), set) as typeof setTimeout;
+    };
+
+    it.each(early)("$why: a renewal is asked for again, and a session that is gone ends", async ({ wait, during, ms }) => {
+      hasten(ms);
+      const s = start(() => mint("ana"));
+      s.open();
+      await pass(S);
+      s.asked.length = 0;
+      s.answer = limited(wait);
+      await pass(274 * S);
+      expect(s.asked).toEqual([270]);
+      during?.();
+      s.answer = () => null;
+      await pass(10 * S);
+      expect([s.asked.length, s.auth.getSnapshot().status, s.value]).toEqual([2, "unauthenticated", null]);
+      s.c.close();
+    });
+
+    it.each(early)("$why: a socket that waits for the source does not open for nothing", async ({ wait, during, ms }) => {
+      hasten(ms);
+      const s = start(limited(wait), { backoff: { initialMs: 0, maxMs: 0 } });
+      let sockets = 0;
+      const Base = s.server.WebSocket;
+      (s.c as unknown as { WS: unknown }).WS = class {
+        constructor(url: string) {
+          sockets++;
+          return new Base(url);
+        }
+      };
+      s.open();
+      await pass(5 * S);
+      during?.();
+      s.answer = () => mint("ana");
+      const errors = s.errors.length;
+      await pass(10 * S);
+      expect([s.asked.length, s.value, sockets, s.errors.length - errors]).toEqual([2, "ana", 2, 0]);
+      s.c.close();
+    });
+
+    it("the clock set back as a hidden app owes the question: asked when the wait is over, not forgotten on the way back", async () => {
+      let tell!: (e: ConnectivityEvent) => void;
+      const s = start(() => mint("ana", 900), { connectivity: { subscribe: (emit) => ((tell = emit), () => {}) } });
+      s.open();
+      await pass(S);
+      s.asked.length = 0;
+      s.answer = limited(10);
+      await pass(870 * S);
+      tell("background");
+      await pass(10 * S);
+      vi.setSystemTime(Date.now() - 5 * S);
+      s.answer = () => null;
+      tell("foreground");
+      await pass(S);
+      expect(s.asked).toHaveLength(1);
+      await pass(10 * S);
+      expect([s.asked.length, s.auth.getSnapshot().status]).toEqual([2, "unauthenticated"]);
+      s.c.close();
+    });
+  });
+
   it("the device's clock set back does not make the wait longer", async () => {
     const s = start(limited(10));
     s.open();
