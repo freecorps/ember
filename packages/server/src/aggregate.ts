@@ -153,6 +153,52 @@ const asBytes = (x: unknown): Uint8Array => (x instanceof Uint8Array ? x : new U
 
 type Exec = (sql: string, ...params: SqlValue[]) => SqlRow[];
 
+// Half a surrogate pair does not come back from a TEXT column as it was written: it reads as U+FFFD (three of them on DO SQLite, one in
+// Node). A group is always that of the document *as it is read*, so the engine gives this module such documents only, and a reader's group
+// goes through `StoredValue`. Up to 0.13.5 the group of an insert was that of the text as given: such a group (a *twin* of the one its documents
+// read as) stays in the tables until a write of one of its documents, and `twinsOf` finds it.
+
+/** What reading `field` gives once `value` was written to it. */
+export type StoredValue = (field: string, value: unknown) => unknown;
+
+const REPLACEMENT = "\ufffd";
+const mayHaveTwin = (x: unknown): x is string => typeof x === "string" && x.includes(REPLACEMENT);
+/** One seek for each U+FFFD of a key, up to this many: a group with more is not looked for. */
+const TWIN_SEEKS = 64;
+
+/** The keys of `table` that begin with `head` and end with a text that was written with half a surrogate pair and reads as `values` (of `fields`). */
+function twinsOf(exec: Exec, table: string, head: Uint8Array, fields: readonly string[], values: readonly unknown[], stored: StoredValue): Uint8Array[] {
+  const key = encodeKey([...values]);
+  const out: Uint8Array[] = [];
+  let seeks = 0;
+  values.forEach((x, i) => {
+    if (!mayHaveTwin(x)) return;
+    for (let at = x.indexOf(REPLACEMENT); at >= 0 && seeks < TWIN_SEEKS; at = x.indexOf(REPLACEMENT, at + 1)) {
+      seeks++;
+      // The twin's first half pair is here: a key has it as ED A0 80 .. ED BF BF. (Without the end of the text, which is one byte.)
+      const same = concatBytes(head, encodeKey([...values.slice(0, i), x.slice(0, at)]).slice(0, -1));
+      for (const r of exec(`SELECT "key" FROM ${table} WHERE "key" >= ? AND "key" < ?`, concatBytes(same, Uint8Array.of(0xed, 0xa0)), concatBytes(same, Uint8Array.of(0xee)))) {
+        const twin = asBytes(r.key);
+        const parts = decodeKey(twin.slice(head.length));
+        if (parts.length === fields.length && compareBytes(encodeKey(parts.map((p, n) => stored(fields[n]!, p))), key) === 0) out.push(twin);
+      }
+    }
+  });
+  return out;
+}
+
+/** `from`, another group's value, into `into`. */
+function addValue(spec: AggregateSpec, into: AggregateValue, from: AggregateValue): void {
+  into.count += from.count;
+  addSums(spec.config.sum, into, from.sum as Doc, 1);
+  for (const [k, sign] of [["min", -1], ["max", 1]] as const) {
+    for (const f of spec.config[k]) {
+      const x = from[k][f];
+      if (x !== null && x !== undefined && (into[k][f] === null || compareValues(x, into[k][f]) * sign > 0)) into[k][f] = x;
+    }
+  }
+}
+
 /** What maintaining one aggregate needs, worked out once per spec (not per document change). */
 type Plan = {
   name: string;
@@ -176,6 +222,7 @@ export class AggregateMaintainer {
     private readonly table: string,
     private readonly document: ObjectShape,
     private readonly onChange?: (spec: AggregateSpec, key: Uint8Array, before: AggregateValue | null, after: AggregateValue | null) => void,
+    private readonly stored: StoredValue = (_, x) => x,
   ) {}
 
   private plans = new Map<AggregateSpec, Plan>();
@@ -204,8 +251,11 @@ export class AggregateMaintainer {
     // A patch that leaves the group (same primitives: same key bytes) and the contributed values alone: nothing to
     // encode, read or write. Non-primitive group values go through the key comparison below.
     if (before && after && spec.fields.every((f) => Object.is(fieldOf(before, f), fieldOf(after, f))) && sameContribution(plan, before, after)) return;
-    const kb = before && encodeKey(spec.fields.map((f) => fieldOf(before, f)));
-    const ka = after && encodeKey(spec.fields.map((f) => fieldOf(after, f)));
+    const gb = before && spec.fields.map((f) => fieldOf(before, f));
+    const ga = after && spec.fields.map((f) => fieldOf(after, f));
+    const kb = gb && encodeKey(gb);
+    const ka = ga && encodeKey(ga);
+    if (gb?.some(mayHaveTwin)) this.takeTwins(spec, plan, kb!, gb);
     if (kb && ka && compareBytes(kb, ka) === 0) {
       if (sameContribution(plan, before!, after!)) return;
       // Same group, other values: one read, the deltas, one write (not a remove and an add of the whole document).
@@ -306,6 +356,28 @@ export class AggregateMaintainer {
     return true;
   }
 
+  /** Moves what the twins of the group hold (`twinsOf`) into it. */
+  private takeTwins(spec: AggregateSpec, plan: Plan, key: Uint8Array, group: readonly unknown[]): void {
+    for (const twin of twinsOf(this.exec, q(plan.name), new Uint8Array(0), spec.fields, group, this.stored)) {
+      const was = this.read(spec, twin)!;
+      const cur = this.read(spec, key);
+      const next = cur ? structuredCloneValue(cur) : emptyAggregate(spec, plan.int64Sums);
+      addValue(spec, next, was);
+      for (const field of plan.mmPrefix) {
+        const from = concatBytes(field, twin);
+        const range = [from, concatBytes(from, Uint8Array.of(0xff))] as const;
+        this.exec(
+          `INSERT INTO ${plan.mmTable} ("key", "n") SELECT CAST(? || substr("key", ?) AS BLOB), "n" FROM ${plan.mmTable} WHERE "key" > ? AND "key" < ? ON CONFLICT ("key") DO UPDATE SET "n" = "n" + excluded."n"`,
+          concatBytes(field, key), from.length + 1, ...range,
+        );
+        this.exec(`DELETE FROM ${plan.mmTable} WHERE "key" > ? AND "key" < ?`, ...range);
+      }
+      this.exec(`DELETE FROM ${q(plan.name)} WHERE "key" = ?`, twin);
+      this.onChange?.(spec, twin, was, null);
+      this.write(spec, plan.name, key, cur, next);
+    }
+  }
+
   private add(spec: AggregateSpec, plan: Plan, key: Uint8Array, doc: Doc, sign: 1 | -1): void {
     const { name } = plan;
     if (plan.countOnly) {
@@ -329,7 +401,7 @@ export class AggregateMaintainer {
         return;
       }
       const gone = this.exec(`DELETE FROM ${q(name)} WHERE "key" = ? RETURNING "count"`, key)[0];
-      this.onChange?.(spec, key, gone ? countOnlyValue(Number(gone.count)) : null, null);
+      if (gone) this.onChange?.(spec, key, countOnlyValue(Number(gone.count)), null);
       return;
     }
     const cur = this.read(spec, key);
@@ -367,6 +439,14 @@ export class AggregateMaintainer {
       x = Object.is(x, -0) ? 0 : -0;
       out = takeOut(concatBytes(prefix, encodeKey([x])));
     }
+    // The same of a text written with half a surrogate pair (`twinsOf`).
+    if (out === "none" && mayHaveTwin(x)) {
+      const twin = twinsOf(this.exec, mmTable, prefix, [f], [x], this.stored)[0];
+      if (twin) {
+        x = decodeKey(twin.slice(prefix.length))[0];
+        out = takeOut(twin);
+      }
+    }
     if (out === "copies left" || !seek) return;
     const first = (dir: "ASC" | "DESC"): unknown => {
       const r = this.exec(`SELECT "key" FROM ${mmTable} WHERE "key" > ? AND "key" < ? ORDER BY "key" ${dir} LIMIT 1`, prefix, concatBytes(prefix, Uint8Array.of(0xff)))[0];
@@ -381,7 +461,7 @@ export class AggregateMaintainer {
   private write(spec: AggregateSpec, name: string, key: Uint8Array, cur: AggregateValue | null, next: AggregateValue): void {
     if (next.count <= 0) {
       this.exec(`DELETE FROM ${q(name)} WHERE "key" = ?`, key);
-      this.onChange?.(spec, key, cur, null);
+      if (cur) this.onChange?.(spec, key, cur, null);
     } else {
       this.exec(
         `INSERT INTO ${q(name)} ("key", "count", "v") VALUES (?, ?, ?) ON CONFLICT ("key") DO UPDATE SET "count" = excluded."count", "v" = excluded."v"`,
@@ -451,6 +531,7 @@ export interface AggregateReadEnv {
   table: string;
   spec: AggregateSpec;
   document: ObjectShape;
+  stored: StoredValue;
 }
 
 type RangeOp = { op: "eq" | "gt" | "gte" | "lt" | "lte"; field: string; value: unknown };
@@ -463,17 +544,22 @@ export function aggregateReader(env: AggregateReadEnv) {
   const record = (lo: Uint8Array, hi: Uint8Array) => readSet?.push({ table: pseudo, index: AGGREGATE_INDEX, lo, hi, kind: "db" });
   return {
     get(group: unknown[]): AggregateValue {
-      const key = encodeKey(checkGroup(spec, table, group));
+      const values = checkGroup(spec, table, group).map((x, i) => env.stored(spec.fields[i]!, x));
+      const key = encodeKey(values);
       record(key, concatBytes(key, Uint8Array.of(0)));
-      const row = exec(`SELECT "count", "v" FROM ${q(pseudo)} WHERE "key" = ?`, key)[0];
-      return row ? decodeRow(row) : emptyAggregate(spec, int64);
+      const read = (k: Uint8Array) => exec(`SELECT "count", "v" FROM ${q(pseudo)} WHERE "key" = ?`, k)[0];
+      const row = read(key);
+      const value = row ? decodeRow(row) : emptyAggregate(spec, int64);
+      // (The write that takes a twin into its group changes the group too: its key is all that has to be recorded.)
+      if (values.some(mayHaveTwin)) for (const twin of twinsOf(exec, q(pseudo), new Uint8Array(0), spec.fields, values, env.stored)) addValue(spec, value, decodeRow(read(twin)!));
+      return value;
     },
     range(build?: (q: any) => unknown, opts: AggregateRangeOptions = {}): AggregateRow[] {
       const ops: RangeOp[] = [];
       const b: any = {};
       for (const op of ["eq", "gt", "gte", "lt", "lte"] as const) {
         b[op] = (field: string, value: unknown) => {
-          ops.push({ op, field, value });
+          ops.push({ op, field, value: env.stored(field, value) });
           return b;
         };
       }

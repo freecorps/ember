@@ -3,6 +3,7 @@
 
 import { describe, expect, test } from "vitest";
 import { compareValues, encodeKey } from "@freecorps/ember-values";
+import { AggregateMaintainer, aggregatesOf } from "../src/aggregate.ts";
 import { createNodeSqliteDriver } from "../src/testing.ts";
 import {
   createEngine,
@@ -323,6 +324,113 @@ describe("aggregates: migration backfill", () => {
       tx((db) => db.delete(five));
       expect(per().min.amount).toBe(9);
       expect(entries()).toBe(1);
+    });
+  });
+
+  describe("text with half a surrogate pair, which is read back as another text", () => {
+    const texts = defineSchema({
+      tables: {
+        t: defineTable({ s: v.string(), n: v.number(), tag: v.optional(v.string()), o: v.optional(v.object({ s: v.string() })) })
+          .index("by_s", ["s"])
+          .aggregate("count", { by: ["s"] })
+          .aggregate("all", { by: ["s", "o.s"], sum: ["n"], min: ["tag"], max: ["n", "tag"] }),
+      },
+    });
+    const start = () => {
+      const s = fresh({ schema: texts });
+      const agg = (name: string, group: unknown[]) => s.run((db: any) => db.aggregate("t", name).get(group)).value as any;
+      const rows = () => ["t__count", "t__all", "t__all__mm"].map((x) => Number(s.sql(`SELECT count(*) AS n FROM "${x}"`)[0]!.n));
+      return { ...s, agg, rows };
+    };
+    /** What 0.13.5 left in the aggregates for these documents: their groups are of the text as it was given. */
+    const asBefore = (s: ReturnType<typeof start>, docs: Record<string, unknown>[]) => {
+      for (const x of ["t__count", "t__all", "t__all__mm"]) s.driver.exec(`DELETE FROM "${x}"`);
+      const m = new AggregateMaintainer((sql, ...p) => s.driver.exec(sql, ...p).rows, "t", s.engine.manifest.tables.t!.document);
+      for (const spec of aggregatesOf(s.engine.manifest.tables.t!)) for (const d of docs) m.apply(spec, null, { _id: "x", _creationTime: 1, ...d } as any);
+    };
+
+    test.each(["patch", "replace", "delete"])("%s takes the document out of its group", (how) => {
+      const s = start();
+      const id = s.insert("t", { s: "a\ud800", n: 1, tag: "\udc00", o: { s: "x\ud800" } });
+      const read = s.run((db) => db.get(id as any)).value as any;
+      expect(s.agg("count", ["a\ud800"]).count).toBe(1);
+      expect(s.agg("count", [read.s]).count).toBe(1);
+      // (A field without a column of its own is stored as JSON, and comes back as it was.)
+      expect(s.agg("all", [read.s, "x\ud800"])).toMatchObject({ count: 1, sum: { n: 1 }, max: { tag: read.tag } });
+      expect(s.agg("all", [read.s, "x\ufffd"]).count).toBe(0);
+      expect(s.run((db: any) => db.aggregate("t", "all").range((q: any) => q.eq("s", "a\ud800"))).value).toMatchObject([{ group: [read.s, "x\ud800"], count: 1 }]);
+      if (how === "delete") s.del(id);
+      else s.tx((db: any) => db[how](id, { s: "b", n: 1 }));
+      expect(s.agg("count", ["a\ud800"]).count).toBe(0);
+      expect(s.agg("count", ["b"]).count).toBe(how === "delete" ? 0 : 1);
+      if (how !== "delete") s.del(id);
+      expect(s.rows()).toEqual([0, 0, 0]);
+    });
+
+    test.each(["patch", "delete"])("%s, of a document that 0.13.5 wrote", (how) => {
+      const s = start();
+      const doc = { s: "a\ud800", n: 1, tag: "\udc00" };
+      const id = s.insert("t", doc);
+      asBefore(s, [doc]);
+      expect(s.agg("count", ["a\ud800"]).count).toBe(1);
+      expect(s.agg("all", ["a\ud800", undefined])).toMatchObject({ count: 1, sum: { n: 1 }, max: { n: 1 } });
+      if (how === "delete") s.del(id);
+      else s.patch(id, { s: "b", tag: undefined });
+      expect(s.agg("count", ["a\ud800"]).count).toBe(0);
+      expect(s.rows()).toEqual(how === "delete" ? [0, 0, 0] : [1, 1, 1]);
+    });
+
+    test("a value that 0.13.5 wrote leaves min and max with its document", () => {
+      const s = start();
+      const docs = [{ s: "a", n: 1, tag: "z\ud800" }, { s: "a", n: 2, tag: "b" }];
+      const [id] = docs.map((d) => s.insert("t", d));
+      asBefore(s, docs);
+      s.del(id!);
+      expect(s.agg("all", ["a", undefined])).toMatchObject({ count: 1, min: { tag: "b" }, max: { tag: "b" } });
+    });
+
+    test("a document whose group is in no row can be deleted", () => {
+      const s = start();
+      const id = s.insert("t", { s: "a\ufffd", n: 1 });
+      s.driver.exec(`DELETE FROM "t__count"`);
+      s.driver.exec(`DELETE FROM "t__all"`);
+      s.del(id);
+      expect(s.run((db: any) => db.query("t").collect()).value).toEqual([]);
+    });
+
+    test.each([["new documents", false], ["documents of 0.13.5 and new ones", true]])("random writes over %s always equal a recomputation", (_, older) => {
+      const TEXTS = ["a", "a\ufffd", "a\ud800", "a\ud801", "\ud800\udc00", "\ud800\ud800", "\ufffd\ud801", "\ufffd\ufffd", "a\udc00b", ""];
+      const flat = (x: unknown) => JSON.parse(JSON.stringify(x ?? null).replace(/\\ud[89a-f]../g, "\ufffd"));
+      for (let seed = 1; seed <= 12; seed++) {
+        const r = prng(seed);
+        const pick = () => TEXTS[Math.floor(r() * TEXTS.length)]!;
+        const doc = () => ({ s: pick(), n: Math.floor(r() * 5), ...(r() < 0.7 ? { tag: pick() } : {}) });
+        const s = start();
+        const old = Array.from({ length: 8 }, doc);
+        const ids = old.map((d) => s.insert("t", d));
+        if (older) asBefore(s, old);
+        const check = (step: number) => {
+          const docs = (s.run((db: any) => db.query("t").collect()).value as any[]).map((d) => ({ ...d, "o.s": undefined }));
+          for (const g of oracle(docs, ["s", "o.s"], ["n"], ["tag"], ["n", "tag"])) {
+            const { group, ...want } = g;
+            const got = s.agg("all", group);
+            // The least and greatest of the texts that 0.13.5 wrote are those of the texts as they were given, whose order is another.
+            if (older) for (const x of [got, want]) delete x.min.tag, delete x.max.tag;
+            expect(flat(got), `seed ${seed}, step ${step}, ${JSON.stringify(group)}`).toEqual(flat(want));
+            expect(s.agg("count", [group[0]]).count, `seed ${seed}, step ${step}`).toBe(want.count);
+          }
+        };
+        check(0);
+        for (let i = 1; i <= 25; i++) {
+          const at = Math.floor(r() * ids.length);
+          if (r() < 0.3 || !ids.length) ids.push(s.insert("t", doc()));
+          else if (r() < 0.3) s.del(ids.splice(at, 1)[0]!);
+          else s.patch(ids[at]!, r() < 0.5 ? { s: pick() } : doc());
+          check(i);
+        }
+        for (const id of ids) s.del(id);
+        expect(s.rows(), `seed ${seed}: nothing is left`).toEqual([0, 0, 0]);
+      }
     });
   });
 
