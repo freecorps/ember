@@ -947,6 +947,25 @@ describe("ctx.blobs and the URLs", () => {
   });
 });
 
+it("deleteInUse allow: a client that comes back with a value that has a body's URL in it gets a new one", async () => {
+  createEmberWorker({ ...app, app: defineApp({ storage: { fileIds: "unique", deleteInUse: "allow" } }) });
+  try {
+    const shard = fresh();
+    const { id } = await save(shard);
+    const ask = async (fn: string, resume?: object) =>
+      (await (await fetch("/api/query", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ fn: `t:${fn}`, args: { id }, shard, resume }) })).json()) as { version: number; epoch: string; ik: string; unchanged?: boolean; value?: string };
+    const back = async (fn: string) => {
+      const { version, epoch, ik } = await ask(fn);
+      return ask(fn, { version, epoch, ik });
+    };
+    expect(await back("get")).toMatchObject({ unchanged: true });
+    const again = await back("url");
+    expect([again.unchanged, again.value]).toEqual([undefined, expect.stringMatching(/^\/api\/storage\/blob\?/)]);
+  } finally {
+    createEmberWorker(app);
+  }
+});
+
 describe("how long a body stays", () => {
   const { files: _f, ...plain } = app;
   const HOUR = 3_600_000;

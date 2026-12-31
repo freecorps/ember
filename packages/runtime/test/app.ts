@@ -537,6 +537,7 @@ const files = {
   removeBoth: mutation({ args: { id: v.id("photos") }, handler: (ctx: M, { id }: any) => (ctx.storage.delete((ctx.db.get(id) as any).file), ctx.db.delete(id)) }),
   /** `files:meta`, through a nested query, whose result others may share. */
   nestedMeta: query({ args: { id: v.string(), who: v.string() }, handler: (ctx: Q, { id }: any) => ctx.runQuery("files:meta" as any, { id } as any) }),
+  nestedUrl: query({ args: { id: v.id("photos"), who: v.string() }, handler: (ctx: Q, { id }: any) => ctx.runQuery("files:url" as any, { id } as any) }),
   storedOf: mutation({ args: { sha: v.string() }, handler: (ctx: M, { sha }: any) => ctx.storage.stored(sha) }),
   store: action({ args: { text: v.string(), contentType: v.string() }, handler: async (ctx: ActionCtx, { text, contentType }: { text: string; contentType: string }) => ctx.storage.store(text, { contentType }) }),
   parts: action({

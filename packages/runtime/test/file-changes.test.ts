@@ -1,13 +1,13 @@
 // A file changes with no write of the document that names it: its upload is confirmed or refused, or the collector takes it (#887). Whoever
 // is subscribed to a query that read it is told, a new query gets the new answer, and a client that comes back is not told that its own still holds.
 import { evictDurableObject, runInDurableObject, SELF } from "cloudflare:test";
-import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { defineApp, type UploadTicket } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
 import { FileChanges } from "../src/file-changes.ts";
 import type { ServerMessage } from "../src/protocol.ts";
-import type { Shard } from "../src/shard.ts";
-import { runAlarm } from "./alarms.ts";
+import { Shard } from "../src/shard.ts";
+import { alarmOver, runAlarm } from "./alarms.ts";
 import { api, type Client, connect, hello, is, shardStub, SOON } from "./helpers.ts";
 import { config } from "./worker.ts";
 
@@ -17,6 +17,7 @@ const RULES = { refuse: undefined, allow: defineApp({ storage: { fileIds: "uniqu
 /** (No file goes by itself while a test runs: `collect` ends its wait.) */
 const under = (rule: keyof typeof RULES) => setEmberConfig({ ...config, files: { ...config.files, gcGraceMs: 3_600_000 }, ...(RULES[rule] ? { app: RULES[rule] } : {}) } as never);
 afterAll(() => setEmberConfig(config));
+afterEach(() => void vi.useRealTimers());
 
 const call = async (kind: "mutation" | "query", shard: string, fn: string, args: unknown, more: object = {}) => {
   const { body } = await api(kind, { fn, args, shard, ...more });
@@ -130,7 +131,8 @@ describe.each(["refuse", "allow"] as const)("deleteInUse %s", (rule) => {
       const fresh = await leaveWith(shard, fn, args);
       await commit(shard);
       await evictDurableObject(shardStub(shard));
-      expect(await backWith(shard, fn, args, fresh)).toMatchObject({ unchanged: true });
+      // (One with a URL in it is sent whole with "allow", however new it is.)
+      expect((await backWith(shard, fn, args, fresh)).unchanged).toBe(rule === "allow" && after === URL ? undefined : true);
       expect((await backWith(shard, fn, args, held)).unchanged, "the older value, in a new instance").toBeUndefined();
     });
   });
@@ -146,6 +148,40 @@ describe.each(["refuse", "allow"] as const)("deleteInUse %s", (rule) => {
     const c = await subscribed(shard, "files:meta", { id });
     expect(await hits()).toBe(1);
     c.close();
+    // Also with a URL in it, whichever the rule: it was signed a moment ago.
+    const doc = await mutate(shard, "files:add", { title: "dog", file: id });
+    const { value } = await call("query", shard, "files:url", { id: doc }, { warm: true });
+    const d = await connect(shard);
+    await hello(d);
+    d.send({ t: "sub", qid: 1, fn: "files:url", args: { id: doc } });
+    expect((await d.waitFor<Snap>(is("snap", (m) => m.qid === 1), SOON.timeout)).value).toBe(value);
+    expect(await hits()).toBe(2);
+    d.close();
+  });
+
+  it("a client that was away for longer than a URL lives", async () => {
+    const shard = `org:changed-${rule}-ended`;
+    const id = await upload(shard);
+    const doc = await mutate(shard, "files:add", { title: "cat", file: id });
+    await ready(shard, id);
+    // (What the confirmation changed is then before the version that the client holds.)
+    await commit(shard);
+    const url = { id: doc };
+    const nested = (who: string) => ({ id: doc, who });
+    const { value: old, ...held } = await call("query", shard, "files:url", url).then(({ value, version, epoch, ik }) => ({ value, version, epoch, ik }));
+    const [meta, through] = [await leaveWith(shard, "files:meta", { id }), await leaveWith(shard, "files:nestedUrl", nested("a"))];
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 24 * 3_600_000 });
+    expect((await SELF.fetch(`http://ember${old}`)).status).toBe(403);
+    // What has no URL in it is as good as it was.
+    expect(await backWith(shard, "files:meta", { id }, meta)).toMatchObject({ unchanged: true });
+    // With "refuse" the rest is answered `unchanged`, as it always was: not what anybody wants, so nothing here asks for it.
+    if (rule === "refuse") return;
+    const again = await backWith(shard, "files:url", url, held);
+    expect(again.unchanged).toBeUndefined();
+    expect((await SELF.fetch(`http://ember${again.value}`)).status).not.toBe(403);
+    // Through a nested query too, also one whose result was there already.
+    await query(shard, "files:nestedUrl", nested("b"));
+    expect((await backWith(shard, "files:nestedUrl", nested("a"), through)).unchanged).toBeUndefined();
   });
 });
 
@@ -188,6 +224,43 @@ describe("who runs again, and what it costs", () => {
     expect(JSON.stringify(await told(c))).toContain("null");
     expect((await shardStub(shard).inspect()).stats.warmed).toBe(1);
     c.close();
+  });
+
+  it("a query that kills the shard in the collector's turn: the sockets go with the shard, so the next turn has nobody to run it for, and ends", async () => {
+    const shard = "org:changed-kills";
+    const id = await upload(shard);
+    await ready(shard, id);
+    const c = await subscribed(shard, "files:meta", { id });
+    const gone = new Promise((r) => c.ws.addEventListener("close", r));
+    await evictDurableObject(shardStub(shard));
+    type Inner = { shardName?: string; ctx: DurableObjectState; dormant: Map<string, unknown>; run(fn: string, ...a: unknown[]): unknown; filesGc(): Promise<number> };
+    const P = Shard.prototype as unknown as Inner;
+    const real = { run: P.run, filesGc: P.filesGc };
+    /** Who waited as each turn of the collector began, and what it took: a turn that was killed says nothing of that. */
+    const turns: Array<{ waited: number; took?: number }> = [];
+    let kills = 0;
+    P.run = function (this: Inner, fn, ...a) {
+      if (this.shardName === shard && fn === "files:meta" && turns.length) this.ctx.abort(`test: the query kills the shard (${++kills})`);
+      return real.run.call(this, fn, ...a);
+    };
+    P.filesGc = async function (this: Inner) {
+      if (this.shardName !== shard) return real.filesGc.call(this);
+      const turn: (typeof turns)[number] = { waited: this.dormant.size };
+      turns.push(turn);
+      return (turn.took = await real.filesGc.call(this));
+    };
+    try {
+      await inside(shard, async (_i, s) => {
+        s.storage.sql.exec("UPDATE _files SET zero_since = 1 WHERE id = ?", id);
+        await s.storage.setAlarm(Date.now());
+      });
+      await gone;
+      await expect.poll(() => turns.some((t) => t.took !== undefined), { timeout: 20_000 }).toBe(true);
+      await inside(shard, alarmOver);
+      expect([turns, kills]).toEqual([[{ waited: 1 }, { waited: 0, took: 1 }], 1]);
+    } finally {
+      Object.assign(P, real);
+    }
   });
 
   it("the app's endpoint: a page that shows an upload which its client confirms", async () => {

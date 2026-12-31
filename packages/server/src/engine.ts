@@ -71,7 +71,7 @@ import { QueryImpl, rowBytes, sqlPluginQuery, sqlScan, sqlValueBytes, type Query
 import type { AnyDataModel, PrivateSql, SchemaDefinition, SchemaManifest } from "./schema.ts";
 import { makeSqlReader, SqlCache } from "./sqlQuery.ts";
 import { pushFilter, type PushedFilter } from "./pushdown.ts";
-import type { AuthCtx, Doc, FilterExpr, Identity, Job, ReadSet, RowChange } from "./types.ts";
+import type { AuthCtx, Doc, FilterExpr, Identity, Job, ReadSet, ReadSetEntry, RowChange } from "./types.ts";
 import { checkAccess, resolveReference, scopesOf, TABLE_SEP, type ComponentScopes, type Scope } from "./components.ts";
 import { isRuntimeFunction, runtimeFunctionError } from "./runtime-names.ts";
 import { deterministicSection } from "./env.ts";
@@ -710,6 +710,9 @@ class BatchItemFailed extends Error {
     super("batch item failed");
   }
 }
+
+/** That a query read a file or a body: its row of `_files`. */
+const fileRead = (id: string): ReadSetEntry => ({ table: FILES_TABLE, index: "by_id", ...pointRange([id]), kind: "db" });
 
 export function createEngine(options: CreateEngineOptions): Engine {
   return new EngineImpl(options);
@@ -2503,7 +2506,10 @@ class EngineImpl implements Engine {
     return {
       url: (ref, o) => {
         alive(st.tx);
-        return new BlobBodies(st.tx.exec, this.storageOpts).url(ref, o, st.now);
+        const url = new BlobBodies(st.tx.exec, this.storageOpts).url(ref, o, st.now);
+        // A body never changes, so nobody has to be told. With "allow", though, a value with a URL is not confirmed to a client that comes back.
+        if (url !== null && this.storageOpts.deleteInUse === "allow") st.tx.readSet?.push({ ...fileRead(ref.id), signed: true });
+        return url;
       },
     };
   }
@@ -2514,19 +2520,21 @@ class EngineImpl implements Engine {
    * job is. Each file, and not only those that wait for their upload: any may be let go later, and collected (`FileStoreOptions.onChange`).
    */
   private storageReader(files: () => FileStore, tx: TxState, touched: Set<string> | undefined, now: number): StorageReader {
-    const read = <T>(id: string, of: (store: FileStore) => T | null): T | null => {
-      if (typeof id === "string") {
-        touched?.add(FILES_TABLE);
-        if (tx.readSet) {
-          const k = docKey({ _id: id } as Doc, ["_id"]);
-          tx.readSet.push({ table: FILES_TABLE, index: "by_id", lo: k, hi: Uint8Array.from([...k, 0]), kind: "db" });
-        }
-      }
-      return of(files());
+    const read = (id: string): ReadSetEntry | undefined => {
+      if (typeof id !== "string") return undefined;
+      touched?.add(FILES_TABLE);
+      const entry = tx.readSet ? fileRead(id) : undefined;
+      if (entry) tx.readSet!.push(entry);
+      return entry;
     };
     return {
-      getUrl: (id, o) => read(id, (store) => store.getUrl(id, o ?? {}, now)),
-      getMetadata: (id) => read(id, (store) => store.getMetadata(id)),
+      getUrl: (id, o) => {
+        const entry = read(id);
+        const url = files().getUrl(id, o ?? {}, now);
+        if (entry && url !== null) entry.signed = true;
+        return url;
+      },
+      getMetadata: (id) => (read(id), files().getMetadata(id)),
     };
   }
 
