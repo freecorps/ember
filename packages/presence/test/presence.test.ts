@@ -1,7 +1,8 @@
 // Presence over the client's fake server (feature "ephemeral"): members, typing (with expiry), throttled cursors,
 // late joiners, and the payload validators the shard checks.
 import { EmberClient } from "@freecorps/ember-client";
-import { FakeEmberServer } from "@freecorps/ember-client/testing";
+import { multiTab } from "@freecorps/ember-client/multitab";
+import { FakeBrowser, FakeEmberServer } from "@freecorps/ember-client/testing";
 import { checkChannelValue, defineApp } from "@freecorps/ember-server";
 import { v } from "@freecorps/ember-values";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -207,6 +208,20 @@ describe("Presence", () => {
       expect(b.cursors()[0]).toMatchObject({ key: a3.key });
     });
 
+    it("another user on a member's socket: what the one before had there goes, though nobody says so", async () => {
+      const { server, client, presence } = setup();
+      const ca = client("ana");
+      const b = presence(client("bia"));
+      const ch = ca.channel("room:1");
+      await until(() => b.members().length === 2);
+      ch.publish({ k: "cursor", key: "k", at });
+      ch.publish({ k: "typing", key: "k", on: true });
+      await until(() => b.cursors().length === 1 && b.typing().length === 1);
+      ca.setAuth(() => "user:eve");
+      await until(() => b.members().some((m) => m.user === "eve"));
+      expect([b.cursors(), b.typing(), server.history.length]).toEqual([[], [], 2]);
+    });
+
     it("the last one closed meanwhile leaves the room, and is not in it again to say so", async () => {
       const { client, presence, pubs } = setup();
       const ca = client("ana");
@@ -223,5 +238,29 @@ describe("Presence", () => {
       await new Promise((r) => setTimeout(r, 30));
       expect([b.members().length, pubs().length]).toEqual([1, before]);
     });
+  });
+
+  // Real time, with limits that no slow machine passes (the hub's own timers: `packages/client/test/channels.test.ts`).
+  it("a tab that crashes while another shares its member (`multiTab`): its cursor goes, the other's stays (#808)", async () => {
+    const { server, client } = setup();
+    const browser = new FakeBrowser();
+    const tab = () => {
+      const t = browser.tab();
+      const c = new EmberClient({ url: "https://ember.test", WebSocket: server.WebSocket, fetch: server.fetch, connectivity: null, heartbeat: false, defaultShard: "room:1", auth: () => "user:ana", multiTab: multiTab({ locks: t.locks, BroadcastChannel: t.BroadcastChannel, lifecycle: false, openTimeoutMs: 60_000, clientIdTimeoutMs: 100 }) });
+      open.push(c);
+      return { t, c };
+    };
+    const one = tab();
+    await until(() => one.c.tabRole === "leader");
+    const two = tab();
+    const [p1, p2, w] = [one.c, two.c, client("bia")].map((c) => new Presence(c, "room:1", { cursorThrottleMs: 0 }));
+    open.push(p1!, p2!, w!);
+    await until(() => [p1, p2, w].every((p) => p!.status() === "joined") && w!.members().length === 2);
+    p1!.moveCursor({ x: 1, y: 1 });
+    p2!.moveCursor({ x: 2, y: 2 });
+    await until(() => w!.cursors().length === 2 && p1!.cursors().length === 1);
+    two.t.crash();
+    await until(() => w!.cursors().length === 1 && p1!.cursors().length === 0);
+    expect([w!.cursors()[0]!.key, w!.members().length]).toEqual([p1!.key, 2]);
   });
 });

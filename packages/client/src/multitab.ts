@@ -45,6 +45,11 @@
 // answered `unchanged` to the first tab's `resume`, a diff it could not apply) and the tab's resume does not fit, the
 // tab's subscription goes to the shard on its own, as without sharing.
 //
+// Channels (feature "ephemeral"). The shared socket is one member for every tab in the channel, so the shard tells nobody
+// that one of them left. What the others are to hear then (`Channel.lastWord`: "my cursor is gone") a tab gives the
+// leader beforehand (`last`), which publishes it when the tab is gone, also a crashed one. Tabs of an older and a newer
+// build share a browser: the leader says in `ready` that it takes `last` (`LAST_WORDS`), and a tab sends none otherwise.
+//
 // The leader's own tab talks to it in-process (a microtask), not over the BroadcastChannel loopback.
 //
 // Qids are rewritten per virtual socket (`<vid>~<qid>`) on the shared socket and routed back, so nothing sent for a
@@ -74,7 +79,7 @@
 import type { WebSocketConstructor, WebSocketLike } from "./client.ts";
 import { CHANNEL_KEEPALIVE_MS } from "./channels.ts";
 import { jwtPayload, tokenEnd } from "./jwt.ts";
-import { MAX_BATCH_BYTES, MAX_BATCH_MESSAGES, PING, PONG } from "./protocol.ts";
+import { LAST_WORDS, MAX_BATCH_BYTES, MAX_BATCH_MESSAGES, PING, PONG } from "./protocol.ts";
 import { FrameQueue } from "./zframe.ts";
 
 /** The part of `navigator.locks` (Web Locks API) used here. */
@@ -797,6 +802,8 @@ interface GroupChan {
   joined: { self: string; members: Map<string, Record<string, unknown>> } | null;
   /** The member state the shard holds (JSON, from its last `joined`; undefined: none): never one it has not accepted. */
   state: string | undefined;
+  /** What to publish for a tab that is in once it is gone and others are not (`last`). */
+  words: Map<Member, unknown[]>;
 }
 
 /**
@@ -810,6 +817,8 @@ interface ChanRef {
   ch: string;
   c: GroupChan;
   msg?: Record<string, unknown>;
+  /** `msg` is the last word of `m`, which is gone. */
+  last?: true;
   tabRef?: number | undefined;
   /** True when this in-flight `join` carries no `state` (another stateless `join` can coalesce onto it). */
   stateless?: boolean;
@@ -1119,24 +1128,55 @@ class Leader {
     const left: string[] = [];
     for (const mq of [...m.keyed.keys()]) this.leave(g, m, mq, left);
     // Out of its channels (the last tab out leaves it on the shard).
-    const leaves = [...m.chans].filter((ch) => this.leaveChan(g, m, ch));
+    const leaves: unknown[] = [];
+    for (const ch of m.chans) this.leaveChan(g, m, ch, leaves);
     m.chans.clear();
     if (g.closed) return;
     if (!g.members.size) return this.end(g, 1000, "no tabs left");
     if (unsub) this.unsubShared(g, [...m.subs, ...left]);
-    if (unsub && g.ready && leaves.length) this.flush(g, leaves.map((ch) => ({ t: "leave", ch })), g.batch);
+    if (unsub && g.ready && leaves.length) this.flush(g, leaves, g.batch);
     m.subs.clear();
   }
 
-  /** `m` out of a channel of its group: true when it was the last tab in it (the shard should hear `leave`). */
-  private leaveChan(g: Group, m: Member, ch: string): boolean {
+  /**
+   * `m` out of a channel of its group. `out` gets what the shard is to hear: `leave` when it was the last tab in it, else the
+   * tab's last words, as the member stays.
+   */
+  private leaveChan(g: Group, m: Member, ch: string, out: unknown[]): void {
     const c = g.chans.get(ch);
-    if (!c) return false;
+    if (!c) return;
+    const words = c.words.get(m);
+    c.words.delete(m);
     c.in.delete(m);
     c.waiting.delete(m);
-    if (c.in.size || c.waiting.size) return false;
+    if (c.in.size || c.waiting.size) {
+      for (const data of words ?? []) out.push(this.lastWord(g, m, ch, c, data));
+      return;
+    }
     g.chans.delete(ch);
-    return true;
+    out.push({ t: "leave", ch });
+  }
+
+  /** The `pub` of a last word of `m`: to the other tabs too, once the shard took it. */
+  private lastWord(g: Group, m: Member, ch: string, c: GroupChan, data: unknown): Record<string, unknown> {
+    return { t: "pub", ch, data, ref: this.chanRef(g, { m, ch, c, msg: this.relayOf(ch, c, data), last: true }) };
+  }
+
+  /** What the other tabs of the group get of a tab's `pub`. */
+  private relayOf(ch: string, c: GroupChan, data: unknown): Record<string, unknown> {
+    const self = c.joined?.self;
+    return { t: "msg", ch, from: self, user: (self !== undefined && c.joined?.members.get(self)?.user) || null, data };
+  }
+
+  /** The shard refused a last word because its tabs say too much at once: again a second later, unless it is not true any more. */
+  private lastWordLater(g: Group, { m, ch, c, msg }: ChanRef): void {
+    setTimeout(() => {
+      if (g.closed || g.chans.get(ch) !== c) return;
+      // (The tab is back with it, on another socket.)
+      const said = JSON.stringify(msg!.data);
+      for (const words of c.words.values()) if (words.some((w) => JSON.stringify(w) === said)) return;
+      this.flush(g, [this.lastWord(g, m, ch, c, msg!.data)], false);
+    }, 1_000);
   }
 
   /** The leader's own `joined` for a tab joining a channel the shared socket is already in. */
@@ -1536,6 +1576,12 @@ class Leader {
           this.chanFrame(m, g, msg, msg.ch, out, back);
           continue;
         }
+        case "last": {
+          // Never the shard's.
+          const c = typeof msg.ch === "string" ? g.chans.get(msg.ch) : undefined;
+          if (c?.in.has(m) && Array.isArray(msg.data)) c.words.set(m, msg.data);
+          continue;
+        }
         case "mut": {
           const a = { msg, own: m.auths };
           if (m.before.size) m.later.push(a);
@@ -1661,7 +1707,7 @@ class Leader {
     }
     if (msg.t === "join") {
       let c = g.chans.get(ch);
-      if (!c) g.chans.set(ch, (c = { in: new Set(), waiting: new Set(), joined: null, state: undefined }));
+      if (!c) g.chans.set(ch, (c = { in: new Set(), waiting: new Set(), joined: null, state: undefined, words: new Map() }));
       m.chans.add(ch);
       const state = "state" in msg ? JSON.stringify(msg.state) : undefined;
       // Answered here only when no other join of this channel is on its way to the shard: one in flight may still
@@ -1691,7 +1737,7 @@ class Leader {
     }
     if (msg.t === "leave") {
       if (!m.chans.delete(ch)) return;
-      if (this.leaveChan(g, m, ch)) out.push(msg);
+      this.leaveChan(g, m, ch, out);
       return;
     }
     const c = g.chans.get(ch);
@@ -1700,9 +1746,7 @@ class Leader {
       back.push(withRef({ t: "err", code: "not_joined", message: `join ${ch} before publishing to it`, ch }, tabRef));
       return;
     }
-    const user = c.joined.members.get(c.joined.self)?.user ?? null;
-    const relay = { t: "msg", ch, from: c.joined.self, user, data: msg.data };
-    out.push({ ...msg, ref: this.chanRef(g, { m, ch, c, msg: relay, tabRef }) });
+    out.push({ ...msg, ref: this.chanRef(g, { m, ch, c, msg: this.relayOf(ch, c, msg.data), tabRef }) });
   }
 
   private chanRef(g: Group, r: ChanRef): number {
@@ -1778,6 +1822,10 @@ class Leader {
         }
         return;
       default:
+        if (r?.last) {
+          if (msg.code === "rate_limited") this.lastWordLater(g, r);
+          return;
+        }
         if (r) {
           // This tab's own refusal (a `pub`, or a state update: the shared socket stays in, with the state it had).
           if (!r.m.chans.has(ch)) return;
@@ -1859,8 +1907,8 @@ class Leader {
       switch (msg.t) {
         case "ready": {
           if (g.ready) continue;
-          g.ready = msg;
           const features = Array.isArray(msg.features) ? msg.features : [];
+          g.ready = features.includes("ephemeral") ? { ...msg, features: [...features, LAST_WORDS] } : msg;
           g.batch = features.includes("batch");
           g.ident = features.includes("ident");
           if (typeof msg.version === "number") g.patchVersion = msg.version;

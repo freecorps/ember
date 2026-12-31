@@ -15,7 +15,7 @@ import {
 import { applyRowDiff, applyValueDiff, claimKey, redirected, reuseUnchanged, unencodable, validate, type ObjectShape, type RowDiff, type ShardSpec, type ValueDiff } from "@freecorps/ember-values";
 import { readOnly } from "./frozen.ts";
 import { jwtPayload, tokenEnd } from "./jwt.ts";
-import { MAX_BATCH_BYTES, MAX_BATCH_MESSAGES, PING, PONG, PROTOCOL_VERSION, type ClientMessage, type Id, type ServerMessage } from "./protocol.ts";
+import { LAST_WORDS, MAX_BATCH_BYTES, MAX_BATCH_MESSAGES, PING, PONG, PROTOCOL_VERSION, type ClientMessage, type Id, type ServerMessage } from "./protocol.ts";
 import type { RumCollector, RumMetric, RumOptions } from "./rum.ts";
 import {
   isStorageAdapter,
@@ -513,6 +513,8 @@ interface Conn {
   ack?: boolean;
   /** The server confirmed feature "ephemeral" on the current socket: channels join on it. */
   ephemeral?: boolean;
+  /** A tab's socket through a leader that takes `last` frames. */
+  lastWords?: boolean;
   /**
    * The server confirmed feature "batch" on the current socket: what one turn sends goes out as one frame (a JSON
    * array), at the end of the turn. `out` waits for that flush.
@@ -1069,7 +1071,7 @@ export class EmberClient {
     release: (shard) => this.release(shard),
     ready: (shard) => {
       const c = this.conns.get(shard);
-      return c?.ready && c.ws ? { ephemeral: c.ephemeral === true, foreign: this.foreign(c) || !!c.claims, refused: this.foreign(c) ? undefined : c.claims?.error } : null;
+      return c?.ready && c.ws ? { ephemeral: c.ephemeral === true, foreign: this.foreign(c) || !!c.claims, refused: this.foreign(c) ? undefined : c.claims?.error, lastWords: c.lastWords === true } : null;
     },
     ask: (shard) => {
       const c = this.conns.get(shard);
@@ -4411,7 +4413,7 @@ export class EmberClient {
     conn.ack = false;
     conn.batch = false;
     if (conn.ephemeral) this.chans.onGone(conn.shard);
-    conn.ephemeral = false;
+    conn.ephemeral = conn.lastWords = false;
     // The turn's frame is never sent: the acks it carries wait again with the others (the rest goes out again from
     // the subscriptions and pending mutations on the next socket).
     if (conn.out) this.restoreAcks(conn, conn.out.acks, conn.out.ackVersion);
@@ -5328,6 +5330,7 @@ export class EmberClient {
     conn.ack = m.features?.includes("ack") === true;
     conn.batch = m.features?.includes("batch") === true;
     conn.ephemeral = m.features?.includes("ephemeral") === true;
+    conn.lastWords = m.features?.includes(LAST_WORDS) === true;
     conn.serverBatch = conn.batch;
     // The deployment's runtime (every shard's): whether `httpFirst` batches its fetches from now on.
     this.queryBatch = m.features?.includes("qbatch") === true;

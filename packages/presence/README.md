@@ -115,7 +115,7 @@ can deliver it as the other member's. If a member's word must be bound to them, 
   one member), with `user` (the identity's subject) and `state`. A closed socket leaves at once; one that went silent
   (no frame and no heartbeat ping) for 90 s is closed by the shard and leaves.
 - **Typing** and **cursors** are per tab (`key`); a late joiner gets the others' current ones; they go when their
-  member leaves.
+  member leaves, and a tab's own when it is closed or crashes while another tab shares its member.
 - **Limits** (per socket): 8 channels, a message of at most 4096 chars of JSON, 20 messages per second (burst 40).
   A socket whose token expired or was revoked neither sends nor receives until it sends a fresh one.
 - Nothing is persisted or replayed: a client that reconnects joins again and gets the current member list.

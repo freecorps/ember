@@ -32,7 +32,15 @@ export type ClientMessage =
   | { t: "join"; ch: string; state?: unknown; ref?: number }
   | { t: "leave"; ch: string }
   /** Feature "ephemeral": broadcast to the channel's other members (`ref`: answered `published` or `err` with it). */
-  | { t: "pub"; ch: string; data: unknown; ref?: number };
+  | { t: "pub"; ch: string; data: unknown; ref?: number }
+  /**
+   * Only to a `multiTab` leader whose `ready` says {@link LAST_WORDS}, never to a shard: what the leader publishes for this
+   * tab once it is gone from a channel that others of its tabs are still in (all of it, in place of the last list).
+   */
+  | { t: "last"; ch: string; data: unknown[] };
+
+/** What a `multiTab` leader adds to the features of the shard's `ready`: it takes `last` frames. */
+export const LAST_WORDS = "lastwords";
 
 /** A channel member on the wire (feature "ephemeral"): one per socket. */
 export type WireChannelMember = { id: string; user: string | null; state?: unknown };

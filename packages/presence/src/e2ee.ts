@@ -171,6 +171,8 @@ export function encryptedChannels(client: ChannelSource, o: EncryptedChannelsOpt
       let lastState: { value: S } | undefined;
       /** The epoch this client's published state is sealed under (-1: none published yet). */
       let sealedEpoch = -1;
+      /** What the channel says once this handle is gone, and the epoch it is sealed under (-1: it is not yet). */
+      let word: { value: T; epoch: number; sealing: boolean } | undefined;
       /** State seals queued and not done yet (a reseal waits for them: never two at once). */
       let sealing = 0;
       let seenEpoch = -1;
@@ -211,9 +213,24 @@ export function encryptedChannels(client: ChannelSource, o: EncryptedChannelsOpt
         lastState = { value: state };
         pushState(state);
       };
+      /** Seals the last word ahead of time: there may be nobody to do it when it is said. */
+      const pushWord = (w: NonNullable<typeof word>) => {
+        w.sealing = true;
+        queue = queue
+          .then(async () => {
+            const sealed = await seal(o, epochs, name, "msg", w.value);
+            if (word !== w) return;
+            raw.lastWord!({ c: sealed.c });
+            w.epoch = sealed.epoch;
+          })
+          .catch(() => undefined)
+          .finally(() => (w.sealing = false));
+      };
       /** After a rotation this client's own state is sealed again under the new epoch (the old one stops opening). */
       const resealIfMoved = () => {
         const e = epochs.get(name);
+        // (And what it says at the end, also when that could not be sealed before.)
+        if (!left && e && word && !word.sealing && e.epoch > word.epoch) pushWord(word);
         if (left || !lastState || !e || sealing > 0 || e.epoch <= sealedEpoch) return;
         pushState(lastState.value);
       };
@@ -313,6 +330,15 @@ export function encryptedChannels(client: ChannelSource, o: EncryptedChannelsOpt
             .finally(after);
           return true;
         },
+        ...(raw.lastWord && {
+          lastWord: (data: T | undefined) => {
+            sendable(data, "data");
+            if (left) return;
+            word = data === undefined ? undefined : { value: data, epoch: -1, sealing: false };
+            if (word) pushWord(word);
+            else queue = queue.then(() => raw.lastWord!(undefined));
+          },
+        }),
         setState,
         subscribe: (listener: (m: ChannelMessage<T>) => void) =>
           raw.subscribe((m) => {

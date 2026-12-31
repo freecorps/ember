@@ -59,6 +59,12 @@ export interface Channel<T = unknown, S = unknown> {
   self(): string | null;
   /** Broadcast to the other members: false (dropped) unless joined. */
   publish(data: T): boolean;
+  /**
+   * What the others are told once this handle is gone (`leave()`, or its tab with `multiTab`, also a crashed one) while its
+   * member stays in, for another handle or tab: "my cursor is gone". Replaces the one before; undefined: nothing. When the
+   * member itself leaves, the others hear that, and not this.
+   */
+  lastWord?(data: T | undefined): void;
   /** Replace this member's state (a `join` again; the others see it). */
   setState(state: S): void;
   /** Messages from the other members. */
@@ -80,9 +86,10 @@ export interface ChannelHost {
   /**
    * `ready` (with whether the shard speaks "ephemeral"), or null while there is no ready socket. `foreign`: the token
    * source was replaced, and the socket does not run with the new one's token yet; or the current token has other claims
-   * than the one that the shard took last. `refused`: the shard did not take that token.
+   * than the one that the shard took last. `refused`: the shard did not take that token. `lastWords`: the socket is a tab's
+   * through a leader that takes `last` frames.
    */
-  ready(shard: string): { ephemeral: boolean; foreign: boolean; refused?: EmberError | undefined } | null;
+  ready(shard: string): { ephemeral: boolean; foreign: boolean; refused?: EmberError | undefined; lastWords?: boolean } | null;
   /**
    * A channel of the shard waits for the token of the source given to `setAuth`, or for the shard to take the current one:
    * the source or the shard is asked, if nothing is about to do that.
@@ -120,6 +127,10 @@ interface Entry {
   listeners: Set<(m: ChannelMessage) => void>;
   watchers: Set<() => void>;
   retry: ReturnType<typeof setTimeout> | null;
+  /** `lastWord` of each handle. */
+  words: Map<object, unknown>;
+  /** Those of the handles that left while it was not joined: said once it is again, on the same socket. */
+  unsaid: unknown[];
   /** `Channels.gen` when its last `join` went out, until a `joined` answers (null: none waits). */
   sentGen: number | null;
 }
@@ -174,7 +185,7 @@ export class Channels {
     const key = `${shard}\u0000${name}`;
     let e = this.entries.get(key);
     if (!e) {
-      e = { shard, name, handles: 0, state: undefined, accepted: undefined, asked: null, status: "connecting", error: null, self: null, byId: new Map(), members: EMPTY, before: EMPTY, listeners: new Set(), watchers: new Set(), retry: null, sentGen: null };
+      e = { shard, name, handles: 0, state: undefined, accepted: undefined, asked: null, status: "connecting", error: null, self: null, byId: new Map(), members: EMPTY, before: EMPTY, listeners: new Set(), watchers: new Set(), retry: null, words: new Map(), unsaid: [], sentGen: null };
       this.entries.set(key, e);
       let set = this.byShard.get(shard);
       if (!set) this.byShard.set(shard, (set = new Set()));
@@ -201,6 +212,13 @@ export class Channels {
         if (mine.left || entry.status !== "joined" || !this.host.ready(shard)?.ephemeral) return false;
         this.host.send(shard, { t: "pub", ch: name, data });
         return true;
+      },
+      lastWord: (data) => {
+        sendable(data, "data");
+        if (mine.left) return;
+        if (data === undefined) entry.words.delete(mine);
+        else entry.words.set(mine, data);
+        if (entry.status === "joined") this.sendWords(entry);
       },
       setState: (state: S) => {
         sendable(state, "state");
@@ -235,8 +253,18 @@ export class Channels {
         mine.left = true;
         for (const l of mine.listeners) entry.listeners.delete(l);
         for (const w of mine.watchers) entry.watchers.delete(w);
-        if (--entry.handles > 0) return;
-        this.forget(entry, true);
+        const word = entry.words.get(mine);
+        const last = --entry.handles === 0;
+        // (Its member leaves, or its tab: the leader says it then. One that cannot, an older build: said here, as before.)
+        if (word !== undefined && !(last && this.host.ready(shard)?.lastWords)) {
+          entry.words.delete(mine);
+          if (entry.status !== "joined") entry.unsaid.push(word);
+          else {
+            this.host.send(shard, { t: "pub", ch: name, data: word });
+            this.sendWords(entry);
+          }
+        }
+        if (last) this.forget(entry, true);
       },
     };
     return handle;
@@ -271,6 +299,11 @@ export class Channels {
     this.host.send(e.shard, e.state ? { t: "join", ch: e.name, state: e.state.v, ref } : { t: "join", ch: e.name, ref });
     e.asked = { ref, state: e.state };
     e.sentGen = this.gen;
+  }
+
+  /** The leader has what to say for this tab once it is gone (all of it). */
+  private sendWords(e: Entry): void {
+    if (this.host.ready(e.shard)?.lastWords) this.host.send(e.shard, { t: "last", ch: e.name, data: [...e.unsaid, ...e.words.values()] });
   }
 
   /**
@@ -363,6 +396,8 @@ export class Channels {
     this.floors.delete(shard);
     for (const e of this.byShard.get(shard) ?? []) {
       e.asked = null;
+      // (Its member is gone with it.)
+      e.unsaid = [];
       if (e.status === "joined") {
         e.status = "connecting";
         this.notify(e);
@@ -455,6 +490,7 @@ export class Channels {
         // `unsupported`: the shard's `ready` did not speak "ephemeral" (a stray frame does not make it joined).
         if (!e || e.status === "unsupported" || this.stale(e, m.ref)) return true;
         const first = !this.joined(shard);
+        const was = e.status === "joined";
         e.sentGen = null;
         if (m.ref !== undefined && e.asked?.ref === m.ref) e.asked = null;
         e.status = "joined";
@@ -467,6 +503,9 @@ export class Channels {
         const me = e.byId.get(m.self);
         e.accepted = me && me.state !== undefined ? { v: me.state } : undefined;
         this.rebuild(e);
+        for (const data of e.unsaid.splice(0)) this.host.send(shard, { t: "pub", ch: e.name, data });
+        // (A leader keeps them for as long as the tab is in.)
+        if (!was && e.words.size) this.sendWords(e);
         this.notify(e);
         if (first) this.host.joinedFirst?.(shard);
         return true;

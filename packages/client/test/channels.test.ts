@@ -1145,6 +1145,107 @@ describe("client.channel()", () => {
       expect(cc!.members()[0]!.user).toBe("bia");
     });
 
+    describe("multiTab: what a tab leaves to say (#808)", () => {
+      /** Two tabs of Ana (`a` leads) and Bia, all in a room; `b` crashes with `kill`. `strip`: `b` is told of no `last`, as by a leader of an older build. */
+      async function room(strip = false) {
+        const s = server();
+        const browser = new FakeBrowser();
+        const tabs = { openTimeoutMs: 2_000, clientIdTimeoutMs: 100 };
+        const a = tabClient(s, "user:ana", browser.tab(), tabs);
+        await until(() => a.tabRole === "leader");
+        const t = browser.tab();
+        const posted: string[] = [];
+        const b = tabClient(s, "user:ana", { ...t, BroadcastChannel: class extends t.BroadcastChannel {
+          override postMessage(m: unknown): void {
+            posted.push(JSON.stringify(m));
+            super.postMessage(m);
+          }
+          override addEventListener(type: "message", l: (ev: { data: unknown }) => void): void {
+            super.addEventListener(type, (ev) => l(strip ? { data: JSON.parse(JSON.stringify(ev.data).replace(/,\\"lastwords\\"/, "")) } : ev));
+          }
+        } }, tabs);
+        const w = client(s, "user:bia");
+        const [ca, cb, cw] = [a, b, w].map((c) => c.channel<string>("room:1"));
+        const heard: string[] = [];
+        const own: string[] = [];
+        ca!.subscribe((m) => own.push(m.data));
+        cw!.subscribe((m) => heard.push(m.data));
+        await until(() => [ca!, cb!, cw!].every((c) => c.status() === "joined") && cw!.members().length === 2);
+        return { s, a, b, ca: ca!, cb: cb!, cw: cw!, heard, own, posted, another: () => tabClient(s, "user:ana", browser.tab(), tabs), kill: () => t.crash() };
+      }
+      it.each(["crashes", "closes", "signs out", "leaves"])("a tab that %s: the leader says its last words, to the other tabs too; the shard hears of no other frame", async (how) => {
+        const { s, b, cb, cw, heard, own, kill } = await room();
+        cb.lastWord!("nothing yet");
+        cb.lastWord!("b is gone");
+        cb.publish("b moves");
+        await until(() => heard.length === 1);
+        if (how === "crashes") kill();
+        else if (how === "closes") b.close();
+        else if (how === "leaves") cb.leave();
+        else b.setAuth(undefined);
+        await until(() => heard.length === 2 && own.length === 2);
+        expect([heard, own]).toEqual([["b moves", "b is gone"], ["b moves", "b is gone"]]);
+        expect(cw.members().filter((m) => m.user === "ana")).toHaveLength(1);
+        expect(sent(s, "last")).toEqual([]);
+        if (how === "crashes") b.close();
+      });
+
+      it("a tab that closes its channel while a new source has not answered", async () => {
+        const { b, cb, heard } = await room();
+        cb.lastWord!("b is gone");
+        await elapse(5);
+        b.setAuth(() => new Promise<string>(() => {}));
+        cb.leave();
+        await until(() => heard.length === 1);
+        expect(heard).toEqual(["b is gone"]);
+      });
+
+      it("nothing is said for the last tab out (its member leaves), nor once it is taken back", async () => {
+        const { a, ca, cb, cw, heard } = await room();
+        cb.lastWord!("b is gone");
+        cb.lastWord!(undefined);
+        cb.leave();
+        ca.lastWord!("a is gone");
+        await elapse(5);
+        ca.leave();
+        await until(() => cw.members().length === 1);
+        expect(heard).toEqual([]);
+        a.close();
+      });
+
+      it.each([[false, 2], [true, 1]])("refused as too much at once: said a second later, but not if a tab came back with it (%s)", async (back, times) => {
+        const { s, cb, another, kill } = await room();
+        cb.lastWord!("b is gone");
+        await elapse(5);
+        const ws = s.history.find((x) => x.identity?.subject === "ana")!;
+        const refs = () => ws.sent.flatMap((m) => (typeof m === "object" && m.t === "pub" ? [m.ref] : []));
+        ws.hold();
+        kill();
+        await until(() => refs().length === 1);
+        // (The fake server has no limit of its own: this is what the shard answers.)
+        const at = ws.held!.findIndex((f) => f.includes('"published"'));
+        ws.held![at] = JSON.stringify({ t: "err", code: "rate_limited", message: "slow down", ch: "room:1", ref: refs()[0] });
+        ws.release();
+        if (back) {
+          const again = another().channel<string>("room:1");
+          again.lastWord!("b is gone");
+          await until(() => again.status() === "joined");
+        }
+        await elapse(1_010);
+        expect(refs()).toHaveLength(times);
+      });
+
+      it("a leader of an older build is sent no `last`: a tab says it itself as it leaves", async () => {
+        const { s, cb, heard, posted } = await room(true);
+        cb.lastWord!("b is gone");
+        cb.publish("b moves");
+        cb.leave();
+        await until(() => heard.length === 2);
+        expect(heard).toEqual(["b moves", "b is gone"]);
+        expect([posted.filter((m) => m.includes('\\"last\\"')), sent(s, "last")]).toEqual([[], []]);
+      });
+    });
+
     it("multiTab: a tab whose new token source has not answered neither publishes nor hears as the user of the others", async () => {
       const s = server();
       const browser = new FakeBrowser();

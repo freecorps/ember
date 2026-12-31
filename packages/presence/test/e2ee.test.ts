@@ -20,15 +20,19 @@ const otherKey = new Uint8Array(32).fill(9);
 
 function setup() {
   const server = new FakeEmberServer({ ephemeral: { payload: (d) => (checkChannelValue(def, "payload", d) ? "bad_payload" : undefined), state: (s) => (checkChannelValue(def, "state", s) ? "bad_state" : undefined) } });
-  const presence = (user: string, key: Uint8Array, state?: { name: string }) => {
+  const client = (user: string) => {
     const c = new EmberClient({ url: "https://ember.test", WebSocket: server.WebSocket, fetch: server.fetch, connectivity: null, heartbeat: false, defaultShard: "room:1", backoff: { initialMs: 5, maxMs: 10 }, auth: () => `user:${user}` });
     open.push(c);
-    const p = new Presence<{ name: string }>(encryptedChannels(c, { user, key: (_room, epoch) => (epoch === undefined || epoch === 3 ? { epoch: 3, key } : null) }), "room:1", state ? { state } : {});
+    return c;
+  };
+  const source = (c: EmberClient, user = "ana", key: Uint8Array = roomKey) => encryptedChannels(c, { user, key: (_room, epoch) => (epoch === undefined || epoch === 3 ? { epoch: 3, key } : null) });
+  const presence = (user: string, key: Uint8Array, state?: { name: string }) => {
+    const p = new Presence<{ name: string }>(source(client(user), user, key), "room:1", state ? { state } : {});
     open.push(p);
     return p;
   };
   const wire = () => JSON.stringify(server.history.flatMap((ws) => ws.sent));
-  return { presence, wire };
+  return { presence, wire, source, ana: () => client("ana") };
 }
 
 describe("encrypted presence", () => {
@@ -78,6 +82,44 @@ describe("encrypted presence", () => {
     expect(eve.cursors()).toEqual([]);
     expect(a.cursors()).toEqual([]); // eve's cursor, sealed under another key, is dropped
     expect(a.members().find((m) => m.user === "eve")?.state).toBeUndefined();
+  });
+
+  describe("one of two instances over a room closes, and the member stays (#808)", () => {
+    const at = { x: 1, y: 2 };
+    /** Ana's two instances, each with an `encryptedChannels` of its own or one for both, and Bia, who sees both cursors. */
+    async function two(shared: boolean) {
+      const { presence, ana, source } = setup();
+      const c = ana();
+      const one = source(c);
+      const [p1, p2] = [one, shared ? one : source(c)].map((x) => new Presence(x, "room:1"));
+      const b = presence("bia", roomKey);
+      open.push(p1!, p2!);
+      await until(() => b.members().length === 2 && p2!.status() === "joined");
+      for (const p of [p1!, p2!]) p.moveCursor(at);
+      await until(() => b.cursors().length === 2);
+      let answer!: (t: string) => void;
+      const wait = () => c.setAuth(() => new Promise<string>((r) => (answer = r)));
+      return { p1: p1!, p2: p2!, b, wait, answer: () => answer("user:ana") };
+    }
+
+    it.each([true, false])("and `setAuth` comes in the same turn, before anything can be sealed (one source for both: %s)", async (shared) => {
+      const { p1, p2, b, wait, answer } = await two(shared);
+      p1.close();
+      wait();
+      await new Promise((r) => setTimeout(r, 20)); // (time to seal)
+      answer();
+      await until(() => p2.status() === "joined" && b.cursors().length === 1);
+      expect(b.cursors()[0]!.key).toBe(p2.key);
+    });
+
+    it.each([true, false])("while the channel waits (one source for both: %s)", async (shared) => {
+      const { p1, p2, b, wait, answer } = await two(shared);
+      wait();
+      p1.close();
+      answer();
+      await until(() => p2.status() === "joined" && b.cursors().length === 1);
+      expect(b.cursors()[0]!.key).toBe(p2.key);
+    });
   });
 
   it("the shard's validators take only ciphertext envelopes", () => {
@@ -319,6 +361,31 @@ describe("encrypted presence across a rotation", () => {
     current = 3;
     ch.publish({ cursor: 1 });
     await until(() => ra.sentState.some((x: { c: string }) => x.c.startsWith("3.")));
+  });
+
+  it("what it says once it is gone is sealed ahead: again after a rotation, and later when there was no key", async () => {
+    let current = 0;
+    const ring = (_r: string, e?: number) => {
+      const ep = e ?? current;
+      return ep === 3 ? { epoch: 3, key: k3 } : ep === 2 ? { epoch: 2, key: k2 } : null;
+    };
+    const ra = relay();
+    const words: Array<string | undefined> = [];
+    const src = { channel: (n: string) => ({ ...ra.src.channel(n), lastWord: (d: { c: string } | undefined) => void words.push(d?.c.split(".")[0]) }) } as never;
+    const ch = encryptedChannels(src, { user: "ana", key: ring }).channel("room:1");
+    ch.lastWord!({ gone: 1 });
+    ch.publish({ x: 1 });
+    await sleep(20);
+    expect(words).toEqual([]);
+    current = 2;
+    ch.publish({ x: 2 });
+    await until(() => words.length === 1);
+    current = 3;
+    ch.publish({ x: 3 });
+    await until(() => words.length === 2);
+    ch.lastWord!(undefined);
+    await until(() => words.length === 3);
+    expect(words).toEqual(["2", "3", undefined]);
   });
 
   it("a key lookup that keeps failing after a rotation does not spin (bounded calls)", async () => {
