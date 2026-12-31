@@ -58,9 +58,12 @@ export const line = (texts, ...xs) => texts.join("-") + xs.join();
 export const loaded = async (by) => { await turns(); return by; };
 export const retried = async (f) => await f();
 export const startJob = (x) => { const p = turns().then(() => { x.at = "b"; }); return { wait: () => p }; };
-export const makeJob = () => { const job = { onDone: null, run() { void turns().then(() => job.onDone?.()); return 1; } }; return job; };
-export const jobs = [];
-export const drain = () => (void turns().then(() => jobs.splice(0).forEach((f) => f())), 1);
+export const clientOf = (cfg) => { const { prefix } = cfg; return { get: async (k) => prefix + k, quit: async () => {} }; };
+export class Client { constructor(cfg) { Object.assign(this, clientOf(cfg)); } }
+export const imageOf = (bytes) => ({ metadata: async () => ({ width: bytes.length }) });
+export const parser = () => { const p = { ontext: null, write(text) { for (const t of text.split(" ")) p.ontext?.(t); return p; } }; return p; };
+export const hooks = [];
+export const quiet = (f) => () => { try { f(); } catch {} };
 export const ring = (_texts, f) => (void turns().then(f), 1);
 `,
   "../node_modules/bells/index.d.ts": `export declare function later(x: object, f: () => unknown): number;
@@ -71,10 +74,13 @@ export declare function line(texts: TemplateStringsArray, ...xs: string[]): stri
 export declare function loaded(by: string): Promise<string>;
 export declare function retried<T>(f: () => Promise<T>): Promise<T>;
 export declare function startJob(x: { at: string }): { wait(): Promise<void> };
-export interface Job { onDone: (() => void) | null; run(): number }
-export declare function makeJob(): Job;
-export declare const jobs: Array<() => void>;
-export declare function drain(): number;
+export declare function clientOf(cfg: { url: string; prefix: string }): Client;
+export declare class Client { constructor(cfg: { url: string; prefix: string }); get(k: string): Promise<string>; quit(): Promise<void> }
+export declare function imageOf(bytes: Uint8Array): { metadata(): Promise<{ width: number }> };
+export interface Parser { ontext: ((t: string) => void) | null; write(text: string): Parser }
+export declare function parser(): Parser;
+export declare const hooks: Array<() => void>;
+export declare function quiet(f: () => void): () => void;
 export declare function ring(texts: TemplateStringsArray, f: () => unknown): number;
 export interface Desk { name: string; go(): void }
 `,
@@ -776,28 +782,56 @@ const HANDLERS: readonly Row[] = [
   ...KICK("by `handleEvent`", STOPS(`c.signal.addEventListener("abort", { handleEvent: go });`, GO)),
   ...KICK("by a helper that is given it", `const c = new AbortController(); ${GO} const on = (f: () => void) => { c.signal.onabort = f; }; on(go); const kick = () => { c.abort(); return 1; };`),
   ...KICK("that a function makes, which a helper is given", `const c = new AbortController(); const on = (g: () => () => void) => { c.signal.onabort = g(); }; on(() => () => { void mark(shelf); }); const kick = () => { c.abort(); return 1; };`),
+  ...KICK("by another name of the signal", STOPS("const { signal } = c; const s = signal; s.onabort = go;", GO)),
+  ...KICK("by a helper that is given the signal", STOPS("on(c.signal);", `${GO} const on = (s: AbortSignal) => { s.addEventListener("abort", go); };`)),
+  ...KICK("by a helper that is given it in its options", STOPS("on({ signal: c.signal });", `${GO} const on = (o: { signal?: AbortSignal }) => { o.signal?.addEventListener("abort", go); };`)),
+  ...KICK("by a helper that is given it in a list", STOPS("on([c.signal]);", `${GO} const on = (all: AbortSignal[]) => { for (const s of all) s.addEventListener("abort", go); };`)),
+  ...KICK("by the function that makes it", `${GO} const make = () => { const own = new AbortController(); own.signal.onabort = go; return own; }; const c = make(); const kick = () => { c.abort(); return 1; };`),
+  ...KICK("in a class that has it", `${GO} class Own { c = new AbortController(); constructor() { this.c.signal.onabort = go; } stop() { this.c.abort(); return 1; } } const own = new Own(); const kick = () => own.stop();`),
+  ...KICK("that is not found", STOPS("c.signal.onabort = quiet(go);", GO)),
   ...KICK("by `dispatchEvent`", `const c = new EventTarget(); ${GO} c.addEventListener("fine", go); const kick = () => { c.dispatchEvent(new Event("fine")); return 1; };`),
 ];
 const HANDLERS_NONE: readonly Row[] = [
+  ...KICK("of another controller", `const c = new AbortController(); const other = new AbortController(); ${GO} other.signal.onabort = go; const kick = () => { c.abort(); return 1; };`),
   ...KICK("of another event", `const c = new AbortController(); ${GO} const own = { onfine: go }; const kick = () => { c.abort(); return typeof own; };`),
   ["that rejects a Promise", `${SHELF} const c = new AbortController(); const over = new Promise<void>((_, reject) => { c.signal.addEventListener("abort", reject); c.signal.addEventListener("abort", () => { reject(new Error("over")); }); }); over.catch(() => {}); const stop = () => { c.abort(); return 1; }; stop(); ${READ}`],
   ...KICK("that starts nothing", STOPS("c.signal.onabort = go;", "const go = () => { shelf.at.trim(); };")),
 ];
-const SETS = `() => { shelf.at = "b"; }`;
-const PUT_AWAY: readonly Row[] = [
-  ["in a member", `${SHELF} const job = makeJob(); job.onDone = ${SETS}; job.run(); ${READ}`],
-  ["in a member, by its name", `${SHELF} const go = ${SETS}; const job = makeJob(); job.onDone = go; job.run(); ${READ}`],
-  ["in a list", `${SHELF} jobs.push(${SETS}); drain(); ${READ}`],
-  ...KICK("in a member, in a helper", `const kick = () => { const job = makeJob(); job.onDone = ${SETS}; job.run(); return 1; };`),
-  ...KICK("in a list, in a helper", `const kick = () => { jobs.push(${SETS}); drain(); return 1; };`),
-  ...KICK("and what it gave is there to wait for", `const kick = () => { const job = startJob(shelf); return typeof job; };`),
-  ["and what it gave is waited for after the hash", `${SHELF} const job = startJob(shelf); const key = await hash("t"); const { at } = shelf; await job.wait(); return key + at;`],
+/** An action that waits for a `fetch` with a timeout, and then for the hash: what other signals of the app have is nothing to it. */
+const POST = `async function post_I(url: string) { const c = new AbortController(); const t = setTimeout(() => c.abort(), 5000); try { return String((await fetch(url, { signal: c.signal })).ok); } catch { return "failed"; } finally { clearTimeout(t); } }`;
+const ABORTS: ReadonlyArray<readonly [what: string, top: string]> = [
+  ["one that is bound", `export function link_I(s: AbortSignal) { const c = new AbortController(); s.addEventListener("abort", c.abort.bind(c)); return c.signal; }`],
+  ["a method that is bound", `export class Stream_I { off = false; constructor(s: AbortSignal) { s.addEventListener("abort", this.stop.bind(this)); } stop() { this.off = true; } }`],
+  ["a field of a class", `export class Task_I { off = false; onAbort = () => { this.off = true; }; watch(s: AbortSignal) { s.addEventListener("abort", this.onAbort); } }`],
+  ["what the options have", `export function run_I(o: { signal?: AbortSignal; onStop?: () => void }) { o.signal?.addEventListener("abort", () => o.onStop?.()); }`],
+  ["what the options have, itself", `export function watch_I(o: { signal: AbortSignal; onAbort?: () => void }) { if (o.onAbort) o.signal.addEventListener("abort", o.onAbort); }`],
+  ["what who calls a helper gives", `export function aborted_I(s: AbortSignal, f: () => void) { s.addEventListener("abort", f, { once: true }); }`],
+  ["what a package made", `export const on_I = (s: AbortSignal) => { s.addEventListener("abort", quiet(() => {})); };`],
+  ["what a package made, by `onabort`", `export const set_I = (s: AbortSignal) => { s.onabort = quiet(() => {}); };`],
+  ["one of several signals", `export function any_I(all: AbortSignal[]) { const c = new AbortController(); for (const s of all) { if (s.aborted) { c.abort(); break; } s.addEventListener("abort", c.abort.bind(c), { once: true }); } return c.signal; }`],
 ];
-const PUT_AWAY_NONE: readonly Row[] = [
-  ["one that does nothing", `${SHELF} const job = makeJob(); job.onDone = () => {}; job.run(); ${READ}`],
-  ["one that changes something else", `const names: string[] = []; jobs.push(() => { names.push("x"); }); drain(); return await hash("t");`],
-  ["in an object of the app", `${SHELF} const job: { onDone: (() => void) | null } = { onDone: null }; job.onDone = ${SETS}; ${READ}`],
-  ["and what is there to wait for has something else", `${SHELF} const job = startJob({ at: "q" }); void job; ${READ}`],
+const TIMEOUTS: readonly Row[] = ABORTS.flatMap(([what, top]): Row[] => [
+  [`of another signal, beside a timeout that was waited for: ${what}`, `const p = { id: "t", name: "n" }; const ok = await post_I("https://x.example"); const key = await hash(p.id); return [ok, key, p.name];`, `${POST} ${top}`],
+  [`of another signal, beside a timeout: ${what}`, `const p = { id: "t", name: "n" }; const c = new AbortController(); const t = setTimeout(() => c.abort(), 1000); const key = await hash(p.id); clearTimeout(t); return key + p.name;`, top],
+]);
+const CLIENTS: readonly Row[] = [
+  ["a client that is made of an object, which is read later", `const cfg = { url: "u", prefix: "p" }; const client = clientOf(cfg); const key = await hash(cfg.url); return await client.get(cfg.prefix + key);`],
+  ["a client that is closed before the hash", `const cfg = { url: "u", prefix: "p" }; const client = clientOf(cfg); await client.get("a"); await client.quit(); const key = await hash(cfg.url); return key + cfg.prefix;`],
+  ["a client that a class makes", `const cfg = { url: "u", prefix: "p" }; const client = new Client(cfg); const key = await hash(cfg.url); return await client.get(cfg.prefix + key);`],
+  ["what reads a file, of which the bytes are read later", `const bytes = new Uint8Array([1, 2]); const image = imageOf(bytes); const key = await hash(String(bytes[0])); return [key, bytes.length, (await image.metadata()).width];`],
+  ["a job that is waited for", `${SHELF} const job = startJob(shelf); await job.wait(); ${READ}`],
+  ["a parser that is given a function in a member, and is done with it", `const texts: string[] = []; const p = parser(); p.ontext = (t) => { texts.push(t); }; p.write("a b"); const key = await hash(texts.join()); return [key, texts];`],
+  ["a list of a package that is given a function which counts", `let seen = 0; hooks.push(() => { seen++; }); const key = await hash("t"); return key + seen;`],
+];
+const OWN = (rest = ""): string => `class Own { constructor(readonly go: () => void${rest}) {} } const go = ${LATE};`;
+const INJECTED: readonly Row[] = [
+  ...KICK("in a map, by a parameter that is a member", `${OWN()} const desks = new Map<string, { go: () => void }>([["a", new Own(go)], ["b", { go: () => {} }]]); const kick = () => { desks.get("a")!.go(); return 1; };`),
+  ...KICK("in a map that is set, by a parameter that is a member", `${OWN(", readonly n = 1")} const desks = new Map<string, { go: () => void }>(); desks.set("a", new Own(go)); desks.set("b", { go: () => {} }); const kick = () => { desks.get("a")!.go(); return 1; };`),
+];
+const INJECTED_NONE: readonly Row[] = [
+  ...KICK("one that starts nothing", `class Own { constructor(readonly go: () => void) {} } const desks = new Map<string, { go: () => void }>([["a", new Own(() => {})], ["b", { go: () => {} }]]); const kick = () => { desks.get("a")!.go(); return 1; };`),
+  ["one of a class that is not called there", `${SHELF} class Mailer { constructor(private readonly post: (m: unknown) => Promise<unknown>) {} async send(m: unknown) { await this.post(m); } } const mailer = new Mailer(async (m) => m); const key = await hash("t"); return key + shelf.at + typeof mailer;`],
+  ["one of a class, beside a package's of that name", `const cfg = { url: "u", prefix: "p" }; const client = clientOf(cfg); const key = await hash(cfg.url); return await client.get(cfg.prefix + key);`, `export class Loader_I { constructor(readonly get: (id: string) => Promise<string>) {} }`],
 ];
 const PRE = (i: number) => `async function hash${i}(text: string) { return [...new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(text)))].slice(0, 2).join("."); }
 export const add${i} = mutation({ args: { id: v.id("docs") }, handler: async (_ctx: MutationCtx) => await hash${i}("a") });\n`;
@@ -811,11 +845,8 @@ describe.each([
   ["looked up", all("a cache of any type", LOOKUPS, LOOKUPS_NONE)],
   ["written", all("a function that another gave", WRITES, WRITES_NONE)],
   ["named", all("another name, a member, a function of the language", NAMES_OF, NAMES_OF_NONE)],
-  ["unnamed", [...all("what no call names", UNNAMED, UNNAMED_NONE), ...all("a function that is handed over", HANDED, [])]],
-  // (A handler that is not found may be that of any object of the app: these have none.)
-  ["unnamed, fine", all("a function that is handed over", [], HANDED_NONE)],
-  ["made there", all("a function that makes another", MADE_THERE, [])],
-  ["made there, fine", all("a function that makes another", [], MADE_THERE_NONE)],
+  ["unnamed", [...all("what no call names", UNNAMED, UNNAMED_NONE), ...all("a function that is handed over", HANDED, HANDED_NONE)]],
+  ["made there", all("a function that makes another", MADE_THERE, MADE_THERE_NONE)],
   ["got", [...all("what a call gives of an object", GOT, GOT_NONE), ...all("a member that may be a function", OPTIONAL, OPTIONAL_NONE)]],
   ["defined", all("a getter by `defineProperty`", DEFINES, DEFINES_NONE)],
   ["loose", all("a function that may be called", LOOSE, LOOSE_NONE)],
@@ -827,15 +858,15 @@ describe.each([
   ["no call", all("what runs, or is had, with no call that names it", NO_CALL, NO_CALL_NONE)],
   ["by its body", all("what is found by the code of what runs", FOUND_BY_BODY, [])],
   ["no call, fine", all("what runs with no call that names it", [], NO_CALL_FINE)],
-  ["handlers", all("what the app has for an event", HANDLERS, [])],
-  ["handlers, fine", all("what the app has for an event", [], HANDLERS_NONE)],
-  ["put away", all("a function that is put in what a package has", PUT_AWAY, PUT_AWAY_NONE)],
+  ["handlers", all("what the app has for an event", HANDLERS, [...HANDLERS_NONE, ...TIMEOUTS])],
+  ["clients", all("what a package made", [], CLIENTS)],
+  ["given to `new`", all("a function that a class is given", INJECTED, INJECTED_NONE)],
   ["left running", all("a call that is waited for, or gives no Promise", LEAVES, LEAVES_NONE)],
 ] as const)("what goes on beside a hash (%s)", (which, cases) => {
   let a: Awaited<ReturnType<typeof app>>;
   let out: Awaited<ReturnType<typeof compare>>;
   beforeAll(async () => {
-    const using = `import { Bell, Count, drain, jobs, later, laterWith, makeJob, startJob, line, loaded, retried, ring, type Desk } from "bells"; import { kickBy, kickTag } from "../lib/kinds"; import { kick, sizeOf, wait } from "../lib/print"; import { shelfLines, summary } from "../lib/line"; import { beginAt, cardsOf, mine, titleOf } from "../lib/cards"; ${HEAD}`;
+    const using = `import { Bell, Client, clientOf, Count, hooks, imageOf, later, laterWith, parser, quiet, startJob, line, loaded, retried, ring, type Desk } from "bells"; import { kickBy, kickTag } from "../lib/kinds"; import { kick, sizeOf, wait } from "../lib/print"; import { shelfLines, summary } from "../lib/line"; import { beginAt, cardsOf, mine, titleOf } from "../lib/cards"; ${HEAD}`;
     a = await app(`races-left-${which.replace(/\W+/g, "-")}`, `${using}const encoder = new TextEncoder();\n${cases.map(([, [, body, top = ""]], i) => `${PRE(i)}${top}\nexport const ask${i} = action({ args: { id: v.id("docs") }, handler: async (_ctx: ActionCtx): Promise<any> => { ${body} } });\n`.replace(/\bhash\(/g, `hash${i}(`).replaceAll("_I", `${i}`)).join("")}`, FILES);
     out = await compare(a, cases.map((_, i) => ({ fn: `ask${i}`, kind: "action" as const })), ["ana"]);
   });

@@ -786,13 +786,13 @@ export class Races {
   private readonly atOnce = new Set<ts.Node>();
   /** The calls of `home` that give a Promise, come before `at`, and are not waited for until then; and each `await` before it that leaves something running. */
   private startedBefore(at: ts.Node, home: FnNode): ts.Expression[] {
-    return this.started(home).filter(({ n, waits }) => n.end <= at.pos && waits.every((w) => w.end > at.pos) && (ts.isAwaitExpression(n) || this.db.putsAway(n) || this.mayGoOn(n, this.leftOf(n)))).map(({ n }) => n);
+    return this.started(home).filter(({ n, waits }) => n.end <= at.pos && waits.every((w) => w.end > at.pos) && (ts.isAwaitExpression(n) || this.mayGoOn(n, this.leftOf(n)))).map(({ n }) => n);
   }
   private readonly started = kept((home: FnNode): ReadonlyArray<{ n: ts.Expression; waits: ts.Node[] }> => {
     const out: Array<{ n: ts.Expression; waits: ts.Node[] }> = [];
     forEachDirect(home, (n) => {
       if (this.isAlone(n) && this.starts(n)) out.push({ n, waits: this.waitsOf(n) });
-      else if (ts.isAwaitExpression(n) ? this.leaves(n).length : this.db.putsAway(n)) out.push({ n: n as ts.Expression, waits: [] });
+      else if (ts.isAwaitExpression(n) && this.leaves(n).length) out.push({ n, waits: [] });
     });
     return out;
   });
@@ -823,7 +823,7 @@ export class Races {
     };
     for (const b of seen) {
       // (`(row) => mark(row)`: what it gives back is not waited for either.)
-      const visit = (x: ts.Node): boolean => (!isFnNode(x) && !ts.isClassLike(x) && (this.db.putsAway(x) || ((this.isAlone(x) || (ts.isCallExpression(x) && ts.isReturnStatement(outerOf(x).parent))) && look(x)) || ts.forEachChild(x, visit))) || false;
+      const visit = (x: ts.Node): boolean => (!isFnNode(x) && !ts.isClassLike(x) && (((this.isAlone(x) || (ts.isCallExpression(x) && ts.isReturnStatement(outerOf(x).parent))) && look(x)) || ts.forEachChild(x, visit))) || false;
       if (b === n ? look(n) : visit(b)) return true;
       // (`${desk}`, whose `toString` starts one; `signal.onabort = () => { ... }`)
       for (const c of this.db.looseIn(b, b === n ? this.leftOf(n).over : undefined)) {
