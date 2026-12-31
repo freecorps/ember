@@ -6,12 +6,14 @@
 // resumable without a progress column: the registry's `dir_gen` is the last generation allocated, and its `bump:<g>`
 // loss row is the bump's record. A generation with no row, or a row without `deployed_at`, is a bump a crashed run left:
 // a re-run finishes it (the loss, the root's copy, the deploy) instead of allocating another. Every step is idempotent
-// (the allocator keys on the cause, the root merges by cause, the deploy re-sends the registry's secrets).
+// (the allocator keys on the cause, the root merges by cause, the deploy re-sends the registry's secrets), and the
+// deploy, which resets every Durable Object, is left out when the crashed run had finished it (#368).
 
 import { DIR_W_FLOOR_S } from "@freecorps/ember-server";
 import { D1_NOW_MS, DirectoryLock, readDirectoryEnv, type RegistryBatch, type RegistryExec } from "./directory-registry.ts";
 import { directoryStatus } from "./directory.ts";
-import { allocateLoss, lossInsert, syncRootLosses, windowOf, type ShedRecord } from "./directory-losses.ts";
+import { allocateLoss, lacking, lossInsert, scopeOf, syncRootLosses, windowOf, type ShedRecord } from "./directory-losses.ts";
+import type { ReadVersionDirectory } from "./deploy/directory.ts";
 import { AdminApiError, adminRequest, type AdminTarget } from "./shards.ts";
 
 /** One bucket of `GET /shards/buckets` (§6.2). */
@@ -95,6 +97,8 @@ export interface ReregisterDeps {
   admin: AdminTarget;
   /** The version deployed to 100% (null: a split) and the latest upload. */
   versions(): Promise<{ deployed: string | null; latest: string | null }>;
+  /** What a version says of its directory, read from that version. */
+  readVersion: ReadVersionDirectory;
   /** `ember deploy` under the lock `holder`, refused unless its bundle is `bundleHash` (K16); it re-sends the registry's secrets. */
   deployBump(o: { holder: string; bundleHash: string }): Promise<void>;
   /** Statements run in one D1 batch (one transaction): the generation and its loss (§4.3 step 2). */
@@ -179,7 +183,10 @@ export async function reregisterCommand(deps: ReregisterDeps, o: { yes?: boolean
     // The root's copy of the loss starts its occupancy rebuild (§4.3 step 3).
     await syncRootLosses({ exec, project, env, incarnation: inc, admin: deps.admin, log });
     log(`${where}: loss ${loss} (bump:${g}) recorded and sent to the directory root (its occupancy rebuild starts)`);
-    await deps.deployBump({ holder: lock.holder, bundleHash });
+    // The crashed run may have died after its deploy: another one would reset every object and drop every WebSocket again.
+    const isLive = resuming && deployed !== null && deployed === latest && (await deployedBump(deps, inc, n, { g, scope, version: deployed }));
+    if (isLive) log(`${where}: version ${deployed} is live with generation ${g} already: not deployed again`);
+    else await deps.deployBump({ holder: lock.holder, bundleHash });
     // Its deployment time: the deployed version's `dir_deployments` row (the holding period's anchor, §4.4), else D1's now.
     const v = (await deps.versions()).deployed;
     await exec(
@@ -203,6 +210,20 @@ export async function reregisterCommand(deps: ReregisterDeps, o: { yes?: boolean
   } finally {
     if (!owed) await lock.release().catch(() => {});
   }
+}
+
+/**
+ * Whether the live `version` is the bump's own deploy: recorded as one to 100% after the generation was allocated, and
+ * it says itself that it carries `g` for every bucket of the scope. Whatever cannot be read is a no: deployed again.
+ */
+async function deployedBump({ exec, project, env, readVersion }: ReregisterDeps, inc: string, n: number, o: { g: number; scope: string; version: string }): Promise<boolean> {
+  const rows = await exec(
+    "SELECT 1 AS x FROM dir_deployments d JOIN dir_losses l ON l.project = d.project AND l.env = d.env AND l.incarnation = d.incarnation WHERE d.project = ? AND d.env = ? AND d.incarnation = ? AND d.version_id = ? AND l.cause = ? AND d.at >= l.at LIMIT 1",
+    project, env, inc, o.version, `bump:${o.g}`,
+  );
+  if (!rows.length) return false;
+  const dir = await readVersion(o.version);
+  return !("error" in dir) && dir.layout === "buckets" && dir.n === n && !lacking(dir, scopeOf(o, n), o.g).length;
 }
 
 /** The buckets a map gives generation `g` (`all` when its `all` entry does). */

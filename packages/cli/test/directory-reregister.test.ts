@@ -150,6 +150,8 @@ async function setup(o: { layout?: "global" | "buckets" } = {}) {
   const deploys: Array<{ holder: string; bundleHash: string; gen: number; map: string | null }> = [];
   /** The deploy fails once before uploading (the K16 redeploy crashed), or after uploading a version it never deployed. */
   const deployFails = { next: false, afterUpload: false };
+  /** What each version says of its directory: the generations it was deployed with. */
+  const says = new Map<string, VersionDirectory | { error: string }>();
   const deps: ReregisterDeps = {
     exec: reg.exec,
     batch: reg.batch,
@@ -161,6 +163,7 @@ async function setup(o: { layout?: "global" | "buckets" } = {}) {
       const latest = [...(cf.versionsOf.get(WORKER)?.keys() ?? [])].at(-1) ?? null;
       return { deployed: head.length === 1 && head[0]!.percentage === 100 ? head[0]!.version_id : null, latest };
     },
+    readVersion: async (v) => says.get(v) ?? { error: "HTTP 404" },
     deployBump: async ({ holder, bundleHash }) => {
       const [row] = await reg.exec("SELECT dir_gen, dir_gen_map, dir_op FROM environments");
       // `ember deploy` under the lock: refused unless its holder holds it (as `deploy`'s directory option does).
@@ -181,12 +184,14 @@ async function setup(o: { layout?: "global" | "buckets" } = {}) {
       const v = cf.addVersion(WORKER, []);
       cf.deployNow(WORKER, [{ version_id: v, percentage: 100 }]);
       await recordDeploy(v);
+      const map = JSON.parse(String(row!.dir_gen_map)) as { all?: [number, number]; b?: Record<string, [number, number]> };
+      says.set(v, { layout: "buckets", n: N, protocol: 1, gen: Number(row!.dir_gen), gens: { all: map.all?.[0] ?? 0, b: Object.fromEntries(Object.entries(map.b ?? {}).map(([b, [g]]) => [b, g])) }, born: false, instance: null });
     },
     log: (l) => log.push(l),
   };
   const env = async () => (await reg.exec("SELECT dir_gen, dir_gen_map, dir_op FROM environments"))[0]!;
   const facts = () => registryLosses(reg.exec, P, E, INC);
-  return { reg, cf, rt, deps, log, deploys, deployFails, env, facts };
+  return { reg, cf, rt, deps, log, deploys, deployFails, says, env, facts };
 }
 
 describe("reregister: refusals", () => {
@@ -307,6 +312,44 @@ describe("reregister: a crash at each step and the resume (one bump, never two)"
       expect(await reregisterCommand(w.deps, { yes: true, buckets: [1] })).toEqual({ gen: 2, loss: 2 });
     });
   }
+});
+
+describe("reregister: a crash after the deploy (#368 m3)", () => {
+  /** Generation 1 of bucket 1 is live (v2), and the run died before it recorded that. */
+  const died = async () => {
+    const w = await setup();
+    w.reg.crash.on = /UPDATE dir_losses SET deployed_at/;
+    await expect(reregisterCommand(w.deps, { yes: true, buckets: [1] })).rejects.toThrow(/crash/);
+    expect([w.deploys.length, await w.deps.versions()]).toEqual([1, { deployed: "v2", latest: "v2" }]);
+    w.reg.clock.ms += 60_000;
+    return w;
+  };
+
+  it("the resume does not deploy again: no object is reset twice, and the loss has the time of the deploy that was", async () => {
+    const w = await died();
+    expect(await reregisterCommand(w.deps, { yes: true })).toEqual({ gen: 1, loss: 1 });
+    expect(w.deploys).toHaveLength(1);
+    expect(w.log.some((l) => /version v2 is live with generation 1 already: not deployed again/.test(l))).toBe(true);
+    expect((await w.facts()).rows).toMatchObject([{ loss: 1, cause: "bump:1", deployedAt: T0 + 30_000 }]);
+    expect(await w.env()).toMatchObject({ dir_gen: 1, dir_op: null });
+  });
+
+  type W = Awaited<ReturnType<typeof died>>;
+  const unsure: Array<[string, (w: W) => unknown]> = [
+    ["a newer upload", (w) => w.cf.addVersion(WORKER, [])],
+    ["a split", (w) => w.cf.deployNow(WORKER, [{ version_id: "v2", percentage: 50 }, { version_id: "v1", percentage: 50 }])],
+    ["no record of a deploy since the allocation", (w) => w.reg.exec("UPDATE dir_deployments SET at = ? WHERE version_id = 'v2'", T0 - 1)],
+    ["a version that cannot be read", (w) => w.says.set("v2", { error: "HTTP 503" })],
+    ["a version without the generation in one bucket of the scope", (w) => w.says.set("v2", { ...(w.says.get("v2") as VersionDirectory), gens: { all: 0, b: { "2": 1 } } })],
+    ["a version of another layout", (w) => w.says.set("v2", { ...(w.says.get("v2") as VersionDirectory), n: 2 * N })],
+  ];
+  it.each(unsure)("%s: it deploys, as before", async (_what, change) => {
+    const w = await died();
+    await change(w);
+    expect(await reregisterCommand(w.deps, { yes: true })).toEqual({ gen: 1, loss: 1 });
+    expect(w.deploys.map((d) => d.gen)).toEqual([1, 1]);
+    expect(await w.env()).toMatchObject({ dir_gen: 1, dir_op: null });
+  });
 });
 
 describe("reregister: a resume whose pre-checks fail (Gitar r4851941372)", () => {

@@ -245,7 +245,10 @@ export interface LossVerdict {
   readyAt: number | null;
 }
 
-const scopeOf = (r: LossRow, n: number): number[] => (r.scope === "all" ? Array.from({ length: n }, (_, b) => b) : r.scope.split(",").map(Number));
+/** The buckets of `scope` for which a version does not carry generation `g`. */
+export const lacking = (dir: VersionDirectory, scope: readonly number[], g: number): number[] => scope.filter((b) => (dir.gens ? Math.max(dir.gens.all, dir.gens.b[String(b)] ?? 0) : dir.gen) < g);
+
+export const scopeOf = (r: Pick<LossRow, "scope">, n: number): number[] => (r.scope === "all" ? Array.from({ length: n }, (_, b) => b) : r.scope.split(",").map(Number));
 const iso = (ms: number) => new Date(ms).toISOString();
 
 /**
@@ -276,7 +279,7 @@ export function lossVerdict(r: LossRow, x: LossInputs): LossVerdict {
     // per-bucket generations (level 30); an older runtime's single `gen` stands for every bucket.
     else if (g !== null && !rootReset) {
       const dir = v.dir;
-      const low = scopeOf(r, x.n).filter((b) => (dir.gens ? Math.max(dir.gens.all, dir.gens.b[String(b)] ?? 0) : dir.gen) < g);
+      const low = lacking(dir, scopeOf(r, x.n), g);
       if (low.length) hard.push(dir.gens ? `active version ${v.id} does not carry the bump's generation ${g} for bucket(s) ${low.slice(0, 8).join(", ")}${low.length > 8 ? ", …" : ""}` : `active version ${v.id} carries generation ${dir.gen}, not the bump's ${g}`);
     }
   }
