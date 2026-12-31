@@ -6,12 +6,14 @@
 // resumable without a progress column: the registry's `dir_gen` is the last generation allocated, and its `bump:<g>`
 // loss row is the bump's record. A generation with no row, or a row without `deployed_at`, is a bump a crashed run left:
 // a re-run finishes it (the loss, the root's copy, the deploy) instead of allocating another. Every step is idempotent
-// (the allocator keys on the cause, the root merges by cause, the deploy re-sends the registry's secrets).
+// (the allocator keys on the cause, the root merges by cause, the deploy re-sends the registry's secrets), but a deploy
+// resets every Durable Object: a re-run does not repeat one it can prove live (`bumpAlreadyLive`, #368).
 
 import { DIR_W_FLOOR_S } from "@freecorps/ember-server";
 import { D1_NOW_MS, DirectoryLock, readDirectoryEnv, type RegistryBatch, type RegistryExec } from "./directory-registry.ts";
 import { directoryStatus } from "./directory.ts";
-import { allocateLoss, lossInsert, syncRootLosses, windowOf, type ShedRecord } from "./directory-losses.ts";
+import { allocateLoss, bucketsBelow, lossInsert, syncRootLosses, windowOf, type ShedRecord } from "./directory-losses.ts";
+import type { ReadVersionDirectory } from "./deploy/directory.ts";
 import { AdminApiError, adminRequest, type AdminTarget } from "./shards.ts";
 
 /** One bucket of `GET /shards/buckets` (§6.2). */
@@ -97,6 +99,8 @@ export interface ReregisterDeps {
   versions(): Promise<{ deployed: string | null; latest: string | null }>;
   /** `ember deploy` under the lock `holder`, refused unless its bundle is `bundleHash` (K16); it re-sends the registry's secrets. */
   deployBump(o: { holder: string; bundleHash: string }): Promise<void>;
+  /** The directory a version reports, pinned to it: whether the deployed one carries the bump (a re-run). */
+  readVersion: ReadVersionDirectory;
   /** Statements run in one D1 batch (one transaction): the generation and its loss (§4.3 step 2). */
   batch: RegistryBatch;
   log(line: string): void;
@@ -107,7 +111,8 @@ export interface ReregisterDeps {
  * `g = dir_gen + 1` with each scope bucket's window W, records the loss `bump:<g>` (§4.4), sends it to the directory
  * root (which starts the occupancy rebuild of its scope, §4.5), deploys the deployed version's build again with the new
  * `EMBER_DIR_GEN` to 100% (every Durable Object resets and every WebSocket reconnects), then records the loss's
- * `deployed_at` (the version's `dir_deployments` time). Resumable: a re-run finishes a bump a crashed run left.
+ * `deployed_at` (the version's `dir_deployments` time). Resumable: a re-run finishes a bump a crashed run left, and
+ * does not deploy again when that run's deploy is live (`bumpAlreadyLive`).
  */
 export async function reregisterCommand(deps: ReregisterDeps, o: { yes?: boolean; buckets?: number[] }): Promise<{ gen: number; loss: number }> {
   const { exec, project, env, log } = deps;
@@ -131,7 +136,7 @@ export async function reregisterCommand(deps: ReregisterDeps, o: { yes?: boolean
   try {
     const d = (await readDirectoryEnv(exec, project, env))!;
     const inc = d.incarnation!;
-    const bumpRow = async (g: number) => (await exec("SELECT loss, scope, deployed_at FROM dir_losses WHERE project = ? AND env = ? AND incarnation = ? AND cause = ?", project, env, inc, `bump:${g}`))[0];
+    const bumpRow = async (g: number) => (await exec("SELECT loss, scope, at, deployed_at FROM dir_losses WHERE project = ? AND env = ? AND incarnation = ? AND cause = ?", project, env, inc, `bump:${g}`))[0];
     let g = d.gen;
     let prior = g > 0 ? await bumpRow(g) : undefined;
     // A bump a crashed run left (its generation allocated, its loss unrecorded or undeployed) is owed from here on,
@@ -179,9 +184,12 @@ export async function reregisterCommand(deps: ReregisterDeps, o: { yes?: boolean
     // The root's copy of the loss starts its occupancy rebuild (§4.3 step 3).
     await syncRootLosses({ exec, project, env, incarnation: inc, admin: deps.admin, log });
     log(`${where}: loss ${loss} (bump:${g}) recorded and sent to the directory root (its occupancy rebuild starts)`);
-    await deps.deployBump({ holder: lock.holder, bundleHash });
+    // A crashed run may have died after its deploy and before the loss's `deployed_at`: that deploy is taken, not repeated.
+    const live = resuming && prior ? await bumpAlreadyLive(deps, { incarnation: inc, n, gen: g, scope, allocatedAt: Number(prior.at) }) : null;
+    if (live !== null) log(`${where}: version ${live}, which is live, already carries generation ${g} at 100%: not deployed again (if its deploy reported a failed step after the deploy, run \`ember deploy --env ${env}\` afterwards)`);
+    else await deps.deployBump({ holder: lock.holder, bundleHash });
     // Its deployment time: the deployed version's `dir_deployments` row (the holding period's anchor, §4.4), else D1's now.
-    const v = (await deps.versions()).deployed;
+    const v = live ?? (await deps.versions()).deployed;
     await exec(
       `UPDATE dir_losses SET deployed_at = COALESCE((SELECT MIN(at) FROM dir_deployments WHERE project = ? AND env = ? AND incarnation = ? AND version_id = ?), ${D1_NOW_MS}) WHERE project = ? AND env = ? AND incarnation = ? AND cause = ? AND deployed_at IS NULL`,
       project, env, inc, v ?? "", project, env, inc, `bump:${g}`,
@@ -202,6 +210,29 @@ export async function reregisterCommand(deps: ReregisterDeps, o: { yes?: boolean
     throw e;
   } finally {
     if (!owed) await lock.release().catch(() => {});
+  }
+}
+
+/**
+ * The version that already is generation `gen`'s deploy, or null (#368 m3). A second deploy resets every Durable Object
+ * and drops every WebSocket for nothing, and a skipped one that was needed leaves the bump unshipped: so all of it must
+ * be proven, and whatever is missing, unreadable or an error means "deploy".
+ * - The version at 100% is the latest upload (no split, nothing newer waiting).
+ * - It was recorded as deployed (`dir_deployments`) after the generation was allocated: the loss's own time, written in
+ *   the allocation's batch, both by D1's clock. Equal is not after.
+ * - It reports this layout and a generation ≥ `gen` for every bucket of the scope, from its per-bucket generations.
+ */
+async function bumpAlreadyLive(deps: ReregisterDeps, o: { incarnation: string; n: number; gen: number; scope: string; allocatedAt: number }): Promise<string | null> {
+  try {
+    const { deployed, latest } = await deps.versions();
+    if (deployed === null || deployed !== latest) return null;
+    const [row] = await deps.exec("SELECT MIN(at) AS at FROM dir_deployments WHERE project = ? AND env = ? AND incarnation = ? AND version_id = ?", deps.project, deps.env, o.incarnation, deployed);
+    if (typeof row?.at !== "number" || !(row.at > o.allocatedAt)) return null;
+    const dir = await deps.readVersion(deployed);
+    if ("error" in dir || dir.layout !== "buckets" || dir.n !== o.n || !dir.gens) return null;
+    return bucketsBelow(dir, o.scope, o.n, o.gen).length ? null : deployed;
+  } catch {
+    return null;
   }
 }
 
