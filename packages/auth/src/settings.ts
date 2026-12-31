@@ -274,7 +274,22 @@ export interface AuthWorkerSettings {
   ipAddress?: TurnstileIpAddressOptions;
   /** `ember.passwordRules` of the config (merged over `PASSWORD_RULES`). */
   passwordRules?: Record<string, PasswordRule>;
+  /**
+   * `rateLimit.enabled` as the config has it, null where it says nothing: whether the Worker asks the limiter before it hashes
+   * a password (`checksRateLimitEarly`). Absent from a build by an older CLI: not known, and it asks (the Auth DO decides).
+   */
+  rateLimit?: boolean | null;
 }
+
+/**
+ * The var only `ember dev` sets (`startLocal`, `packages/cli/src/local.ts`) on its local Worker: Better Auth's rate
+ * limiter defaults to off there. `ember deploy` never uploads it (it refuses it in `ember.json` `vars`, and `ember env`
+ * refuses every `EMBER_*` name); a Worker that embeds the runtime must never set it in production.
+ */
+export const LOCAL_DEV_VAR = "EMBER_LOCAL_DEV";
+
+/** Whether Better Auth's limiter is asked before a password is hashed (#288): not where it is off, a call that would say nothing (#454). */
+export const checksRateLimitEarly = (enabled: boolean | null | undefined, env: AuthEnv): boolean => enabled ?? env[LOCAL_DEV_VAR] !== "1";
 
 /** `advanced.ipAddress`, the fields the Turnstile gate reads (plain data, embedded in the Worker entry). */
 function ipAddressOf(v: unknown): TurnstileIpAddressOptions | undefined {
@@ -315,6 +330,7 @@ export function staticSettingsOfResolved(config: {
   plugins?: readonly { id?: unknown }[] | undefined;
   emailAndPassword?: { password?: { hash?: unknown; verify?: unknown } | undefined } | undefined;
   advanced?: { ipAddress?: unknown } | undefined;
+  rateLimit?: { enabled?: unknown } | undefined;
   ember?: { claims?: unknown; passwordRules?: Record<string, PasswordRule> | undefined; refresh?: unknown; jwtTtl?: unknown; shards?: number | undefined; locationHint?: string | undefined; prewarm?: unknown } | undefined;
 }): AuthStaticSettings {
   const pw = config.emailAndPassword?.password;
@@ -339,12 +355,18 @@ export function staticSettingsOfResolved(config: {
       hasher: pw?.hash && pw.verify ? "config" : "default",
       ...(ipAddress ? { ipAddress } : {}),
       ...(rules && Object.keys(rules).length ? { passwordRules: rules } : {}),
+      rateLimit: typeof config.rateLimit?.enabled === "boolean" ? config.rateLimit.enabled : null,
     },
     ...(refresh ? { refresh } : {}),
     ...(disabledPaths === null || disabledPaths.length ? { disabledPaths } : {}),
     ...(shards > 1 ? { shards, ...(hint ? { locationHint: hint } : {}) } : {}),
     prewarm: prewarmOf(config.ember?.prewarm, "auth") ?? DEFAULT_PREWARM,
   };
+}
+
+/** An older CLI's settings do not say `rateLimit` (the Worker then asks, which is right for both). */
+function sameWorkerSettings({ rateLimit: a, ...rest }: AuthWorkerSettings, { rateLimit: b, ...others }: AuthWorkerSettings): boolean {
+  return (a === undefined || b === undefined || a === b) && JSON.stringify(rest) === JSON.stringify(others);
 }
 
 /** Whether two static settings agree (`lazy.ts` checks the build's against the runtime's). */
@@ -358,7 +380,7 @@ export function sameStaticSettings(a: AuthStaticSettings, b: AuthStaticSettings)
     (a.tokenTtl === undefined || b.tokenTtl === undefined || a.tokenTtl === b.tokenTtl) &&
     a.issuerMetadata === b.issuerMetadata &&
     // An older CLI's settings have no `worker` (that isolate then loads the config for the Worker's own work).
-    (a.worker === undefined || b.worker === undefined || JSON.stringify(a.worker) === JSON.stringify(b.worker)) &&
+    (a.worker === undefined || b.worker === undefined || sameWorkerSettings(a.worker, b.worker)) &&
     // An older CLI embeds no `refresh` (the Auth DO decides the mode, §6.1): absent on either side is no difference.
     (a.refresh === undefined || b.refresh === undefined || JSON.stringify(a.refresh) === JSON.stringify(b.refresh)) &&
     // #358: compared as they are (an older CLI's settings carry none): a config that disables a path the build did not

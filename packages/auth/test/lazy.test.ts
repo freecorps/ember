@@ -52,9 +52,9 @@ describe("emberAuthLazy", () => {
   let sessionToken = "";
 
   it("static settings come from the config (value form) and not from the function form", () => {
-    expect(known).toEqual({ basePath: "/api/auth", cookieStrategy: "compact", appClaims: 300, tokenTtl: 300, prewarm: { org: "org" }, worker: { hasher: "default" } });
-    expect(plainStatic).toEqual({ basePath: "/api/auth", cookieStrategy: "compact", appClaims: false, tokenTtl: 300, prewarm: { org: "org" }, worker: { hasher: "default" } });
-    expect(authStaticSettings(defineAuth({ emailAndPassword: { enabled: true } }))).toEqual({ basePath: "/api/auth", cookieStrategy: "compact", appClaims: false, tokenTtl: 300, prewarm: { org: "org" }, worker: { hasher: "default" } });
+    expect(known).toEqual({ basePath: "/api/auth", cookieStrategy: "compact", appClaims: 300, tokenTtl: 300, prewarm: { org: "org" }, worker: { hasher: "default", rateLimit: false } });
+    expect(plainStatic).toEqual({ basePath: "/api/auth", cookieStrategy: "compact", appClaims: false, tokenTtl: 300, prewarm: { org: "org" }, worker: { hasher: "default", rateLimit: false } });
+    expect(authStaticSettings(defineAuth({ emailAndPassword: { enabled: true } }))).toEqual({ basePath: "/api/auth", cookieStrategy: "compact", appClaims: false, tokenTtl: 300, prewarm: { org: "org" }, worker: { hasher: "default", rateLimit: null } });
     expect(authStaticSettings(defineAuth({ basePath: "/auth", baseURL: "https://x.test", session: { cookieCache: { enabled: true, strategy: "jwe" } } }))).toEqual({
       basePath: "/auth",
       baseURL: "https://x.test",
@@ -62,14 +62,14 @@ describe("emberAuthLazy", () => {
       appClaims: false,
       tokenTtl: 300,
       prewarm: { org: "org" },
-      worker: { hasher: "default" },
+      worker: { hasher: "default", rateLimit: null },
     });
     // What the Worker's own /api/auth work needs: the config's password hooks (both, as `userPasswordHooks`) and ipAddress.
     const hooks = { hash: async (p: string) => p, verify: async () => true };
-    expect(authStaticSettings(defineAuth({ emailAndPassword: { enabled: true, password: hooks } }))?.worker).toEqual({ hasher: "config" });
-    expect(authStaticSettings(defineAuth({ emailAndPassword: { enabled: true, password: { hash: hooks.hash } } }))?.worker).toEqual({ hasher: "default" });
+    expect(authStaticSettings(defineAuth({ emailAndPassword: { enabled: true, password: hooks } }))?.worker).toEqual({ hasher: "config", rateLimit: null });
+    expect(authStaticSettings(defineAuth({ emailAndPassword: { enabled: true, password: { hash: hooks.hash } } }))?.worker).toEqual({ hasher: "default", rateLimit: null });
     const ipAddress = { ipAddressHeaders: ["x-real-ip"], ipv6Subnet: 48 as const, trustedProxies: ["10.0.0.0/8"], disableIpTracking: false };
-    expect(authStaticSettings(defineAuth({ advanced: { ipAddress } }))?.worker).toEqual({ hasher: "default", ipAddress });
+    expect(authStaticSettings(defineAuth({ advanced: { ipAddress } }))?.worker).toEqual({ hasher: "default", ipAddress, rateLimit: null });
     expect(authStaticSettings(config)).toBeNull();
   });
 

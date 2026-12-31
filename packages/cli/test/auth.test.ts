@@ -66,7 +66,7 @@ describe("codegen and entry with ember/auth.config.ts", () => {
     // Better Auth and auth.config.ts behind import(): the Shard isolates never evaluate them.
     expect(src).toContain(`import { emberAuthLazy } from "@freecorps/ember-auth/lazy";`);
     expect(src).not.toMatch(/^import authConfig/m);
-    expect(src).toMatch(/const auth = emberAuthLazy\(\(\) => import\(".*auth\.config\.ts"\), \{ project: "chat", onUserChange: outbox\.onUserChange, static: \{"basePath":"\/api\/auth","cookieStrategy":"compact","appClaims":false,"tokenTtl":300,"worker":\{"hasher":"default"\},"prewarm":\{"org":"org"\}\} \}\);/);
+    expect(src).toMatch(/const auth = emberAuthLazy\(\(\) => import\(".*auth\.config\.ts"\), \{ project: "chat", onUserChange: outbox\.onUserChange, static: \{"basePath":"\/api\/auth","cookieStrategy":"compact","appClaims":false,"tokenTtl":300,"worker":\{"hasher":"default","rateLimit":null\},"prewarm":\{"org":"org"\}\} \}\);/);
     expect(src).toContain("export const Auth = outbox.wrap(auth.Auth);");
     expect(src).toContain("createEmberWorker({ schema, functions, crons, auth, app, http, triggers })");
   });

@@ -47,9 +47,9 @@ describe("defineAuth: ember.passwordRules", () => {
   it("travels in the static settings (what the CLI embeds) and takes part in the build/runtime comparison", () => {
     const rules = { "/vault/unlock": { verify: { field: "secret", by: "email" as const } } };
     const s = authStaticSettings(defineAuth({ emailAndPassword: { enabled: true }, ember: { passwordRules: rules } }))!;
-    expect(s.worker).toEqual({ hasher: "default", passwordRules: rules });
+    expect(s.worker).toEqual({ hasher: "default", passwordRules: rules, rateLimit: null });
     const without = authStaticSettings(defineAuth({ emailAndPassword: { enabled: true } }))!;
-    expect(without.worker).toEqual({ hasher: "default" });
+    expect(without.worker).toEqual({ hasher: "default", rateLimit: null });
     expect(sameStaticSettings(s, without)).toBe(false);
   });
 });

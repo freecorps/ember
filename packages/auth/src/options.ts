@@ -20,10 +20,10 @@ import { rebuildApiKey } from "./shards/api-key.ts";
 import type { ShardHooks } from "./shards/placement.ts";
 import { deferSend } from "./shards/sends.ts";
 
-import { DEFAULT_BASE_PATH, jwtIssuer } from "./settings.ts";
+import { DEFAULT_BASE_PATH, jwtIssuer, LOCAL_DEV_VAR } from "./settings.ts";
 import { authBasePath } from "./types.ts";
 
-export { DEFAULT_BASE_PATH, jwtIssuer };
+export { DEFAULT_BASE_PATH, jwtIssuer, LOCAL_DEV_VAR };
 export const DEFAULT_JWT_TTL = "5m";
 export const DEFAULT_COOKIE_CACHE_MAX_AGE = 5 * 60;
 
@@ -122,13 +122,6 @@ export interface CapturedSession {
 }
 
 export { RATE_LIMIT_IP_HEADERS };
-
-/**
- * The var only `ember dev` sets (`startLocal`, `packages/cli/src/local.ts`) on its local Worker: Better Auth's rate
- * limiter defaults to off there. `ember deploy` never uploads it (it refuses it in `ember.json` `vars`, and `ember env`
- * refuses every `EMBER_*` name); a Worker that embeds the runtime must never set it in production.
- */
-export const LOCAL_DEV_VAR = "EMBER_LOCAL_DEV";
 
 /**
  * Paths Ember exempts from Better Auth's rate limiter by default (`customRules: { <path>: false }`), relative to
