@@ -469,7 +469,8 @@ export default defineAuth({
       counts requests per client IP and path, and starts over only once a whole window has passed since the last
       request it let through, so steady traffic just under the window is refused too. Many people behind one address
       share a bucket: office, school or event Wi-Fi, carrier NAT. A refused request answers 429 with
-      `X-Retry-After` (seconds, a non-standard header); Ember's clients do not read it or back off yet (#289).
+      `X-Retry-After` (seconds, a non-standard header). It signs nobody out: where `/token` is limited too, the client
+      asks for a token again when that time is over. In a sign-in form, Better Auth's client gives `error.status` 429.
     - **Not limited:** `/get-session`, `/token` and `/ok`. The first two already need a valid session token, and are
       what every client, SSR proxy and `remoteAuth` satellite calls to refresh its JWT; `/ok` is the health check.
       Ember sets them as `customRules: { <path>: false }`, and a `customRules` key of yours that matches the path wins:

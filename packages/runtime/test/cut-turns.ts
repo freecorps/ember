@@ -373,7 +373,6 @@ const endsImport = async (i: Inst, shard: string) => void expect(await i.importF
 /** Of three documents of one time, two are elsewhere: exactly then their times are remembered. */
 const movedWhole = (d: string) => (rowsOf(d, "_import_moved").length === 2) === (new Set(rowsOf(d, "docs").map((r) => JSON.stringify(r.filter((x) => typeof x === "number" && Math.floor(x) === 1_700_000_000_000)))).size > 1);
 
-/** A turn, and what is there before it. */
 /** Uploads that nobody has ended, made at version 0, and a commit after them. */
 async function uploadLater(i: Inst, shard: string, n: number): Promise<void> {
   const ids: string[] = [];
@@ -387,6 +386,7 @@ const filesTold = (d: string, before: string): boolean => {
   const pending = (of: string) => rowsOf(of, "_files").filter((r) => r.includes("pending")).length;
   return pending(d) < pending(before) === (metaOf(d, "files_changed") !== metaOf(before, "files_changed"));
 };
+/** A turn, and what is there before it. */
 export interface Turn {
   setup?: (i: Inst, s: DurableObjectState, shard: string) => unknown;
   run: (i: Inst, s: DurableObjectState, shard: string) => unknown;

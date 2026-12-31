@@ -594,7 +594,7 @@ export class StartedCalls {
       // (Known less by the first: `fits(rule, (r) => r.of === row.of)`, whose function runs what `fits` calls.)
       const known = this.db.among(each, list);
       const does = known.clash ? this.following.among(each, list) : known;
-      if (does.clash || (does.given && !list)) {
+      if (does.clash || (does.given && !list) || this.db.changesTwice(each, list)) {
         this.add(root, n, "calls", `\`${norm(n, 60)}\`, of which an item reads or changes what another one changes: in Convex they go on by turns, one step at each \`await\`, and once synchronous each ends before the next begins, which may read something else. Do them in turn, \`for (const x of ...) await ...\`, or keep what each needs in a variable of its own`, n);
         return true;
       }

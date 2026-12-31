@@ -33,7 +33,7 @@
  * every session slide), or an answer for a session signed out or switched away while it was in flight. Answers that
  * start a session (sign-in, sign-up, impersonation) are never re-issues.
  */
-import type { EmberClient } from "@freecorps/ember-client";
+import { rateLimited, type EmberClient } from "@freecorps/ember-client";
 import { base64ToBytes, redirected } from "@freecorps/ember-values";
 import { tokenEnd } from "@freecorps/ember-values/token-end";
 import { loadAsyncStorage, type AsyncStorageLike } from "./modules.ts";
@@ -150,14 +150,19 @@ const LATE_GRANT_MS = 65_000;
 const upFor = () => (typeof globalThis.performance?.now === "function" ? performance.now() : Date.now());
 
 export class AuthError extends Error {
+  /** A 429, whatever its `code`: what `isRateLimited` goes by. */
+  readonly rateLimited: boolean;
   constructor(
     /** Of Better Auth's answer; 0 for `REDIRECTED`, which is none. */
     readonly status: number,
     readonly code: string,
     message: string,
+    /** Of a 429: how long to wait, when the answer said it. */
+    readonly data?: { readonly retryAfterMs?: number } | undefined,
   ) {
     super(message);
     this.name = "AuthError";
+    this.rateLimited = status === 429;
   }
 }
 
@@ -456,7 +461,7 @@ export class EmberAuthClient {
     }
     if (stored) await stored;
     if (!res.ok) {
-      throw new AuthError(res.status, String(data?.code ?? `HTTP_${res.status}`), String(data?.message ?? res.statusText ?? "auth request failed"));
+      throw new AuthError(res.status, String(data?.code ?? `HTTP_${res.status}`), String(data?.message ?? res.statusText ?? "auth request failed"), res.status === 429 ? rateLimited(res).data : undefined);
     }
     return { status: res.status, data: data as T, headers: res.headers, resetHere, seq };
   }

@@ -321,10 +321,10 @@ export async function drainReplication(storage: DurableObjectStorage, env: Ember
   const concurrency = opts.concurrency ?? 8;
   const timeoutMs = opts.timeoutMs ?? 10_000;
   // Those that failed before come after the others, at most as many as are served at once: they hold a turn for one wait.
-  // One without room is not read, so it takes no other's place. The parked ones are the last of them.
-  const due = (failed: boolean, limit: number) => sql
+  // One without room is not read, so it takes no other's place. The parked ones are the last of them (but see `queue`).
+  const due = (failed: boolean, limit: number, parked = false) => sql
     .exec(
-      `SELECT target, last_seq, snapshot, attempts, silent, dead FROM ${REPLICATION_TARGETS} t WHERE ${failed ? "(attempts > 0 OR silent > 0)" : "attempts = 0 AND silent = 0"} ${room("resync") ? "" : "AND snapshot = 0"} AND next_at <= ? AND (snapshot = 1 OR EXISTS (SELECT 1 FROM ${REPLICATION_TABLE} r WHERE r.target = t.target AND r.dead = 0)) ORDER BY t.dead, next_at LIMIT ?`,
+      `SELECT target, last_seq, snapshot, attempts, silent, dead FROM ${REPLICATION_TARGETS} t WHERE ${failed ? "(attempts > 0 OR silent > 0)" : "attempts = 0 AND silent = 0"} ${room("resync") ? "" : "AND snapshot = 0"} AND next_at <= ? AND (snapshot = 1 OR EXISTS (SELECT 1 FROM ${REPLICATION_TABLE} r WHERE r.target = t.target AND r.dead = 0)) ${parked ? "AND t.dead = 1" : ""} ORDER BY t.dead, next_at LIMIT ?`,
       now, limit,
     )
     .toArray() as Target[];
@@ -534,7 +534,13 @@ export async function drainReplication(storage: DurableObjectStorage, env: Ember
     left = keepOpen(late.open, hold(), size, kind, `replication to ${t.target} (${opts.source})`, rest());
   };
 
-  const queue = [...due(false, opts.targetsPerTurn ?? 50), ...due(true, concurrency)];
+  const failed = due(true, concurrency);
+  // While others that failed fill every turn, a parked one that is due has one of their places: the first, so that it finds room (#854).
+  if (concurrency > 1 && failed.length === concurrency && !failed.some((t) => t.dead)) {
+    const [parked] = due(true, 1, true);
+    if (parked) failed.splice(0, failed.length, parked, ...failed.slice(0, -1));
+  }
+  const queue = [...due(false, opts.targetsPerTurn ?? 50), ...failed];
   const workers = Array.from({ length: Math.min(concurrency, queue.length) }, async () => {
     for (let t = queue.shift(); t; t = queue.shift()) if (room(kindOf(t))) await turnOf(t);
   });

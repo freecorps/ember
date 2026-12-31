@@ -3,7 +3,7 @@
  * retention 0 days (every row is past it, so the cron has work at once) and batches of 3, and a query that lists the
  * audit rows through the `Audit` helper. Action jobs are not sent to a Queue: the shard runs them in its alarm.
  */
-import { anyComponents, defineApp, defineSchema, defineTable, defineTriggers, mutationGeneric, queryGeneric, v } from "@freecorps/ember-server";
+import { actionGeneric, anyComponents, defineApp, defineSchema, defineTable, defineTriggers, mutationGeneric, queryGeneric, v } from "@freecorps/ember-server";
 import { createEmberWorker } from "@freecorps/ember-runtime";
 import { Audit, audit, auditTriggers } from "../../src/index.ts";
 
@@ -26,6 +26,8 @@ const functions = {
         throw new Error("nope");
       },
     }),
+    /** The scrub of the archives alone: this shard's own rows are not purged (#261). */
+    scrub: actionGeneric({ args: {}, handler: (ctx: any) => ctx.runAction(anyComponents.audit.lib.scrubArchives, { table: "users", mode: "redact", fields: ["name"] }) }),
     audit: queryGeneric({ args: {}, handler: (ctx: any) => log.list(ctx, { paginationOpts: { numItems: 100, cursor: null } }).page }),
   },
 };

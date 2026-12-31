@@ -30,7 +30,7 @@ import type { State } from "./module-state.ts";
 import { Generators } from "./generators.ts";
 import { GivenQueries } from "./given-queries.ts";
 import type { Tests } from "./tested.ts";
-import { fnOf, Held, outer, type RunAll, type SlotPlan } from "./held.ts";
+import { fnOf, Held, isCondition, outer, type RunAll, type SlotPlan } from "./held.ts";
 import { BUILDERS, CTX_TYPES, CUSTOM_BUILDERS, EMBER_SERVER, isServerModule, isSyncCtxCall, QUERY_TERMINALS, type BuilderKind } from "./apis.ts";
 import { Edits, skipSpace } from "./edits.ts";
 import { ctxParts } from "./ctx-parts.ts";
@@ -445,6 +445,8 @@ export function promiseText(t: ts.TypeNode | undefined): string | undefined {
 /** Whether `undefined` is one of the values of a type, as it is written: what `.get(key)` gives needs no cast to it. */
 const EMPTY_TYPES = new Set(["undefined", "void", "any", "unknown"]);
 const mayBeEmpty = (type: string | undefined): boolean => !!type?.split("|").some((t) => EMPTY_TYPES.has(t.trim()));
+/** What stands before `cache.has(key)` in the place of the test `n` of `get`: `cache?.has(key)` may be `undefined`, which only a condition takes for `false`. */
+const asksHas = (n: ts.Expression, isMissing: boolean, get: ts.Expression): string => (isMissing ? "!" : ts.isOptionalChain(get) && !isCondition(n) ? "!!" : "");
 
 const OTHERS = "not only queries and mutations may call it";
 const ALWAYS_TRUE = "`ctx.auth.getUserIdentity()` is a Promise, always truthy without its `await`";
@@ -4086,7 +4088,7 @@ export class Analysis {
     // (The test no longer tells TypeScript that `hit` is there.)
     const empty = mayBeEmpty(type) || (!type && this.caches.readBy(plan.get)!.value?.maybeUndefined);
     const value = empty ? name : type ? `${name} as ${type}` : `${name}!`;
-    for (const t of plan.tests) e.replace(t.node.getStart(), t.node.end, `${t.missing ? "!" : ""}${has}`);
+    for (const t of plan.tests) e.replace(t.node.getStart(), t.node.end, `${asksHas(t.node, t.missing, plan.get)}${has}`);
     for (const o of plan.or) this.orEdits(o, has, type && !empty ? `(${value})` : value, e, name);
     for (const r of plan.full) {
       const alone = !type || empty || this.standsAlone(r);
@@ -4174,7 +4176,7 @@ export class Analysis {
           const value = sf.text.slice(take.getStart(sf), take.end);
           this.orEdits(r.node as ts.BinaryExpression, has(take), c.slot || c.value?.maybeUndefined || (!c.value && (!type || mayBeEmpty(type))) ? value : c.value && !c.value.nullable ? `${value}!` : type ? `(${value} as ${type})` : `(${value} ?? null)`, e);
         } else if (c.slot) e.replace(r.node.getStart(sf), r.node.end, ((test) => (this.standsAsTest(r.node) ? test : `(${test})`))(`${sf.text.slice(take.getStart(sf), take.end)} ${r.to === "missing" ? "===" : "!=="} undefined`));
-        else e.replace(r.node.getStart(sf), r.node.end, `${r.to === "missing" ? "!" : ""}${has(take)}`);
+        else e.replace(r.node.getStart(sf), r.node.end, `${asksHas(r.node, r.to === "missing", take)}${has(take)}`);
         count(c.slot ? "presence test of a held Promise → === undefined" : "cache.get(key) asked for presence → cache.has(key)");
       }
     }

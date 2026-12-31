@@ -1,10 +1,12 @@
 // A seeded random walk over tabs that share a socket, with short tokens, a clock that may be wrong, a network that takes
 // its time and several frames on their way as a token is renewed (#699). Tabs come and go, sockets drop, sources cache,
-// answer late, fail for a while or go on to another user, sessions are revoked. Always: a tab gets and writes nothing as
+// answer late, fail for a while (some say for how long: a 429, #289) or go on to another user, sessions are revoked. Always: a tab gets and writes nothing as
 // anyone but its own user, no write runs twice, and none is said to have run that did not. And whenever nothing has gone
 // wrong for a while: every tab is signed in, its writes run, its values come, and its source is asked now and then only.
+// A source that said when to ask again is not asked before, and a tab that needs another token has a timer for then, or
+// owes the question. In half of the walks the timers fire a ms early, as real ones may.
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { unsafeRef, watchAuth, type EmberError } from "../src/index.ts";
+import { rateLimited, unsafeRef, watchAuth, type EmberError } from "../src/index.ts";
 import { multiTab } from "../src/multitab.ts";
 import { FakeBrowser } from "../src/testing.ts";
 import { makeClient, messagesServer, SHARD, slowSockets } from "./helpers.ts";
@@ -113,12 +115,22 @@ async function walk(seed: number): Promise<string[]> {
     let before: string | undefined;
     const takes = pick([1, 5, 15, 50, 300]);
     let down = 0;
+    let refused = false;
+    /** Until when the source said not to be asked. (Another one, or a new page, does not know.) */
+    let notBefore = 0;
+    let signIns = 0;
     const asked: number[] = [];
     const source = async (o?: { fresh?: boolean }) => {
       asked.push(Date.now());
+      const of = signIns;
+      if (Date.now() < notBefore) bad(`${name} asks its source ${notBefore - Date.now()} ms before it said`);
       if (trace) say(`      ${name} asks its source`);
       await new Promise((r) => setTimeout(r, takes));
-      if (Date.now() < down) throw new Error("no network");
+      if (Date.now() < down) {
+        if (!refused) throw new Error("no network");
+        if (of === signIns) notBefore = down;
+        throw rateLimited(new Response("{}", { status: 429, headers: { "x-retry-after": String((down - Date.now()) / S) } }));
+      }
       const kept = jar ? jar.get(who) : token && claims(token).sub === who ? token : undefined;
       if (keeps !== "none" && kept && !o?.fresh && !(knows && claims(kept).jti <= revoked) && claims(kept).exp * S - serverNow() > keeps) return kept;
       // The first one of a page may be from a while ago.
@@ -149,8 +161,19 @@ async function walk(seed: number): Promise<string[]> {
           (e: EmberError) => (call.result = { ok: false, at: Date.now(), outcome: e.outcome, code: e.code }),
         );
       },
-      fails(ms: number) {
+      /** Whether it will ask again by itself, if its source said when to. */
+      asks() {
+        const { limited, token, refreshTimer, refreshOwed, tokenInFlight } = c as unknown as Record<string, unknown>;
+        return !limited || !token || !!refreshTimer || refreshOwed || !!tokenInFlight;
+      },
+      /** In how many ms it renews its token. */
+      renews() {
+        const { token } = c as unknown as { token: string | null };
+        return ((c as unknown as { endOf(t: string | null): number | null }).endOf(token) ?? 0) - 30 * S - Date.now();
+      },
+      fails(ms: number, saying: boolean) {
         down = Date.now() + ms;
+        refused = saying;
         upset(down);
       },
       /** Signs in as somebody else. */
@@ -158,6 +181,8 @@ async function walk(seed: number): Promise<string[]> {
         // (Not of one in between, whose source never answered.)
         if (known()) before = who;
         who = u;
+        notBefore = 0;
+        signIns++;
         upset();
         c.setAuth((o) => source(o));
       },
@@ -242,13 +267,18 @@ async function walk(seed: number): Promise<string[]> {
       },
     ],
     outage: [
-      1,
-      () => {
+      2,
+      async () => {
         const [t, ms] = [pick(tabs), int(40) * S];
         // (Nor when nobody knows here when a token ends: the source is asked once, as the server refuses it.)
         if (!t.known() || (sessions && ahead)) return;
-        say(`the source of ${t.name} fails for ${ms / S} s`);
-        t.fails(ms);
+        const saying = rnd() < 0.5;
+        // (One that says so matters to who asks: as the token is renewed.)
+        const asks = saying ? t.renews() - int(ms) : 0;
+        if (asks > 0) await pass(asks);
+        say(`the source of ${t.name} fails for ${ms / S} s${saying ? ", and says so" : ""}`);
+        t.fails(ms, saying);
+        if (saying) await pass(ms);
       },
     ],
     revoke: [
@@ -275,9 +305,14 @@ async function walk(seed: number): Promise<string[]> {
   // the first one is not believed until the source has another (contracts.md).
   const patience = 70 * S + (keeps !== "none" && ahead > 0 && ahead < LIFE ? LIFE : 0) + (sessions ? LIFE : 0);
 
+  const forgotten = () => {
+    for (const t of tabs) if (!t.asks()) bad(`${t.name} waits for its source, and nothing will ask it again`);
+  };
+
   for (let i = 0; i < STEPS && !wrong.length; i++) {
     await pick(bag)();
     if (rnd() < 0.6) await pass(int(rnd() < 0.3 ? 40 * S : 300));
+    forgotten();
     // Now and then nothing goes wrong for a while.
     if (rnd() < 0.25 || i === STEPS - 1) {
       await pass(Math.max(0, trouble + patience - Date.now()));
@@ -294,6 +329,7 @@ async function walk(seed: number): Promise<string[]> {
           await pass(int(50));
         }
         await pass(3 * S + 10 * network);
+        forgotten();
         for (const x of calls.slice(sent)) if (!x.result?.ok) bad(`nothing has gone wrong, and write ${x.id} of ${x.tab} is ${x.result ? `refused (${x.result.code})` : "not answered"}`);
         for (const t of tabs) {
           const s = t.auth.getSnapshot();
@@ -325,7 +361,13 @@ async function walk(seed: number): Promise<string[]> {
 
 const pass = async (ms: number) => void (await vi.advanceTimersByTimeAsync(ms));
 
-beforeEach(useSimulatedTime);
+/** Timers of a second or more fire 1 ms early in every other walk. */
+let early = 0;
+beforeEach(() => {
+  useSimulatedTime();
+  const set = globalThis.setTimeout;
+  globalThis.setTimeout = Object.assign((fn: (...a: unknown[]) => void, ms = 0, ...args: unknown[]) => set(fn, ms >= S ? ms - early : ms, ...args), set) as typeof setTimeout;
+});
 afterEach(useRealTime);
 
 // (`EMBER_WALK=1001-2000`: other seeds.)
@@ -335,6 +377,7 @@ for (let from = FIRST; from <= LAST; from += GROUP)
   it(`seeds ${from} to ${from + GROUP - 1}`, async () => {
     for (let seed = from; seed < from + GROUP && seed <= LAST; seed++) {
       vi.setSystemTime(1_800_000_000_000);
+      early = seed % 2;
       expect(await walk(seed)).toEqual([]);
     }
   }, 60_000);

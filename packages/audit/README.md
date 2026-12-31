@@ -89,6 +89,20 @@ auditTriggers(components.audit, { tables: { messages: true, outbox: e2eeAuditRed
 > `archives: true` belongs only in the call made once every shard's purge succeeded (a shard still holding plaintext
 > rows would archive them later, after the scrub).
 >
+> **A shard that you missed** writes none of it back. The scrub first marks the table in one small object of the bucket,
+> `audit-scrubbed/<prefix>.json`, and every shard's archiver reads it: a row that still has what the scrub took out (one
+> of `fields`, a `_bi_*` or an envelope, recorded before the scrub or within an hour of it; after a `"delete"` without
+> `fields`, every row recorded before it) stays in the shard's log. The other rows are archived as ever. The dashboard shows
+> how many rows are held back and of which tables, and the run logs it. Give that shard the same purge: its next archive run
+> writes the rows that are left. After a `"delete"` without `fields`, a shard that was purged holds the rows that it recorded
+> between its purge and the scrub too, until it gets that purge once more. Do not delete the marks object; a lifecycle rule
+> for `audit/` does not reach it. When it cannot be read, nothing is archived until the next run.
+>
+> The mark of a field never expires. If the table's encrypted fields change, old rows that hold a field of an earlier
+> scrub stay held until a purge that names it too: `purgeTable` with the old fields and the new ones. A value stored as
+> `"[truncated]"` in a marked field counts as plaintext, so such a row is held as well when it was recorded up to an hour
+> after the scrub, also in a shard that was purged: purge it again.
+>
 > Purges and archiving run safely side by side: an archive written from rows read before a purge of its shard is
 > written again from the purged rows before they are deleted (the purge generation, `purgeGen` in the object's
 > metadata), and two purges of different tables over one archive take turns (a lease per archive, and R2's
@@ -118,7 +132,7 @@ A daily component cron (03:00 UTC, `hour`) on `global:main` (`shard`) archives t
 (default 30) in batches of `batchSize` (default 1000, at most 1500):
 
 1. a mutation claims the batch (the oldest rows past the cutoff, their ids, and the R2 key, all in a `pending` row);
-2. an action writes them to R2 as `audit/<install>/YYYY/MM/DD/<batch>.ndjson.gz` (gzip NDJSON in Ember's tagged JSON),
+2. an action reads the scrub marks (above; two reads for each batch) and writes the rows to R2 as `audit/<install>/YYYY/MM/DD/<batch>.ndjson.gz` (gzip NDJSON in Ember's tagged JSON),
    unless that object is already there;
 3. a mutation deletes exactly those rows, marks the batch `archived` and, if old rows remain, schedules the next job.
 
@@ -132,4 +146,4 @@ their shards too. `archive: false` deletes old rows without writing them. The bu
 ## Dashboard
 
 An "Audit log" screen per shard: the rows with filters (table, actor, op, document) and the diff in the detail, the
-archive batches, and "Archive one batch now".
+archive batches, the rows held back until the shard is purged, and "Archive one batch now".

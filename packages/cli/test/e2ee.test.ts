@@ -429,6 +429,7 @@ describe("ember e2ee", () => {
     /** A lossy bucketed catalog (#218 slice 5a′, a runtime with `shards-losses`): 503 `directory_lossy` unless `lossy=ok`. */
     let lossyCatalog = false;
     const listed: string[] = [];
+    let marks = false;
     const fetchImpl = (async (input: string, init?: RequestInit) => {
       if (String(input).includes("/api/_ember/capabilities")) return new Response(JSON.stringify({ ok: true, level: kindsAll ? 23 : 22, features: [...(kindsAll ? ["shards", "shards-kinds-all"] : ["shards"]), ...(lossyCatalog ? ["shards-losses"] : [])] }), { status: 200 });
       if (String(input).includes("/api/_ember/shards")) {
@@ -442,7 +443,7 @@ describe("ember e2ee", () => {
       purges.push({ shard: body.shard, args: body.args });
       // Two pages each: a cursor, then done.
       const first = body.args.cursor === null;
-      return new Response(encodeJson({ ok: true, value: { done: !first, cursor: first ? "c1" : null, processed: 2, rows: 3, ...(body.args.archives ? { unreconciled: 1 } : {}) } }), { status: 200 });
+      return new Response(encodeJson({ ok: true, value: { done: !first, cursor: first ? "c1" : null, processed: 2, rows: 3, ...(body.args.archives ? { unreconciled: 1, ...(marks && first ? { marked: true } : {}) } : {}) } }), { status: 200 });
     }) as unknown as typeof fetch;
     const lines: string[] = [];
     const o = { url: "http://127.0.0.1:8787", adminToken: "tok", project: p, fetch: fetchImpl, log: (l: string) => lines.push(l), all: true, catalog: async () => ["org:a", "org:b"] };
@@ -620,8 +621,16 @@ describe("ember e2ee", () => {
     lines.length = 0;
     await e2eeMigrate({ ...o, directoryFacts: unacked, acceptDirectoryLoss: true, table: "notes", direction: "encrypt", wait: true, pollMs: 1, purgeAudit: "delete" });
     expect(listed.some((u) => u.includes("lossy=ok"))).toBe(true);
-    expect(lines).toContain("  WARNING: --accept-directory-loss: the shard catalog has an UNACKNOWLEDGED loss; the list was read with lossy=ok and may miss shards, whose archives keep the table's plaintext");
+    expect(lines).toContain("  WARNING: --accept-directory-loss: the shard catalog has an UNACKNOWLEDGED loss; the list was read with lossy=ok and may miss shards, which keep the table's plaintext in their own audit log");
     expect(purges.some((x) => x.args.archives)).toBe(true);
+    // Only the scrub says whether the app's audit log marks the table, so that a missed shard's archiver holds back (#261).
+    const unmarked = "warning: --accept-directory-loss: the app's @freecorps/ember-audit is of a release that marks no table: a shard missing from the list still writes the table's plaintext to R2. Deploy this release, then run this again";
+    expect(lines).toContain(unmarked);
+    marks = true;
+    lines.length = 0;
+    await e2eeMigrate({ ...o, directoryFacts: unacked, acceptDirectoryLoss: true, table: "notes", direction: "encrypt", wait: true, pollMs: 1, purgeAudit: "delete" });
+    expect(lines).not.toContain(unmarked);
+    expect(lines).toContain("  a shard missing from the list keeps the rows of notes that hold plaintext in its own audit log, out of R2, until it is purged too");
     lossyCatalog = false;
 
     runtimeCatalog = ["org:a", "org:b"];

@@ -65,6 +65,6 @@ The unit tests run in Node and in workerd (`vitest.workerd.config.ts`, no Worker
 
 ## Beside this package
 
-- The integrations are entry points of each component: `/e2ee` of email, agent and presence, push's `/sender`, and `src/e2ee.ts` of audit and webhooks, `src/scrub.ts` of sentry.
+- The integrations are entry points of each component: `/e2ee` of email, agent and presence, push's `/sender`, and `src/e2ee.ts` of audit and webhooks (audit's scrub of its archives: `src/marks.ts`, contracts.md "Scrub marks"), `src/scrub.ts` of sentry.
 - `examples/e2ee` is the whole system in one app.
 - `bench/crypto.ts` (Node and Bun) and `bench/kt.ts` (under the heavy lock); end to end on Miniflare `docs/spikes/local-bench/e2ee.ts`, results in `docs/spikes/local-bench/E2EE_RESULTS.md`.

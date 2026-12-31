@@ -7,5 +7,7 @@
   "durable_objects": {
     "bindings": [{ "name": "SHARD", "class_name": "Shard" }]
   },
+  "r2_buckets": [{ "binding": "EMBER_FILES", "bucket_name": "ember-client-it" }],
+  "vars": { "EMBER_STORAGE_SECRET": "client-test-secret-of-32-characters" },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Shard"] }]
 }

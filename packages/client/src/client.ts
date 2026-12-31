@@ -1,6 +1,7 @@
 import { browserConnectivity, type ConnectivityEvent, type ConnectivitySource } from "./connectivity.ts";
 import type { Asker } from "./http-mutation.ts";
 import { EmberError, errorFromWire, type WireErrorLike } from "./errors.ts";
+import { isRateLimited } from "./rate-limited.ts";
 import { CHANNEL_KEEPALIVE_MS, Channels, type Channel, type ChannelOptions } from "./channels.ts";
 import type { ClientFiles, UploadData, UploadedFile, UploadFileOptions } from "./files.ts";
 import {
@@ -460,6 +461,21 @@ const BEFORE_MID = /^(auth_expired|unauthenticated|auth_unavailable|reauth_requi
 /** A send of it had no answer, or it is an earlier session's (whose sends nobody knows). */
 const mayHaveRun = (p: Pending): boolean => !!p.open || p.restored === true;
 
+/**
+ * `auth` frames of a socket up to the marker that tells whether the shard took them. With a channel there is one behind each;
+ * with none, nobody has to know yet, and they share the one that the first channel asks for.
+ */
+interface ClaimsAsk {
+  mark: string | undefined;
+  /** The claims (`accessKey`) of the last ones, and how many in a row had them. */
+  key: string;
+  sent: number;
+  /** A refusal may be of one before those. */
+  earlier: boolean;
+  refused: number;
+  error?: EmberError;
+}
+
 interface Conn {
   /** RUM: when the current socket was created (until its `ready`), and when the last heartbeat ping went (until its pong). */
   rumOpenAt?: number | undefined;
@@ -567,6 +583,8 @@ interface Conn {
   slowed?: boolean;
   /** The Worker refuses another socket until then (`err` with `retryAfterMs`), and with which token it was asked: undefined when it was not told (no `tokenInUpgrade`), so that no other helps. */
   hold?: { until: number; token: string | null | undefined } | undefined;
+  /** Its next try waits for the token source, which asked not to be called before (`sourceWait`). */
+  forSource?: boolean;
   steadyTimer?: ReturnType<typeof setTimeout> | null;
   epoch: string | null;
   /** Subscriptions registered on the current socket, by qid. */
@@ -605,6 +623,12 @@ interface Conn {
   lastToken?: string | null | undefined;
   /** The server refused `lastToken` and the source had nothing newer: any other token goes out as soon as it is known. */
   tokenRefused?: boolean;
+  /**
+   * From an `auth` of the same user with other claims until the shard is known to run with those of the last one. It goes
+   * on with the claims before when it refuses one (#807): no channel is in on those. `runs`: the claims it took last, as
+   * far as it has answered (undefined: one of several). `asks`: what it has not answered. `error`: it refused the last one.
+   */
+  claims?: { runs: string | undefined; asks: ClaimsAsk[]; error?: EmberError | undefined } | undefined;
   /** The last token refused here, how often in a row, and until when it is not tried again (`accepted`). */
   bad?: { token: string; times: number; until: number } | undefined;
   /** `authGen` when the current attempt to connect began: whose source its token was asked of. */
@@ -730,6 +754,8 @@ const UNSUBSCRIBE_GRACE_MAX = 64;
 const RECONNECT_SPREAD_MS = 250;
 /** The longest wait that a server may ask of the next socket (`retryAfterMs`). */
 const MAX_HOLD_MS = 60_000;
+/** The longest that a token source may ask not to be called again (`data.retryAfterMs` of a `RateLimited` error). */
+const MAX_SOURCE_WAIT_MS = 3_600_000;
 /** After a 1013 close, a socket that stays open this long ends the kept backoff (catalog §5, slice 4c). */
 const STEADY_MS = 60_000;
 /** Longest wait between refreshes that keep getting the same token back. */
@@ -1025,6 +1051,11 @@ export class EmberClient {
   private authWatchers: Set<() => void> | undefined;
   /** Refreshes that were due and got the same token back: the next one backs off (`armRefresh`). */
   private refreshMisses = 0;
+  /**
+   * The token source was rate limited, and is not called before `until`: whoever asks meanwhile gets that `error`. `fresh`:
+   * so was a question of that kind, or it was turned away since.
+   */
+  private limited: { until: number; ms: number; error: unknown; fresh: boolean } | undefined;
   /** The page is hidden (the app in the background), and a retry of the source waits for it to be back, or the network. */
   private hidden = false;
   private refreshOwed = false;
@@ -1063,9 +1094,11 @@ export class EmberClient {
     release: (shard) => this.release(shard),
     ready: (shard) => {
       const c = this.conns.get(shard);
-      return c?.ready && c.ws ? { ephemeral: c.ephemeral === true, foreign: this.foreign(c) } : null;
+      return c?.ready && c.ws ? { ephemeral: c.ephemeral === true, foreign: this.foreign(c) || !!c.claims, refused: this.foreign(c) ? undefined : c.claims?.error } : null;
     },
-    ask: () => {
+    ask: (shard) => {
+      const c = this.conns.get(shard);
+      if (c && !this.foreign(c)) return this.markClaims(c);
       // (Not ahead of a retry that waits: `setState` may come at every move.)
       const retries = this.refreshMisses > 0 && (this.refreshTimer !== null || this.refreshOwed);
       if (!retries && this.authFetcher && !this.tokenKnown && !this.tokenInFlight) void this.reauthAll();
@@ -1495,6 +1528,9 @@ export class EmberClient {
     this.tokenError = null;
     this.tokenInFlight = null;
     this.refreshMisses = 0;
+    this.limited = undefined;
+    // (Nor is a question owed to the source before: this one is asked now.)
+    this.refreshOwed = false;
     // The new source answers for itself: it may well give the token refused before (accepted since).
     this.refused = null;
     // Hydrated values belong to the request that rendered them: not to whoever signs in now.
@@ -1549,6 +1585,7 @@ export class EmberClient {
         this.restart(conn);
       }
     }
+    this.waitNoMore();
     // Whose a mutation is that was called before that source first answered, nobody can say any more.
     for (const p of [...this.pending]) if (p.unnamed) this.drop(p);
     if (announce) this.emitIdentityChange(fetcher && "identityChanged");
@@ -1568,10 +1605,12 @@ export class EmberClient {
     this.token = null;
     this.tokenKnown = false;
     this.tokenInFlight = null;
+    this.limited = undefined;
     // What the function before still says is not used: who waits for it is given this one's answer.
     this.tokenApplied = this.tokenSeq;
     for (const over of [...this.overtaken]) over();
     void this.reauthAll();
+    this.waitNoMore();
     this.authMoved();
     return true;
   }
@@ -1634,9 +1673,20 @@ export class EmberClient {
       return Promise.resolve(null);
     }
     if (this.tokenInFlight && (!fresh || this.tokenInFlightFresh)) return this.tokenInFlight;
+    // Rate limited: it is not asked before the time it said. What it gave last holds meanwhile (null too: signed out).
+    const waits = this.sourceWait() > 0;
+    if (waits && !fresh && this.holds()) return Promise.resolve(this.token);
+    if (waits) this.limited!.fresh ||= fresh;
+    else {
+      // The question that had no answer is asked again as it was: a source that keeps its token gives the revoked one to a
+      // plain question. (Not for any refused token: one that only expired is no reason for a fresh one.)
+      fresh ||= this.limited?.fresh === true;
+      this.limited = undefined;
+    }
     const gen = this.authGen;
-    const fetcher = this.authFetcher;
-    const seq = ++this.tokenSeq;
+    const fetcher = waits ? () => Promise.reject(this.limited!.error) : this.authFetcher;
+    // (The failure is the one that was told: `sourceFailed`.)
+    const seq = waits ? this.tokenSeq : ++this.tokenSeq;
     let p: Promise<string | null> | null = null;
     // A fetcher that throws synchronously settles `p` before it is stored: it must not stay in flight.
     let settled = false;
@@ -1691,15 +1741,16 @@ export class EmberClient {
         }
         return t;
       } catch (e) {
+        if (gen === this.authGen && !waits) this.limit(e, fresh);
         if (gen === this.authGen && !this.tokenKnown) {
           this.tokenError = e instanceof Error ? e : new Error(String(e));
           queueMicrotask(() => this.emitClaims());
           // Mutations, subscriptions and channels wait to know who they run as: asked again (with the backoff). So does a
           // subscription that is live as the user before, and one that has no shard until the token names it.
-          if (this.renewing || this.claimListeners.size || this.pending.some((p) => p.held) || [...this.conns.values()].some((c) => c.authRefused?.size || (c.ready && c.qids.size) || this.chans.has(c.shard))) this.retrySource();
+          if (this.renewing || this.claimListeners.size || this.pending.some((p) => p.held) || [...this.conns.values()].some((c) => c.authRefused?.size || (c.ready && c.qids.size) || this.chans.has(c.shard))) this.retrySource(!waits);
         } else if (gen === this.authGen && this.token) {
           // A renewal that failed is asked for again (with the backoff), not only once a request is refused.
-          this.refreshMisses++;
+          if (!waits) this.refreshMisses++;
           this.armRefresh(this.token);
         }
         throw e;
@@ -2049,21 +2100,61 @@ export class EmberClient {
     if (this.refreshTimer) clearTimeout(this.refreshTimer);
     this.refreshTimer = null;
     const before = this.options.refreshAuthBeforeExpiryMs ?? 30_000;
-    if (before === false || !token || this.closed) return;
-    const end = this.endOf(token);
-    if (end === null) return;
+    if (!token || this.closed) return;
+    const end = before === false ? null : this.endOf(token);
+    // Rate limited: whoever asked wanted another one than this, so the source is asked again as soon as it may be (also
+    // where no token is renewed ahead of time).
+    const waits = this.sourceWait() > 0;
+    if (end === null && !waits) return;
     // Same token again from a due refresh (a fetcher caching it until closer to `exp`): 2 s, 4 s, ... up to 30 s,
     // instead of asking every second; a new token resets it.
-    this.askLater(Math.max(1_000, this.refreshBackoff(), end - Date.now() - before));
+    this.askLater(Math.max(1_000, this.refreshBackoff(), waits ? 0 : end! - Date.now() - (before || 0)));
   }
 
   private refreshBackoff(): number {
-    return this.refreshMisses > 0 ? Math.min(REFRESH_BACKOFF_MAX_MS, 1_000 * 2 ** this.refreshMisses) : 0;
+    return Math.max(this.sourceWait(), this.refreshMisses > 0 ? Math.min(REFRESH_BACKOFF_MAX_MS, 1_000 * 2 ** this.refreshMisses) : 0);
   }
 
-  private retrySource(): void {
+  /** What the source failed with may ask for a wait. (Of two questions that overlapped, the longest one stands.) */
+  private limit(error: unknown, fresh: boolean): void {
+    // (Whole ms, as timers and the clock are: "10.0005" seconds would end after a timer for them.)
+    const ms = isRateLimited(error) ? Math.min(MAX_SOURCE_WAIT_MS, Math.ceil(Number(error.data?.retryAfterMs))) : 0;
+    const left = this.sourceWait();
+    fresh ||= left > 0 && this.limited!.fresh;
+    if (ms > left) this.limited = { until: Date.now() + ms, ms, error, fresh };
+    else if (left) this.limited!.fresh = fresh;
+  }
+
+  /** The sockets that waited with a source replaced since: by their own backoff again, or as soon as the new one answers. */
+  private waitNoMore(): void {
+    for (const conn of [...this.conns.values()]) {
+      if (conn.state !== "waiting" || !conn.forSource) continue;
+      this.scheduleRetry(conn);
+      conn.forSource = true;
+    }
+  }
+
+  /**
+   * How long the source is not to be asked yet. Whoever is turned away meanwhile, or given the token there is, does not ask
+   * again. So while it is `limited` and somebody needs another token, there is a timer for the end of the wait
+   * (`refreshTimer`, or the `retryTimer` of a socket that has none), or the question is owed (`refreshOwed`). A timer that
+   * wakes before that end (they do by a ms, and the clock may be set back) is set again for the rest: `askDue`, `retryIn`.
+   */
+  private sourceWait(): number {
+    if (!this.limited) return 0;
+    const left = this.limited.until - Date.now();
+    // (More than was asked for: the device's clock was set back.)
+    return left > 0 && left <= this.limited.ms ? left : 0;
+  }
+
+  /** What the source said last still goes: it has not ended, and the server did not refuse it. */
+  private holds(): boolean {
+    return this.tokenKnown && !this.expired() && (!this.token || this.token !== this.refused);
+  }
+
+  private retrySource(missed: boolean): void {
     if (this.refreshTimer) clearTimeout(this.refreshTimer);
-    this.refreshMisses++;
+    if (missed) this.refreshMisses++;
     this.askLater(this.refreshBackoff());
   }
 
@@ -2071,10 +2162,19 @@ export class EmberClient {
     if (delay > 2 ** 31 - 1 || this.closed) return;
     this.refreshTimer = setTimeout(() => {
       this.refreshTimer = null;
-      // A retry waits for the network and the screen (`onConnectivity`).
-      if (this.refreshMisses && (this.hidden || !this.online)) this.refreshOwed = true;
-      else void this.reauthAll();
+      this.askDue();
     }, delay);
+  }
+
+  /** The source is to be asked now, unless it still said not to. */
+  private askDue(): void {
+    const rest = this.sourceWait();
+    if (rest) {
+      if (!this.refreshTimer) this.askLater(rest);
+    }
+    // A retry waits for the network and the screen (`onConnectivity`).
+    else if (this.refreshMisses && (this.hidden || !this.online)) this.refreshOwed = true;
+    else void this.reauthAll();
   }
 
   /** Fetch a token and send it on every open socket (`{t:"auth"}`; `token: null` when there is none: sign out). */
@@ -2113,6 +2213,11 @@ export class EmberClient {
       // The app keeps the one before from the shard, not this one maybe: no waiting for the retry. (One that is connecting
       // opens with it. And the tries still count: a source whose tokens all differ would else put an end to the backoff.)
       else if (conn.state !== "connecting" && this.reopens(conn)) this.restart(conn, conn.attempt);
+      // It waited for the source, which has answered. (The Worker's own wait goes on.)
+      else if (conn.state === "waiting" && conn.forSource) {
+        if (this.heldFor(conn)) this.scheduleRetry(conn);
+        else this.restart(conn, conn.attempt);
+      }
       // The refusal was said to the source before, and this one's token is of the same user: it is theirs too, until the next try.
       else if (conn.state === "waiting" && conn.shut && conn.shut.gen !== this.authGen) this.keptOut(conn, conn.shut);
     }
@@ -2158,7 +2263,8 @@ export class EmberClient {
     } else if (this.foreign(conn)) {
       // The new source's token is the one it has.
       conn.authGen = this.authGen;
-      this.chans.onAuth(conn.shard);
+      if (conn.claims?.error) this.chans.keepOut(conn.shard, conn.claims.error);
+      else this.chans.onAuth(conn.shard);
       this.sendRefused(conn);
       this.askAgain(conn);
     }
@@ -2209,7 +2315,8 @@ export class EmberClient {
     const subs = kept || was === null ? [] : this.takeSubs(conn);
     const change = !kept && token !== null;
     // Who may read a channel may depend on any claim: another org of the same user is someone else to it.
-    const other = !kept || (renewal && accessKey(conn.lastToken ?? null) !== accessKey(token));
+    const [before, key] = [accessKey(conn.lastToken ?? null), accessKey(token)];
+    const other = !kept || (renewal && before !== key);
     conn.fence = change && (was !== null || conn.unsure) ? this.marker(conn) : undefined;
     // Signed out first: whatever the shard then says of the token, the socket is not the user before's any more.
     const out = change && was !== null;
@@ -2219,22 +2326,37 @@ export class EmberClient {
     if (!kept) conn.as = null;
     if (renewal) conn.as = token;
     conn.next = renewal || token === null ? undefined : { token, seq: conn.authSeq };
+    const unsure = conn.unsure;
     conn.unsure ||= token !== null;
     conn.doubt = token === null ? undefined : {};
     // The shard may refuse what went out under the token before: later mutations wait for what it says of those.
     const first = renewal ? this.pending.filter((p) => p.record.shard === conn.shard && (p.out || conn.first?.has(p))) : [];
     conn.first = new Set(first);
     const { gen } = conn;
+    const claims = renewal && (other || conn.claims) ? (conn.claims ?? { runs: before, asks: [] }) : undefined;
+    const watched = claims && this.chans.has(conn.shard);
+    // (So that a refusal is told apart from one of the next, or of the renewals before.)
+    if (watched && conn.claims) this.markClaims(conn);
+    else if (watched && unsure) claims.asks.push({ mark: this.marker(conn), key: before, sent: Infinity, earlier: false, refused: 0 });
     if (out) this.send(conn, { t: "auth", token: null });
     this.send(conn, { t: "auth", token });
     // (Whether a renewed token is good, nothing else says: no write waits for it.)
     const proof = renewal && this.options.retryRefusedAuth;
-    const mark = proof || first.some((p) => p.out) ? this.marker(conn) : undefined;
+    const mark = proof || watched || first.some((p) => p.out) ? this.marker(conn) : undefined;
     conn.past = mark;
     conn.proof = proof ? [mark!, token] : undefined;
     // (A tab's socket through its leader closes itself instead, for another user's.)
     if (gen !== conn.gen) return;
-    // Channels join again after it, as who the socket runs as now (a renewed token: those the shard refused).
+    if (claims) {
+      const last = claims.asks.at(-1);
+      if (!last || last.mark) claims.asks.push({ mark, key, sent: 1, earlier: !watched && !conn.claims && unsure === true, refused: 0 });
+      else if (last.key === key) Object.assign(last, { mark, sent: last.sent + 1 });
+      else Object.assign(last, { mark, key, sent: 1, earlier: true });
+      claims.error = undefined;
+    }
+    conn.claims = claims;
+    // Channels join again after it, as who the socket runs as now (a renewed token: those the shard refused; one with other
+    // claims: once the shard has taken it, `claimsAnswered`).
     this.chans.onAuth(conn.shard, other);
     for (const sub of subs) this.sendSub(conn, sub);
     if (kept) this.askAgain(conn);
@@ -2328,7 +2450,7 @@ export class EmberClient {
       for (const p of conn.first ?? []) if (p.out) conn.first!.delete(p);
       this.sendHeld(conn);
     }
-    if (id === proof?.[0] || id === past) return true;
+    if (this.claimsAnswered(conn, id) || id === proof?.[0] || id === past) return true;
     if (id === fence) conn.fence = undefined;
     else if (next) {
       const sub = conn.qids.get(id);
@@ -2339,10 +2461,54 @@ export class EmberClient {
     return id === fence || id === next?.mark;
   }
 
+  /** Asks the shard whether it has taken the last `auth` with other claims, if nothing does yet. */
+  private markClaims(conn: Conn): void {
+    const last = conn.claims?.asks.at(-1);
+    if (last) last.mark ??= this.marker(conn);
+  }
+
+  /** The marker of the first of `Conn.claims`: the shard has taken those by now, or refused them. */
+  private claimsAnswered(conn: Conn, id: string): boolean {
+    if (conn.claims?.asks[0]?.mark !== id) return false;
+    this.settleClaims(conn, conn.claims);
+    return true;
+  }
+
+  private settleClaims(conn: Conn, claims: NonNullable<Conn["claims"]>): void {
+    const ask = claims.asks.shift()!;
+    // One at least of the last ones was taken; or there is no telling; or each was refused.
+    const taken = ask.refused < ask.sent;
+    const unclear = !taken && ask.earlier;
+    if (taken || unclear) claims.runs = taken ? ask.key : undefined;
+    if (claims.asks.length) return;
+    // A source that was replaced since: its channels wait for the next one's token, whatever became of this.
+    const { shard } = conn;
+    const now = this.chans.has(shard) && !this.foreign(conn);
+    if (unclear) {
+      // Which of them was refused, nobody knows: a channel that has to has the last one sent again.
+      if (now) this.sendAuth(conn, conn.lastToken!);
+      else claims.asks.push({ ...ask, mark: undefined });
+    } else if (claims.runs === accessKey(conn.lastToken!)) {
+      conn.claims = undefined;
+      if (now) this.chans.onAuth(shard, true);
+    } else {
+      claims.error = ask.error;
+      if (now) this.chans.keepOut(shard, ask.error!);
+    }
+  }
+
   /** The shard refused the token of an `auth`. */
   private authRefusal(conn: Conn, m: Extract<ServerMessage, { t: "err" }>, err: EmberError): void {
     // One replaced since: nobody waits for it.
     if (conn.fence !== undefined || conn.lastToken === null) return;
+    // (In order: the answers to the ones before it are here.)
+    const { claims } = conn;
+    const ask = claims?.asks[0];
+    if (ask) {
+      ask.refused++;
+      ask.error = err;
+      if (!ask.mark && !ask.earlier && ask.refused === ask.sent) this.settleClaims(conn, claims!);
+    }
     const asked = conn.next;
     conn.next = conn.proof = undefined;
     if (asked) conn.unsure = false;
@@ -4325,19 +4491,31 @@ export class EmberClient {
       conn.attempt++;
     }
     // (Before the backoff, whose jitter spreads those who were refused together.)
-    delay += this.heldFor(conn);
+    this.retryIn(conn, delay + this.heldFor(conn));
+    this.emitState();
+  }
+
+  private retryIn(conn: Conn, delay: number): void {
+    conn.forSource = this.tokenWait() > 0;
     conn.state = "waiting";
     this.clearTimer(conn, "retryTimer");
     conn.retryTimer = setTimeout(() => {
       conn.retryTimer = null;
-      void this.connect(conn);
+      // (Not for the Worker's wait: with the clock set back that one has no end of its own.)
+      const rest = this.tokenWait();
+      if (rest) this.retryIn(conn, rest);
+      else void this.connect(conn);
     }, delay);
-    this.emitState();
   }
 
-  /** How long the Worker would still refuse a socket. */
+  /** How long the source would have no token for a socket. */
+  private tokenWait(): number {
+    return this.holds() ? 0 : this.sourceWait();
+  }
+
+  /** How long the Worker would still refuse a socket, or the source would have no token for it. */
   private heldFor({ hold }: Conn): number {
-    return hold ? Math.min(Math.max(0, hold.until - Date.now()), MAX_HOLD_MS) : 0;
+    return Math.max(hold ? Math.min(MAX_HOLD_MS, hold.until - Date.now()) : 0, this.tokenWait());
   }
 
   /**
@@ -4379,7 +4557,7 @@ export class EmberClient {
     conn.authRefused = undefined; // the next socket subscribes everything again
     conn.batchPipelined = undefined;
     conn.lastToken = undefined;
-    conn.as = conn.next = conn.fence = conn.doubt = undefined;
+    conn.as = conn.next = conn.fence = conn.doubt = conn.claims = undefined;
     conn.unsure = false;
     conn.tokenRefused = false;
     if (conn.revokedTimer) clearTimeout(conn.revokedTimer);
@@ -4866,7 +5044,7 @@ export class EmberClient {
       this.online = true;
       if (this.refreshOwed && !this.hidden) {
         this.refreshOwed = false;
-        void this.reauthAll();
+        this.askDue();
       }
       for (const conn of this.conns.values()) {
         if (!this.needed(conn)) {
@@ -4887,12 +5065,7 @@ export class EmberClient {
           conn.quickRetry = true;
           continue;
         }
-        this.clearTimer(conn, "retryTimer");
-        conn.state = "waiting";
-        conn.retryTimer = setTimeout(() => {
-          conn.retryTimer = null;
-          void this.connect(conn);
-        }, this.heldFor(conn) + this.spreadDelay());
+        this.retryIn(conn, this.heldFor(conn) + this.spreadDelay());
       }
       this.emitState();
     }

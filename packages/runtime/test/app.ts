@@ -524,15 +524,32 @@ const files = {
   remove: mutation({ args: { id: v.id("photos") }, handler: (ctx: M, { id }: any) => ctx.db.delete(id) }),
   /** The permission check is the app's: here only titles not starting with "secret" get a URL. */
   url: query({
-    args: { id: v.id("photos") },
-    handler: (ctx: Q, { id }: any) => {
+    args: { id: v.id("photos"), expiresIn: v.optional(v.number()) },
+    handler: (ctx: Q, { id, expiresIn }: any) => {
       const p = ctx.db.get(id) as any;
       if (!p || p.title.startsWith("secret")) return null;
-      return ctx.storage.getUrl(p.file);
+      return ctx.storage.getUrl(p.file, { expiresIn });
     },
   }),
   meta: query({ args: { id: v.string() }, handler: (ctx: Q, { id }: any) => ctx.storage.getMetadata(id) }),
   deleteFile: mutation({ args: { id: v.string() }, handler: (ctx: M, { id }: any) => ctx.storage.delete(id) }),
+  deleteAndFail: mutation({
+    args: { id: v.string() },
+    handler: (ctx: M, { id }: any) => {
+      ctx.storage.delete(id);
+      throw new Error("not after all");
+    },
+  }),
+  /** Each in a job of its own, due together, with one that writes a message behind each. */
+  deleteLater: mutation({
+    args: { ids: v.array(v.string()) },
+    handler: (ctx: M, { ids }: any) => {
+      for (const id of ids) {
+        ctx.scheduler.runAfter(0, "files:deleteFile" as any, { id } as any);
+        ctx.scheduler.runAfter(0, "messages:send" as any, { channel: "a", body: "later" } as any);
+      }
+    },
+  }),
   /** The document goes with the file that it names. */
   removeBoth: mutation({ args: { id: v.id("photos") }, handler: (ctx: M, { id }: any) => (ctx.storage.delete((ctx.db.get(id) as any).file), ctx.db.delete(id)) }),
   /** `files:meta`, through a nested query, whose result others may share. */

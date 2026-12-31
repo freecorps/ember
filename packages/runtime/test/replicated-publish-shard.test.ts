@@ -6,13 +6,13 @@
 // status. Without the flag the same bindings stay inert: replicated-publish-inert.test.ts.
 import { createExecutionContext, env, evictDurableObject, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { defineSchema, defineShard, defineTable, mutation, unsafeRef, v, type MutationCtx } from "@freecorps/ember-server";
+import { defineSchema, defineShard, defineTable, mutation, query, unsafeRef, v, type MutationCtx, type QueryCtx } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
 import { HEAD_KEY, REPLICAS_TEST_FLAG, decodeObject, replicasTest, type Head } from "../src/replicated-publish.ts";
 import { ADMIN_API_LEVEL, createEmberWorker, type EmberConfig, type Shard } from "../src/index.ts";
 import { appWithoutScreens } from "./components-app.ts";
 import { config } from "./worker.ts";
-import { SOON } from "./helpers.ts";
+import { connect, hello, is, SOON } from "./helpers.ts";
 
 const { crons: _noCrons, triggers: _noTriggers, ...base } = config;
 const tablesV1 = {
@@ -301,6 +301,43 @@ describe("global:main publishes under the test flag", () => {
       expect(out[1]).toMatchObject({ ok: false, error: { code: "LimitExceeded" } });
       expect(await sql("SELECT COUNT(*) AS n FROM notes")).toEqual([{ n: 1 }]);
       expect(await sql("SELECT COUNT(*) AS n FROM rates")).toEqual([{ n: 2 }]);
+    } finally {
+      delete replicasTest.maxRows;
+      await restart(v1);
+    }
+  });
+
+  it("the cap splits a group that deletes a file too: a client that went before the file's patch is not told that its value holds (#887)", async () => {
+    replicasTest.maxRows = 2;
+    const main = "global:main";
+    const allow = { ...appWithoutScreens, storage: { fileIds: "unique", deleteInUse: "allow" } } as typeof appWithoutScreens;
+    const t = {
+      ...functions.t,
+      drop: mutation({ args: { id: v.string() }, handler: (ctx: MutationCtx, a: { id: string }) => ctx.storage.delete(a.id as never) }),
+      meta: query({ args: { id: v.string() }, handler: (ctx: QueryCtx, a: { id: string }) => ctx.storage.getMetadata(a.id as never) }),
+      rates: query({ args: {}, handler: (ctx: QueryCtx) => (ctx.db as any).query("rates").collect() }),
+    };
+    try {
+      await restart({ ...v1, app: allow, functions: { t } } as EmberConfig);
+      const { value: id } = (await gm().fileRegister(main, { sha256: "ab".repeat(32), size: 5, contentType: "text/plain", etag: "e" })) as unknown as { value: string };
+      const c = await connect(main, { at: gm() });
+      await hello(c);
+      for (const [qid, fn, args] of [[1, "t:meta", { id }], [2, "t:rates", {}]] as const) {
+        c.send({ t: "sub", qid, fn, args });
+        await c.waitFor(is("snap", (m) => m.qid === qid), SOON.timeout);
+      }
+      const start = c.raw.length;
+      const out = await runInDurableObject(gm(), (i: Shard) => Promise.all([i.mutation(main, "t:drop", { id }, null), ...["a", "b", "c"].map((base) => i.mutation(main, "t:putRate", { base }, null))]));
+      expect(out.map((o) => o.ok)).toEqual([true, true, true, false]);
+      const patches = () => c.raw.slice(start).map((text) => JSON.parse(text) as { t: string; version: number; changes: Array<{ qid: number }> }).filter((m) => m.t === "patch");
+      const file = () => patches().findIndex((m) => m.changes.some((x) => x.qid === 1));
+      await expect.poll(() => [file() >= 0, patches().length], SOON).toEqual([true, 3]);
+      const before = patches().slice(0, file()).map((m) => m.version);
+      c.close();
+      await expect.poll(() => runInDurableObject(gm(), (_i: Shard, s) => s.getWebSockets().length), SOON).toBe(0);
+      const now = (await gm().query(main, "t:meta", { id }, null)) as unknown as { value: unknown; version: number; epoch: string; ik: string };
+      expect([now.value, now.version]).toEqual([null, patches().at(-1)!.version]);
+      for (const version of [now.version - 2, ...before]) expect([version, await gm().query(main, "t:meta", { id }, null, false, { resume: { ...now, version } })]).toEqual([version, expect.objectContaining({ value: null })]);
     } finally {
       delete replicasTest.maxRows;
       await restart(v1);

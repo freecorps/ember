@@ -141,6 +141,44 @@ describe("EmberClient over a real WebSocket in workerd", () => {
     client.close();
   });
 
+  it("a query with a signed URL in its value: the whole value at each `sub`, first load and reconnect alike, and no `sub` more for it", async () => {
+    const shard = `org:url-${crypto.randomUUID()}`;
+    const log = SelfWebSocket.log.length;
+    const client = new EmberClient({
+      url: "http://ember",
+      WebSocket: SelfWebSocket,
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) => SELF.fetch(input as any, init as any)) as typeof fetch,
+      connectivity: null,
+      defaultShard: shard,
+      heartbeat: false,
+      backoff: { initialMs: 5, maxMs: 20 },
+      auth: () => "good:alice",
+    });
+    const { storageId } = (await client.mutation(unsafeRef("files:generate"), { contentType: "text/plain", size: 5 })) as { storageId: string };
+    const id = await client.mutation(unsafeRef("files:add"), { title: "cat", file: storageId });
+    expect(await env.SHARD.get(env.SHARD.idFromName(shard)).fileReady(shard, storageId, { size: 5, etag: "e" })).toMatchObject({ ok: true });
+    // (Else the confirmation alone, at the version that the client holds, has the value sent whole.)
+    await client.mutation(unsafeRef("messages:send"), { channel: "other", body: "x" });
+    const seen: unknown[] = [];
+    client.subscribe(unsafeRef("files:url"), { id }, {}, (s) => s.status === "success" && seen.push(s.value));
+    const flat = (frames: any[]) => frames.flatMap((m) => (Array.isArray(m) ? m : [m]));
+    const sockets = () => SelfWebSocket.log.slice(log);
+    const snaps = (n: number) => flat(sockets()[n]?.received ?? []).filter((m) => m.t === "snap");
+    await expect.poll(() => snaps(0).length).toBe(1);
+    sockets()[0]!.drop();
+    await expect.poll(() => snaps(1).length).toBe(1);
+    // An answer to a frame sent now comes behind whatever the client asked because of the snapshot.
+    await client.query(unsafeRef("files:meta"), { id: storageId }, { transport: "socket" });
+    expect(snaps(1)).toEqual([expect.objectContaining({ value: expect.stringMatching(/^\/api\/storage\/get\?/) })]);
+    expect(snaps(1)[0].unchanged).toBeUndefined();
+    const subs = sockets().map((s) => flat(s.sent).filter((m) => m.t === "sub"));
+    expect(subs.map((s) => s.length)).toEqual([1, 1]);
+    expect(subs[1]![0].resume).toMatchObject({ epoch: expect.any(String), ik: expect.any(String) });
+    // The same value again is no news for the page.
+    expect(new Set(seen).size).toBe(seen.length);
+    client.close();
+  });
+
   it("httpFirst batched: N subscriptions in one POST /api/query/batch, and the shard hands each run to its sub", async () => {
     const shard = `org:hfb-${crypto.randomUUID()}`;
     const seed = new EmberClient({ url: "http://ember", WebSocket: SelfWebSocket, fetch: ((i: RequestInfo | URL, init?: RequestInit) => SELF.fetch(i as any, init as any)) as typeof fetch, connectivity: null, defaultShard: shard, heartbeat: false });
