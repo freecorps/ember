@@ -36,10 +36,15 @@ async function page({ who = ANA as Who, on = 1, strict = false, leaveOnError = f
   };
   const authClient = createAuthClient({ baseURL: "https://app.test", fetchOptions: { customFetchImpl, retry: 0 } });
   const s = makeServer({ verify: (t) => ({ subject: subjectOf(t).sub }), mutations: { "notes:add": (db, _args, ctx) => db.insert("notes", { by: ctx.identity?.subject ?? null }) } });
-  const client = new EmberClient({ url: "https://ember.test", WebSocket: s.WebSocket, fetch: s.fetch, connectivity: null, defaultShard: HOME, heartbeat: false, httpFirst: false, backoff: { initialMs: 5, maxMs: 20 }, onError: () => {} });
-  open.push(() => client.close());
-  // (Seconds, else, before a source that failed is asked again.)
-  Object.assign(client, { refreshBackoff: () => 5 });
+  const newClient = () => {
+    const client = new EmberClient({ url: "https://ember.test", WebSocket: s.WebSocket, fetch: s.fetch, connectivity: null, defaultShard: HOME, heartbeat: false, httpFirst: false, backoff: { initialMs: 5, maxMs: 20 }, onError: () => {} });
+    open.push(() => client.close());
+    // (Seconds, else, before a source that failed is asked again.)
+    return Object.assign(client, { refreshBackoff: () => 5 }) as EmberClient;
+  };
+  const client = newClient();
+  /** Another client on the same auth client, with its own providers (`show`'s second number). */
+  const other = newClient();
   /** An app that shows another page when it hears of an error. */
   const App = ({ children }: { children: ReactNode }) => {
     const { error } = authClient.useSession();
@@ -47,22 +52,22 @@ async function page({ who = ANA as Who, on = 1, strict = false, leaveOnError = f
     useEffect(() => (error && leaveOnError ? leave(true) : undefined), [error]);
     return left ? null : children;
   };
-  const tree = (n: number): ReactNode => {
-    const all = Array.from({ length: n }, (_, i) => <EmberAuthProvider key={i} client={client} authClient={authClient} />);
+  const tree = (n: number, others = 0): ReactNode => {
+    const all = [client, other].flatMap((c, k) => Array.from({ length: k ? others : n }, (_, i) => <EmberAuthProvider key={`${k} ${i}`} client={c} authClient={authClient} />));
     return strict ? <StrictMode>{all}</StrictMode> : leaveOnError ? <App>{all}</App> : <>{all}</>;
   };
   const { rerender } = render(tree(on));
   /** Every value that a new subscriber is given. */
-  const reads = () => {
+  const reads = (of = client) => {
     const seen: unknown[] = [];
-    open.push(client.subscribe(unsafeRef<"query">("items:me"), {}, {}, (x) => void seen.push(x.status === "success" ? x.value : x.status)));
+    open.push(of.subscribe(unsafeRef<"query">("items:me"), {}, {}, (x) => void seen.push(x.status === "success" ? x.value : x.status)));
     return seen;
   };
-  const show = (n: number) => act(async () => (rerender(tree(n)), tick(10)));
+  const show = (n: number, others?: number) => act(async () => (rerender(tree(n, others)), tick(10)));
   const seen = reads();
   return {
     session: authClient.$store.atoms.session as unknown as { get(): { data: unknown; isRefetching: boolean; error?: { status?: number } | null; refetch(): Promise<void> }; listen(cb: () => void): () => void },
-    at, asked, answers, authClient, client, s, seen, reads, show,
+    at, asked, answers, authClient, client, other, s, seen, reads, show,
     writes: () => s.rows(HOME, "notes").map((r) => r.by),
     write: () => client.mutation(unsafeRef<"mutation">("notes:add"), {}).then(() => "ran", (e: { code?: string }) => e.code),
     signOut: () => act(async () => ((at.who = null), void (await authClient.signOut()))),
@@ -247,6 +252,102 @@ test.each(["while it is under way", "before it is asked"])("an ordinary question
   await act(() => asked);
   await act(() => tick(30));
   expect([p.session.get().error?.status, said, p.seen]).toEqual([503, [], []]);
+});
+
+test.each(["with the provider on the page", "with no provider", "answered, and then an ordinary question fails"])("a new name whose question fails empties the client once, however often a provider comes and goes: %s", async (when) => {
+  const p = await page();
+  await isAna(p);
+  const said = watching(p.client);
+  if (when !== "with the provider on the page") await p.show(0);
+  if (when.startsWith("answered")) {
+    await p.rename();
+    await until(() => said.length === 1);
+    p.answers["/get-session"] = down;
+    await act(() => p.session.get().refetch());
+  } else {
+    p.answers["/get-session"] = down;
+    await p.rename();
+  }
+  // (The one time, or the answered name's source.)
+  await until(() => p.session.get().error && said.length === 1 && p.seen.at(-1) === "ana");
+  const n = said.length;
+  p.seen.length = 0;
+  await p.show(0);
+  for (let i = 0; i < 4; i++) {
+    await p.show(1);
+    // (Each provider gives a source of its own.)
+    await until(() => said.length > n + i);
+    await p.show(0);
+    await until(() => watchers(p.client) === 1);
+  }
+  expect([said.slice(n), p.seen]).toEqual([Array.from({ length: 4 }, () => ({ samePerson: true })), []]);
+});
+
+test.each(["leaves", "stays"])("a sign-out in the same moment as the answer to the question before it, and its own has none; the provider %s: nobody", async (then) => {
+  const p = await page();
+  await isAna(p);
+  const off = p.session.listen(() => {
+    if (p.session.get().isRefetching) return;
+    off();
+    // Before anybody renders the answer. (What Better Auth's client does after a sign-out.)
+    p.at.who = null;
+    p.answers["/get-session"] = () => tick(20).then(down);
+    p.authClient.$store.notify("$sessionSignal");
+  });
+  await act(() => p.session.get().refetch());
+  if (then === "leaves") await p.show(0);
+  await until(() => p.seen.at(-1) === null);
+});
+
+/**
+ * Two clients on one auth client, whose providers come and go while Better Auth asks, and has an answer or none. Each walk
+ * is the same at each run: a question ends when the walk says so. What has to hold is what `Heard` (react.ts) says.
+ */
+test.each(Array.from({ length: 30 }, (_, i) => i + 1))("a walk, %i: emptied at most once for each signal, and nobody after a sign-out", async (seed) => {
+  let x = seed;
+  const draw = (n: number) => (((x = (x * 48271) % 2147483647) >> 8) % n);
+  const p = await page({ on: 0 });
+  await p.show(1, 1);
+  const clients = [p.client, p.other].map((client, i) => ({ client, seen: i ? p.reads(client) : p.seen, on: 1, emptied: [] as number[] }));
+  for (const c of clients) await until(() => c.seen.at(-1) === "ana");
+  let signals = 0;
+  const failed = new Set<number>();
+  for (const c of clients) {
+    const set = c.client.setAuth.bind(c.client);
+    Object.assign(c.client, { setAuth: ((source, options) => (options?.samePerson || c.emptied.push(signals), set(source, options))) as typeof set });
+  }
+  /** What ends the question that is under way. */
+  let end: ((r: Response) => void) | undefined;
+  p.answers["/get-session"] = () => new Promise((resolve) => (end = resolve));
+  const log: string[] = [];
+  const does = {
+    route: (i: 0 | 1) => ((clients[i]!.on = clients[i]!.on ? 0 : 1 + draw(2)), p.show(clients[0]!.on, clients[1]!.on)),
+    signal: () => (signals++, p.authClient.$store.notify("$sessionSignal")),
+    name: () => ((p.at.who = { ...ANA, name: `N${signals}` }), does.signal()),
+    out: () => ((p.at.who = null), does.signal()),
+    focus: () => void p.session.get().refetch(),
+    answer: () => end?.(Response.json(p.at.who && { session: { id: p.at.who.session, userId: p.at.who.user }, user: { id: p.at.who.user, name: p.at.who.name } })),
+    fail: () => (end && failed.add(signals), end?.(down())),
+  };
+  const step = async (what: keyof typeof does, i: 0 | 1 = 0) => {
+    log.push(what === "route" ? `route ${i}` : what);
+    await act(async () => void (await does[what](i)));
+    await act(() => tick(1));
+    if (what === "answer" || what === "fail") end = undefined;
+  };
+  const walk = async (steps: number, ops: Array<keyof typeof does>) => {
+    for (let i = 0; i < steps; i++) await step(ops[draw(ops.length)]!, draw(2) as 0 | 1);
+  };
+  await walk(12, ["route", "route", "route", "route", "name", "focus", "answer", "fail", "fail"]);
+  for (const c of clients) {
+    // One that nothing emptied has all it had; a doubt of its own is one signal's, whose question failed.
+    expect([log.join(), new Set(c.emptied).size, c.emptied.filter((n) => !failed.has(n))]).toEqual([log.join(), c.emptied.length, []]);
+    await until(() => c.seen.at(-1) === "ana");
+  }
+  await step("out");
+  await walk(3, ["route", "focus"]);
+  await step(draw(4) ? "fail" : "answer");
+  for (const c of clients) await vi.waitFor(() => expect([log.join(), c.seen.at(-1)]).toEqual([log.join(), null]));
 });
 
 test("a token whose subject is not the user's id (`jwt.getSubject`): a new name keeps what the client holds", async () => {
