@@ -34,6 +34,11 @@
       "@freecorps/ember-source": "./src/token-end.ts",
       "types": "./dist/token-end.d.ts",
       "default": "./dist/token-end.js"
+    },
+    "./retry-after": {
+      "@freecorps/ember-source": "./src/retry-after.ts",
+      "types": "./dist/retry-after.d.ts",
+      "default": "./dist/retry-after.js"
     }
   },
   "files": [
