@@ -15,6 +15,7 @@ import { clientIpHeaders, RATE_LIMIT_IP_HEADERS } from "./client-ip.ts";
 import { usesNumericIds } from "./ddl.ts";
 import { deferGenericOAuthDiscovery } from "./generic-oauth.ts";
 import { overlay, sectionOf, viewOf, wrapped } from "./overlay.ts";
+import { patternKey } from "./rate-limit-check.ts";
 import { withoutReservedClaims } from "./refresh/claims.ts";
 import { rebuildApiKey } from "./shards/api-key.ts";
 import type { ShardHooks } from "./shards/placement.ts";
@@ -84,16 +85,25 @@ export interface ResolveOptions {
    */
   shards?: ShardHooks;
   /**
-   * Auth shards (#217 c4a, D-c9): the limiter's storage when it is Better Auth's database one (no `customStorage` of
-   * the app's): each key counted on its own shard (`shards/rate-limit.ts`).
+   * The limiter's storage when it is Better Auth's database one (no `customStorage` of the app's): the Auth DO's own
+   * rows, on Auth shards each key counted on its own shard (#217 c4a, D-c9; `shards/rate-limit.ts`).
    */
-  rateLimitStorage?: { consume(key: string, rule: { window: number; max: number }): Promise<{ allowed: boolean; retryAfter: number | null }> };
+  rateLimitStorage?: RateLimitStorage;
+  /**
+   * The pattern of the route with path parameters that serves a path below `basePath` (`authRoutePatterns`): the limiter
+   * counts the requests of some such routes in one bucket (#291, `patternKey`). Undefined: the path's own bucket.
+   */
+  routePattern?: (path: string) => Promise<string | undefined>;
   /**
    * Internal (Auth DO only, #288): first plugin's `onRequest` hook. Used only when `rateLimit.storage === "memory"`
    * without `customStorage` (where Better Auth's in-memory `Map` is module-private) so an early rate-limit check can
    * run Better Auth's `onRequestRateLimit` and stop before any other plugin's `onRequest`, routing, or endpoint.
    */
   rateLimitProbe?: () => Response | undefined;
+}
+
+interface RateLimitStorage {
+  consume(key: string, rule: { window: number; max: number }): Promise<{ allowed: boolean; retryAfter: number | null }>;
 }
 
 export interface SessionCapture {
@@ -155,6 +165,18 @@ function rateLimitRules(app: RateLimitRules | undefined, routable: ResolveOption
   const onlyRoutable = (rule: RateLimitRule): RateLimitRule =>
     rule === false ? false : async (request, current) => ((await routable(request)) ? (typeof rule === "function" ? rule(request, current) : rule) : false);
   return Object.fromEntries(Object.entries(rules).map(([path, rule]) => [path, onlyRoutable(rule)]));
+}
+
+/**
+ * The limiter's `customStorage`: Ember's (`rateLimitStorage`) or the app's own, with the bucket of a route that has
+ * one for all values (`patternKey`). Undefined where Better Auth's own storage stays (`"memory"`, or no Auth DO): it gives no way to its keys.
+ */
+function rateLimitStorageOf(app: BetterAuthOptions["rateLimit"], r: ResolveOptions): RateLimitStorage | undefined {
+  const own = app?.customStorage as RateLimitStorage | undefined;
+  const storage = own ?? ((app?.storage ?? "database") === "database" ? r.rateLimitStorage : undefined);
+  const { routePattern } = r;
+  if (!storage || !routePattern) return storage;
+  return { consume: async (key, rule) => storage.consume(await patternKey(key, rule, routePattern, app?.customRules), rule) };
 }
 
 /** The id of the plugin that keeps the app's rule windows visible to Better Auth's prune (`rateLimitWindowsPlugin`). */
@@ -478,6 +500,7 @@ export function resolveAuthOptions(config: EmberAuthConfig | BetterAuthOptions, 
   if (r.rateLimitProbe) plugins.unshift(rateLimitProbePlugin(r.rateLimitProbe));
   const windows = rateLimitWindowsPlugin(options.rateLimit?.customRules, r.routable);
   if (windows) plugins.push(windows);
+  const rateLimitStorage = rateLimitStorageOf(options.rateLimit, r);
 
   const out: BetterAuthOptions = {
     ...options,
@@ -502,7 +525,7 @@ export function resolveAuthOptions(config: EmberAuthConfig | BetterAuthOptions, 
       enabled: options.rateLimit?.enabled ?? !r.local,
       storage: options.rateLimit?.storage ?? "database",
       customRules: rateLimitRules(options.rateLimit?.customRules, r.routable),
-      ...(r.rateLimitStorage && !options.rateLimit?.customStorage && (options.rateLimit?.storage ?? "database") === "database" ? { customStorage: r.rateLimitStorage } : {}),
+      ...(rateLimitStorage ? { customStorage: rateLimitStorage } : {}),
     }),
   };
   if (baseURL) out.baseURL = baseURL;

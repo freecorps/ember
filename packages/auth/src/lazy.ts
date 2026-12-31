@@ -35,6 +35,7 @@ import { sendCommands } from "./command-classes.ts";
 import { tellMinted, type Minted } from "./minted.ts";
 import type { AuthEnv } from "./define.ts";
 import { checkRotateOptions, confirmEmergency, type RotatedKeys } from "./refresh/emergency.ts";
+import type { LimiterState } from "./rate-limit-precheck.ts";
 import type { OrderedJwks } from "./refresh/keys.ts";
 import { isDisabledAuthPath } from "./disabled-paths.ts";
 import { isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, parseJwksEnv, sameStaticSettings, secretOf, staticIssuer, type AuthStaticSettings } from "./settings.ts";
@@ -188,6 +189,7 @@ export function emberAuthLazy(
 
   /** The static settings in use: null after a divergence (this isolate then verifies and routes as `emberAuth`). */
   let active: AuthStaticSettings | null = known ?? null;
+  const limiter: LimiterState = { offUntil: 0 };
   let verifier: Verifier | null = null;
   let full: Promise<EmberAuth> | null = null;
   let isLoaded = false;
@@ -523,11 +525,11 @@ export function emberAuthLazy(
     // config's hasher, past the gate already (no second gate, the token is spent).
     if (!active) return (await loadOnce()).fetchGated(request, env, ctx);
     if (routeHost) {
-      return routedFetch(routeHost, request, route, env, (req, lookup, precheck) => preparePasswordPlan(req, route, defaultHasher, lookup, rules, precheck), deliverOf(env, ctx), { early: true });
+      return routedFetch(routeHost, request, route, env, (req, lookup, precheck) => preparePasswordPlan(req, route, defaultHasher, lookup, rules, precheck), deliverOf(env, ctx), { early: true, limiter });
     }
     const r = routed(request, route);
     const stub = stubOf(env, r.shard);
-    const { request: forward, plan, response } = await preparePasswordPlan(r.request, route, defaultHasher, (by) => stub.credentialHash(by) as Promise<string | null>, rules, precheckForStub(stub));
+    const { request: forward, plan, response } = await preparePasswordPlan(r.request, route, defaultHasher, (by) => stub.credentialHash(by) as Promise<string | null>, rules, precheckForStub(stub, false, { limiter }));
     if (response) return withoutInternalHeaders(response);
     // Same during the planning (body, hashing, credential lookup): a default-hasher plan does not fit the runtime
     // hooks. `forward` still carries the body; past the gate already (and past the limiter if already checked).

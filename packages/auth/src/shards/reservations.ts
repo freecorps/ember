@@ -108,6 +108,8 @@ export interface DirectoryHost {
   flushTargets?(own: ReadonlyArray<readonly [number, number]>): Map<number, number>;
   /** Tests only (the `testShards` flag's `deadline`): a promise that ends a flush instead of its budget. */
   flushDeadline?(): Promise<unknown> | undefined;
+  /** Tests only (the same flag): a promise that ends a reserve's wait for its directory shard instead of its 2 s. */
+  reserveDeadline?(): Promise<unknown> | undefined;
   /** Tests only: the reserve's retry waits (§5.2 step 5), real `setTimeout` sleeps by default. */
   sleep?(ms: number): Promise<void>;
   /** Test seam (#404): `userDeleted` left out of the flush (`flush-skip-deleted`), or of a served write's (`flush-served-k`). */
@@ -339,12 +341,15 @@ export function createDirectory(h: DirectoryHost) {
   /** Re-sends the same reserve (same id, same `sentAt`) until it is answered or the deadline passes. */
   async function send(dir: number, m: ReserveMsg): Promise<ReserveAnswer | "unavailable"> {
     noTx(`a reserve of a ${m.kind} to Auth shard ${dir}`);
-    const end = h.now() + DEADLINE_MS;
+    const gate = h.reserveDeadline?.();
+    let over = false;
+    void gate?.then(() => (over = true), () => (over = true));
+    const end = gate ? Infinity : h.now() + DEADLINE_MS;
     for (;;) {
       try {
-        return await within(h.stub(dir).reserve(m), Math.max(1, end - h.now()));
+        return await within(h.stub(dir).reserve(m), gate ?? Math.max(1, end - h.now()));
       } catch {
-        if (h.now() >= end) return "unavailable";
+        if (over || h.now() >= end) return "unavailable";
         await (h.sleep ?? sleep)(50);
       }
     }

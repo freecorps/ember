@@ -480,7 +480,7 @@ Projections are many → one (or one → one): every source shard pushes to its 
 - Freshness changes in the pull layout:
   - for small apps: from push's seconds to ≤ 33 s (D-r6; F1 restores seconds if it is built);
   - for large apps: from unbounded to ≤ 33 s.
-- **`packages/flags` tests and `examples/files-auth-jobs/test/replicated.test.ts` pass unchanged.** Their Workers bind no `EMBER_REPLICAS` (`packages/flags/test/workerd/wrangler.jsonc`, `examples/files-auth-jobs/wrangler.test.jsonc`), so they run today's push path byte for byte. Running them a second time with R2 bound is follow-up F9: their `settle()` loops expect push-speed delivery and would need the test-only staleness knob.
+- **`packages/flags`' workerd tests and `examples/files-auth-jobs/test/replicated.test.ts` run in both layouts** (F9, #345): a second Vitest project of each (`pull`) builds the same Worker with `__EMBER_REPLICAS_TEST__`, over the same `EMBER_REPLICAS` binding, which without the flag stays inert (push). The tests are the same; the pull project only takes the debounce and the staleness out through `replicasTest`, since their `settle()` loops expect push-speed delivery. What differs is the admin resync, which the pull layout answers as §8.4 says.
 - `emberTest`'s `t.syncReplicas()` keeps its in-memory semantics. Slice 2 adds an internal pull variant for this repository's tests only.
 
 ### 11.2 Versions after the migration
@@ -787,7 +787,7 @@ The search is breadth-first and hash-compacted, like `packages/auth/test/refresh
 | F6 | Per-target admin resync in the pull layout, through the target's own RPC | #343 | §8.4 | 60 |
 | F7 | Orphan sweep: a daily `list` of the prefix, deleting keys unknown to the ledger, unnamed by the head and older than 24 h | #344 | §5.3 | 60 |
 | F8 | The publisher as a generic publication for #249 | a comment on #249 | §10.4 | — |
-| F9 | The flags and example test files run a second time with R2 bound | #345 | §11.1 | test only |
+| F9 | The flags and example test files run a second time with R2 bound (done) | #345 | §11.1 | test only |
 | F10 | `ember.json` `replicated: { staleness?, pushTargets? }` | #346 | §11.4 | 40 |
 | F11 | The Worker entry passes a cached head with the request (only if R-r1 finds no Cache API in DOs): **not needed**, R-r1 found the Cache API in DOs | #347 | §9 | 60 |
 

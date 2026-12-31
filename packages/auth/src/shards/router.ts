@@ -408,8 +408,8 @@ export interface RouterHost {
   holder?(kind: string, key: string): { home: number; owner: string } | undefined;
   /** `convexTest`'s too: the shards are in this process, and a test's fake clock says nothing of how long they take. */
   untimed?: true;
-  /** Tests only (the `testShards` flag's `deadline`): a promise that ends a wait for a create-organization's lock, a scatter's call or a provider's read for the SSO domain index. */
-  deadline?(of: "lock" | "scatter" | "sso"): Promise<unknown> | undefined;
+  /** Tests only (the `testShards` flag's `deadline`): a promise that ends a wait for a create-organization's lock, a scatter's call, a provider's read for the SSO domain index or any other call to one shard. */
+  deadline?(of: "lock" | "scatter" | "sso" | "call"): Promise<unknown> | undefined;
   /** #217 c5b4 (D-99): this shard's SSO domain index (`sso-domains.ts`); absent or null: sso's reads by domain are refused. */
   sso?(): SsoIndex | null;
   /** Test observer (the `testShards` flag's `observeRoutes`, §6.9's walk): where each operation went. */
@@ -766,7 +766,7 @@ export function createRouter(h: RouterHost) {
     assertNoTx(`a remote ${op.op} of ${op.args.modelKey ?? op.args.model} to Auth shard ${shard}`);
     let a: RemoteAnswer;
     try {
-      a = await within(h.remote(shard, { ...op, from: self }), deadline);
+      a = await within(h.remote(shard, { ...op, from: self }), h.deadline?.("call") ?? deadline);
     } catch (e) {
       throw unavailable(`${op.op} ${op.args.modelKey ?? op.args.model} on Auth shard ${shard}: ${e instanceof Error ? e.message : String(e)}`);
     }

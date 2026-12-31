@@ -97,6 +97,18 @@ describe("triggers", () => {
     expect(typeof seen[0]!.newDoc!._creationTime).toBe("number");
   });
 
+  test("a text with half a surrogate pair is given as it is read, to every trigger alike", () => {
+    const seen: any[] = [];
+    const s = setup({ messages: (_ctx: any, c: any) => void seen.push([c.oldDoc?.body, c.newDoc?.body]) });
+    const body = () => s.all("messages")[0]!.body;
+    const id = s.e.runMutation("t:send", { a: { roomId: s.room(), body: "a\ud800" } }).value as string;
+    const read = body();
+    s.e.runMutation("t:edit", { a: { id, body: "b\ud800" } });
+    const then = body();
+    s.e.runMutation("t:drop", { a: { id } });
+    expect(seen).toEqual([[undefined, read], [read, then], [then, undefined]]);
+  });
+
   test("a write that changes nothing fires nothing; increment fires an update", () => {
     const seen: string[] = [];
     const s = setup({

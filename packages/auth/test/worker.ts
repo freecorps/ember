@@ -737,9 +737,14 @@ const rerunConfig = defineAuth((e) => {
 });
 /** Every transaction the two shards' routers ran, as they ended: the load test counts its re-runs (review A2 on #376). */
 export const RERUN_TRANSACTIONS: Array<{ shard: number; flow: string | undefined; runs: number; committed: boolean }> = [];
+/**
+ * While `of` is set, its answer ends a wait of the two shards on each other instead of their 2 s (the flag's `deadline`): 40 requests at
+ * once in one isolate take that long on a slow machine (#1141).
+ */
+export const RERUN_DEADLINE: { of?: (of: AuthDeadline) => Promise<unknown> | undefined } = {};
 export const rerunAuth = emberAuth(
   rerunConfig,
-  withTestShards({ project: "acme", binding: "AUTH_RERUN", apiKeys: true }, { shards: 2, placeKey: RERUN_PLACE_KEY, locationHint: "weur", observeTransactions: (shard, t) => void RERUN_TRANSACTIONS.push({ shard, ...t }) }),
+  withTestShards({ project: "acme", binding: "AUTH_RERUN", apiKeys: true }, { shards: 2, placeKey: RERUN_PLACE_KEY, locationHint: "weur", observeTransactions: (shard, t) => void RERUN_TRANSACTIONS.push({ shard, ...t }), deadline: (of) => RERUN_DEADLINE.of?.(of) }),
 );
 export const RerunAuth = rerunAuth.Auth;
 

@@ -55,6 +55,12 @@ export function heldBack(e: unknown): number | null {
   return Math.ceil(Math.min(86_400, Math.max(1, x.retryAfter)));
 }
 
+/**
+ * The auth hook could not check a token for a reason that anyone can bring about as often as they like (`@freecorps/ember-auth`:
+ * a made-up `kid`, #428). Answered as any other (503), but neither logged nor told to `onError`: the hook logs it, now and then.
+ */
+export const unreported = (e: unknown): boolean => typeof e === "object" && e !== null && (e as { unreported?: unknown }).unreported === true;
+
 export class TokenChecks {
   /**
    * `concurrent`: calls in flight at once to one Auth object, as `shardOf` tells them apart. `total`: to all of them. It leaves

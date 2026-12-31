@@ -119,6 +119,7 @@ const CLI_WEIGHTS: Record<string, number> = {
   "test/migrate-shared-rows.test.ts": 10,
   "test/auth-module-env.test.ts": 9,
   "test/codegen-ai.test.ts": 9,
+  "test/migrate-chains.test.ts": 9,
   "test/codegen-components.test.ts": 9,
   "test/codegen-operator.test.ts": 9,
   "test/codegen-triggers.test.ts": 9,

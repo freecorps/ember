@@ -669,6 +669,12 @@ export interface FileStoreOptions {
    * transaction ends, which may still roll back.
    */
   onDelete?: (id: string, found: "named" | "unnamed" | "none") => void;
+  /**
+   * Called with the files whose `getUrl` or `getMetadata` a query may now see answer otherwise: confirmed, refused, deleted, or taken by
+   * the collector. In the transaction of that write, which may still roll back. No document says it, so whoever keeps the answers of
+   * queries runs those again that read one of them (they are in the read set, `_files` by id).
+   */
+  onChange?: (ids: readonly string[]) => void;
   /** The most bytes of `v.blob()` bodies that may wait for their copy (default `BLOB_BACKLOG_BYTES`). Tests lower it. */
   blobBacklogBytes?: number;
   /** What waits for its copy, shared by the engine, which writes it, and the shard, which copies it. */
@@ -877,7 +883,10 @@ export class FileStore {
   delete(id: string, now: number, opts: DeleteFileOptions = {}): void {
     if (opts.only !== undefined) {
       if (opts.only !== "abandoned") throw err("ValidationError", 'ctx.storage.delete: only must be "abandoned"');
-      return this.takeBack(id, now, ` AND EXISTS (SELECT 1 FROM "_files_collect" AS c WHERE c."id" = ${q(FILES_TABLE)}."id" AND c."until_named" = 1)`);
+      const taken = this.takeBack(id, now, ` AND EXISTS (SELECT 1 FROM "_files_collect" AS c WHERE c."id" = ${q(FILES_TABLE)}."id" AND c."until_named" = 1)`);
+      // (With "refuse" it is served until its GC turn, which says it.)
+      if (taken && this.options.deleteInUse === "allow") this.options.onChange?.([id]);
+      return;
     }
     const inUse: unknown = opts?.inUse;
     if (inUse !== undefined && inUse !== "refuse") throw err("ValidationError", `ctx.storage.delete: inUse must be "refuse" (got ${JSON.stringify(inUse) ?? String(inUse)}); to delete files that documents name, defineApp({ storage: { deleteInUse: "allow" } })`);
@@ -899,6 +908,7 @@ export class FileStore {
     if (!allow) return;
     this.write(`INSERT INTO "_files_deleted" ("id", "at") VALUES (?, ?) ON CONFLICT ("id") DO NOTHING`, id, now);
     this.options.onDelete?.(id, r.refcount > 0 ? "named" : "unnamed");
+    this.options.onChange?.([id]);
   }
 
   /** The import that is open: until it ends, the counts are not what the documents say. */
@@ -1001,12 +1011,17 @@ export class FileStore {
       // The grace period of an unreferenced upload starts when it is confirmed, so the client has time to reference it.
       info.size, info.etag, info.sha256 ?? null, info.key ?? null, isType(info.contentType) ? info.contentType : null, now, since(now), id,
     )[0];
+    // (One that was deleted meanwhile answers null as before.)
+    if (updated && !this.isDeleted(cur)) this.options.onChange?.([id]);
     return updated ? toRow(updated) : this.get(id)!;
   }
 
   /** The upload was refused, for good: the row has no bytes, and never will. It goes now, or when no document names it. */
   markFailed(id: string, now: number): void {
+    const cur = this.get(id);
+    if (cur?.state !== "pending") return;
     this.write(`UPDATE ${q(FILES_TABLE)} SET "state" = 'failed', "zero_since" = CASE WHEN "refcount" = 0 THEN 0 END, "updated_at" = ? WHERE "id" = ? AND "state" = 'pending'`, now, id);
+    if (!this.isDeleted(cur)) this.options.onChange?.([id]);
   }
 
   /**
@@ -1068,9 +1083,9 @@ export class FileStore {
     this.takeBack(id, now);
   }
 
-  /** Deletes a file that one `register` made and nobody else has got. */
-  private takeBack(id: string, now: number, and = ""): void {
-    this.write(`UPDATE ${q(FILES_TABLE)} SET "zero_since" = 0, "updated_at" = ? WHERE "id" = ? AND "state" = 'ready' AND "refcount" = 0 AND "zero_since" > 0 AND "updated_at" = "created_at"${and}`, now, id);
+  /** Deletes a file that one `register` made and nobody else has got. Whether it was one. */
+  private takeBack(id: string, now: number, and = ""): boolean {
+    return this.write(`UPDATE ${q(FILES_TABLE)} SET "zero_since" = 0, "updated_at" = ? WHERE "id" = ? AND "state" = 'ready' AND "refcount" = 0 AND "zero_since" > 0 AND "updated_at" = "created_at"${and} RETURNING 1 AS x`, now, id).length > 0;
   }
 
   /** A new file whose object is there. */
@@ -1193,19 +1208,14 @@ export class FileStore {
   }
 
   /**
-   * GC phase 1 (in a transaction): rows unreferenced for longer than the grace period become `deleting`. Returns
-   * them with whether their object may be deleted (no live row shares the key; a failed upload is none: it holds no object). Rows left `deleting` by a crashed
-   * turn are returned again.
+   * The files that a GC turn takes now, for who has to know before it (`gcBegin` at the same `now` takes these, and no other). `seen`: a query has an answer for it until then; not for a failed upload, nor for one that was
+   * deleted with "allow". (One that `takeBack` or an app that said "refuse" deleted counts as seen: nothing says who heard of that.)
    *
    * While an import is open (import-window.ts), only files that were deleted (`zero_since` = 0): `delete` has asked the documents, and a batch that names
    * one since takes that back (`Importer.keepFiles`). For any other, a count of 0 says nothing before the import's end.
    */
-  gcBegin(now: number, limit = 100): Array<{ id: string; key: string; deleteObject: boolean }> {
-    const open = this.openImport() !== null;
+  gcDue(now: number, limit = 100, open = this.openImport() !== null): Array<{ id: string; seen: boolean }> {
     const keep = !open && this.options.unreferenced === "keep";
-    if (keep) this.keepDue(now);
-    // Stale `deleting` rows (a turn that crashed or failed) are retried; fresh ones are claimed.
-    this.write(`UPDATE ${q(FILES_TABLE)} SET "updated_at" = ? WHERE "state" = 'deleting' AND "updated_at" <= ?`, now, now - GC_RETRY_MS);
     const due = (states: string) => `SELECT "id" FROM ${q(FILES_TABLE)} WHERE ${UNREFERENCED} AND "state" IN ${states} AND "zero_since" <= ? AND ${FileStore.DUE_AT} <= ?`;
     // (With "keep", of the ready ones those that were deleted and those stored with `collect`: `keepDue` may have left some of the others for the next turn.)
     const claim = open
@@ -1214,13 +1224,32 @@ export class FileStore {
       ? `SELECT "id" FROM (${due(`('pending', 'failed')`)} UNION ALL SELECT "id" FROM ${q(FILES_TABLE)} WHERE ${UNREFERENCED} AND "state" = 'ready' AND "zero_since" <= 0 ` +
         `UNION ALL SELECT "id" FROM ${q(FILES_TABLE)} WHERE ${KEEP_DUE} AND ${MARKED})`
       : due(GC_STATES);
-    this.write(
+    return this.exec(
       // Due rows: a `zero_since` range per state on `_files_gc_due`, bound by the shorter hold (every due row has
       // zero_since <= now - min(holds); the `pendingHoldMs` getter keeps it >= graceMs, so that is graceMs), then
       // DUE_AT, exact, for the pending uploads in that range still in their hold.
-      `UPDATE ${q(FILES_TABLE)} SET "state" = 'deleting', "updated_at" = ? WHERE "id" IN (${claim} LIMIT ?)`,
-      now, now - Math.min(this.graceMs, this.pendingHoldMs), this.pendingHoldMs, this.graceMs, now, ...(keep ? [now - this.graceMs] : []), limit,
-    );
+      `SELECT "id", ("state" != 'failed' AND NOT ${wasDeleted(`${q(FILES_TABLE)}."id"`)}) AS seen FROM ${q(FILES_TABLE)} WHERE "id" IN (${claim} LIMIT ?)`,
+      now - Math.min(this.graceMs, this.pendingHoldMs), this.pendingHoldMs, this.graceMs, now, ...(keep ? [now - this.graceMs] : []), limit,
+    ).map((r) => ({ id: r.id as string, seen: Number(r.seen) === 1 }));
+  }
+
+  /**
+   * GC phase 1 (in a transaction): rows unreferenced for longer than the grace period become `deleting`. Returns
+   * them with whether their object may be deleted (no live row shares the key; a failed upload is none: it holds no object). Rows left `deleting` by a crashed
+   * turn are returned again.
+   */
+  gcBegin(now: number, limit = 100): Array<{ id: string; key: string; deleteObject: boolean }> {
+    const open = this.openImport() !== null;
+    // Stale `deleting` rows (a turn that crashed or failed) are retried; fresh ones are claimed.
+    this.write(`UPDATE ${q(FILES_TABLE)} SET "updated_at" = ? WHERE "state" = 'deleting' AND "updated_at" <= ?`, now, now - GC_RETRY_MS);
+    const due = this.gcDue(now, limit, open);
+    if (due.length) {
+      this.write(`UPDATE ${q(FILES_TABLE)} SET "state" = 'deleting', "updated_at" = ? WHERE "id" IN (SELECT "value" FROM json_each(?))`, now, JSON.stringify(due.map((f) => f.id)));
+      const seen = due.filter((f) => f.seen).map((f) => f.id);
+      if (seen.length) this.options.onChange?.(seen);
+    }
+    // Not before: it moves the window of `KEEP_DUE`, and what is taken has to be what `gcDue` said to who asked before the turn.
+    if (!open && this.options.unreferenced === "keep") this.keepDue(now);
     const rows = this.exec(
       `SELECT f1."id" AS id, f1."key" AS key, NOT EXISTS (SELECT 1 FROM ${q(FILES_TABLE)} f2 WHERE f2."key" = f1."key" AND f2."state" NOT IN ('deleting', 'failed')) AS del ` +
         `FROM ${q(FILES_TABLE)} f1 WHERE f1."state" = 'deleting' AND f1."updated_at" = ? LIMIT ?`,
@@ -1276,6 +1305,8 @@ export class FileStore {
     const queued: string[] = [];
     const refused: Array<{ id: string; reason: "not_found" | "referenced" | "not_stuck" | "young" }> = [];
     const open = this.openImport();
+    /** With "allow" they are gone at once; with "refuse" their GC turn says it. */
+    const gone: string[] = [];
     for (const id of [...new Set(ids)]) {
       const r = typeof id === "string" ? this.get(id) : null;
       if (!r) refused.push({ id: String(id), reason: "not_found" });
@@ -1289,8 +1320,10 @@ export class FileStore {
         );
         if (done.length) queued.push(id);
         else refused.push({ id, reason: "referenced" });
+        if (done.length && r.state === "pending" && this.options.deleteInUse === "allow" && !this.isDeleted(r)) gone.push(id);
       }
     }
+    if (gone.length) this.options.onChange?.(gone);
     return { queued, refused };
   }
 

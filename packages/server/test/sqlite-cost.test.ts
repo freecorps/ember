@@ -239,9 +239,9 @@ describe("files GC: index use", () => {
     expect(gcDue).toHaveLength(5);
     const begin = trace(driver, () => driver.transaction(() => fs.gcBegin(10_000 + GRACE + 5, 3)));
     expect(begin.value.map((x) => x.id)).toEqual(["r0", "r1", "r2"]);
-    const claim = begin.stmts.find((s) => s.sql.includes(`SET "state" = 'deleting'`))!;
-    const claimPlan = plan(driver, claim.sql, claim.params);
-    expectIndexed(claimPlan, "_files");
+    const [claim, taken] = [`AS seen FROM "_files"`, `SET "state" = 'deleting'`].map((sql) => begin.stmts.find((s) => s.sql.includes(sql))!);
+    const claimPlan = plan(driver, claim!.sql, claim!.params);
+    for (const p of [claimPlan, plan(driver, taken!.sql, taken!.params)]) expectIndexed(p, "_files");
     expect(claimPlan.some((d) => /USING (COVERING )?INDEX _files_gc_due \(state=\? AND zero_since>\? AND zero_since<\?\)/.test(d))).toBe(true);
   });
 

@@ -2,13 +2,16 @@
 import type { SqlDriver } from "@freecorps/ember-server";
 import type { OfflineStore } from "../src/index.ts";
 
-/** From the `at`-th write on, the disk is gone: whatever is not committed by then is lost. */
-export type Break = { at: number };
+/** From the `at`-th write on, the disk is gone: whatever is not committed by then is lost. `sql`: the statement that found it gone first. */
+export type Break = { at: number; sql?: string };
 
 export function cutDriver<D extends SqlDriver>(driver: D, cut: Break): D {
   const exec = driver.exec.bind(driver);
   driver.exec = ((sql: string, ...params: never[]) => {
-    if (/^\s*(INSERT|UPDATE|DELETE)/i.test(sql) && --cut.at < 0) throw new Error("the disk is gone");
+    if (/^\s*(INSERT|UPDATE|DELETE)/i.test(sql) && --cut.at < 0) {
+      cut.sql ??= sql;
+      throw new Error("the disk is gone");
+    }
     return exec(sql, ...params);
   }) as D["exec"];
   return driver;

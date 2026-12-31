@@ -92,6 +92,7 @@ const ONE = "export const one = mutation({ args: { id: v.id('docs') }, handler: 
 const SIZE = "async function sizeOf<T>(q: { collect(): Promise<T[]> }): Promise<number> { return (await q.collect()).length; }";
 const OTHER: Record<string, [string, string?]> = {
   "a call gives it something else": ["export const two = mutation({ args: {}, handler: async () => await sizeOf({ collect: async () => [1] }) });"],
+  "a call gives it a query that another function makes": ["const newest = (ctx: MutationCtx) => ctx.db.query('audit').order('desc');\nexport const two = mutation({ args: {}, handler: async (ctx) => await sizeOf(newest(ctx)) });"],
   "a call gives it what is not known": ["export const two = mutation({ args: {}, handler: async (ctx) => await sizeOf((ctx as any).db.query('audit')) });"],
   "a call gives it what has other members too": ["const lazy = { collect: async () => [1], more: 1 };\nexport const two = mutation({ args: {}, handler: async () => await sizeOf(lazy) });"],
   "it is given away as a value": ["export const sizes = { of: sizeOf };"],
