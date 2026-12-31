@@ -42,8 +42,9 @@ export function fakeAccount(o: { namespaces?: boolean; versions?: boolean; d1Now
    * deploys it at 100%, `POST .../deployments` sets the active deployment (its `created_on` from `clock`, Cloudflare's
    * clock: a test may make it disagree with the host's), `GET .../deployments` lists it first and the older ones after
    * it (newest first, `history`), and `failDeployments` makes that many deployment calls fail (the upload stays, the
-   * old deployment serves). Without it: the legacy answers (`v0` active, `v1` uploaded), no version reads.
+   * old deployment serves). Without it: the legacy answers (`v0` active, `put-<n>` from the second Script PUT on, `v1` uploaded), no version reads.
    */
+  const puts = new Map<string, number>();
   const versionsOf = new Map<string, Map<string, unknown[]>>();
   type Deployment = { created_on: number; versions: Array<{ version_id: string; percentage: number }> };
   /** The active deployment of each Worker (`history`'s first). */
@@ -133,7 +134,7 @@ export function fakeAccount(o: { namespaces?: boolean; versions?: boolean; d1Now
         const h = history.get(name!);
         const size = Number(url.searchParams.get("per_page") ?? 10), from = (Number(url.searchParams.get("page") ?? 1) - 1) * size;
         if (size > 100) return fail(400, 10026, "per_page: at most 100");
-        return ok({ deployments: o.versions && h?.length ? h.map((d, i) => ({ id: `d-${name}-${h.length - i}`, created_on: new Date(d.created_on).toISOString(), strategy: "percentage", versions: d.versions })).filter((d) => !deleted.has(d.id)).slice(from, from + size) : [{ versions: [{ version_id: "v0", percentage: 100 }] }] });
+        return ok({ deployments: o.versions && h?.length ? h.map((d, i) => ({ id: `d-${name}-${h.length - i}`, created_on: new Date(d.created_on).toISOString(), strategy: "percentage", versions: d.versions })).filter((d) => !deleted.has(d.id)).slice(from, from + size) : [{ versions: [{ version_id: puts.get(name!)! > 1 ? `put-${puts.get(name!)}` : "v0", percentage: 100 }] }] });
       }
       // With `versions`: the uploaded versions, newest first (`number` ascends with each upload).
       if (o.versions && method === "GET" && rest === "/versions") return ok({ items: [...(versionsOf.get(name!)?.keys() ?? [])].map((id) => ({ id, number: Number(id.slice(1)) })).reverse() });
@@ -178,6 +179,7 @@ export function fakeAccount(o: { namespaces?: boolean; versions?: boolean; d1Now
         return ok(pick(settings.get(name!), SCRIPT_FIELDS));
       }
       if (method === "PUT" && rest === "") {
+        puts.set(name!, workers.has(name!) ? (puts.get(name!) ?? 1) + 1 : 1);
         workers.add(name!);
         provisioned.set(name!, Object.keys(call.metadata?.exports ?? {}));
         for (const c of provisioned.get(name!)!) if (!nsIds.has(`${name}/${c}`)) nsIds.set(`${name}/${c}`, `ns-${++nsN}-${name}-${c}`);

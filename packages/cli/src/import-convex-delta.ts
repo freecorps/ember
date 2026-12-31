@@ -20,11 +20,11 @@
 import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
 import { encodeJson } from "@freecorps/ember-values";
 import { convexTableNumber, type ForeignIds, type ImportDoc, type SchemaManifest } from "@freecorps/ember-server";
 import type { Project } from "./config.ts";
-import { onlyRun } from "./import-files.ts";
+import { onlyRun, openSqlite } from "./import-files.ts";
 import { sendBodies, takeBodies, type OutBody } from "./import-bodies.ts";
 import { AdminClient, finishImport, isCopy, loadImport, makePipeline, refuseCopies, type ImportTarget, type Routed, type RouteStore } from "./import-convex.ts";
 import { checkCredentialUrl } from "./secure-url.ts";
@@ -344,7 +344,7 @@ export async function importConvexDeltas(o: ConvexDeltaOptions): Promise<ConvexD
   const release = onlyRun(stateFile.slice(0, -".sqlite".length), `this import (${o.deployment} into ${o.target.url})`);
   let db: DatabaseSync;
   try {
-    db = new DatabaseSync(stateFile);
+    db = openSqlite(stateFile);
   } catch (e) {
     release();
     throw e;

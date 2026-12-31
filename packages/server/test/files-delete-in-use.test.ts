@@ -5,6 +5,7 @@ import {
   createEngine,
   defineSchema,
   defineTable,
+  EmberError,
   FileStore,
   makeConvexId,
   mutationGeneric as mutation,
@@ -13,7 +14,6 @@ import {
   seededRandom,
   v,
   type DeleteInUse,
-  type EmberError,
   type FileStoreOptions,
   type RowChange,
 } from "../src/index.ts";
@@ -243,13 +243,12 @@ describe("a file that documents name", () => {
     expect(t.told).toEqual(["unnamed"]);
   });
 
-  test("a query that reads a file depends on it, only with \"allow\"", () => {
-    const t = setup();
+  test.each(["refuse", "allow"] as const)("a query that reads a file depends on it (%s)", (rule) => {
+    const t = setup(rule);
     const [id, other] = [t.add(), t.add(B)];
     const moved = (x: string) => [{ table: "_files", id: x, before: { _id: x }, after: { _id: x } } as unknown as RowChange];
     const { readSet } = t.engine.runQuery("files:see", { id });
     expect([t.engine.matches(readSet, moved(id)), t.engine.matches(readSet, moved(other))]).toEqual([true, false]);
-    expect(setup("refuse").engine.runQuery("files:see", { id }).readSet).toEqual([]);
   });
 });
 
@@ -343,14 +342,14 @@ describe("the rule changes, or the release", () => {
     }
   });
 
-  test("a query that answers null for a file of the record says that it read it, with \"refuse\" too", () => {
+  test("a query says that it read a file, whatever became of it, or if there never was one", () => {
     const t = setup();
     const [id, kept] = [t.add(), t.add(B)];
     t.run("files:del", { id });
     const read = (rule: DeleteInUse, x: string) => setup(rule, t.driver).engine.runQuery("files:see", { id: x }).readSet!.filter((r) => r.table === "_files").length;
     for (const taken of [false, true]) {
       if (taken) t.collect();
-      expect([read("refuse", id), read("refuse", kept), read("refuse", "nothing")], String(taken)).toEqual([2, 0, 0]);
+      expect([read("refuse", id), read("refuse", kept), read("refuse", "nothing")], String(taken)).toEqual([2, 2, 2]);
     }
     expect([read("allow", id), read("allow", kept)]).toEqual([2, 2]);
   });
@@ -448,5 +447,76 @@ describe("documents that name a deleted file are normal data", () => {
     expect(t.engine.importer.finish().missingFiles).toBeUndefined();
     t.run("posts:insert", { doc: { title: "b", cover: id } });
     expect(t.read("posts:covers")).toEqual([id, id]);
+  });
+});
+
+describe("onChange", () => {
+  // Any order of what can become of a few files: whenever a query's answer changes, but by its own document's write, the file is named.
+  test.each(["refuse", "allow"] as const)("names each file whose answer changes, and others only where nothing says who heard of it (%s)", (rule) => {
+    const seen = { changed: 0, still: 0 };
+    for (let seed = 1; seed <= 150; seed++) {
+      const random = seededRandom(seed);
+      const pick = <T>(of: readonly T[]): T => of[Math.floor(random() * of.length)]!;
+      const changed: string[] = [];
+      const t = setup(rule, undefined, { unreferenced: pick(["collect", "keep"]), onChange: (ids) => void changed.push(...ids) });
+      const posts = new Map<string, string>();
+      const files: string[] = [];
+      /** Deleted with no record of it, by `only: "abandoned"` or as a stuck upload: told then, and once more as the collector takes it. */
+      const twice = new Set<string>();
+      const answers = () => new Map(files.map((id) => [id, JSON.stringify(t.read("files:see", { id }))]));
+      const steps: Record<string, (id: string) => unknown> = {
+        upload: () => files.push(t.driver.transaction(() => t.store.generateUploadUrl(pick([{}, { collect: "abandoned" }]), t.now.t).storageId)),
+        store: () => files.push(t.store.register({ sha256: pick([A, B]), size: 3, contentType: null, etag: null, ...pick([{}, { collect: "abandoned" as const }]) }, t.now.t).id),
+        ready: (id) => t.store.markReady(id, { size: 3, etag: "e", sha256: pick([A, B]) }, t.now.t),
+        fail: (id) => t.store.markFailed(id, t.now.t),
+        del: (id) => t.run("files:del", { id }),
+        undone: (id) => t.run("files:undone", { id }),
+        abandon: (id) => (t.store.delete(id, t.now.t, { only: "abandoned" }), rule === "allow" && twice.add(id)),
+        stuck: (id) => (t.store.collectStuck([id], { olderThan: t.now.t, now: t.now.t }), rule === "allow" && twice.add(id)),
+        name: (id) => posts.set(t.run("posts:insert", { doc: { title: "x", cover: id } }), id),
+        letGo: (id) => [...posts].filter(([, of]) => of === id).forEach(([post]) => (t.run("posts:remove", { id: post }), posts.delete(post))),
+        collect: () => {
+          const due = t.store.gcDue(t.now.t).map((f) => f.id);
+          expect(t.collect().map(([id]) => id).sort(), "what it said that it would take").toEqual(due.sort());
+        },
+        later: () => (t.now.t += pick([1, DAY])),
+      };
+      for (let n = 0; n < 40; n++) {
+        const step = files.length ? pick(Object.keys(steps)) : "upload";
+        const id = pick(files);
+        const before = answers();
+        changed.length = 0;
+        try {
+          steps[step]!(id);
+        } catch (e) {
+          // (A refusal, as `FileInUse`, is an answer.)
+          if (!(e instanceof EmberError) && String(e) !== "Error: boom") throw e;
+        }
+        const after = answers();
+        for (const [of, was] of before) {
+          const where = `seed ${seed}, step ${n}: ${step} of ${id}, ${of}: ${was} -> ${after.get(of)}`;
+          if (after.get(of) !== was) (seen.changed++, expect(changed, where).toContain(of));
+          else if (changed.includes(of) && step !== "undone") (seen.still++, expect(step === "collect" && twice.has(of) || was === "[false,null]" && step === "del", where).toBe(true));
+        }
+      }
+    }
+    expect(seen.changed).toBeGreaterThan(200);
+    // With "refuse" nobody is told for nothing.
+    if (rule === "refuse") expect(seen.still).toBe(0);
+  });
+
+  test("unreferenced keep: a turn takes what it said before, also behind more files than it keeps at once", () => {
+    const t = setup("refuse");
+    for (let n = 0; n < 501; n++) (t.add(), t.now.t++);
+    const mine = t.store.register({ sha256: B, size: 3, contentType: null, etag: null, collect: "unused" }, t.now.t).id;
+    t.now.t += DAY;
+    const took: unknown[] = [];
+    for (let turn = 0; turn < 3; turn++) {
+      const due = t.store.gcDue(t.now.t);
+      expect(t.collect().map(([id]) => id), `turn ${turn}`).toEqual(due.map((f) => f.id));
+      took.push(...due);
+    }
+    expect(took).toEqual([{ id: mine, seen: true }]);
+    expect(t.store.nextGcAt()).toBeNull();
   });
 });

@@ -45,7 +45,7 @@ const bindable = (params: SqlValue[]): Bind[] => {
  * - Numbered parameters (`?1`) cannot be bound by position: global indexes, external indexes and staged index backfills
  *   fail with "column index out of range".
  * - The first call of a kept `SELECT *` after a schema change can give the columns from before it.
- * - `DatabaseSync` has no `serialize`: `@freecorps/ember-testing` migrates each shard instead of copying a migrated one.
+ * - `DatabaseSync` has no `serialize`, so a migrated database cannot be copied.
  * - The official build of Node 23.11.1 has no FTS5: search indexes fail.
  */
 export function createNodeSqliteDriver(path = ":memory:"): NodeSqliteDriver {
