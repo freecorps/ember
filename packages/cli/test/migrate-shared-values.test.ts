@@ -185,7 +185,7 @@ describe("a regular expression that both use", () => {
     ["`compile` with no `y`", 'const re = /b/; re.compile("a", "g");', '"aa".replace(re, "b")', "bb"],
     ["one of a list, in an app with no `y`", "const all = [/x/, /a/g];", '[...all].reduce((s, re) => s.replace(re, "b"), "aa")', "bb"],
     ["one of an object, in an app with no `y`", "const by = { a: /a/g } as const;", '"aa".replace(by.a, "b")', "bb"],
-    ["one of a list that is asked by its constructor, in an app with no `y`", "const all = [/x/, /a/g]; const isRe = (x: object) => x.constructor === RegExp;", '[...all].reduce((s, re) => (isRe(re) ? s.replace(re, "b") : s), "aa")', "bb"],
+    ["one of a list that is asked by its constructor, in an app with no `y`", "const all = [/x/, /a/g]; const known = all.every((x) => x.constructor === RegExp);", '[...all].reduce((s, re) => s.replace(re, "b"), known ? "aa" : "")', "bb"],
     ["a parameter, in an app with no `y`", 'const re = new RegExp("a", "gi"); const mark = (s: string, by: RegExp) => s.replace(by, "b");', 'mark("aa", re)', "bb"],
     ["flags that a condition gives, with no `y`", 'const re = new RegExp("a", ids.length > 1 ? "gi" : "g"); const mark = (s: string, by: RegExp) => s.replace(by, "b");', 'mark("aa", re)', "bb"],
   ])("starts again each time: %s", (_, pre, body, value) => converts(twice(pre, body), [["l", value, value], ["r", value, value]]));
