@@ -236,6 +236,7 @@ export {
   documentsIn,
   prepareLocalDatabase,
   wipeLocalDatabase,
+  emptyLocalDatabase,
   sqlLocalReader,
   sqlReplicaWriter,
   jsSearch,

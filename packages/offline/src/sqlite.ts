@@ -17,12 +17,13 @@
 // `hello` waits for); a shard's records are read when the store first needs that shard (`openShard`). A shard left
 // with nothing (no records, rows, log or pending mutation) after a commit that removed some has its database deleted
 // (`remove`, when the factory can delete; the file of `opfs-sahpool` goes back to the pool). A file that stays after
-// `clear()` is written anew (`scrub`), so that no text of what was deleted is in it. New databases use
+// `clear()`, and the main one, are written anew (`writeAnew`), so that no text of what was deleted is in them. New databases use
 // `auto_vacuum = INCREMENTAL`, with an `incremental_vacuum` every `VACUUM_EVERY` commits that freed pages. A database
 // created before keeps the mode it has (SQLite changes it only with a `VACUUM`): see contracts.md "Offline".
 
 import { decodeJson, encodeJson, type PendingMutationRecord } from "@freecorps/ember-client";
 import {
+  emptyLocalDatabase,
   jsSearch,
   prepareLocalDatabase,
   sha256Hex,
@@ -82,6 +83,15 @@ const QUERIES_DDL = [
  * kept winning), as the drivers word them.
  */
 const LOCKED = /is locked|locking protocol|SQLITE_(BUSY|LOCKED|PROTOCOL)/i;
+
+/** (For a cleanup: what fails is left for the next one.) */
+const attempt = (f: () => unknown): void => {
+  try {
+    f();
+  } catch {
+    /* the rest may still work */
+  }
+};
 
 type ShardDb = { driver: SqlDriver & { close?(): void }; writer: ReturnType<typeof sqlReplicaWriter>; reader: BackendReader };
 
@@ -315,23 +325,24 @@ export class SqliteBackend implements OfflineBackend {
    * After `clear()`, where the file of a shard stays: SQLite overwrites nothing that it deletes, so the text of the rows is in the bytes of the
    * file still. The full-text indexes are made anew (a deleted row leaves its words in them), then `VACUUM` writes the database without its free
    * pages, and the checkpoint cuts the WAL to nothing. It costs by what is left: 10 ms after 40,000 rows where that is
-   * nothing, but the rows of a table that left the schema, or of another storage in the same file, are written again by each `clear()`. (`secure_delete` instead makes the commit itself write more, so that `clear()` fails on a disk with less room, and leaves those words.)
+   * nothing, but the tables that the app itself has in the same file are written again by each `clear()`. (`secure_delete` instead makes the commit itself write more, so that `clear()` fails on a disk with less room, and leaves those words.)
    * A rollback journal gets the old pages, and `PERSIST`, or a connection with `locking_mode = EXCLUSIVE`, leaves them in it, as does a connection in
    * `MEMORY` mode with the journal of one before it: so all of it is done in `TRUNCATE` mode, and then the mode is as it was.
    * It deletes no file and takes no shard off the list. Never throws: the rows are gone from every query, and what fails now (a full disk, the file
    * open elsewhere) the next `clear()` does.
    */
   private scrub(shard: string): void {
-    const attempt = (f: () => unknown): void => {
-      try {
-        f();
-      } catch {
-        /* the rest may still work */
-      }
-    };
+    // (Where the deletion failed, this puts the shard in the list again: the next `clear()` has to find it.)
+    attempt(() => this.writeAnew(this.shard(shard).driver));
+  }
+
+  /** The main database too: the text of the mutations that were sent, and of what else was in it, goes; those that wait stay as they are. */
+  cleared(): void {
+    attempt(() => this.writeAnew(this.db));
+  }
+
+  private writeAnew(driver: SqlDriver): void {
     attempt(() => {
-      // (Where the deletion failed, this puts the shard in the list again: the next `clear()` has to find it.)
-      const { driver } = this.shard(shard);
       const mode = String(driver.exec("PRAGMA journal_mode").rows[0]?.journal_mode ?? "wal");
       const rollback = /^\w+$/.test(mode) && mode !== "wal";
       try {
@@ -380,7 +391,7 @@ export class SqliteBackend implements OfflineBackend {
       if (!inStep(entry, c)) return false;
       if (c.all) {
         for (const t of ["_ember_local_queries", "_ember_local_log"]) s.driver.exec(`DELETE FROM "${t}"`);
-        this.deleteRows(s, new Set());
+        emptyLocalDatabase(s.driver, this.schema);
       }
       const put = (r: QueryRecord) => {
         s.driver.exec(

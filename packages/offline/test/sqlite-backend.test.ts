@@ -714,6 +714,120 @@ describe("empty shard databases go; new ones vacuum incrementally", () => {
     });
   });
 
+  describe("after clear() the files hold no text but that of the mutations that wait", () => {
+    const messages = () => defineTable({ channel: v.string(), body: v.string() }).index("by_channel", ["channel"]);
+    const drafts = () => defineTable({ note: v.string() }).searchIndex("search_note", { searchField: "note" });
+    const before = defineSchema({ tables: { messages: messages(), drafts: drafts() } });
+    const DOC = "_01HZY3Q8W5ABCDEFGHJKMNPQ0";
+    const pending = (mid: string, text: string) => ({ mid, shard: "org:1", fn: "messages:send", args: { text }, createdAt: 1, identity: null }) as never;
+    const values = (version = 1) => upd("org:1", [
+      { _id: `messages${DOC}1`, _creationTime: 1, channel: "groupsecret", body: "bodysecret" },
+      { _id: `drafts${DOC}2`, _creationTime: 2, note: "gonesecret" },
+    ], version);
+    /** Storages on one folder; the shard's file stays, since nothing deletes files. */
+    const folder = (journal: string) => {
+      const dir = tmp();
+      const make = async (s: LocalSchema) => {
+        const store = sqliteStorage({
+          schema: s as typeof schema,
+          queries: offlineQueries,
+          name: "m",
+          open: (n) => {
+            const d = createNodeSqliteDriver(join(dir, `${n}.db`));
+            d.exec(`PRAGMA journal_mode = ${journal}`);
+            return d;
+          },
+        });
+        await store.load();
+        return store;
+      };
+      const told = () => ["bodysecret", "groupsecret", "gonesecret", "sentsecret", "waitsecret"].filter((w) => readdirSync(dir).some((f) => readFileSync(join(dir, f)).includes(w)));
+      const shard = () => createNodeSqliteDriver(join(dir, files(dir).find((f) => f !== "m.db")!));
+      return { dir, make, told, shard };
+    };
+
+    describe.each(["WAL", "DELETE", "PERSIST"])("%s", (journal) => {
+      it("in the main database: of one that was sent nothing is left, and one that waits is there as it was", async () => {
+        const { make, told, dir } = folder(journal);
+        const s = await make(before);
+        await s.persistPending.put(pending("sent", "sentsecret"));
+        await s.persistPending.put(pending("waits", "waitsecret"));
+        await s.persistPending.remove("sent");
+        expect(told()).toEqual(["sentsecret", "waitsecret"]);
+        await s.clear();
+        expect(told()).toEqual(["waitsecret"]);
+        await s.persistPending.put(pending("next", "x"));
+        await s.close();
+        const again = await make(before);
+        expect((await again.persistPending.load()).map((x) => x.mid)).toEqual(["waits", "next"]);
+        await again.close();
+        const main = createNodeSqliteDriver(join(dir, "m.db"));
+        // (The places in the queue are kept, and none is given twice.)
+        expect(main.exec(`SELECT "seq" FROM "_ember_local_pending" ORDER BY "seq"`).rows.map((r) => r.seq)).toEqual([2, 3]);
+        main.close?.();
+      });
+
+      it("of a table that left the schema, and one that an older version of the app, still open, does not know; a table that Ember did not make stays", async () => {
+        const { make, told, shard } = folder(journal);
+        const old = await make(before);
+        await old.applyPatch(values());
+        const file = shard();
+        file.exec(`CREATE TABLE "mine" ("text" TEXT)`);
+        file.exec(`INSERT INTO "mine" VALUES ('kept')`);
+        file.close?.();
+        const after = defineSchema({ tables: { messages: messages(), later: defineTable({ note: v.string() }) } });
+        const s = await make(after);
+        await s.applyPatch(upd("org:1", [{ _id: `later${DOC}3`, _creationTime: 3, note: "bodysecret" }], 2));
+        expect(told()).toEqual(["bodysecret", "groupsecret", "gonesecret"]);
+        // Each version of the app clears what the other one stored as well.
+        await s.clear();
+        expect(told()).toEqual([]);
+        await s.applyPatch(upd("org:1", [{ _id: `later${DOC}3`, _creationTime: 3, note: "bodysecret" }], 3));
+        expect(told()).toEqual(["bodysecret"]);
+        await old.clear();
+        expect(told()).toEqual([]);
+        // And its own tables are there still.
+        await old.applyPatch(values(4));
+        expect(told()).toEqual(["bodysecret", "groupsecret", "gonesecret"]);
+        await old.close();
+        await s.clear();
+        await s.close();
+        const mine = shard();
+        expect(mine.exec(`SELECT "text" FROM "mine"`).rows).toEqual([{ text: "kept" }]);
+        mine.close?.();
+      });
+
+      it("of the groups of an aggregate that a later version of the schema has", async () => {
+        const { make, told } = folder(journal);
+        const old = await make(before);
+        await old.applyPatch(values());
+        await old.close();
+        const s = await make(defineSchema({ tables: { messages: messages().aggregate("per_channel", { by: ["channel"], max: ["_creationTime"] }), drafts: drafts() } }));
+        // (Its first use migrates the shard, and fills the aggregate.)
+        await s.runQueryLocally(req("org:1"));
+        await s.clear();
+        expect(told()).toEqual([]);
+        await s.close();
+      });
+    });
+
+    it("a main database that another connection writes to: clear() works, and the next one takes the rest", async () => {
+      const { make, told, dir } = folder("DELETE");
+      const s = await make(before);
+      await s.persistPending.put(pending("sent", "sentsecret"));
+      await s.persistPending.remove("sent");
+      const other = createNodeSqliteDriver(join(dir, "m.db"));
+      other.exec("BEGIN IMMEDIATE");
+      await s.clear();
+      expect(told()).toEqual(["sentsecret"]);
+      other.exec("ROLLBACK");
+      other.close?.();
+      await s.clear();
+      expect(told()).toEqual([]);
+      await s.close();
+    });
+  });
+
   it("a new version of the schema that resets a shard keeps the queue of a storage whose main database is in the same file", async () => {
     const dir = tmp();
     const make = async (name: string, s: LocalSchema = schema) => {

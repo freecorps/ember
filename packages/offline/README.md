@@ -107,10 +107,13 @@ Common options: `schema`, `queries` (functions that run locally, by name), `sync
   shard that is damaged (expo-sqlite, OPFS, and `sqliteStorage` with `remove`); without `remove` it rejects each time. A `remove` of
   your own deletes the `-wal`, `-shm` and `-journal` files too, and is not for files that other connections have open. Where
   the file of a shard stays (a mutation waits for the shard, or nothing can delete the file), `clear()` also writes it
-  anew, so that the text of the deleted rows is not in its bytes. What somebody who has the files can still read: that
-  text when the disk was full or another connection had the file open (the next `clear()` tries again); rows of a table
-  that is no longer in your schema; in the main database, the mutations that wait, and what SQLite left of those already
-  sent; and what the file system or the flash keeps of a deleted file. Another tab that is open and does
+  anew, and the main database each time, so that the text of the deleted rows and of the mutations already sent is not in
+  their bytes. The rows of a table that is no longer in your schema go too; a table that Ember did not make in such a file
+  is left alone. What somebody who has the files can still read: the mutations that wait, and what one leaves that is sent
+  after the `clear()`; that text when the disk was full or another connection had the file open (the next `clear()` tries
+  again); rows of a table that left your schema before 0.12.0, which keeps note of it, where the file stays; the client's id and
+  the last user's; and what the file system or the flash keeps of a deleted file. TinyBase: `clear()` leaves the tables
+  that your schema no longer names, since those may be your own. Another tab that is open and does
   not share the storage (`coordinateTabs`) can store more after it.
 - An app that reads the TinyBase tables itself reads what is in them, whoever stored it: it must call `clear()` at
   sign-out. That also removes rows that the app itself wrote to those tables (see `tinybaseStorage` above).
