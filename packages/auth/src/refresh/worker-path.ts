@@ -257,11 +257,16 @@ export class RefreshPath {
   /** The key fetch running now, joined by any other (M2) by what it publishes in `ok`, never by its promise. */
   #keyPending: KeyFetch | null = null;
   /** The last refresh a stale snapshot waited for that left none within A (paced like a key fetch, b5-9). */
-  #feedFailedAt = -Infinity;
+  #staleFailedAt = -Infinity;
+  /** The last refresh past the threshold (P still within A) that threw or adopted nothing: a clock of its own (#331). */
+  #thresholdFailedAt = -Infinity;
   /** The last refresh an epoch mismatch with a fresh P asked for (at most one per A/2, B1). */
   #epochRefreshAt = -Infinity;
-  /** The last fill that left the grant it ran for still missing (a failing DO, unverifiable pages): paced (N1). */
-  #fillFailedAt = -Infinity;
+  /**
+   * The last fill that left the grant it ran for still missing (a failing DO, unverifiable pages): paced (N1), for the
+   * grants at a `seq` under `below`, which need what it could not get too; Infinity: every grant (#331).
+   */
+  #fillFailed = { at: -Infinity, below: Infinity };
   #unknownKidAt = -Infinity;
   /** A page under a kid the isolate does not know: the next feed refresh fetches the key (§4.2). */
   #kidChanged = false;
@@ -637,14 +642,15 @@ export class RefreshPath {
     // than the grant: a grant the DO issued before P (`g.at` and `P.at` are both DO times) is from an older feed, and
     // no refresh can serve it: `feed-epoch` at once, so after a gap the old-epoch herd costs the DO one call each, as
     // today (§3.6). A grant issued after P may come from a feed re-created since: one refresh per A/2 per isolate is
-    // waited for, any other request decides at once (B1). Past A/2 + j, refresh in the background. The request decides on the snapshot it has; one a
-    // background refresh adopts meanwhile serves the next (§3.4). No await between reading P and its coverage: the
-    // page copies are P's (a newer snapshot drops rows below its floor, b5-17).
+    // waited for, any other request decides at once (B1). Past A/2 + j, refresh in the background; one that failed holds
+    // the wait back for A/4 only: failed at the latest threshold (3A/4), it leaves no gap after A (#331). The request
+    // decides on the snapshot it has; one a background refresh adopts meanwhile serves the next (§3.4). No await between
+    // reading P and its coverage: the page copies are P's (a newer snapshot drops rows below its floor, b5-17).
     let P = this.P;
     if (!P || now - P.at > this.#A) {
-      if (now - this.#feedFailedAt >= this.#A / 2) {
+      if (now - this.#staleFailedAt >= this.#A / 2 && now - this.#thresholdFailedAt >= this.#A / 4) {
         await this.#ensure(() => !!this.P && this.#now() - this.P.at <= this.#A, this.#feedFlight, () => this.#refreshFeed(env), deadline);
-        if (!this.P || this.#now() - this.P.at > this.#A) this.#feedFailedAt = this.#now();
+        if (!this.P || this.#now() - this.P.at > this.#A) this.#staleFailedAt = this.#now();
       }
       P = this.P;
     } else if (g.ep !== P.ep) {
@@ -655,9 +661,9 @@ export class RefreshPath {
         await this.#ensure(() => !!this.P && this.P.ep === g.ep, this.#keyFlight, () => this.#fetchKey(env), deadline);
         P = this.P;
       }
-    } else if (now - P.at > this.#threshold && now - this.#feedFailedAt >= this.#A / 2) {
+    } else if (now - P.at > this.#threshold && now - Math.max(this.#staleFailedAt, this.#thresholdFailedAt) >= this.#A / 2) {
       // In the background with `ctx.waitUntil`, inline otherwise (§3.4). One that threw or adopted nothing starts none
-      // for A/2, as the stale wait (a failing DO is not asked once per request, N1).
+      // for A/2, nor does one within A/2 of a failed stale wait (a failing DO is not asked once per request, N1).
       const job = async () => {
         const before = this.P;
         let ok = false;
@@ -665,7 +671,7 @@ export class RefreshPath {
           await this.#refreshFeed(env);
           ok = this.P !== before;
         } finally {
-          if (!ok) this.#feedFailedAt = this.#now();
+          if (!ok) this.#thresholdFailedAt = this.#now();
         }
       };
       if (ctx) this.#background(this.#feedFlight, job, ctx);
@@ -683,8 +689,8 @@ export class RefreshPath {
       // `spill.from` only rise): `feed-floor` at once, with no feed read (B1). A fill that finds the DO has folded
       // what P lacks adopts the DO's newer snapshot, under which such a grant is not coverable either. No fill for a P
       // past A (the answer is `feed-stale` whatever it brings, and its head-page refetch would be an unpaced refresh),
-      // nor for A/2 after one that left the grant it ran for still missing (a failing DO: N1).
-      if (cov === "missing" && coverable(P, g.seq) && this.#now() - P.at <= this.#A && this.#fillFetchable()) {
+      // nor for A/2 after one that left the grant it ran for still missing, where this one needs what that lacked (N1).
+      if (cov === "missing" && coverable(P, g.seq) && this.#now() - P.at <= this.#A && this.#fillFetchable(g.seq)) {
         await this.#ensure(() => !!this.P && this.#cover(this.P, g.seq, hashes) !== "missing", this.#feedFlight, () => this.#fill(env, g.seq), deadline);
         P = this.P;
         cov = P && g.seq <= P.head ? this.#cover(P, g.seq, hashes) : "clean";
@@ -1010,8 +1016,10 @@ export class RefreshPath {
   async #fill(env: Record<string, unknown>, seq: number): Promise<void> {
     const P = this.P;
     if (!P) return this.#refreshFeed(env);
-    if (!this.#fillFetchable()) return;
+    if (!this.#fillFetchable(seq)) return;
     let ok = false;
+    /** The next fills that wait: all of them, unless the DO answered and only some page is not there. */
+    let below = Infinity;
     try {
       // Pages under a grant kid the isolate does not know (an emergency rotation) verify under no key it holds: no
       // further page read, the key now, through the paced `#fetchKey` (N2). Old-kid grants are then `bad-grant`.
@@ -1030,14 +1038,26 @@ export class RefreshPath {
       // Done when the grant is covered, or no snapshot can cover it any more (the DO pruned or folded it).
       const Q = this.P;
       ok = !Q || seq > Q.head || !coverable(Q, seq) || this.#cover(Q, seq, []) !== "missing";
+      // A second one within A/2 holds back every grant: a DO that keeps back page after page is a failing one (#331).
+      if (!ok && this.#now() - this.#fillFailed.at >= this.#A / 2) below = this.#needing(Q!, seq);
     } finally {
-      if (!ok) this.#fillFailedAt = this.#now();
+      if (!ok) this.#fillFailed = { at: this.#now(), below };
     }
   }
 
-  /** No fill left the grant it ran for still missing less than A/2 ago (a failing DO, N1; as `#keyFetchable`). */
-  #fillFetchable(): boolean {
-    return this.#now() - this.#fillFailedAt >= this.#A / 2;
+  /** The `seq` under which a grant needs the first thing that one at `seq` needs and P lacks: a page, else the filter. */
+  #needing(P: Snapshot, seq: number): number {
+    const top = pageOf(P.head);
+    for (let n = pageOf(Math.max(seq, P.floor)); n <= top; n++) {
+      const c = this.pages.get(n);
+      if (!c || (n < top && !c.closed)) return (n + 1) * PAGE_SIZE;
+    }
+    return P.floor;
+  }
+
+  /** No fill failed less than A/2 ago for want of something that a grant at `seq` needs too (N1, #331; as `#keyFetchable`). */
+  #fillFetchable(seq: number): boolean {
+    return seq >= this.#fillFailed.below || this.#now() - this.#fillFailed.at >= this.#A / 2;
   }
 
   async #fillFor(env: Record<string, unknown>, P: Snapshot, seq: number): Promise<void> {
