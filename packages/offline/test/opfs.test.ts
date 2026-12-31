@@ -51,7 +51,7 @@ function fakeOpfs() {
               if (fs.files.size >= fs.capacity) throw new Error(`SAH pool is full. Cannot create file ${file}`);
               fs.files.add(file);
             }
-            return new sqlite3.oo1.DB(`/${dir.slice(1)}-${file.slice(1)}`, "c") as any;
+            return new sqlite3.oo1.DB(`/${`${dir.slice(1)}-${file.slice(1)}`.replaceAll("/", "|")}`, "c") as any;
           }
         } as any,
         reserveMinimumCapacity: async (n) => (fs.capacity = Math.max(fs.capacity, n)),
@@ -316,17 +316,56 @@ describe("opfs storage (Node wiring over SQLite-Wasm)", () => {
     await s.close();
   });
 
-  it("a storage with `#` in its name, whose databases are all one file of the pool: no shard takes that file", async () => {
+  it("a name with which all databases would be one file of the pool is refused when the storage opens, before there is a file", async () => {
     const opfs = fakeOpfs();
-    const name = `a#${Math.random().toString(36).slice(2)}`;
-    const s = await openOpfsStore({ name, schema, queries: offlineQueries, sqlite3: async () => opfs.module() });
-    await s.load();
+    const o = { schema, queries: offlineQueries, sqlite3: async () => opfs.module() };
+    for (const name of ["a#b", "a?b", "#", "/a", "\\a", "\t/a", "/a b/c"]) {
+      await expect(openOpfsStore({ ...o, name })).rejects.toThrow(`offline store: ${JSON.stringify(name)} cannot be the name of an OPFS storage, as its databases would not get a file each: do not use "#" or "?" in it, nor start it with "/" or "\\"`);
+      // The Worker of the page: it fails as it loads, and with it the page's `load()`.
+      expect(() => serveOpfsStorage({ ...o, name, locks: null, scope: new MessageChannel().port1 as any })).toThrow('do not use "#" or "?"');
+    }
+    expect(opfs.installs()).toBe(0);
+  });
+
+  it.each(["/a/chat", "\\a\\chat", "//chat", "chat\ud800b", "chat\udc00", "a%20b", "a\tb"])("a storage named %j keeps its files: a value and a mutation that waits are there at the next start, and clear() takes the shard's file only", async (name) => {
+    const opfs = fakeOpfs();
+    const srv = engineServer();
+    srv.m("messages:send", { channel: "a", body: "hi" });
+    const list = srv.q("messages:list", { channel: "a" });
+    const open = async () => {
+      const s = await openOpfsStore({ name, schema, queries: offlineQueries, sqlite3: async () => opfs.module() });
+      await s.load();
+      return s;
+    };
+    const first = await open();
+    await first.applyPatch(upd("messages:list", { channel: "a" }, list));
+    await first.persistPending.put({ mid: "x", shard: "another", fn: "messages:send", args: {}, createdAt: 1, identity: null } as never);
+    await first.close();
     const { files } = opfs.dir(name)!;
-    expect([...files]).toEqual(["/a"]);
-    const { removeDb } = (s as unknown as { backend: { removeDb(n: string): void } }).backend;
-    expect(() => removeDb(`${name}-1`)).toThrow('do not use "#" or "?"');
-    expect([...files]).toEqual(["/a"]);
-    await s.close();
+    expect(files.size).toBe(2);
+    const next = await open();
+    expect((await next.runQueryLocally(req("messages:list", { channel: "a" })))!.value).toEqual(list);
+    await next.clear();
+    expect([files.size, (await next.persistPending.load()).map((x) => x.mid)]).toEqual([1, ["x"]]);
+    await next.close();
+  });
+
+  it("every other character of a name gives the main database and a shard a file each", async () => {
+    const file = (db: string) => new URL(`/${db}.db`, "file://localhost/").pathname;
+    const refused = async (name: string) =>
+      openOpfsStore({ name, schema, queries: offlineQueries, sqlite3: async () => Promise.reject(new Error("opened")) }).then(
+        () => false,
+        (e: Error) => e.message !== "opened",
+      );
+    const no: string[] = [];
+    for (let c = 0; c < 0x10000; c++) {
+      for (const name of [`a${String.fromCharCode(c)}b`, `${String.fromCharCode(c)}b`]) {
+        if (await refused(name)) no.push(name);
+        else if (file(name) === file(`${name}-1`)) throw new Error(`${JSON.stringify(name)}: one file`);
+      }
+    }
+    expect(no).toEqual(["a#b", "#b", "/b", "a?b", "?b", "\\b"]);
+    for (const name of ["minha aplicação", "a%20b", "a/../b", "..", "a😀", "", "/a/chat", "\\a\\chat", "//a"]) expect([name, await refused(name)]).toEqual([name, false]);
   });
 
   it("shards opened while the pool grows top it up again once that growth settles; close waits for it", async () => {

@@ -42,7 +42,10 @@ export interface SahPool {
 }
 
 export interface OpfsWorkerOptions extends OfflineOptions {
-  /** Storage name (OPFS directory `.ember-<name>`, database prefix, tab lock / channel). Default `"ember"`. */
+  /**
+   * Storage name (OPFS directory `.ember-<name>`, database prefix, tab lock / channel). Default `"ember"`. It throws for one that
+   * would put all databases in one file: with `#` or `?`, or with a slash at its start and none after it (`/chat`).
+   */
   name?: string;
   /** Loads SQLite-Wasm. Default: `import("@sqlite.org/sqlite-wasm")` and its default init. */
   sqlite3?: () => Promise<Sqlite3Module>;
@@ -79,17 +82,31 @@ const defaultSqlite3 = async (): Promise<Sqlite3Module> => {
 
 /**
  * The name under which the pool keeps a file: it encodes the one that a database is opened with (a space, an accent), and
- * `unlink` answers `false` for one that is not encoded, as for any that it does not have. One with `#` or `?` it cuts there, and
- * then every database of the storage is the same file, with the mutations that wait: that one is never deleted.
+ * `unlink` answers `false` for one that is not encoded, as for any that it does not have.
  */
-function pooled(file: string): string {
-  if (/[#?]/.test(file)) throw new Error(`offline store: ${JSON.stringify(file)} cannot be deleted alone: do not use "#" or "?" in the name of an OPFS storage`);
-  return new URL(file, "file://localhost/").pathname;
+const pooled = (file: string): string => new URL(file, "file://localhost/").pathname;
+
+/**
+ * The name of the storage, unless it is one that cannot work. The pool parses `/<name>.db` as a URL, which ends a path at `#` and `?`, and
+ * takes what is between a slash at the start of the name (`/` or `\`) and the next one for a host, and leaves it out: `/chat` leaves no path at all.
+ * Then the main database and those of the shards are one file. Any other name gives each database a file of its own (`test/opfs.test.ts`
+ * tries every character), and is not refused, however odd the file is called: there may be a storage of that name.
+ */
+function storageName(options: OpfsWorkerOptions): string {
+  const name = options.name ?? "ember";
+  let same = true;
+  try {
+    same = pooled(`/${name}.db`) === pooled(`/${name}-0.db`);
+  } catch {
+    /* no URL at all (`/a b/c`: no host is called so), so that the pool opens nothing either */
+  }
+  if (same) throw new Error(`offline store: ${JSON.stringify(name)} cannot be the name of an OPFS storage, as its databases would not get a file each: do not use "#" or "?" in it, nor start it with "/" or "\\"`);
+  return name;
 }
 
 /** Opens OPFS storage in this Worker (the leader's job). Call `close()` to release the files (pauses the VFS). */
 export async function openOpfsStore(options: OpfsWorkerOptions, loaded?: { pool?: SahPool }): Promise<OfflineStore> {
-  const name = options.name ?? "ember";
+  const name = storageName(options);
   let pool = loaded?.pool;
   if (!pool) {
     const sqlite3 = await (options.sqlite3 ?? defaultSqlite3)();
@@ -153,7 +170,8 @@ export async function openOpfsStore(options: OpfsWorkerOptions, loaded?: { pool?
 
 /** Serves OPFS storage to the page (`opfsStorage`), coordinating with the other tabs' Workers. */
 export function serveOpfsStorage(options: OpfsWorkerOptions): { storage: TabCoordinator; served: Served } {
-  const name = options.name ?? "ember";
+  // Here already: the Worker fails with it, and so does the page's `load()`, at once.
+  const name = storageName(options);
   const loaded: { pool?: SahPool } = {};
   const storage = coordinateTabs({
     name: `opfs:${name}`,
