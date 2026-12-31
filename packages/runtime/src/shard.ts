@@ -5415,9 +5415,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * caller that read a field of its token. Its value is no longer all its subscribers': each moves to the own entry of
    * its identity (of its token, when the run made for that identity reads one), run now (an existing one too, so the moved
    * subscribers and its own share one fresh value), and gets that value as a change from the one it held.
+   * `ask`: runs the checks of those who get a run's value again, when they are older than its URLs (`gatesBefore`): only that run says what it signed.
    * Returns how many of the per-user runs changed the value their subscribers had (the reactivity report).
    */
-  private split(entry: QueryEntry, before: EntrySnapshot, out: Delivery, done: Set<QueryEntry>, r: RunOutcome): number {
+  private split(entry: QueryEntry, before: EntrySnapshot, out: Delivery, done: Set<QueryEntry>, r: RunOutcome, ask: (subs: Iterable<Sub>, run: RunOutcome) => void): number {
     this.stats.splits++;
     let changed = 0;
     const base = this.entryBase(entry.fn, entry.args);
@@ -5425,6 +5426,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     type Held = { subs: Array<[string, Sub]>; before: EntrySnapshot };
     /** The group's subscribers read `who`'s entry, whose fresh run is `run`. */
     const place = (who: Who, identity: Identity | null, held: Held[], run: RunOutcome) => {
+      ask([...(this.queries.get(base + who)?.subs.values() ?? []), ...held.flatMap((h) => h.subs.map(([, sub]) => sub))], run);
       const own = this.queries.get(base + who) ?? this.newEntry(base, who, entry.fn, entry.args, { identity });
       const ownBefore = own.subs.size ? snapshotOf(own) : null;
       // Its own entry even if this run read less (the next re-run promotes it).
@@ -5437,6 +5439,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (ownBefore && differs) this.deliverChanged(out, own, ownBefore);
       for (const h of held) {
         for (const [s, sub] of h.subs) {
+          if (this.dormant.has(s)) continue; // (its check failed by a fault, and closed it)
           sub.key = own.key;
           own.subs.set(s, sub);
           if (byToken(who)) this.tokenSids.add(sub.sid);
@@ -5444,6 +5447,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           if (!out.skip.has(s)) this.deliverOne(out, sub, own, h.before);
         }
       }
+      if (!own.subs.size) this.forget(own.key); // (all of them were closed)
     };
     /** Subscribers of one caller, whose run as `as` read a field of the token: one run per token. */
     const byTokens = (held: Held[], as: Identity | null, run: RunOutcome) => {
@@ -5652,16 +5656,15 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         const r = this.run(entry.fn, entry.args, ctx);
         this.stats[why]++;
         const splits = entry.who === "*" ? r.identityRead : r.tokenRead && !byToken(entry.who);
-        if (this.hasAuthorize(entry.fn)) {
-          // (One that splits runs for each caller: this run does not say what URLs the others get.)
-          const from = splits && entry.urls ? Date.now() : signedFrom(r.readSet);
-          reopened.push(...this.rerunGates(this.gatesBefore(entry.subs.values(), from), out, checked));
-          if (this.queries.get(entry.key) !== entry) continue; // (a fault there closed the last of them)
-        }
+        const ask = (subs: Iterable<Sub>, run: RunOutcome) => {
+          if (this.hasAuthorize(entry.fn)) reopened.push(...this.rerunGates(this.gatesBefore(subs, signedFrom(run.readSet)), out, checked));
+        };
         if (splits) {
-          rx.changed += this.split(entry, before, out, done, r);
+          rx.changed += this.split(entry, before, out, done, r, ask);
           continue;
         }
+        ask(entry.subs.values(), r);
+        if (this.queries.get(entry.key) !== entry) continue; // (a fault there closed the last of them)
         this.store(entry, r);
         if (entry.who !== "*" && !(byToken(entry.who) && r.tokenRead)) {
           const who = whoOf(ctx.identity, r);

@@ -584,6 +584,50 @@ describe("access that ends by time, which no commit says", () => {
     bob.close();
   });
 
+  it.each([
+    ["for all", "cat"],
+    ["for each caller, whose own run signs it", "own cat"],
+  ])("a commit that gives the first URL to a value that had none, %s", async (_how, title) => {
+    const { shard, id } = await photo("none");
+    const [amy, bob] = [await as(shard, "amy"), await as(shard, "bob")];
+    for (const c of [amy, bob]) await subscribe(c, 1, "files:trialUrl", { id, off: HALF });
+    const gates = async () => (await shardStub(shard).inspect()).stats.gateRuns;
+    const had = await gates();
+    vi.setSystemTime(T0 + 40 * MIN);
+    await call("mutation", shard, "files:rename", { id, title: "none yet" });
+    expect(await gates(), "a value with no URL asks nobody").toBe(had);
+    await call("mutation", shard, "files:rename", { id, title });
+    await Promise.all([amy, bob].map(settled));
+    expect([working(amy), refusals(amy), working(bob).length, refusals(bob), (await gates()) - had]).toEqual([[], 1, 1, 0, 2]);
+    amy.close();
+    bob.close();
+  });
+
+  it("a check that a fault of the runtime stops as a value splits: its subscription is closed, and leaves nothing behind", async () => {
+    const { shard, id } = await photo("none");
+    const [amy, bob] = [await as(shard, "amy"), await as(shard, "bob")];
+    for (const c of [amy, bob]) await subscribe(c, 1, "files:trialUrl", { id, off: {} });
+    vi.setSystemTime(T0 + 40 * MIN);
+    const P = Shard.prototype as unknown as { rerunGate: (gate: { ctx: { identity: { subject: string } } }, ...rest: unknown[]) => void };
+    const real = P.rerunGate;
+    P.rerunGate = function (gate, ...rest) {
+      if (gate.ctx.identity.subject === "amy") throw new Error("planted");
+      return real.call(this, gate, ...rest);
+    };
+    try {
+      await call("mutation", shard, "files:rename", { id, title: "own cat" });
+    } finally {
+      P.rerunGate = real;
+    }
+    await amy.waitFor(is("err", (m) => m.qid === 1), SOON.timeout);
+    amy.send({ t: "unsub", qid: 1 });
+    await Promise.all([amy, bob].map(settled));
+    expect([working(amy), working(bob).length]).toEqual([[], 1]);
+    expect(await inside(shard, (i) => [...(i as unknown as { queries: Map<string, { ctx: { identity: { subject: string } } }> }).queries.values()].map((e) => e.ctx.identity.subject))).toEqual(["bob"]);
+    amy.close();
+    bob.close();
+  });
+
   it("who holds the URLs of before a hibernation, while the shard has others", async () => {
     const { shard, id } = await photo();
     const [amy, bob] = [await as(shard, "amy"), await as(shard, "bob")];

@@ -574,6 +574,7 @@ const files = {
     },
     handler: (ctx: any, { id }: any) => {
       const p = ctx.db.get(id);
+      if (p.title.startsWith("none")) return null;
       // (A title that begins with "own" makes it a result of each caller's own.)
       return [p.title.startsWith("own") ? ctx.auth.getUserIdentity().subject : null, ctx.storage.getUrl(p.file)];
     },
