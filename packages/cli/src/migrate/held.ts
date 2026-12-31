@@ -433,6 +433,9 @@ export class Held {
     const name = d.name.getText();
     const slot = this.slot(d);
     const at = refs.find((r) => testOf(r) || this.orOf(r) || this.andOf(r));
+    const of = this.leavesOf(d)!.map((x) => this.a.caches.readBy(x)).find((c) => c && !c.slot);
+    if (typeof slot === "string" && at && of)
+      return void out.push({ node: d, when, why: `\`${name}\` (an entry of the cache \`${of.name}\`: a Promise in Convex, which always counts as there), asked by its value at line ${this.a.line(at)} whether it is there: once synchronous it holds the result, which can itself be empty. Ask \`${of.name}.has(key)\`` });
     if (typeof slot === "string" && at)
       return void out.push({ node: d, when, why: `\`${name}\` (a Promise in Convex, always truthy), tested for whether it was started at line ${this.a.line(at)}: once synchronous it holds the result, which can itself be empty (${slot}). Test what decides whether to load it instead, or start it as \`undefined\` and compare with \`=== undefined\`` });
     // (What is put in a cache too is asked there: `ofCache`.)
@@ -1136,6 +1139,10 @@ export class Held {
     // What a cache holds, where a helper that is given one names it `Promise<V>`.
     const cached = leaves.flatMap((l) => this.a.caches.readBy(l) ?? []);
     const said = () => either(cached.length ? cached.map((c) => c.value) : [d.type && this.answerOf(d.type)].flatMap((of) => of ?? leaves.filter((l) => !isNull(l) && !isUndefined(l)).map((l) => this.answer(l))));
+    // What is done where an entry of a `Map` is there, other than to wait for it, goes by `cache.has(key)` (`planHas`): no type says that the
+    // result is not empty (`row!`). Where the test only decides whether to load it, an empty one is loaded again, and answers the same.
+    const writes = (c: Cache) => c.starts.some((s) => this.begun(s.e).some((e) => this.a.started.touches(e).writes.size > 0));
+    if (cached.some((c) => !c.slot && (writes(c) || refs.some((r) => (testOf(r) || this.orOf(r) || this.andOf(r)) && !this.isAsk(r))))) return "no type says that it is not";
     const known = this.awaited(this.a.checker.getTypeAtLocation(d.name)) ?? said();
     const v = known && { empty: new Set<string>(), ...known };
     if (!v) return "its type is not known";

@@ -1297,14 +1297,15 @@ export class Caches {
     const and = ts.isBinaryExpression(p) && p.left === x && p.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken;
     if (!t && !or && !and) return "";
     const y = skipOuter(take);
-    // (Whatever the results are, `cache.has(key)` tells.)
-    const exact = !c.slot && !and && t?.strict !== "null";
-    if ((!v || v.maybeUndefined) && !exact) return { why: this.unknownWhy(c, take) };
-    if (v && !v.maybeUndefined && (v.truthy || t?.strict === "undefined")) return "";
     const ask = c.slot ? `Compare it with \`undefined\`` : `Ask \`${c.name}.has(key)\``;
+    // Whatever the results are, `cache.has(key)` tells. (Their type does not: `row!`, and `rows[0]` of an `Item[]`, are an `Item` that may not be there.)
+    const exact = !c.slot;
+    if (exact && t?.strict === "null") return { why: `\`${norm(t.node, 50)}\` (${this.a.where(t.node)}) compares it with \`null\`, which it never was in Convex and can be once synchronous. ${ask}` };
+    if ((!v || v.maybeUndefined) && !exact) return { why: this.unknownWhy(c, take) };
+    if (!exact && v && !v.maybeUndefined && (v.truthy || t?.strict === "undefined")) return "";
     if (t?.strict === "null") return v!.nullable ? { why: `\`${norm(t.node, 50)}\` (${this.a.where(t.node)}) compares it with \`null\`, which it never was in Convex and can be once synchronous. ${ask}` } : "";
     const loose = or ? or.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken || or.operatorToken.kind === ts.SyntaxKind.QuestionQuestionEqualsToken : t && ts.isBinaryExpression(t.node);
-    if (loose && v && !v.nullable && !v.maybeUndefined) return "";
+    if (!exact && loose && v && !v.nullable && !v.maybeUndefined) return "";
     if (t) return { node: t.node, to: t.to === "empty" ? "missing" : "has" };
     if (!or) return { why: `\`${norm(p, 50)}\` (${this.a.where(p)}) uses a missing entry as a value. ${ask}` };
     if (ts.isCallExpression(y) ? !repeatable(this.a, y.arguments[0]!) || !repeatable(this.a, (skipOuter(y.expression) as ts.PropertyAccessExpression).expression) : !repeatable(this.a, y)) return { why: `\`${norm(or, 50)}\` (${this.a.where(or)}) asks for ${c.slot ? "a field of an object" : "a key"} that is computed there. Put ${c.slot ? "the object" : "the key"} in a \`const\`${c.slot ? "" : ` and ask \`${c.name}.has(key)\``}` };
@@ -1430,7 +1431,7 @@ export class Caches {
    * What a function that is none of a query's does with an entry of `c` that it takes out (`kept.then(...)`, `kept instanceof Promise`), and
    * that a value would not do for. All that a value does for: to wait for it, to ask whether it is there, to put it in the cache again, and to
    * give it to a function of the app or to return it, for one of these. (What a function that converts does is asked by started.ts.)
-   * A test of the call itself is written as `has` (`presence`); one by a name is not, so there the results have to say the same.
+   * A test of the call itself is written as `has` (`presence`); one by a name is not, and no type says that the result would answer it as the Promise did.
    */
   private asPromise(c: Cache): { at?: ts.Node; isTest?: boolean } {
     const { a } = this;
@@ -1450,11 +1451,11 @@ export class Caches {
       const p = x.parent;
       if (seen.has(x)) return undefined;
       seen.add(x);
-      if (!this.reads.has(skipOuter(x)) && !this.isTrueOf(c, x)) {
-        isTest = true;
-        return x;
+      if (testOf(x) || (ts.isBinaryExpression(p) && p.left === x && LOGICAL.has(p.operatorToken.kind))) {
+        isTest = !this.reads.has(skipOuter(x));
+        if (isTest) return x;
+        if (testOf(x)) return undefined;
       }
-      if (testOf(x)) return undefined;
       if (ts.isAwaitExpression(p) || ts.isVoidExpression(p) || ts.isExpressionStatement(p) || this.storedBy(p, x)) return undefined;
       if (ts.isReturnStatement(p) || (ts.isArrowFunction(p) && p.body === x)) {
         const f = fnOf(x)!;
@@ -1484,18 +1485,6 @@ export class Caches {
       if (at) return { at, isTest };
     }
     return {};
-  }
-  /** Whether a test of the result `x`, if it is one, says what it says of its Promise: that it is there. */
-  private isTrueOf(c: Cache, x: ts.Expression): boolean {
-    const t = testOf(x);
-    const p = x.parent;
-    const op = ts.isBinaryExpression(p) && p.left === x && LOGICAL.has(p.operatorToken.kind) ? p.operatorToken.kind : undefined;
-    if (!t && !op) return true;
-    const v = c.value;
-    if (!v) return false;
-    if (t?.strict) return t.strict === "null" ? !v.nullable : !v.maybeUndefined;
-    const isLoose = t ? ts.isBinaryExpression(t.node) : op === ts.SyntaxKind.QuestionQuestionToken;
-    return !v.maybeUndefined && !v.nullable && (isLoose || v.truthy);
   }
   /** What keeps a function that uses a cache of Promises, or that touches what a module-level variable keeps, as it was. */
   blocks(f: FnNode, own: readonly Klass[]): Array<{ node: ts.Node; klass: Klass }> {
