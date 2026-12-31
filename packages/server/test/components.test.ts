@@ -664,8 +664,8 @@ describe("defineApp({ onError })", () => {
     expect(isReportableError({ code: "Error" })).toBe(true);
     expect(isReportableError({ code: "StorageError" })).toBe(true);
     expect(isReportableError({ code: "ValidationError" })).toBe(false);
-    // A copy that is on its way passes by itself; any other `Unavailable` is a failure.
-    expect(isReportableError({ code: "Unavailable", data: { reason: "copying" } })).toBe(false);
+    // A copy or a deploy that is on its way passes by itself; any other `Unavailable` is a failure.
+    for (const reason of ["copying", "deploying"]) expect(isReportableError({ code: "Unavailable", data: { reason } })).toBe(false);
     for (const data of [undefined, null, { reason: "auth" }]) expect(isReportableError({ code: "Unavailable", data })).toBe(true);
     expect(isReportableError({ code: "Unauthenticated" })).toBe(false);
     // The replicated tables' cap (#220) is a refusal: the write would cross a limit, nothing is written.

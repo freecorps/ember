@@ -1,4 +1,4 @@
-import { addressKey, admitsShard, claimShardOf, outsideIdentity, componentQueueName, type AnyRegisteredFunction, type QueryCache, composeApp, appCrons, isRuntimeFunction, flattenFunctions, type FunctionErrorKind, hookShard, matchRoute, MAX_HTTP_BODY_BYTES as SERVER_MAX_HTTP_BODY_BYTES, projectionApplyFunction, replicaApplyFunction, replicatedTablesOf, REPLICATED_SOURCE, resolveTriggers, schemaInService, uniqueCrons, type ComposedQueue, type InboundEmailMessage, type ShardAdmission } from "@freecorps/ember-server";
+import { addressKey, admitsShard, claimShardOf, outsideIdentity, componentQueueName, type AnyRegisteredFunction, type QueryCache, composeApp, appCrons, isRuntimeFunction, flattenFunctions, type FunctionErrorKind, hookShard, matchRoute, MAX_HTTP_BODY_BYTES as SERVER_MAX_HTTP_BODY_BYTES, projectionApplyFunction, replicaApplyFunction, replicatedTablesOf, REPLICATED_SOURCE, resolveTriggers, schemaInService, uniqueCrons, type ComposedQueue, type InboundEmailMessage, type ShardAdmission, type UnavailableData, type WireError } from "@freecorps/ember-server";
 import { isEmbedPage, withEmbedPolicy } from "./embed-policy.ts";
 import { unverifiedJwtPayload, type ShardSpec } from "@freecorps/ember-values";
 import { actionDispatch, ActionRunner, DO_RPC_CAP_ERROR, runHandler, type ShardApi } from "./actions.ts";
@@ -26,6 +26,7 @@ import { hasSystemBinding, shardStub, singletonStub } from "./stubs.ts";
 import type { RestoreJournalRow } from "./system.ts";
 import { heldBack, unreported } from "./token-checks.ts";
 import { CRON_HEARTBEAT_MINUTES, cronWakeDue } from "./cron.ts";
+import { BehindWait, callerVersion, codeVersionOf } from "./behind.ts";
 import { installModuleEnv, moduleEnv } from "./module-env.ts";
 import { parse, stringify } from "./wire.ts";
 import { isUnmarkedFailure, READ_ONLY_CODES, refusedCommit } from "./turn-guard.ts";
@@ -172,6 +173,9 @@ async function rpc<T>(call: PlatformCall, f: () => Promise<T>): Promise<T> {
   }
 }
 
+/** `Retry-After` of an outcome that says how long to wait (`UnavailableData`): whole seconds, at least 1. */
+const retryAfterOf = (out: MutationOutcome) => String(Math.max(1, Math.ceil((((out as { error?: WireError }).error?.data as Partial<UnavailableData> | undefined)?.retryAfterMs ?? 0) / 1000)));
+
 /** 503 `{ ok: false, error: { code, message } }` with `Retry-After`: the same call may be sent again (#424). */
 function retryLater(code: string, message: string, status = 503, afterS = PLATFORM_RETRY_AFTER_S): Response {
   const res = error(status, code, message);
@@ -217,12 +221,6 @@ function shardFromArg(spec: ShardSpec | undefined, args: Record<string, unknown>
   return null;
 }
 const badShardArg = (spec: ShardSpec) => error(400, "bad_shard", `argument ${spec.fromArg} names the shard: it must be a string or a number`);
-
-/** Id of the running Worker version (`version_metadata` binding EMBER_VERSION, set by `ember deploy`). */
-function deployVersion(env: EmberEnv): string | null {
-  const v = env.EMBER_VERSION as { id?: unknown } | undefined;
-  return v && typeof v.id === "string" && v.id ? v.id : null;
-}
 
 /** Constant-time string comparison (admin token). */
 function sameSecret(a: string, b: string): boolean {
@@ -663,6 +661,30 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     return !!f && f.type !== "httpAction" && f.sensitive === true;
   };
 
+  /** Whether a client may call `fn` as a `kind` in this Worker's version of the app. */
+  const callable = (fn: string, kind: "query" | "mutation") => {
+    const f = (fns ??= flattenFunctions(config.functions)).get(fn);
+    return !!f && f.type === kind && f.visibility === "public" && !fn.startsWith("@");
+  };
+  /** An answer of a shard on another version of the app (behind.ts) for a function that this version does not have either: it is not there. */
+  const settledBehind = (fn: string, kind: "query" | "mutation", out: MutationOutcome): MutationOutcome => {
+    if (!out.behind || callable(fn, kind)) return out;
+    const { behind: _b, ...rest } = out;
+    return { ...rest, ok: false, error: { code: "FunctionNotFound", message: `Function ${fn} not found` } };
+  };
+  /**
+   * A client's call, asked again while its shard runs another version of the app, without the function (behind.ts). Null: the token of
+   * `identity`, which was checked before, ended meanwhile, and nothing ran (401).
+   */
+  const ask = (fn: string, kind: "query" | "mutation", identity: Identity | null | undefined, call: () => Promise<MutationOutcome>): Promise<MutationOutcome | null> => {
+    let asked = false;
+    return new BehindWait().ask(async () => {
+      if (asked && identity?.exp !== undefined && identity.exp * 1000 <= Date.now()) return null;
+      asked = true;
+      return settledBehind(fn, kind, await call());
+    }, (o) => o?.behind === true);
+  };
+
   /**
    * `POST /api/query/batch` with `{shard, queries: [{fn, args, resume?, warm?}]}` (at most `MAX_QUERY_BATCH`, the body
    * at most `MAX_QUERY_BATCH_BYTES`): the queries of one shard in one request and one `Shard.queryBatch` RPC (the
@@ -713,7 +735,10 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     const t0 = performance.now();
     let outs: MutationOutcome[];
     try {
-      outs = await (s as unknown as { queryBatch(shard: string, items: QueryBatchItem[], identity: Identity | null): Promise<MutationOutcome[]> }).queryBatch(shard, items, identity ?? null);
+      const { codeVersion } = callerVersion(env);
+      outs = await (s as unknown as { queryBatch(shard: string, items: QueryBatchItem[], identity: Identity | null, codeVersion?: string): Promise<MutationOutcome[]> }).queryBatch(shard, items, identity ?? null, codeVersion);
+      // (One that the shard's version of the app lacks is not asked for again here, as `ask` does: the others would wait for it.)
+      outs = outs.map((o, i) => settledBehind(items[i]!.fn, "query", o));
     } catch (e) {
       // A shard instance of the runtime before this endpoint (mid-deploy) has no `queryBatch`: one RPC per query.
       if (!/queryBatch/.test(String((e as Error | null)?.message ?? ""))) throw new PlatformFailure(stubFailure(e), call, e);
@@ -730,7 +755,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     const ms = (performance.now() - t0) / items.length;
     const results = outs.map((out, i) => {
       recordCall(env, "query", items[i]!.fn, shard, out, ms);
-      const { metrics: _m, ...reply } = out;
+      const { metrics: _m, behind: _b, ...reply } = out;
       return reply;
     });
     return json({ ok: true, results });
@@ -781,18 +806,19 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     if (routed === null) return badShardArg(spec!);
     const shard = checkShard(named ?? routed ?? "global:main");
     if (!shard) return error(400, "bad_shard", "shard must be <kind>:<key>");
-    const s = stub(env, shard);
     const tok = bearer(request, url);
     const call: PlatformCall = { fn: fnName, kind: "query", shard };
     const run = async (identity: Identity | null) => {
       reached(shard);
       const t0 = performance.now();
-      const out = await rpc<MutationOutcome>(call, () => s.query(shard, fnName, args, identity, false, { caller: true }));
+      const out = await rpc<MutationOutcome | null>(call, () => ask(fnName, "query", identity, () => stub(env, shard).query(shard, fnName, args, identity, false, { caller: true, ...callerVersion(env) })));
+      if (!out) return null;
       recordCall(env, "query", fnName, shard, out, performance.now() - t0);
-      const { metrics: _m, ...reply } = out;
-      return { ok: out.ok, body: stringify(reply) };
+      const { metrics: _m, behind, ...reply } = out;
+      return { ok: out.ok, body: stringify(reply), again: behind ? retryAfterOf(out) : null };
     };
-    const send = (body: string, ok: boolean, headers: Record<string, string>) => new Response(body, { status: ok ? 200 : 400, headers: { "content-type": "application/json", ...headers } });
+    const send = (body: string, ok: boolean, headers: Record<string, string>, again: string | null = null) =>
+      new Response(body, { status: ok ? 200 : again ? 503 : 400, headers: { "content-type": "application/json", ...(again ? { "retry-after": again } : {}), ...headers } });
 
     // Anonymous = no `Authorization` header (of any scheme), no `?token=` and no session cookie.
     if (tok || request.headers.has("authorization") || SESSION_COOKIE.test(request.headers.get("cookie") ?? "")) {
@@ -800,17 +826,19 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
       // session cookie or another scheme only takes the call off the cache: the identity comes from a bearer token.
       prewarm(env, ctx, shard, tok, false);
       const identity = await verify(addressOf(request), tok, false, ctx, call);
-      if (identity === null) return new Response(stringify({ ok: false, error: { code: "unauthenticated", message: "invalid token" } }), { status: 401, headers: { "content-type": "application/json", "cache-control": "private, no-store" } });
+      const unauthenticated = () => new Response(stringify({ ok: false, error: { code: "unauthenticated", message: "invalid token" } }), { status: 401, headers: { "content-type": "application/json", "cache-control": "private, no-store" } });
+      if (identity === null) return unauthenticated();
       const no = await refusal({ request, env, ctx }, identity, shard, "http", call);
       if (no) return no;
       const r = await run(identity ?? null);
-      return send(r.body, r.ok, { "cache-control": "private, no-store" });
+      if (!r) return unauthenticated();
+      return send(r.body, r.ok, { "cache-control": "private, no-store" }, r.again);
     }
 
     const edge = (globalThis as { caches?: { default?: Cache } }).caches?.default;
     // Without the version binding (a deploy not made by `ember deploy`, `wrangler dev`), the code version is unknown: a
     // key of this isolate, so no copy written by other code is ever served (fewer hits, never stale code).
-    const version = deployVersion(env) ?? (isolateVersion ??= `isolate-${manifest.version}-${crypto.randomUUID()}`);
+    const version = codeVersionOf(env) ?? (isolateVersion ??= `isolate-${manifest.version}-${crypto.randomUUID()}`);
     const key = new Request(`${url.origin}/__ember/query-cache/${encodeURIComponent(fnName)}?shard=${encodeURIComponent(shard)}&args=${encodeURIComponent(stringify(canonical(args)))}&v=${encodeURIComponent(version)}`);
     const swr = cache.swr ?? 0;
     /** Writes the copy; the promise settles (never rejects) once the cache has it (or refused it). */
@@ -838,7 +866,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
                   async (no) => {
                     // (Too many asked: the copy stays for the next one to refresh.)
                     if (no) return void (no.code === "shard_refused" && (await edge.delete(key)));
-                    const r = await run(null);
+                    const r = (await run(null))!;
                     if (r.ok) await store(r.body);
                   },
                   // (The app's own function threw: told, though this caller has an answer. The shard's failures stay silent.)
@@ -855,8 +883,8 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     // (A copy that the cache has is of a shard that was admitted: asked again when it is refreshed.)
     const no = await refusal({ request, env, ctx }, null, shard, "http", call);
     if (no) return no;
-    const r = await run(null);
-    if (!r.ok) return send(r.body, false, { "cache-control": "no-store" });
+    const r = (await run(null))!;
+    if (!r.ok) return send(r.body, false, { "cache-control": "no-store" }, r.again);
     ctx.waitUntil(store(r.body));
     return answer(r.body, "MISS", 0);
   };
@@ -924,6 +952,8 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
         withoutOffer(headers);
         for (const k of [...headers.keys()]) if (k.startsWith("x-ember-")) headers.delete(k);
         headers.set("x-ember-shard", shard);
+        const { codeVersion } = callerVersion(env);
+        if (codeVersion) headers.set("x-ember-version", codeVersion);
         if (identity) {
           headers.set("x-ember-identity", JSON.stringify(identity));
           // The Shard keeps the token to re-check the session for `sensitive` mutations.
@@ -1076,7 +1106,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
           const asked = new Set(names);
           const journal = singletonStub(env, "system");
           const restores = journal ? (await journal.restores()).filter((r) => asked.has(r.shard)) : [];
-          const codeVersion = deployVersion(env);
+          const codeVersion = codeVersionOf(env);
           const body: StatusResponse = { ok: true, expectedVersion: manifest.version, ...(codeVersion ? { codeVersion } : {}), shards, restores };
           return json(body);
         } catch (e) {
@@ -1181,7 +1211,6 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
           return out.ok ? json({ ok: true, value: out.value }) : json(out, 400);
         }
 
-        const s = stub(env, shard);
         // Pre-warm while the token is verified (not awaited: the call below queues behind the boot).
         if (!verified) prewarm(env, ctx, shard, tok, sensitive);
         const identity = verified ? verified.identity : await verify(addressOf(request), tok, sensitive, ctx, call);
@@ -1192,18 +1221,23 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
         // Wall time around the RPC (the DO's own clock does not advance during synchronous SQLite work): metrics.ts.
         const kind = kindPath === "/api/query" ? "query" : "mutation";
         const t0 = performance.now();
-        const out = await rpc<MutationOutcome>(call, () =>
-          kind === "query"
-            ? s.query(shard, fnName, args, identity ?? null, false, { caller: true, ...(resumeOf(body.resume) ?? {}), ...(body.warm === true ? { warm: true } : {}) })
-            : s.mutation(shard, fnName, args, identity ?? null, false, { caller: true, gate: true }),
+        const out = await rpc<MutationOutcome | null>(call, () =>
+          ask(fnName, kind, identity, () => {
+            const s = stub(env, shard);
+            return kind === "query"
+              ? s.query(shard, fnName, args, identity ?? null, false, { caller: true, ...callerVersion(env), ...(resumeOf(body.resume) ?? {}), ...(body.warm === true ? { warm: true } : {}) })
+              : s.mutation(shard, fnName, args, identity ?? null, false, { caller: true, gate: true, ...callerVersion(env) });
+          }),
         );
+        if (!out) return error(401, "unauthenticated", "invalid token");
         recordCall(env, kind, fnName, shard, out, performance.now() - t0);
         // `gate` (catalog §5 step 4, BB4): the `buckets` layout's registration gate refused it; asked for only here, and
         // stripped here like `metrics`. 503 + `Retry-After` (the remaining period, whole seconds, at least 1).
-        const { metrics: _m, gate, ...reply } = out;
-        if (gate) {
+        // `behind` (a shard on another version of the app, behind.ts) is answered the same way.
+        const { metrics: _m, gate, behind, ...reply } = out;
+        if (gate || behind) {
           const res = json(reply, 503);
-          res.headers.set("retry-after", String(Math.max(1, Math.ceil(gate.retryAfterMs / 1000))));
+          res.headers.set("retry-after", retryAfterOf(out));
           return res;
         }
         return json(reply, out.ok ? 200 : 400);

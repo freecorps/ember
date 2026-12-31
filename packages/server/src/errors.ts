@@ -143,7 +143,12 @@ export type UnavailableReason =
    * `ctx.auth.user()`: the first copy of Better Auth's users is on its way to this shard, as in the moments after its
    * organization was created. A live query runs again when it arrives. `onError` is not told (#1100).
    */
-  | "copying";
+  | "copying"
+  /**
+   * The shard runs another version of the app than its caller, one without the function: a deploy has not reached it yet, or two
+   * versions are in service (a gradual deployment). Nothing ran, and it was tried for some seconds already. `onError` is not told (#1142).
+   */
+  | "deploying";
 
 /** The `data` of an `Unavailable` error raised by the runtime. */
 export interface UnavailableData {
@@ -377,15 +382,17 @@ export const REFUSAL_CODES: ReadonlySet<string> = new Set([
   "bad_shard",
 ]);
 
-/** Whether `onError` hears about this failure: not an application error, not a refusal, nor a copy that is on its way. */
+/** Whether `onError` hears about this failure: not an application error, not a refusal, nor what passes by itself (`passes`). */
 export function isReportableError(e: { code: string; kind?: string; data?: unknown }): boolean {
-  return e.kind !== "app" && !REFUSAL_CODES.has(e.code) && !(e.code === "Unavailable" && isCopying(e.data));
+  return e.kind !== "app" && !REFUSAL_CODES.has(e.code) && !(e.code === "Unavailable" && passes(e.data));
 }
 
 /** Never throws: `data` is what the function threw, and a shard asks after it committed the others of the batch. */
-function isCopying(data: unknown): boolean {
+function passes(data: unknown): boolean {
   try {
-    return (data as { reason?: unknown } | null | undefined)?.reason === ("copying" satisfies UnavailableReason);
+    const reason = (data as { reason?: unknown } | null | undefined)?.reason;
+    // A copy that is on its way; a deploy that is, whose error was `FunctionNotFound` before (a refusal).
+    return reason === ("copying" satisfies UnavailableReason) || reason === ("deploying" satisfies UnavailableReason);
   } catch {
     return false;
   }

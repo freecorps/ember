@@ -55,6 +55,7 @@ Search this page for the code or a part of the message. `X` stands for a functio
 | `EnvMissing` | A declared variable has no value | `.dev.vars` in development, `ember env set` when deployed |
 | `EnvNotPublic` | A query or mutation read a variable that is not in `publicEnv` | Read it in an action |
 | `FunctionNotFound` | Not exported, not deployed, or an internal function called by a client | Export it; make a public function that checks the caller |
+| `Unavailable: Function X is not in the version of the app that this shard runs` (`data.reason: "deploying"`, HTTP 503) | A deploy has not reached the shard yet, or two versions are in service (`--gradual`). Ember tried for 10 s; nothing ran | Call again. In a gradual deployment: finish it, or call the new function only once it is at 100% |
 | `ParentNotFound`, `ChildrenExist` | `.within()`: a child without its parent in this shard, or a parent with children and `onDelete: "restrict"` | Insert the parent first; delete the children first |
 | `FileInUse` | A document still names the file | Remove it from the document. The file then goes by itself |
 | `MigrationRefused: Schema migration refused: ...` | The new schema does not fit the rows that are there | [deploy.md](deploy.md). In development only: ask the user before you delete `.ember/state`, their local data |
