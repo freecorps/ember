@@ -8,12 +8,12 @@ function userLoader(ctx: QueryCtx, reads: string[]): (id: Id<"users">) => Doc<"u
   const cache = new Map<Id<"users">, Doc<"users"> | null>();
   return (id) => {
     let p = cache.get(id);
-    if (p === undefined) {
+    if (!cache.has(id)) {
       reads.push(id);
       p = ctx.db.get(id);
-      cache.set(id, p);
+      cache.set(id, p as Doc<"users"> | null);
     }
-    return p;
+    return p as Doc<"users"> | null;
   };
 }
 
@@ -26,7 +26,7 @@ function firstTeam(ctx: QueryCtx) {
 
 function remember<V>(cache: Map<string, V>, key: string, make: () => V): V {
   const hit = cache.get(key);
-  if (hit !== undefined) return syncValue(hit);
+  if (cache.has(key)) return syncValue(hit as V);
   const made = make();
   cache.set(key, made);
   return syncValue(made);
