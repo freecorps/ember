@@ -199,6 +199,9 @@ export class ConvexReactClient {
     }
   }
 
+  /** @internal The next `setAuth` is of somebody else than the one before (`otherPerson` of Ember's): Convex's has no word for it. */
+  otherPerson = false;
+
   /** @internal Called at each step of the sign-in: the token may be known since, well before a socket answered it. */
   readonly onToken = (moved: () => void): (() => void) => {
     const all = (this.calls.authWatchers ??= new Set());
@@ -298,7 +301,8 @@ export class ConvexReactClient {
       // What was called before now waits for this very source.
       this.firstToken(source);
       this.firstToken = undefined;
-    } else this.ember.setAuth(source);
+    } else this.ember.setAuth(source, { otherPerson: this.otherPerson });
+    this.otherPerson = false;
     const off = auth.subscribe(moved);
     this.stopAuth = () => {
       if (!current) return;

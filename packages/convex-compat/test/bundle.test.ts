@@ -40,7 +40,7 @@ const CLASS = "ConvexReactClient, ConvexProvider, useConvex";
 const whole = `${CLASS}, ${HOOKS}`;
 
 test("the client class with its provider", async () => {
-  expect(await over(app({ "./src/react.ts": CLASS }), client)).toBeLessThan(3_276);
+  expect(await over(app({ "./src/react.ts": CLASS }), client)).toBeLessThan(3_300);
 });
 
 test("the hooks and the auth components: under 1 KiB", async () => {
@@ -79,7 +79,7 @@ test("what an app does not import is not in its bundle", async () => {
 test("/better-auth/react, over the provider of @freecorps/ember-auth and the client; no Better Auth and no server code with it", async () => {
   const under = `${CLASS}, useQuery, ${AUTH}`;
   const provider = app({ "./src/react.ts": under, "./src/better-auth/react.ts": "ConvexBetterAuthProvider, AuthBoundary" });
-  expect(await over(provider, app({ "./src/react.ts": under, "@freecorps/ember-auth/react": "useBetterAuthToken" }))).toBeLessThan(460);
+  expect(await over(provider, app({ "./src/react.ts": under, "@freecorps/ember-auth/react": "useBetterAuthToken" }))).toBeLessThan(490);
   const { files } = await bundle(provider);
   expect(files.filter((f) => /^auth\/|better-auth/.test(f)).sort()).toEqual(["auth/src/react.ts", "convex-compat/src/better-auth/react.ts"]);
   // A plugin of a few lines.

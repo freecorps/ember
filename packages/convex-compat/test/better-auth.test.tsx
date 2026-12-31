@@ -299,6 +299,81 @@ describe.each([
 
   // (Convex's package goes on with the token it has, until that ends.)
   if (name === "Ember's") {
+    test("another user: a query outside `Authenticated` shows nothing of the one before while the token is on its way (#1122)", async () => {
+      const s = server();
+      const { client } = makeClient(s);
+      const auth = fakeAuth(session("ana"));
+      const app = (more?: ReactNode) => (
+        <ConvexBetterAuthProvider client={client} authClient={auth.client}>
+          <Me />
+          {more}
+        </ConvexBetterAuthProvider>
+      );
+      const { rerender } = render(app());
+      await until(() => shown() === "in ana");
+      let answer!: () => void;
+      const held = new Promise<void>((r) => (answer = r));
+      auth.answers.push(async () => (await held, { data: { token: jwt("bo") } }));
+      auth.set(session("bo"));
+      await until(() => shown() === "loading undefined");
+      // Nor does what is mounted meanwhile.
+      const late: unknown[] = [];
+      const Late = () => (late.push(useQuery(api.me)), null);
+      rerender(app(<Late />));
+      await tick(20);
+      expect([shown(), late.filter(Boolean)]).toEqual(["loading undefined", []]);
+      answer();
+      await until(() => shown() === "in bo");
+      expect(late.filter(Boolean)).not.toContain("ana");
+      await leave(client);
+    });
+
+    test("another user: told once, and what is asked as it is told is answered as that one", async () => {
+      const s = makeServer({ verify: (t) => ({ subject: subjectOf(t).sub }), mutations: { "auth:run": (_db, _args, ctx) => ctx.identity?.subject } });
+      const { client } = makeClient(s);
+      const auth = fakeAuth(session("ana"));
+      render(
+        <ConvexBetterAuthProvider client={client} authClient={auth.client}>
+          <Me />
+        </ConvexBetterAuthProvider>,
+      );
+      await until(() => shown() === "in ana");
+      const asked: Promise<unknown>[] = [];
+      let told = 0;
+      client.ember.onIdentityChange(() => {
+        told++;
+        asked.push(client.query(api.me), client.mutation(run));
+      });
+      auth.set(session("bo"));
+      await until(() => shown() === "in bo");
+      expect(await Promise.all(asked)).toEqual(["bo", "bo"]);
+      expect(told).toBe(1);
+      await leave(client);
+    });
+
+    test("another session of the same user: what a query outside `Authenticated` shows stays", async () => {
+      const { client } = makeClient(server());
+      const auth = fakeAuth(session("bo"));
+      const seen: unknown[] = [];
+      const Seen = () => (seen.push(useQuery(api.me)), null);
+      render(
+        <ConvexBetterAuthProvider client={client} authClient={auth.client}>
+          <Me />
+          <Seen />
+        </ConvexBetterAuthProvider>,
+      );
+      await until(() => shown() === "in bo");
+      // (Somebody else, before it: that was said for this one time.)
+      auth.set(session("ana"));
+      await until(() => shown() === "in ana");
+      const from = seen.length;
+      auth.answers.push(() => ({ data: { token: `h.${Buffer.from(JSON.stringify({ sub: "ana", sid: "s2", sessionId: "s2", exp: 4e9 })).toString("base64url")}.s` } }));
+      auth.set({ data: { session: { id: "s2" }, user: { id: "ana" } }, isPending: false });
+      await until(() => auth.asked.length === 3 && shown() === "in ana");
+      expect(seen.slice(from)).not.toContain(undefined);
+      await leave(client);
+    });
+
     test("another active organization: the server has the new token at once, and nothing is mounted anew", async () => {
       const { on, changed, kept, who, convex } = await form();
       const before = on.asked;
