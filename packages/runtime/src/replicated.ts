@@ -9,7 +9,8 @@
 //   in the drain). Each target shard has a row in `_ember_bcast_targets`: `scan_seq` (how far the drain read the log
 //   for it), `last_seq` (the last seq it delivered, the `prev` of the next batch: rows of tables the target's kind does
 //   not receive are skipped without a call), backoff and parking as in replication.ts: a parked target gets
-//   one more try an hour (#854), after the targets that are due, and stays parked until one passes.
+//   one more try an hour (#854) and stays parked until one passes. The drain does not wait for these tries
+//   (`BroadcastDrain.parked`): a parked target is the likeliest one never to answer.
 // - **Delivery** goes to the same `_ember:replicaApply` as the other sources (source name `global:main`): marks per
 //   source in the target (exactly once in effect), gap → resync, snapshot pages cut at the log's last seq.
 // - **Bootstrap:** a new target arrives with `snapshot = 1` (its registration); a deploy that changes the replicated
@@ -33,6 +34,7 @@ import {
   type SqlDriver,
 } from "@freecorps/ember-server";
 import { isValidShardName } from "./config.ts";
+import { within } from "./slow-sends.ts";
 import { parse, stringify } from "./wire.ts";
 
 /**
@@ -179,12 +181,22 @@ export function resyncTarget(db: Db, m: Pick<SchemaManifest, "tables">, shard: s
 /** A parked target gets its resync again this often (#854), here and in replication.ts: what it was parked for may be over. */
 export const PARKED_RETRY_MS = 60 * 60_000;
 
+/** What the try of a parked target waits for one answer. A call without one ends by itself in less, as a rule. */
+export const PARKED_ANSWER_MS = 30_000;
+
+/**
+ * The drivers whose parked targets are having their tries, one after the other, and the `cut` of the copy on its way: the
+ * GC keeps the log after it, which the target reads next.
+ */
+const parkedTries = new WeakMap<Db, { cut: number | null }>();
+
 /** A target with something to deliver, a parked one too. */
 const DUE = `(snapshot = 1 OR EXISTS (SELECT 1 FROM ${BROADCAST_LOG} l WHERE l.seq > t.scan_seq))`;
 
-/** When the drain should run next (null: nothing to deliver). */
+/** When the drain should run next (null: nothing to deliver). Parked targets that wait for the one being tried: not now. */
 export function nextBroadcastAt(db: Db): number | null {
-  const r = rows(db, `SELECT MIN(next_at) AS at FROM ${BROADCAST_TARGETS} t WHERE ${DUE}`)[0];
+  const parkedFrom = parkedTries.has(db) ? Date.now() + PARKED_ANSWER_MS : 0;
+  const r = rows(db, `SELECT MIN(MAX(next_at, dead * ?)) AS at FROM ${BROADCAST_TARGETS} t WHERE ${DUE}`, parkedFrom)[0];
   return r && r.at !== null && r.at !== undefined ? Number(r.at) : null;
 }
 
@@ -275,6 +287,8 @@ export interface BroadcastOptions {
   targetsPerTurn?: number;
   /** Deliveries in flight at once (one per target). Default 8. */
   concurrency?: number;
+  /** Default `PARKED_ANSWER_MS`. */
+  parkedAnswerMs?: number;
 }
 
 export interface BroadcastDrain {
@@ -284,9 +298,19 @@ export interface BroadcastDrain {
   /** Log rows deleted (every live target had read them). */
   collected: number;
   next: number | null;
+  /** The tries of the parked targets, when this turn began them. The caller keeps the object alive and asks `nextBroadcastAt` again after them. */
+  parked: Promise<void> | null;
 }
 
-type Target = { target: string; kind: string; last_seq: number; scan_seq: number; snapshot: number; attempts: number; dead: number };
+type Target = { target: string; kind: string; last_seq: number; scan_seq: number; snapshot: number; attempts: number };
+
+/** The `at` of the next copy (as `nextResyncAt` in replication.ts): a target refuses a page of an older one that comes late. */
+function nextCopyAt(db: Db, above = 0): number {
+  const last = Number(rows(db, `SELECT v FROM ${BROADCAST_META} WHERE k = 'resync_at'`)[0]?.v ?? 0);
+  const at = Math.max(last + 1, above + 1, Date.now());
+  db.exec(`INSERT INTO ${BROADCAST_META} (k, v) VALUES ('resync_at', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v`, String(at));
+  return at;
+}
 
 /** One drain turn (the source's alarm). Not reentrant: the caller runs one at a time. */
 export async function drainBroadcast(db: Db, m: Pick<SchemaManifest, "tables">, opts: BroadcastOptions): Promise<BroadcastDrain> {
@@ -300,7 +324,7 @@ export async function drainBroadcast(db: Db, m: Pick<SchemaManifest, "tables">, 
   const cap = opts.backoffMaxMs ?? 5 * 60_000;
   const batch = opts.batch ?? 100;
   const pageSize = opts.pageSize ?? 200;
-  const out: BroadcastDrain = { delivered: 0, snapshots: 0, failed: 0, collected: 0, next: null };
+  const out: BroadcastDrain = { delivered: 0, snapshots: 0, failed: 0, collected: 0, next: null, parked: null };
   // Per-turn caches, shared by the targets served in this turn. Every commit that changes a `.replicated()` table
   // appends to the log in its transaction (`logReplicated`), so the log's last seq (`cut`) moving is exactly what
   // invalidates them: a snapshot of a kind read at the same cut has the same rows; a log page read from the same
@@ -308,7 +332,7 @@ export async function drainBroadcast(db: Db, m: Pick<SchemaManifest, "tables">, 
   const snapshots = new Map<string, { cut: number; rows: ReturnType<typeof replicatedSnapshot> }>();
   const pages = new Map<number, { cut: number; log: ReturnType<typeof rows> }>();
   const docs = new Map<number, Record<string, unknown>>();
-  const due = rows(db, `SELECT target, kind, last_seq, scan_seq, snapshot, attempts, dead FROM ${BROADCAST_TARGETS} t WHERE ${DUE} AND next_at <= ? ORDER BY dead, next_at LIMIT ?`, Date.now(), opts.targetsPerTurn ?? 50) as unknown as Target[];
+  const due = rows(db, `SELECT target, kind, last_seq, scan_seq, snapshot, attempts FROM ${BROADCAST_TARGETS} t WHERE dead = 0 AND ${DUE} AND next_at <= ? ORDER BY next_at LIMIT ?`, Date.now(), opts.targetsPerTurn ?? 50) as unknown as Target[];
 
   const decodeDoc = (seq: number, json: string): Record<string, unknown> => {
     let doc = docs.get(seq);
@@ -319,14 +343,13 @@ export async function drainBroadcast(db: Db, m: Pick<SchemaManifest, "tables">, 
   const fail = (t: Target, err: string) => {
     out.failed++;
     const attempts = t.attempts + 1;
-    if (!t.dead && attempts < maxAttempts) {
+    if (attempts < maxAttempts) {
       db.exec(`UPDATE ${BROADCAST_TARGETS} SET attempts = ?, next_at = ?, last_error = ? WHERE target = ?`, attempts, Date.now() + Math.min(cap, base * 2 ** (attempts - 1)), err, t.target);
       return;
     }
     if (t.snapshot) {
       console.error(`ember: replicated tables: resync of ${t.target} failed ${attempts} times, parked: ${err}`);
-      // `dead` as it was read: a resync asked for while a parked target had its try is not taken back.
-      db.exec(`UPDATE ${BROADCAST_TARGETS} SET attempts = ?, dead = 1, next_at = ?, last_error = ? WHERE target = ? AND dead = ?`, attempts, Date.now() + PARKED_RETRY_MS, err, t.target, t.dead);
+      db.exec(`UPDATE ${BROADCAST_TARGETS} SET attempts = ?, dead = 1, next_at = ?, last_error = ? WHERE target = ?`, attempts, Date.now() + PARKED_RETRY_MS, err, t.target);
       return;
     }
     // Deltas the target keeps refusing: rebuild it from the source's current rows instead.
@@ -334,7 +357,8 @@ export async function drainBroadcast(db: Db, m: Pick<SchemaManifest, "tables">, 
     db.exec(`UPDATE ${BROADCAST_TARGETS} SET attempts = 0, snapshot = 1, next_at = ?, last_error = ? WHERE target = ?`, Date.now(), err, t.target);
   };
 
-  const snapshot = async (t: Target) => {
+  /** Sends a target its whole copy, and gives the log's seq that it was cut at. */
+  const sendCopy = async (t: Pick<Target, "target" | "kind">, deliver = opts.deliver): Promise<number> => {
     // Read and cut in one synchronous step: no commit lands between the rows and `cut`.
     const cut = currentSeq(db);
     let cached = snapshots.get(t.kind);
@@ -344,13 +368,57 @@ export async function drainBroadcast(db: Db, m: Pick<SchemaManifest, "tables">, 
     }
     const all = cached.rows;
     const id = crypto.randomUUID();
+    const at = nextCopyAt(db);
     for (let i = 0; i === 0 || i < all.length; i += pageSize) {
       const last = i + pageSize >= all.length;
-      await opts.deliver(t.target, { source: REPLICATED_SOURCE, snapshot: { id, ...(i === 0 ? { first: true } : {}), rows: all.slice(i, i + pageSize), ...(last ? { end: { cut } } : {}) } });
+      const res = await deliver(t.target, { source: REPLICATED_SOURCE, snapshot: { id, at, ...(i === 0 ? { first: true } : {}), rows: all.slice(i, i + pageSize), ...(last ? { end: { cut } } : {}) } });
+      if (res.stale) {
+        nextCopyAt(db, res.at);
+        throw new Error("the target began a later resync");
+      }
     }
-    db.exec(`UPDATE ${BROADCAST_TARGETS} SET snapshot = 0, dead = 0, last_seq = ?, scan_seq = ?, attempts = 0, last_error = NULL, delivered_at = ? WHERE target = ?`, cut, cut, Date.now(), t.target);
+    return cut;
+  };
+
+  const snapshot = async (t: Target): Promise<Target> => {
+    const cut = await sendCopy(t);
+    db.exec(`UPDATE ${BROADCAST_TARGETS} SET snapshot = 0, last_seq = ?, scan_seq = ?, attempts = 0, last_error = NULL, delivered_at = ? WHERE target = ?`, cut, cut, Date.now(), t.target);
     out.snapshots++;
-    return { ...t, snapshot: 0, dead: 0, attempts: 0, last_seq: cut, scan_seq: cut };
+    return { ...t, snapshot: 0, attempts: 0, last_seq: cut, scan_seq: cut };
+  };
+
+  /**
+   * The parked targets that are due, one at a time. Each is put an hour off before its try, so an object that dies during it
+   * does not begin again at once. A row that is not parked any more had a resync asked for meanwhile: that one counts.
+   */
+  const tryParked = async (state: { cut: number | null }) => {
+    const deliver: BroadcastOptions["deliver"] = async (target, args) => {
+      const ms = opts.parkedAnswerMs ?? PARKED_ANSWER_MS;
+      const res = await within(opts.deliver(target, args), ms);
+      if (!res) throw new Error(`no answer in ${ms} ms`);
+      return res;
+    };
+    for (;;) {
+      const now = Date.now();
+      const t = rows(
+        db,
+        `UPDATE ${BROADCAST_TARGETS} SET next_at = ? WHERE target = (SELECT target FROM ${BROADCAST_TARGETS} WHERE dead = 1 AND next_at <= ? ORDER BY next_at LIMIT 1) RETURNING target, kind, attempts`,
+        now + PARKED_RETRY_MS, now,
+      )[0] as unknown as Pick<Target, "target" | "kind" | "attempts"> | undefined;
+      if (!t) return;
+      try {
+        // (What `sendCopy` cuts at: nothing is awaited before it does.)
+        state.cut = currentSeq(db);
+        const cut = await sendCopy(t, deliver);
+        db.exec(`UPDATE ${BROADCAST_TARGETS} SET snapshot = 0, dead = 0, last_seq = ?, scan_seq = ?, attempts = 0, next_at = 0, last_error = NULL, delivered_at = ? WHERE target = ? AND dead = 1`, cut, cut, Date.now(), t.target);
+      } catch (e) {
+        const err = e instanceof Error ? e.message : String(e);
+        console.error(`ember: replicated tables: resync of ${t.target} failed ${t.attempts + 1} times, still parked: ${err}`);
+        db.exec(`UPDATE ${BROADCAST_TARGETS} SET attempts = attempts + 1, next_at = ?, last_error = ? WHERE target = ? AND dead = 1`, Date.now() + PARKED_RETRY_MS, err, t.target);
+      } finally {
+        state.cut = null;
+      }
+    }
   };
 
   const serve = async (t: Target) => {
@@ -420,8 +488,13 @@ export async function drainBroadcast(db: Db, m: Pick<SchemaManifest, "tables">, 
 
   // GC: what every live, caught-up target has read (the others get a snapshot, which needs no log).
   const floor = rows(db, `SELECT MIN(scan_seq) AS s FROM ${BROADCAST_TARGETS} WHERE dead = 0 AND snapshot = 0`)[0]?.s;
-  const upTo = floor === null || floor === undefined ? currentSeq(db) : Number(floor);
+  const upTo = Math.min(floor === null || floor === undefined ? currentSeq(db) : Number(floor), parkedTries.get(db)?.cut ?? Infinity);
   out.collected = db.exec(`DELETE FROM ${BROADCAST_LOG} WHERE seq <= ?`, upTo).rowsWritten;
+  if (!parkedTries.has(db) && rows(db, `SELECT 1 AS x FROM ${BROADCAST_TARGETS} WHERE dead = 1 AND next_at <= ? LIMIT 1`, Date.now()).length) {
+    const state = { cut: null };
+    parkedTries.set(db, state);
+    out.parked = tryParked(state).finally(() => parkedTries.delete(db));
+  }
   out.next = nextBroadcastAt(db);
   return out;
 }
