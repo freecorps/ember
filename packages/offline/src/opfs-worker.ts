@@ -43,8 +43,8 @@ export interface SahPool {
 
 export interface OpfsWorkerOptions extends OfflineOptions {
   /**
-   * Storage name (OPFS directory `.ember-<name>`, database prefix, tab lock / channel). Default `"ember"`. Not with `#` or `?`, nor
-   * with a slash at its start: it throws.
+   * Storage name (OPFS directory `.ember-<name>`, database prefix, tab lock / channel). Default `"ember"`. It throws for one that
+   * would put all databases in one file: with `#` or `?`, or with a slash at its start and none after it (`/chat`).
    */
   name?: string;
   /** Loads SQLite-Wasm. Default: `import("@sqlite.org/sqlite-wasm")` and its default init. */
@@ -87,24 +87,20 @@ const defaultSqlite3 = async (): Promise<Sqlite3Module> => {
 const pooled = (file: string): string => new URL(file, "file://localhost/").pathname;
 
 /**
- * The name of the storage, unless it is one that cannot work. The pool parses `/<name>.db` as a URL, which ends a path at `#` and `?` and
- * takes what follows a second slash at its start (`/` or `\`) for a host: then the main database and those of the shards are one
- * file. Half a surrogate pair becomes U+FFFD, so two names would be one storage. Any other character gives each database a file of its own
- * (`test/opfs.test.ts` tries them all), in a directory that is named as the storage is.
+ * The name of the storage, unless it is one that cannot work. The pool parses `/<name>.db` as a URL, which ends a path at `#` and `?`, and
+ * takes what is between a slash at the start of the name (`/` or `\`) and the next one for a host, and leaves it out: `/chat` leaves no path at all.
+ * Then the main database and those of the shards are one file. Any other name gives each database a file of its own (`test/opfs.test.ts`
+ * tries every character), and is not refused, however odd the file is called: there may be a storage of that name.
  */
 function storageName(options: OpfsWorkerOptions): string {
   const name = options.name ?? "ember";
-  const refuse = (why: string): never => {
-    throw new Error(`offline store: ${JSON.stringify(name)} cannot be the name of an OPFS storage: ${why}`);
-  };
-  if (/\p{Cs}/u.test(name)) refuse("it has half of a surrogate pair, which a file name cannot hold");
   let same = true;
   try {
     same = pooled(`/${name}.db`) === pooled(`/${name}-0.db`);
   } catch {
-    /* no URL at all */
+    /* no URL at all (`/a b/c`: no host is called so), so that the pool opens nothing either */
   }
-  if (same) refuse('do not use "#" or "?" in it, nor "/" or "\\" at its start (all its databases would be one file)');
+  if (same) throw new Error(`offline store: ${JSON.stringify(name)} cannot be the name of an OPFS storage, as its databases would not get a file each: do not use "#" or "?" in it, nor start it with "/" or "\\"`);
   return name;
 }
 
