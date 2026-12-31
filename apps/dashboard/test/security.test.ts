@@ -698,6 +698,15 @@ describe("catalog search", () => {
     expect(await names("a_1")).toEqual(["org:beta_1"]);
     expect(await names("%")).toEqual([]);
   });
+
+  it("a shard with the name searched comes first, whatever its size: the answer has the 500 largest", async () => {
+    const t = setup();
+    t.db.exec("INSERT INTO shards VALUES ('chat', 'prod', 'org:7', 'org', '7', 'abc', 1, 1, 1)");
+    for (let i = 71_000; i < 71_600; i++) t.db.exec(`INSERT INTO shards VALUES ('chat', 'prod', 'org:${i}', 'org', '${i}', 'abc', ${i}, 1, 1)`);
+    const res = await t.call("GET", "/api/shards?project=chat&env=prod&q=org:7", { headers: { authorization: "Bearer read-secret" } });
+    const names = ((await res.json()) as { shards: Array<{ shard: string }> }).shards.map((s) => s.shard);
+    expect([names.length, ...names.slice(0, 3)]).toEqual([500, "org:7", "org:71599", "org:71598"]);
+  });
 });
 
 describe("relaying a project's answer", () => {

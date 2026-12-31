@@ -1030,7 +1030,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           // §6.4 (#217 c5b1): a request's membership changes reach their users' homes before it answers.
           flushTargets: (own) => this.#mir().flushTargets(own),
           // Tests only (the `testShards` flag's knob): the flush's deadline as a gate the test settles.
-          ...(layout.deadline ? { flushDeadline: () => layout.deadline!("flush") } : {}),
+          ...(layout.deadline ? { flushDeadline: () => layout.deadline!("flush"), reserveDeadline: () => layout.deadline!("reserve") } : {}),
         });
         this.#mirror = createMirror({ sql: this.#db.sql, options: this.options });
         this.#refs = createRefs({

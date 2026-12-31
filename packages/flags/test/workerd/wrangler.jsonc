@@ -7,5 +7,7 @@
   "durable_objects": {
     "bindings": [{ "name": "SHARD", "class_name": "Shard" }]
   },
+  // The pull layout's bucket: read only by the project `pull` (vitest.workerd.config.ts).
+  "r2_buckets": [{ "binding": "EMBER_REPLICAS", "bucket_name": "ember-flags-it-replicas" }],
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Shard"] }]
 }
