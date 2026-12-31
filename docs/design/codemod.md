@@ -38,6 +38,7 @@ with a comment that says its rule in full: read that before you change it.
 | `migrate/parse.ts` | A module of which only the text is known, as `.ts` or as `.tsx` |
 | `migrate/report.ts`, `migrate/roots.ts` | The report, and its items by root cause. `roots.ts` only reports: it changes no conversion and no count (`test/migrate-roots.test.ts`, fixture `convex-roots`) |
 | `migrate/left-out.ts` | A file that the codemod throws on: what is written in its place (`test/migrate-left-out.test.ts`) |
+| `migrate/chains.ts` | A chain of functions that is too long for the stack. Only once the stack ran out are the chains measured, with lists: the file where one gets too long is left out, the item names the function, and `Analysis.cut` ends the chain there for every rule (`test/migrate-chains.test.ts`, in a Node with the CLI's stack: that of a Vitest worker is larger) |
 | `migrate/verify.ts` | `--verify`: `ember codegen` and `tsc` on the output, file by file: TypeScript itself crashing on one is a line for that file, and exit code 1 (`test/migrate-verify-crash.test.ts`) |
 
 ## What becomes synchronous

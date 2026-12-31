@@ -647,6 +647,8 @@ A syntax error in a file, or a fault of the codemod (or a crash of TypeScript) w
 - Everything else is converted again from the start, as an app in which that file is code that is not known. No other file keeps what the first try made for it: a caller of its functions keeps its `await` and stays async (with an item of its own), a helper gets no synchronous copy for a call in it, and if it registers triggers, a write to any table counts as one that may fire a trigger: what depends on knowing them (a builder that writes, one that keeps a value for its triggers, a trigger that writes through `ctx.innerDb`) refuses, with its item. Nothing is written until a conversion got to its end.
 - Another run over the output says it again while the `throw` is there.
 
+A chain of some hundreds of functions that each call the next can be too long to follow: Node's stack holds from about 100 to more than 700 of them, by how much code is around each call. Where it runs out, the file of the function where the chain gets too long is left out in the same way, the item names that function, and the rest of the app converts as if that call were of a package (code: `migrate/chains.ts`; tests: `test/migrate-chains.test.ts`). No app is known to come near it.
+
 For a syntax error the item has the line: correct it in the Convex source and run the codemod again. Any other is a fault to report, with the error. A fault that is not about one file (Better Auth's setup, the crons) still stops the run, and then nothing is written. The corpus scripts never leave a file out: there it is `error=migrate`.
 
 ### The root-cause report
