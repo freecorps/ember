@@ -28,6 +28,7 @@ import { singletonScopesAvailable } from "./singletons.ts";
 import { readLimited, readLimitedText } from "./body.ts";
 import { isUnmarkedFailure, READ_ONLY_CODES } from "./turn-guard.ts";
 import { parse } from "./wire.ts";
+import { BehindWait, callerVersion, codeVersionOf } from "./behind.ts";
 import { validate, withDefaults } from "@freecorps/ember-values";
 
 /** Bumped whenever an admin endpoint is added or changes shape. */
@@ -275,12 +276,6 @@ export const ADMIN_FEATURES = [
 /** `POST storage/upgrade`. `working`: an upgrade, or the deletion of what one left, goes on. */
 export type StorageUpgradeAnswer = { databaseSize: number; working: boolean; tables: UpgradeEstimate[] };
 
-/** Id of the running Worker version (`version_metadata` binding EMBER_VERSION, set by `ember deploy`), or null. */
-function workerVersion(env: object): string | null {
-  const v = (env as { EMBER_VERSION?: { id?: unknown } }).EMBER_VERSION;
-  return v && typeof v.id === "string" && v.id ? v.id : null;
-}
-
 /** Header naming the environment an admin caller means: a Worker of another environment refuses the call. */
 export const EXPECT_ENV_HEADER = "x-ember-env";
 
@@ -359,8 +354,8 @@ export interface AdminCapabilities {
 /** The Shard RPCs these endpoints use (internal calls of the `_ember` functions). */
 export interface AdminShardRpc {
   status(shard: string): Promise<{ authInbox?: { stuckProfileSync: StuckUser[]; stuck: number } }>;
-  query(shard: string, fn: string, args: unknown, identity: Identity | null, internal: boolean): Promise<AdminOutcome>;
-  mutation(shard: string, fn: string, args: unknown, identity: Identity | null, internal: boolean): Promise<AdminOutcome>;
+  query(shard: string, fn: string, args: unknown, identity: Identity | null, internal: boolean, opts?: { codeVersion?: string }): Promise<AdminOutcome>;
+  mutation(shard: string, fn: string, args: unknown, identity: Identity | null, internal: boolean, opts?: { codeVersion?: string }): Promise<AdminOutcome>;
   reactivity(shard: string): Promise<ReactivityReport>;
   profileQuery(shard: string, key: string): Promise<ProfileResult | null>;
   importBegin(shard: string, o: { foreignIds?: ForeignIds; tables: string[]; blobs?: boolean }): Promise<ImportOutcome<{ converted: string[] }>>;
@@ -545,6 +540,11 @@ const DATA_WRITES: Record<string, string> = {
   "/api/_ember/data/delete": "dataDelete",
 };
 
+/** A function of the app in `shard`, asked again while the shard runs another version of the app, without it (behind.ts). */
+function runInShard(deps: AdminDeps, kind: "query" | "mutation", shard: string, name: string, args: unknown, identity: Identity | null): Promise<AdminOutcome> {
+  return new BehindWait().ask(() => deps.stub(shard)[kind](shard, name, args, identity, true, callerVersion(deps.env)), (o) => (o as { behind?: true }).behind === true);
+}
+
 /**
  * Handles the admin endpoints added for the dashboard; null hands the request back to the Worker (the older ones live
  * there and in restore.ts). The caller has checked the admin token.
@@ -562,7 +562,7 @@ export async function handleAdminApi(request: Request, url: URL, deps: AdminDeps
       system: hasSystemBinding(deps.env),
       e2ee: (deps.env as unknown as Record<string, unknown>).EMBER_E2EE_SEEN === "1" || Object.values(deps.config.schema?.manifest?.tables ?? {}).some((t) => !!(t as { e2ee?: unknown }).e2ee),
       e2eePlannerVersion: E2EE_PLANNER_VERSION,
-      version: workerVersion(deps.env),
+      version: codeVersionOf(deps.env),
       directory: directoryCapabilities(deps.env),
     };
     return deps.json(body);
@@ -661,15 +661,13 @@ export async function handleAdminApi(request: Request, url: URL, deps: AdminDeps
     const out =
       info.type === "action"
         ? await deps.runAction(name, args, shard, identity)
-        : info.type === "query"
-          ? await deps.stub(shard).query(shard, name, args, identity, true)
-          : await deps.stub(shard).mutation(shard, name, args, identity, true);
+        : await runInShard(deps, info.type === "query" ? "query" : "mutation", shard, name, args, identity);
     const ms = performance.now() - t0;
-    const { metrics: _m, ...reply } = out as AdminOutcome & { metrics?: unknown };
+    const { metrics: _m, behind, ...reply } = out as AdminOutcome & { metrics?: unknown; behind?: true };
     // A shard that cannot run anything (refused migration, newer storage or runtime tables, index not ready) gives the
     // 409 the data calls give. Any other failure is the function's own (its code may be an app's `defineErrors` code
     // named like an engine one): 400, as before, so callers never read it as a 401/403/404 of the endpoint itself.
-    const status = reply.ok ? 200 : statusOf(reply.error.code) === 409 ? 409 : 400;
+    const status = reply.ok ? 200 : behind ? 503 : statusOf(reply.error.code) === 409 ? 409 : 400;
     return deps.json({ ...reply, ms, type: info.type, as: identity ? identity.subject : null }, status);
   }
   if (url.pathname === "/api/_ember/dashboards" || url.pathname === "/api/_ember/dashboards/query" || url.pathname === "/api/_ember/dashboards/run") return handleDashboards(request, url, deps);
@@ -825,13 +823,11 @@ async function handleDashboards(request: Request, url: URL, deps: AdminDeps): Pr
   const out =
     declared.type === "action"
       ? await deps.runAction(name, args, shard, null)
-      : declared.type === "query"
-        ? await deps.stub(shard).query(shard, name, args, null, true)
-        : await deps.stub(shard).mutation(shard, name, args, null, true);
+      : await runInShard(deps, declared.type, shard, name, args, null);
   const ms = performance.now() - t0;
-  const { metrics: _m, ...reply } = out as AdminOutcome & { metrics?: unknown };
+  const { metrics: _m, behind, ...reply } = out as AdminOutcome & { metrics?: unknown; behind?: true };
   // As `run`: a refused shard is a 409; any other failure is the function's own (400).
-  const status = reply.ok ? 200 : statusOf(reply.error.code) === 409 ? 409 : 400;
+  const status = reply.ok ? 200 : behind ? 503 : statusOf(reply.error.code) === 409 ? 409 : 400;
   return deps.json({ ...reply, ms, type: declared.type, shard }, status);
 }
 

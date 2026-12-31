@@ -427,6 +427,8 @@ describe("the version moves on before a file's patch", () => {
       const random = seededRandom(seed);
       const n = (below: number) => Math.floor(random() * below);
       const shard = `org:changed-walk-${rule}-${seed}`;
+      // (Else the collector may take a file between the answers of now and the look at what the client holds.)
+      alwaysByHand(shardStub(shard));
       const c = await watching(shard);
       const ids: string[] = [];
       const log: string[] = [];

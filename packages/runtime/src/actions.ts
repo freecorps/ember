@@ -57,14 +57,15 @@ import { singletonScopesReady } from "./singletons.ts";
 import { tokenKeysOf } from "./tokens.ts";
 import { stringify } from "./wire.ts";
 import { dirLayoutOf, type LegacyDirectoryPage } from "./directory.ts";
+import { BehindWait, callerVersion } from "./behind.ts";
 import type { RpcBudget } from "./directory-merge.ts";
 import { invocationBudget, readCatalogPage, readerLimits } from "./directory-reader.ts";
 import { refusedCommit } from "./turn-guard.ts";
 
 /** What an action needs from a shard: the Shard DO's RPC surface (a stub, or the DO itself). */
 export interface ShardApi extends FileRpc, ExternalIndexRpc {
-  query(shard: string, fn: string, args: unknown, identity: Identity | null, internal?: boolean, opts?: { caller?: boolean; system?: boolean }): Promise<MutationOutcome>;
-  mutation(shard: string, fn: string, args: unknown, identity: Identity | null, internal?: boolean, opts?: { caller?: boolean; system?: boolean; dedupKey?: string }): Promise<MutationOutcome>;
+  query(shard: string, fn: string, args: unknown, identity: Identity | null, internal?: boolean, opts?: { caller?: boolean; system?: boolean; codeVersion?: string }): Promise<MutationOutcome>;
+  mutation(shard: string, fn: string, args: unknown, identity: Identity | null, internal?: boolean, opts?: { caller?: boolean; system?: boolean; dedupKey?: string; codeVersion?: string }): Promise<MutationOutcome>;
   /** Whether the shard holds anything of the app's (`Engine.occupied`): asked before an operator's action. */
   holdsRows(shard: string): Promise<boolean>;
   enqueueJob(shard: string, job: JobInput): Promise<{ id: string | null }>;
@@ -246,6 +247,8 @@ export class ActionRunner {
    */
   private readonly budget: RpcBudget;
   private readonly shardApi: (shard: string) => ShardApi;
+  /** Of the calls to shards on another version of the app: together they wait no longer than one would (behind.ts). */
+  private readonly behind: BehindWait;
 
   constructor(
     private readonly config: EmberConfig,
@@ -254,11 +257,12 @@ export class ActionRunner {
     private readonly rawApi: (shard: string) => ShardApi,
     /**
      * `local`: the shard whose calls are not RPCs (an action job run by its own shard reaches it directly), so they
-     * are not counted. `budget`: an invocation's budget shared by several runners (one alarm running several jobs).
+     * are not counted. `budget`, `behind`: an invocation's, shared by several runners (one alarm running several jobs).
      */
-    private readonly o: { local?: string; budget?: RpcBudget; /** `local` is not the name of the object it runs in. */ misnamed?: boolean } = {},
+    private readonly o: { local?: string; budget?: RpcBudget; behind?: BehindWait; /** `local` is not the name of the object it runs in. */ misnamed?: boolean } = {},
   ) {
     this.budget = o.budget ?? invocationBudget();
+    this.behind = o.behind ?? new BehindWait();
     this.shardApi = (shard) => (shard === o.local ? rawApi(shard) : counted(rawApi(shard), this.budget));
   }
 
@@ -636,7 +640,11 @@ export class ActionRunner {
     const call = async (kind: "query" | "mutation", ref: unknown, args: unknown, asGiven = false) => {
       const { name: fn } = this.resolve(scope, ref, kind);
       const t0 = performance.now();
-      const out = await api()[kind](shard, fn, own(args ?? {}), identity, true, { caller: true, ...(system ? { system } : {}), ...(asGiven ? { asGiven } : {}), ...(key !== undefined ? { dedupKey: `outside:${fn}:${key}` } : {}) });
+      const given = own(args ?? {});
+      const out = await this.behind.ask(
+        () => api()[kind](shard, fn, given, identity, true, { caller: true, ...callerVersion(this.env), ...(system ? { system } : {}), ...(asGiven ? { asGiven } : {}), ...(key !== undefined ? { dedupKey: `outside:${fn}:${key}` } : {}) }),
+        (o) => o.behind === true,
+      );
       recordCall(this.env, kind, fn, shard, out, performance.now() - t0);
       return unwrap(answered(out));
     };

@@ -16,7 +16,7 @@ import { uncountedAuthStub } from "../src/stub.ts";
 import type { AuthRpc } from "../src/worker.ts";
 import { alarmGuard } from "./alarm-invariant.ts";
 import { ORIGIN, rnd } from "./helpers.ts";
-import { DIRECTORY_DELIVER_HOOK, DIRECTORY_USER_HOOK, SHARDS_ALARM_RUN_HOOK, SHARDS_PLACE_KEY } from "./worker.ts";
+import { DIRECTORY_DELIVER_HOOK, DIRECTORY_USER_HOOK, SHARDS_ALARM_RUN_HOOK, SHARDS_DEADLINE, SHARDS_PLACE_KEY } from "./worker.ts";
 
 const N = 4;
 const bindings = env as unknown as Record<string, unknown>;
@@ -31,6 +31,7 @@ afterEach(() => {
   delete hooks[DIRECTORY_USER_HOOK];
   delete hooks[DIRECTORY_DELIVER_HOOK];
   delete hooks[COUNT_HOOK];
+  delete SHARDS_DEADLINE.of;
   expect(guard.violations()).toEqual([]);
   // A test that timed out in `settled` waited for a run no alarm fired.
   expect(guard.waiting()).toEqual([]);
@@ -69,10 +70,11 @@ const drained = () => eventually(async () => expect((await Promise.all([0, 1, 2,
 describe("the uniqueness directory at N = 4 (§5.2)", () => {
   it("concurrent sign-ups for one email on every shard: exactly one winner", async () => {
     const email = `race-${rnd()}@directory.test`;
+    // On a slow machine a loser would get `AUTH_BUSY` (503) after 2 s without the directory's answer, which is right too, but not what this is about.
+    SHARDS_DEADLINE.of = () => new Promise(() => {});
     const res = await Promise.all([0, 1, 2, 3].map((k) => signUp(k, email)));
     const statuses = res.map((r) => r.status);
-    expect(statuses.filter((s) => s === 200)).toHaveLength(1);
-    expect(statuses.filter((s) => s !== 200).every((s) => s === 422)).toBe(true);
+    expect([...statuses].sort()).toEqual([200, 422, 422, 422]);
     const winner = statuses.indexOf(200);
     const { user } = (await res[winner]!.json()) as { user: { id: string } };
     // The winner's confirm (or, co-located, its own transaction) makes the entry active, naming its row.

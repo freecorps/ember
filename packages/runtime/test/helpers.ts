@@ -103,11 +103,15 @@ export interface Client {
   close(): void;
 }
 
-/** `at`: a stub, for an object that the Worker does not reach by the shard's name. */
-export async function connect(shard: string, opts: { token?: string; headers?: Record<string, string>; at?: { fetch: typeof SELF.fetch } } = {}): Promise<Client> {
+/** `at`: a stub, for an object that the Worker does not reach by the shard's name. `worker`: another Worker than the suite's own. */
+export async function connect(
+  shard: string,
+  opts: { token?: string; headers?: Record<string, string>; at?: { fetch: typeof SELF.fetch }; worker?: (request: Request) => Promise<Response> } = {},
+): Promise<Client> {
   const qs = new URLSearchParams({ shard });
   if (opts.token) qs.set("token", opts.token);
-  const res = await (opts.at ?? SELF).fetch(`http://ember/ws?${qs}`, { headers: { ...opts.headers, ...(opts.at && { "x-ember-shard": shard }), Upgrade: "websocket" } });
+  const request = new Request(`http://ember/ws?${qs}`, { headers: { ...opts.headers, ...(opts.at && { "x-ember-shard": shard }), Upgrade: "websocket" } });
+  const res = await (opts.worker?.(request) ?? (opts.at ?? SELF).fetch(request));
   if (!res.webSocket) throw new Error(`upgrade failed: ${res.status} ${await res.text()}`);
   const ws = res.webSocket;
   ws.accept();

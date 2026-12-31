@@ -434,6 +434,15 @@ export const turns: Record<string, Turn> = {
     },
     run: (i, _s, shard) => Promise.all([mutate(i, shard, "t:busy", {}), mutate(i, shard, "t:fail"), mutate(i, shard, "t:add", { room: "a", n: 4 })]),
   },
+  "the refusals of a socket's mutations that waited for a deploy": {
+    run: (i) => {
+      const s = i as unknown as { denyFrame(ws: unknown, sid: string, frame: unknown, dedup: unknown): void; answerHeld(held: Iterable<unknown>, later: boolean): void; heldBehind: Set<unknown> };
+      for (const mid of ["1", "2"]) s.denyFrame({}, "gone", { t: "mres", mid, ok: false, error: { code: "Unavailable", message: "x", data: { reason: "deploying" } } }, { identity: "ann", clientId: "c", mid });
+      s.answerHeld([...s.heldBehind], true);
+    },
+    pair: (d) => [0, 2].includes(rowsOf(d, "_ember_dedup_1").length),
+    keeps: true,
+  },
   "a mutation that only schedules": {
     setup: (i, _s, shard) => mutate(i, shard, "t:add", { room: "a", n: 1 }),
     run: (i, _s, shard) => mutate(i, shard, "t:plan"),
