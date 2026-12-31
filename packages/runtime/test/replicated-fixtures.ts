@@ -2,7 +2,7 @@
 // the real engine (`world`), and a fake R2 whose etags are the body's MD5 and whose conditional PUTs are evaluated when
 // they land (`FakeR2`). Moved from replicated-publish.test.ts (slice 1) unchanged, for replicated-pull.test.ts.
 import { env } from "cloudflare:test";
-import { createEngine, defineSchema, defineShard, defineTable, mutationGeneric, v, type RowChange } from "@freecorps/ember-server";
+import { createEngine, defineSchema, defineShard, defineTable, isReplicaKey, mutationGeneric, v, type RowChange } from "@freecorps/ember-server";
 import { DoSqlDriver } from "../src/index.ts";
 import { ensureBroadcastTables, logReplicated, replicatedSet } from "../src/replicated.ts";
 import { decodeObject, HEAD_KEY, Publisher, type Head, type ObjectLine, type ReplicaBucket } from "../src/replicated-publish.ts";
@@ -56,6 +56,8 @@ export class FakeR2 implements ReplicaBucket {
   }
   async put(key: string, value: string | Uint8Array, options?: { onlyIf?: { etagMatches?: string; etagDoesNotMatch?: string } }) {
     this.ops.put++;
+    // `ember destroy` empties this bucket only when it knows every key in it.
+    if (!isReplicaKey(key)) throw new Error(`the publisher wrote a key that isReplicaKey (server replica-keys.ts) does not know: ${key}`);
     const body = typeof value === "string" ? new TextEncoder().encode(value) : value;
     const land = async () => {
       const cur = this.objects.get(key);

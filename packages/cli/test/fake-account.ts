@@ -35,8 +35,11 @@ export function fakeAccount(o: { namespaces?: boolean; versions?: boolean; d1Now
   const workers = new Set<string>();
   const settings = new Map<string, any>();
   const state = { failSettings: false, failPatch: false, dropLimits: false, failDeployments: 0 };
-  /** R2 buckets by name (`ember deploy`'s replicas bucket); `r2.disabled`: R2 not enabled on the account (creation fails). */
-  const r2 = { buckets: new Set<string>(), disabled: false };
+  /**
+   * R2 buckets by name (`ember deploy`'s replicas bucket); `r2.disabled`: R2 not enabled on the account (creation fails).
+   * `r2.objects`: the keys in a bucket, listed in pages and deleted by name, as in Cloudflare's API reference.
+   */
+  const r2 = { buckets: new Set<string>(), disabled: false, objects: new Map<string, Set<string>>() };
   /**
    * With `versions`: every upload is a version (`GET .../versions/{id}` → `resources.bindings`), a Script PUT also
    * deploys it at 100%, `POST .../deployments` sets the active deployment (its `created_on` from `clock`, Cloudflare's
@@ -268,7 +271,29 @@ export function fakeAccount(o: { namespaces?: boolean; versions?: boolean; d1Now
     if (method === "DELETE" && path.startsWith("/event_notifications/r2/")) return ok(null);
     const B = path.match(/^\/r2\/buckets\/([^/]+)$/);
     if (B && method === "GET") return r2.buckets.has(B[1]!) ? ok({ name: B[1] }) : fail(404, 10006, "The specified bucket does not exist.");
-    if (B && method === "DELETE") return r2.buckets.delete(B[1]!) ? ok(null) : fail(404, 10006, "The specified bucket does not exist.");
+    if (B && method === "DELETE") {
+      if (r2.objects.get(B[1]!)?.size) return fail(409, 10008, "The bucket you tried to delete is not empty.");
+      return r2.buckets.delete(B[1]!) ? ok(null) : fail(404, 10006, "The specified bucket does not exist.");
+    }
+    const O = path.match(/^\/r2\/buckets\/([^/]+)\/objects$/);
+    if (O && !r2.buckets.has(O[1]!)) return fail(404, 10006, "The specified bucket does not exist.");
+    if (O && method === "GET") {
+      const per = Number(url.searchParams.get("per_page") ?? 20);
+      if (per > 1000) return fail(400, 10022, "per_page: at most 1000");
+      // The cursor is opaque: here the last key of the page before.
+      const after = url.searchParams.get("cursor")?.replace(/^after:/, "") ?? url.searchParams.get("start_after") ?? "";
+      const rest = [...(r2.objects.get(O[1]!) ?? [])].sort().filter((k) => k > after);
+      const page = rest.slice(0, per);
+      const more = rest.length > per;
+      return new Response(JSON.stringify({ success: true, errors: [], result: page.map((key) => ({ key, size: 1, etag: "e" })), result_info: { per_page: per, is_truncated: more, ...(more ? { cursor: `after:${page.at(-1)}` } : {}) } }), { status: 200 });
+    }
+    if (O && method === "DELETE") {
+      // (A `prefix`, deprecated, would take the place of the body and delete all that begins with it.)
+      if (url.search || !Array.isArray(call.json) || call.json.length < 1 || call.json.length > 1000) return fail(400, 10023, "1 to 1000 keys");
+      const missing = call.json.filter((k: string) => !r2.objects.get(O[1]!)?.delete(k));
+      if (!missing.length) return ok(call.json.map((key: string) => ({ key })));
+      return new Response(JSON.stringify({ success: false, errors: missing.map(() => ({ code: 10007, message: "The specified key does not exist." })), result: null }), { status: 200 });
+    }
     if (method === "POST" && path === "/r2/buckets") {
       if (r2.disabled) return fail(403, 10042, "Please enable R2 through the Cloudflare Dashboard.");
       if (r2.buckets.has(call.json.name)) return fail(409, 10004, "The bucket you tried to create already exists, and you own it.");

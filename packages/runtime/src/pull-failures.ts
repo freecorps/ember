@@ -7,11 +7,11 @@
 //   does not write again (erased, or asked for by nobody) is deleted by `global:main`'s hourly turn (`sweepFailed`).
 //
 // While all is well nothing is written, but for a switch (one row before it and its deletion after it).
-import { errorInfo, replicatedGroupOf, sha256Hex, type SchemaManifest } from "@freecorps/ember-server";
-import { PUBLISH_PREFIX, type Lineage, type ReplicaBucket } from "./replicated-publish.ts";
+import { errorInfo, REPLICA_FAILED_PREFIX, replicaFailedKey, replicatedGroupOf, sha256Hex, type SchemaManifest } from "@freecorps/ember-server";
+import type { Lineage, ReplicaBucket } from "./replicated-publish.ts";
 import { withTimeout } from "./replicated-pull.ts";
 
-export const FAILED_PREFIX = `${PUBLISH_PREFIX}failed/`;
+export const FAILED_PREFIX = REPLICA_FAILED_PREFIX;
 /** The object of a shard that goes on failing is written again at most this often. */
 export const MARK_EVERY_MS = 10 * 60_000;
 /** A read of R2 that fails says nothing about this shard: only so many in a row are a failure to be told. */
@@ -83,7 +83,7 @@ const told = (e: { code: string; message?: string | undefined; kind?: unknown })
   code: e.code.slice(0, 100),
   message: e.kind !== "app" && OWN_TEXT.test(e.code) ? (e.message ?? "").slice(0, MESSAGE_MAX) : "the error is not the runtime's own: its text is in the shard's log",
 });
-const failedKey = (shard: string): string => `${FAILED_PREFIX}${shard.slice(0, shard.indexOf(":"))}/${sha256Hex(shard)}.json`;
+const failedKey = (shard: string): string => replicaFailedKey(shard, sha256Hex(shard));
 
 export class PullFailures {
   private kept: Kept | null | undefined;

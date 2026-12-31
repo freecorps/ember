@@ -19,7 +19,7 @@
 //   `global:main` cannot roll back). Before the commit (the migration's steps 4–5) the publisher runs beside today's
 //   push and never collects the log, so an abort leaves push every row it still owes.
 
-import { DocSetHash, EmberError, replicatedGroups, replicatedSnapshot, replicatedTablesOf, type ReplicatedGroup as GroupDef, type RowChange, type SchemaManifest, type SqlDriver } from "@freecorps/ember-server";
+import { DocSetHash, EmberError, REPLICA_HEAD_KEY, replicaDeltaKey, replicaSnapKey, replicatedGroups, replicatedSnapshot, replicatedTablesOf, type ReplicatedGroup as GroupDef, type RowChange, type SchemaManifest, type SqlDriver } from "@freecorps/ember-server";
 import { replicasLayoutOf } from "./config.ts";
 import { BROADCAST_LOG, currentSeq, ensureBroadcastTables } from "./replicated.ts";
 import { parse, stringify } from "./wire.ts";
@@ -72,8 +72,8 @@ export const replicasTest: {
 export const layoutOf = (env: object): "pull" | "migrating" | null =>
   replicasLayoutOf(env) ?? (REPLICAS_TEST_FLAG ? (replicasTest.layout === undefined ? "pull" : replicasTest.layout) : null);
 
-export const PUBLISH_PREFIX = "rep/v1/";
-export const HEAD_KEY = `${PUBLISH_PREFIX}head.json`;
+/** Every key of this bucket has its form in server `replica-keys.ts`: `ember destroy` deletes no other. */
+export const HEAD_KEY = REPLICA_HEAD_KEY;
 /** A group's cap in the pull layout (Q6): a snapshot is read and written in one turn. Bytes: UTF-8 of the wire JSON. */
 export const GROUP_MAX_ROWS = 20_000;
 export const GROUP_MAX_BYTES = 32 * 1024 * 1024;
@@ -284,10 +284,6 @@ export function* chunkLines(parts: Iterable<readonly string[]>): Generator<strin
   }
   if (cur.length || !yielded) yield cur.join("\n");
 }
-
-/** `n` counts this boot's snapshots: a repair at the version of an earlier snapshot never reuses its keys (I-r1). */
-const snapKey = (g: string, tl: Lineage, boot: string, seq: number, n: number, i: number) => `${PUBLISH_PREFIX}snap/${g}/${tl[0]}-${tl[1]}/${boot}/${seq}-${n}/${i}.ndjson.gz`;
-const deltaKey = (g: string, tl: Lineage, boot: string, from: number, to: number) => `${PUBLISH_PREFIX}delta/${g}/${tl[0]}-${tl[1]}/${boot}/${from}-${to}.ndjson.gz`;
 
 // ------------------------------------------------------------------------------------------------ the bucket
 
@@ -916,13 +912,13 @@ export class Publisher {
     const groupsOut: Record<string, HeadGroup> = {};
     for (const p of plans) {
       const g = p.def.g;
-      const d: DeltaRef | null = p.delta ? { ...(await write({ key: deltaKey(g, tl, this.boot, p.delta.from, p.delta.to), g, kind: "delta", from: p.delta.from, to: p.delta.to }, p.delta.text)), from: p.delta.from, to: p.delta.to, at: now } : null;
+      const d: DeltaRef | null = p.delta ? { ...(await write({ key: replicaDeltaKey({ g, tl, boot: this.boot, from: p.delta.from, to: p.delta.to }), g, kind: "delta", from: p.delta.from, to: p.delta.to }, p.delta.text)), from: p.delta.from, to: p.delta.to, at: now } : null;
       if (p.snap) {
         const seq = p.snap.seq;
         const n = ++this.snaps;
         const chunks: ObjectRef[] = [];
         let i = 0;
-        for (const text of chunkLines(p.def.tables.map((t) => lines.get(t)!.lines))) chunks.push(await write({ key: snapKey(g, tl, this.boot, seq, n, i++), g, kind: "snap", from: seq, to: seq }, text));
+        for (const text of chunkLines(p.def.tables.map((t) => lines.get(t)!.lines))) chunks.push(await write({ key: replicaSnapKey({ g, tl, boot: this.boot, seq, n, chunk: i++ }), g, kind: "snap", from: seq, to: seq }, text));
         for (const t of p.def.tables) {
           const left = users.get(t)! - 1;
           users.set(t, left);
@@ -983,7 +979,7 @@ export class Publisher {
       const merged = [...last.values()].sort((a, b) => a.s! - b.s!);
       const from = take[0]!.from;
       const to = take[take.length - 1]!.to;
-      const ref = await write({ key: deltaKey(g, tl, this.boot, from, to), g, kind: "delta", from, to }, merged.map(encodeLine).join("\n"));
+      const ref = await write({ key: replicaDeltaKey({ g, tl, boot: this.boot, from, to }), g, kind: "delta", from, to }, merged.map(encodeLine).join("\n"));
       e.deltas = [{ ...ref, from, to, at: now }, ...e.deltas.slice(take.length)];
       out.merged++;
     }

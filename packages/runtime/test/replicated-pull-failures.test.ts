@@ -1,7 +1,7 @@
 // A target that cannot apply what `global:main` publishes (#812, src/pull-failures.ts): what it keeps over a restart, how long a switch that
 // failed waits, and the object an operator reads. The shard and the admin endpoint: replicated-pull-shard.test.ts.
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ReplicaPull, ReplicatedGroup, SqlDriver } from "@freecorps/ember-server";
+import { isReplicaKey, type ReplicaPull, type ReplicatedGroup, type SqlDriver } from "@freecorps/ember-server";
 import { FAILED_KEEP_MS, failingTargets, FAILING_LISTED, MARK_EVERY_MS, PULL_FAIL_AFTER_RESTORE, PullFailures, READS_BEFORE_MARK, SWITCH_WAIT_MAX_MS, sweepFailed, type FailingTarget } from "../src/pull-failures.ts";
 import { encodeLine, encodeObject, HEAD_KEY, type Head, type Lineage, type ReplicaBucket } from "../src/replicated-publish.ts";
 import { HeadSource, Puller, STALENESS_MS, type PullApplyOutcome } from "../src/replicated-pull.ts";
@@ -26,6 +26,8 @@ async function target() {
     /** R2 fails: every read, or every write. */
     noReads: false,
     noWrites: false,
+    /** A key written that `ember destroy` does not know as the runtime's (server replica-keys.ts), and would keep the bucket for. */
+    strange: null as string | null,
     /** A write of the bucket waits for this first. */
     onPut: null as (() => Promise<void>) | null,
     /** The decoded size that an object seems to have. */
@@ -121,6 +123,7 @@ async function target() {
       s.puts++;
       await s.onPut?.();
       if (s.noWrites) throw new Error("r2: 503");
+      s.strange ??= isReplicaKey(k) ? null : k;
       objects.set(k, v);
       return { etag: "e" };
     },
@@ -466,6 +469,7 @@ describe("a target that cannot apply (#812)", () => {
     const s = await target();
     s.apply = refuse;
     await s.puller.check();
+    expect([s.puts, s.strange]).toEqual([1, null]);
     s.apply = null;
     s.tick(1_000);
     await s.puller.check();
