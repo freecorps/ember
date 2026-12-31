@@ -200,6 +200,28 @@ describe("encrypted presence against the shard", () => {
     await until(() => opens === 2 && ch.members()[0]?.state);
   });
 
+  it("a cursor or a typing that opens once its member has left, or is someone else, is not shown", async () => {
+    const from = relay();
+    const sender = encryptedChannels(from.src, { user: "ana", key: () => ({ epoch: 3, key: k3 }) }).channel("room:1");
+    for (const m of [{ k: "cursor", key: "t1", at: { x: 1, y: 1 } }, { k: "typing", key: "t1", on: true }]) sender.publish(m);
+    await until(() => from.sentMsg.length === 2);
+    for (const next of [[], [{ id: "m-ana", user: "bia", self: false }]]) {
+      const r = relay();
+      let answer!: () => void;
+      const slow = new Promise<void>((done) => (answer = done));
+      const p = new Presence(encryptedChannels(r.src, { user: "vic", key: (_r, e) => (e === undefined ? { epoch: 3, key: k3 } : slow.then(() => ({ epoch: 3, key: k3 }))) }), "room:1");
+      open.push(p);
+      const zoe = { id: "m-zoe", user: "ana", self: false };
+      r.setMembers([{ id: "m-ana", user: "ana", self: false }, zoe]);
+      for (const id of ["m-ana", "m-zoe"]) for (const data of from.sentMsg) r.deliver({ from: id, user: "ana", data });
+      r.setMembers([...next, zoe]);
+      answer();
+      // (The one who is still there is told after: messages open in the order they came.)
+      await until(() => p.cursors().length && p.typing().length);
+      expect([p.cursors().map((c) => c.member), p.typing().map((t) => t.member)]).toEqual([["m-zoe"], ["m-zoe"]]);
+    }
+  });
+
   it("refuses a missing user id (never taken from the shard)", () => {
     expect(() => encryptedChannels(relay().src, { user: "" as string, key: () => null })).toThrow("user");
     expect(() => encryptedChannels(relay().src, { key: () => null } as never)).toThrow("user");
