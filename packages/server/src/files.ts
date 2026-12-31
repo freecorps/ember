@@ -195,7 +195,10 @@ export interface GetUrlOptions {
   /**
    * Seconds (default 3600, max 7 days) that the URL is good for, at least. The same file has the same URL for a twelfth of it (5 minutes
    * at least), so a browser that asks again finds it in its cache: ask for days for a page of photos. (With presigned R2 URLs, above 6 days
-   * and 11 hours it may end up to 14 hours sooner: they last 7 days at most.)
+   * and 11 hours it may end up to 14 hours sooner: they last 7 days at most.) Who is subscribed to the query gets another in time, if
+   * its `authorize` still lets it: the page loads the file again then, and a `<video>`, `<audio>` or PDF frame begins again. Keep the first URL
+   * while it plays, or ask for longer than it does. A one-shot call may be given the value of a subscription, whose URL is good for that
+   * twelfth at least (or half of `expiresIn`, if that is less).
    */
   expiresIn?: number;
   /** Served as an attachment with this file name. */
@@ -314,10 +317,32 @@ export function proxySigner(o: { secret: string; baseUrl?: string; basePath?: st
  * `ttl` seconds after `now`. The window is a twelfth of `ttl`, and 5 minutes at least: those of an hour, 14 hours of 7 days.
  * `s3`: R2 signs for 7 days at most, so a URL that is asked for more than 6 days and 11 hours may end up to a window sooner.
  */
-export function signedWindow(now: number, ttl: number = DEFAULT_URL_TTL_S, s3 = false): { from: number; seconds: number } {
+export function signedWindow(now: number, ttl: number = DEFAULT_URL_TTL_S, s3 = false): { from: number; seconds: number; window: number } {
   const seconds = Math.max(1, Math.min(S3_MAX_TTL_S, Math.floor(ttl)));
   const window = Math.max(URL_TIME_WINDOW_MS / 1000, Math.floor(seconds / 12));
-  return { from: Math.floor(now / 1000 / window) * window * 1000, seconds: s3 ? Math.min(S3_MAX_TTL_S, seconds + window) : seconds + window };
+  return { from: Math.floor(now / 1000 / window) * window * 1000, seconds: s3 ? Math.min(S3_MAX_TTL_S, seconds + window) : seconds + window, window };
+}
+
+/** A signed URL that a query was given, as its read set says it (`ReadSetEntry.signed`). In ms. */
+export interface SignedRead {
+  /** When it was asked for. */
+  at: number;
+  /** The start of its window: whoever asked since then got this very URL. */
+  from: number;
+  /**
+   * From then on nobody else gets a value with it, and who has one gets another: a window before it ends, or half of `expiresIn` if that is
+   * less. A window has passed by then, so the next URL is another one, good for `expiresIn` from there: however short that is, a value is
+   * made again once in a window at most.
+   */
+  due: number;
+  /** As long before `due`: made again from here on when another one has to be, so that those that end close together share a turn. */
+  early: number;
+}
+export function signedRead(now: number, ttl: number = DEFAULT_URL_TTL_S, s3 = false): SignedRead {
+  const { from, seconds, window } = signedWindow(now, ttl, s3);
+  const until = from + seconds * 1000;
+  const before = Math.min(window, Math.max(1, Math.floor(ttl)) / 2) * 1000;
+  return { at: now, from, due: until - before, early: until - 2 * before };
 }
 
 /** `Cache-Control` of a file served by a signed URL that ends at `exp` (seconds): its bytes never change, so for the whole hours left, and one at least. */
@@ -873,6 +898,11 @@ export class FileStore {
     const signer = this.signer();
     const { from, seconds } = signedWindow(now, opts.expiresIn ?? this.options.urlTtlSeconds, signer.mode === "s3");
     return signer.getUrl(r.key, { contentType: r.contentType, ...(opts.download ? { download: opts.download } : {}), now: from, expiresIn: seconds });
+  }
+
+  /** What a read set says of the URL that `getUrl` gives for the same arguments. */
+  signedRead(opts: GetUrlOptions = {}, now: number): SignedRead {
+    return signedRead(now, opts.expiresIn ?? this.options.urlTtlSeconds, this.signer().mode === "s3");
   }
 
   getMetadata(id: string): FileMetadata | null {

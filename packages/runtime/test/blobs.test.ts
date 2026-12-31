@@ -971,6 +971,14 @@ it.each(["refuse", "allow"] as const)("deleteInUse %s: a client that comes back 
       expect(a.unchanged).toBeUndefined();
       expect((await fetch(a.value!)).status).toBe(200);
     }
+    // While it stays subscribed it gets another by itself, at the alarm that the shard set (test/signed-urls.test.ts has the rest).
+    c.raw.length = 0;
+    const due = await inside(shard, (i) => (i as unknown as { urls: { due(): number } }).urls.due());
+    vi.setSystemTime(due);
+    await inside(shard, (i) => i.alarm());
+    const patch = (await c.waitFor((m) => m.t === "patch" && JSON.stringify(m).includes('"qid":"url"'), SOON.timeout)) as unknown as { changes: Array<{ value: string }> };
+    vi.setSystemTime(due + 6 * 60_000);
+    expect((await fetch(patch.changes[0]!.value)).status).toBe(200);
     c.close();
   } finally {
     vi.useRealTimers();

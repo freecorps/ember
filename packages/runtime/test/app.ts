@@ -555,6 +555,31 @@ const files = {
   /** `files:meta`, through a nested query, whose result others may share. */
   nestedMeta: query({ args: { id: v.string(), who: v.string() }, handler: (ctx: Q, { id }: any) => ctx.runQuery("files:meta" as any, { id } as any) }),
   nestedUrl: query({ args: { id: v.id("photos"), who: v.string() }, handler: (ctx: Q, { id }: any) => ctx.runQuery("files:url" as any, { id } as any) }),
+  /** Each photo with its URL. */
+  gallery: query({
+    args: { expiresIn: v.optional(v.number()) },
+    handler: (ctx: Q, { expiresIn }: any) => ctx.db.query("photos").collect().map((p: any) => ({ _id: p._id, _creationTime: p._creationTime, title: p.title, url: ctx.storage.getUrl(p.file, { expiresIn }) })),
+  }),
+  /** Whether there is a URL: it signs one, and gives none. */
+  signs: query({ args: { id: v.id("photos") }, handler: (ctx: Q, { id }: any) => ctx.storage.getUrl((ctx.db.get(id) as any).file) !== null }),
+  /** For who is signed in: a result of its own. */
+  myUrl: query({ args: { id: v.id("photos") }, handler: (ctx: Q, { id }: any) => [ctx.auth.getUserIdentity()?.subject ?? null, ctx.storage.getUrl((ctx.db.get(id) as any).file)] }),
+  rename: mutation({ args: { id: v.id("photos"), title: v.string() }, handler: (ctx: M, { id, title }: any) => ctx.db.patch(id, { title }) }),
+  /** Access by time: who is named in `off` has none from the first time to the second. */
+  trialUrl: query({
+    args: { id: v.id("photos"), off: v.record(v.array(v.number())) },
+    authorize: (ctx: any, { off }: any) => {
+      const [from, to] = off[ctx.auth.require().subject] ?? [Infinity, Infinity];
+      if (ctx.now >= from && ctx.now < to) throw new Error("the trial has ended");
+    },
+    handler: (ctx: any, { id }: any) => {
+      const p = ctx.db.get(id);
+      if (p.title.startsWith("none")) return null;
+      // (A title that begins with "own" makes it a result of each caller's own.)
+      return [p.title.startsWith("own") ? ctx.auth.getUserIdentity().subject : null, ctx.storage.getUrl(p.file)];
+    },
+  }),
+  trialNested: query({ args: { id: v.id("photos"), off: v.record(v.array(v.number())) }, handler: (ctx: Q, args: any) => ctx.runQuery("files:trialUrl" as any, args) }),
   storedOf: mutation({ args: { sha: v.string() }, handler: (ctx: M, { sha }: any) => ctx.storage.stored(sha) }),
   store: action({ args: { text: v.string(), contentType: v.string() }, handler: async (ctx: ActionCtx, { text, contentType }: { text: string; contentType: string }) => ctx.storage.store(text, { contentType }) }),
   parts: action({
@@ -805,6 +830,8 @@ const cached = {
   list: query({ args: { channel: v.string() }, cache: { maxAge: 60 }, handler: (ctx: Q, { channel }: { channel: string }) => byChannel(ctx, channel) }),
   /** Fresh for 1 s, then served stale for 60 s while it is refreshed. */
   swr: query({ args: { channel: v.string() }, cache: { maxAge: 1, swr: 60 }, handler: (ctx: Q, { channel }: { channel: string }) => byChannel(ctx, channel) }),
+  /** For longer than its URL lives. */
+  url: query({ args: { id: v.id("photos"), expiresIn: v.optional(v.number()) }, cache: { maxAge: 7200, swr: 86_400 }, handler: (ctx: Q, { id, expiresIn }: any) => ctx.storage.getUrl((ctx.db.get(id) as any).file, { expiresIn }) }),
   /** Per signed-in user: anonymous and signed-in answers differ. */
   who: query({ cache: { maxAge: 60 }, handler: (ctx: Q) => ctx.auth.getUserIdentity()?.subject ?? "anonymous" }),
   /** Fails for anonymous callers: an error is never stored. */

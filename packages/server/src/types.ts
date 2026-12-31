@@ -2,6 +2,7 @@
 
 import type { ColumnSpec, JSONValue } from "@freecorps/ember-values";
 import type { E2eeManifest } from "./e2ee.ts";
+import type { SignedRead } from "./files.ts";
 
 export type Doc = Record<string, unknown> & { _id: string; _creationTime: number };
 
@@ -28,8 +29,8 @@ export type ReadSetEntry = {
   kind: string;
   filter?: FilterExpr;
   data?: unknown;
-  /** The query was given a signed URL of this file or body, good for this many seconds at least. The URL ends by itself, with no change that anybody could be told of. */
-  signed?: number;
+  /** The query was given a signed URL of this file or body. It ends by itself, with no change that anybody could be told of. */
+  signed?: SignedRead;
 };
 export type ReadSet = ReadSetEntry[];
 

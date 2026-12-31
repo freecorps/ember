@@ -6,7 +6,7 @@ import type { BlobRef } from "@freecorps/ember-values";
 import { BLOB_GRACE_MS, BLOB_KEEP_BYTES, BLOBS_KEPT, BLOBS_NEW, deletedUpTo, setDeletedUpTo, TEXT_TYPE, type BlobBacklog, BLOB_BACKLOG_BYTES, TABLE_COLUMN } from "./blobs.ts";
 import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import { EmberError } from "./errors.ts";
-import { contentDisposition, FILES_TABLE, IS_BLOB, parseBlobKey, signedCacheControl, signedWindow, type FileStoreOptions, type GetUrlOptions } from "./files.ts";
+import { contentDisposition, FILES_TABLE, IS_BLOB, parseBlobKey, signedCacheControl, signedRead, signedWindow, type FileStoreOptions, type GetUrlOptions, type SignedRead } from "./files.ts";
 import { openImport } from "./import-window.ts";
 import { hex, hmacSha256 } from "./sigv4.ts";
 import { OLD_BODY } from "./storage-ids.ts";
@@ -341,6 +341,11 @@ export class BlobBodies {
   /** How often documents refer to a body, after this transaction's writes so far; 0 for one that is not here. */
   references(ref: unknown): number {
     return Number(this.exec(`SELECT "refcount" FROM ${q(FILES_TABLE)} WHERE "id" = ? AND ${IS_BLOB}`, blobIdOf(ref, "ctx.blobs.references"))[0]?.refcount ?? 0);
+  }
+
+  /** What a read set says of the URL that `url` gives for the same arguments. */
+  signedRead(opts: GetUrlOptions = {}, now: number): SignedRead {
+    return signedRead(now, opts.expiresIn ?? this.options.urlTtlSeconds);
   }
 
   url(ref: unknown, opts: GetUrlOptions = {}, now: number): string | null {

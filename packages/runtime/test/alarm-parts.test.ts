@@ -75,8 +75,8 @@ const ran = async (shard: string) => ((await api("query", { fn: "runs:list", arg
 
 /** Which parts do not run without another, said again here: what `alarm-parts.ts` says is under test. */
 const NOT_WITHOUT: Partial<Record<AlarmPart, AlarmPart[]>> = {
-  kills: ["jobs", "authEvents", "suspects"],
-  pull: ["jobs", "due", "authEvents", "suspects"],
+  kills: ["jobs", "authEvents", "urls", "suspects"],
+  pull: ["jobs", "due", "authEvents", "urls", "suspects"],
   jobs: ["suspects"],
 };
 
@@ -89,6 +89,7 @@ const OVERDUE: Array<[AlarmPart, (i: Inside, sql: SqlStorage) => void]> = [
   ["upgrade", (_i, sql) => meta(sql, "upgrade", "1")],
   ["due", (i) => swap(i.due as object, "candidates", () => [1])],
   ["authEvents", (i) => (swap(i, "cfg", { ...(i.cfg as object), auth: { appSync: {} } }), swap(i, "inboxAlarmAt", long))],
+  ["urls", (i) => swap(i.urls as object, "due", long)],
   ["authCommands", (i) => (swap(i, "hasAuthCommands", () => true), swap(i, "nextCmdAt", 1))],
   ["maintenance", (_i, sql) => meta(sql, "next_maint", "1")],
   ["files", (i) => swap(i.files as object, "nextGcAt", long)],

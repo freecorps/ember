@@ -634,6 +634,8 @@ export type FailCtx<E extends readonly AnyErrorFactory[]> = {
  * admits and the shard computes it once for all of them (one re-run per commit instead of one per signed-in user).
  * The builder's middlewares run before each phase (twice per full call: keep them free of side effects), and one that
  * reads `ctx.auth` makes the handler's result per identity again (correct, not shared): read the identity in `authorize`.
+ * A live query does not ask again because time passes: a check on `ctx.now` runs again with a commit to what it reads (or before the
+ * subscriber gets another signed URL), so to end access at a time, schedule a mutation for then that changes such a row.
  */
 type AuthorizedDef<
   Ctx,
@@ -691,7 +693,8 @@ type DispatchDef = { dispatch?: "queue" | "shard"; leaseMs?: number; atMostOnce?
 type RetainDef = { retainMs?: 0 };
 /**
  * Edge cache of a public query's anonymous `GET /api/query/<fn>` (see `RegisteredFunction.cache`): fresh for `maxAge`
- * seconds (1 to 1 year), then served stale for `swr` seconds more (default 0) while it is refreshed.
+ * seconds (1 to 1 year), then served stale for `swr` seconds more (default 0) while it is refreshed. An answer with a signed URL
+ * (`getUrl`) is kept no longer than that is good.
  */
 export type QueryCache = { readonly maxAge: number; readonly swr?: number };
 /** `cache` only on public queries (an internal one throws at definition too, for JavaScript callers). */

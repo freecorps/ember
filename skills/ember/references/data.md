@@ -186,7 +186,8 @@ test("notes", async () => {
 A query object runs once: build it again for a second read. `.filter()` runs after the index, on rows that are read already.
 
 **Who may read.** Put the check in `authorize: (ctx, args) => {}`, which throws to refuse. The handler then has no `ctx.auth`
-and runs once for all its subscribers. A list that differs by user reads `ctx.auth` in its handler, and runs once per user. For
+and runs once for all its subscribers. A check on `ctx.now` (a trial that ends) does not run again by itself when that time comes:
+schedule a mutation for then that changes a row the check reads. A list that differs by user reads `ctx.auth` in its handler, and runs once per user. For
 shared data with a small personal part, one query has the shared rows, and a second calls it with `ctx.runQuery` and adds the part.
 
 ## Writes
