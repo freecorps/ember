@@ -81,6 +81,8 @@ export class Presence<S = unknown, C = DefaultCursor> {
   private readonly typingListeners = new Set<Listener>();
   private readonly cursorListeners = new Set<Listener>();
   private lastMembers: readonly ChannelMember<S>[] = EMPTY;
+  /** The user of each of them. */
+  private present = new Map<string, string | null>();
   private lastStatus: ChannelStatus = "connecting";
   private sweepTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -221,7 +223,7 @@ export class Presence<S = unknown, C = DefaultCursor> {
     this.lastStatus = status;
     if (!membersChanged) return;
     // Typing and cursors of members that left go with them, and those of a member that is someone else now.
-    const ids = new Map(members.map((m) => [m.id, m.user]));
+    const ids = (this.present = new Map(members.map((m) => [m.id, m.user])));
     let t = false;
     for (const [k, e] of this.typingBy) if (ids.get(e.t.member) !== e.t.user) t = this.typingBy.delete(k) || t;
     let c = false;
@@ -249,6 +251,8 @@ export class Presence<S = unknown, C = DefaultCursor> {
     const d = m.data as PresenceMessage<C> | null;
     if (!d || typeof d !== "object" || typeof d.key !== "string" || d.key === this.key) return;
     if (d.key === REPEAT) return this.answer();
+    // Its member left while the message was being opened (`encryptedChannels`): nothing would take back what it showed.
+    if (this.present.get(m.from) !== m.user) return;
     const id = `${m.from}\u0000${d.key}`;
     const now = Date.now();
     if (d.k === "typing") {
