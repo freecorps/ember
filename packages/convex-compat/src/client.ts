@@ -259,7 +259,8 @@ export class ConvexReactClient {
       const before = held;
       if (opts?.fresh) {
         const now = Date.now();
-        if (before && now - forcedAt < JUST_FORCED_MS) return before;
+        // (The device's clock may have been set back since.)
+        if (before && now >= forcedAt && now - forcedAt < JUST_FORCED_MS) return before;
         // Refused, but not before it was accepted: it was good, and has been revoked or has expired since.
         forced = before && before === this.calls.lastAccepted ? 1 : forced + 1;
         forcedAt = now;
@@ -268,11 +269,16 @@ export class ConvexReactClient {
             ? null
             : await fetchToken({ forceRefreshToken: true }).catch((e: unknown) => {
                 // A 429 of Better Auth says nothing of the session: the client asks again when it may (#289).
-                if (!isRateLimited(e)) return this.logger.error(e);
+                // (Any other failure is as the refused token again.)
+                if (!isRateLimited(e)) return this.logger.error(e), before;
+                // (Nor did it bring anything that the next question could be given.)
                 forced--;
+                forcedAt = -Infinity;
                 throw e;
               });
         if (token && token !== before) return take(token);
+        // A renewal under way has given another one since. (An answer without a token: the session is gone, whatever that one is.)
+        if (token && held !== before) return held as string | null;
         signOut();
         return null;
       }
