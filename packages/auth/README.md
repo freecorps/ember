@@ -762,9 +762,13 @@ export default defineConfig({ test: { server: { deps: { inline: [/better-auth/, 
   than such a gap: a loop of your own code can create that many in a few seconds.
   **After a restore that erased an import** (`importUsers`, `importAuthTables`), the next sign-up can get an id that an
   imported person had. Imported rows keep their ids, so one row can be further away than any gap (it is the distance
-  between the ids that counts, not how many rows there are), and the restored object cannot know of it. So before
-  sign-ups open again, import again, or import one row with an id above every id there was: new ids go on above it, also
-  once you delete it. An import that meets an id which another person has by now writes nothing and names the id.
+  between the ids that counts, not how many rows there are), and the restored object cannot know of it. **So before
+  sign-ups open again, import again**, or import into each table one row with an id above every id that table had: new
+  ids go on above it, also once you delete it. If somebody signed up before that and has an imported person's id, the
+  import skips that person, as any row whose id is there, and **their accounts and memberships go to the one who has the
+  id now**, who can then be signed in to with the old password. The answer names such ids in `maybeTaken`, by table, and
+  so does a warning in the log. An id there can also be the same person, with an email changed since. Read it before you
+  let anybody in.
   **Before the upgrade of an app with integer ids** from a version without this rule, check the columns and the code that
   keep one in 32 bits: at the first start after it, the ids can go up by a large number at once (a bookmark's field above
   100 is some 2 billion).

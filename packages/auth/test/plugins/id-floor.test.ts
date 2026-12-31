@@ -221,20 +221,14 @@ describe("imported rows, which bring ids of their own", () => {
     expect((await person()).id).toBe(since + 3);
   });
 
-  it("an import that meets an id with another person under it is refused by id, with nothing written; its own rows are skipped", async () => {
+  it("an import that meets an id with another person under it skips that row, and its answer and the log name the id", async () => {
+    const warned = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const taken = (await person()).id;
-    const [free, mine] = [taken + 10, old(taken + 11)];
-    expect(await load([mine])).toMatchObject({ ok: true });
-    const account = (userId: number) => ({ id: userId + 1_000_000, accountId: String(userId), providerId: "credential", userId, password: "x", createdAt: mine.createdAt, updatedAt: mine.updatedAt });
-    expect(await load([old(free), old(taken), mine], [account(taken)])).toEqual({ ok: false, error: expect.stringMatching(new RegExp(`^the user ids "${taken}" belong to other rows here .*nothing was imported`)) });
-    expect(await sql(`SELECT "id" FROM "user" WHERE "id" = ?`, free)).toEqual([]);
-    expect(await sql(`SELECT "id" FROM "account" WHERE "id" = ?`, account(taken).id)).toEqual([]);
-    // Two of one id in the call itself.
-    expect(await load([old(free), old(free, { createdAt: "2021-01-01T00:00:00.000Z" })])).toMatchObject({ ok: false, error: expect.stringContaining(`"${free}"`) });
-    // The same person: by the time they were made, though they changed their email here, or by the email, with no time given.
-    expect(await load([{ ...mine, email: "changed@example.test" }])).toMatchObject({ ok: true, skipped: 1 });
-    const { createdAt: _, ...untimed } = mine;
-    expect(await load([{ ...untimed, email: mine.email.toUpperCase() }])).toMatchObject({ ok: true, skipped: 1 });
+    const mine = old(taken + 11);
+    expect(await load([mine])).toEqual({ ok: true, imported: { user: 1 }, skipped: 0 });
+    expect(await load([old(taken), mine, old(taken + 12)])).toEqual({ ok: true, imported: { user: 1 }, skipped: 2, maybeTaken: { user: [String(taken)] } });
+    expect(warned.mock.calls.map(([m]) => String(m)).filter((m) => /an import skipped/.test(m))).toEqual([expect.stringMatching(new RegExp(`: user "${taken}"\\. Each may be the same one`))]);
+    expect(await (stub() as unknown as AuthRpc).importUsers({ users: [old(taken)] })).toEqual({ ok: true, users: 0, accounts: 0, skipped: 1, maybeTaken: { user: [String(taken)] } });
   });
 });
 

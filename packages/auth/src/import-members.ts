@@ -1,7 +1,7 @@
 /**
- * What an import checks about its rows: that a row whose id is there already is that row (`isAnother`, #1145), and about its
- * `member` rows before it writes any (#611): `one-member.ts` refuses the second row of a person in an organization, and here
- * is which rows those are. Not in that file: a config file reaches it (`defineAuth`),
+ * What an import checks about its rows. Of those skipped, since their id is there: which look like another row
+ * (`maybeAnother`, #1145). Of its `member` rows, before it writes any (#611): `one-member.ts` refuses the second row of a
+ * person in an organization, and here is which rows those are. Not in that file: a config file reaches it (`defineAuth`),
  * and `adapter.ts` must stay out of its imports (test/node/config-entry.test.ts).
  */
 import type { DBAdapter } from "@better-auth/core/db/adapter";
@@ -37,7 +37,7 @@ export async function doubledMembers(db: Reads, rows: readonly Row[]): Promise<s
       const stored = there.filter((r) => String(r.userId) === u).map((r) => String(r.id));
       let fresh = [...ids].filter((id) => !stored.includes(id));
       if (!fresh.length || fresh.length + stored.length < 2) continue;
-      // An id there as somebody else's row is refused by itself (`isAnother`).
+      // An id there as somebody else's row is skipped too.
       const found = await Promise.all(fresh.map((id) => db.findOne({ model: "member", where: [{ field: "id", value: id }] })));
       fresh = fresh.filter((_, i) => !found[i]);
       if (!fresh.length || fresh.length + stored.length < 2) continue;
@@ -59,20 +59,18 @@ const KEYS: Record<string, readonly string[]> = {
 const instant = (v: unknown) => (v === null || v === undefined ? NaN : new Date(v as string | number | Date).getTime());
 
 /**
- * Whether the row `there` is another than the imported `row` of the same id (#1145): made at another time, and with other
- * keys. After a restore an integer id can have gone to somebody who signed up since. Skipped as if it were there already,
- * the imported user would be left out in silence, and their accounts and memberships would become the other one's. One of
- * the two is enough to be the same row: a user can change their email, and an import can leave `createdAt` out.
+ * Whether the row `there` looks like another than the imported `row` of the same id (#1145): made at another time, and with
+ * other keys. After a restore an integer id can have gone to somebody who signed up since. Only a hint, never a reason to
+ * stop: a script that writes the present time on each run, for a person who changed their email since, looks the same.
  */
-export function isAnother(model: string, row: Row, there: Row): boolean {
+export function maybeAnother(model: string, row: Row, there: Row): boolean {
   const times = [instant(row.createdAt), instant(there.createdAt)] as const;
-  const timed = !times.some(Number.isNaN);
-  if (timed && times[0] === times[1]) return false;
-  const keys = (KEYS[model] ?? []).filter((k) => row[k] != null && there[k] != null);
-  if (!keys.length) return timed;
-  return keys.some((k) => String(row[k]).toLowerCase() !== String(there[k]).toLowerCase());
+  if (times.some(Number.isNaN) || times[0] === times[1]) return false;
+  return (KEYS[model] ?? []).some((k) => row[k] != null && there[k] != null && String(row[k]).toLowerCase() !== String(there[k]).toLowerCase());
 }
 
-/** The refusal of an import that has such rows. */
-export const anotherThere = (model: string, ids: string[]) =>
-  `the ${model} ids ${list(ids.slice(0, NAMED))}${ids.length > NAMED ? ` and ${ids.length - NAMED} more` : ""} belong to other rows here (made at another time, with other keys), so nothing was imported: skipped, what names them in the import would become those rows'. Give the imported rows other ids, in the rows that name them too, and import again`;
+/** What the log says of them. */
+export const maybeTakenLine = (taken: Record<string, string[]>) =>
+  `ember: auth: an import skipped rows whose id is there already, on a row that was made at another time and with other keys: ${Object.entries(taken)
+    .map(([model, ids]) => `${model} ${list(ids.slice(0, NAMED))}${ids.length > NAMED ? ` and ${ids.length - NAMED} more` : ""}`)
+    .join("; ")}. Each may be the same one with, say, a changed email, or somebody else who got the id after a restore: then the imported rows that name it are theirs now`;

@@ -19,7 +19,7 @@ import { getAuthTables, parseSessionOutput, parseUserOutput } from "better-auth/
 import type { JSONWebKeySet } from "jose";
 import { guarded, type GuardedStorage } from "@freecorps/ember-server/turn-guard";
 import { doSqliteAdapter, sqlStorageExecutor, type SqlExecutor } from "./adapter.ts";
-import { anotherThere, doubledMembers, isAnother } from "./import-members.ts";
+import { doubledMembers, maybeAnother, maybeTakenLine } from "./import-members.ts";
 import { activeOrgDDL } from "./active-org.ts";
 import { organizationGuardDDL } from "./one-member.ts";
 import { migrate, replicaJournalDDL, replicaJournalDropDDL, schemaFingerprint, ssoGuardDDL, ssoGuardDropDDL, tableSpecs, USER_JOURNAL_TABLE, userJournalDDL, userJournalDropDDL, usesNumericIds, type MigrateOptions } from "./ddl.ts";
@@ -328,16 +328,15 @@ export interface AuthRpc {
    */
   api(endpoint: string, input?: AuthApiInput, home?: number): Promise<AuthApiResult>;
   /**
-   * Inserts `user` and `account` rows as given (ids and password hashes kept), skipping rows already there, in one
+   * Inserts `user` and `account` rows as given (ids and password hashes kept), skipping ids already there, in one
    * transaction. Answers why it imported nothing instead of throwing. (`importAuthTables` for the other tables.)
    */
   importUsers(rows: AuthImport): Promise<AuthImportResult>;
   /**
    * Inserts rows of any Better Auth table (`{ tables: { user, account, organization, member, ... } }`, by model key)
-   * as given, parents before children, skipping rows already there, in one transaction. No hook runs; organization
+   * as given, parents before children, skipping ids already there, in one transaction. No hook runs; organization
    * data reaches the org shards through replication like any write (the triggers journal the inserts). Rows that would
-   * make somebody a member of an organization twice are named in the refusal, and nothing is imported (#611). So are ids
-   * that belong to another row here (`isAnother`, #1145).
+   * make somebody a member of an organization twice are named in the refusal, and nothing is imported (#611).
    */
   importAuthTables(rows: AuthTablesImport): Promise<AuthTablesImportResult>;
   /** Dashboard: users (newest first; `q` matches email or name), without credentials. */
@@ -383,12 +382,18 @@ export type AuthApiResult = { ok: true; value: unknown } | { ok: false; error: {
 
 /** Rows for `importUsers`: the `user` and `account` columns Better Auth stores; dates as `Date`, ISO text or ms. */
 export type AuthImport = { users: Record<string, unknown>[]; accounts?: Record<string, unknown>[] };
+/**
+ * With integer ids (#1145): of the rows skipped, the ids by model whose row here was made at another time and has another
+ * email, slug or other key. Maybe the same one, changed since. Maybe somebody else, who got the id after a restore: then the
+ * accounts and memberships that the import has for it are theirs now.
+ */
+export type MaybeTaken = Record<string, string[]>;
 /** Counts, or why nothing was imported (a row without an id, a row SQLite refused: the whole import is rolled back). */
-export type AuthImportResult = { ok: true; users: number; accounts: number; skipped: number } | { ok: false; error: string };
+export type AuthImportResult = { ok: true; users: number; accounts: number; skipped: number; maybeTaken?: MaybeTaken } | { ok: false; error: string };
 /** Rows for `importAuthTables`, by Better Auth model key; dates as `Date`, ISO text or ms; booleans as 0/1 or booleans. */
 export type AuthTablesImport = { tables: Record<string, Record<string, unknown>[]> };
 /** Inserted rows per model, or why nothing was imported. */
-export type AuthTablesImportResult = { ok: true; imported: Record<string, number>; skipped: number } | { ok: false; error: string };
+export type AuthTablesImportResult = { ok: true; imported: Record<string, number>; skipped: number; maybeTaken?: MaybeTaken } | { ok: false; error: string };
 
 export type AuthStats = {
   localHashes: number;
@@ -2928,7 +2933,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       if (!Array.isArray(input.users)) return { ok: false, error: "users must be an array" };
       if (input.accounts !== undefined && !Array.isArray(input.accounts)) return { ok: false, error: "accounts must be an array" };
       const r = await this.importAuthTables({ tables: { user: input.users, account: input.accounts ?? [] } });
-      return r.ok ? { ok: true, users: r.imported.user ?? 0, accounts: r.imported.account ?? 0, skipped: r.skipped } : r;
+      return r.ok ? { ok: true, users: r.imported.user ?? 0, accounts: r.imported.account ?? 0, skipped: r.skipped, ...(r.maybeTaken ? { maybeTaken: r.maybeTaken } : {}) } : r;
     }
 
     async importAuthTables(rows: AuthTablesImport): Promise<AuthTablesImportResult> {
@@ -2972,6 +2977,9 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const result = { ok: true as const, imported: {} as Record<string, number>, skipped: 0 };
       const journaled = this.#db.sql.exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`, USER_JOURNAL_TABLE).toArray().length > 0;
       const importedUsers: string[] = [];
+      // An integer id can go to somebody else after a restore; a text id cannot.
+      const numeric = usesNumericIds(this.options);
+      let taken: Record<string, string[]> = {};
       const subscriptionsCopied = !!(config as EmberAuthConfig).ember?.replicate?.subscription;
       // Auth shards: the keys of every row are reserved before the transaction, owned by the row's id (§5.2).
       const wanted: Array<{ kind: string; key: string; owner: string }> = [];
@@ -3003,16 +3011,16 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           // Auth shards run it again when a row needs another shard's answer: what an earlier run counted was rolled back.
           Object.assign(result, { imported: {}, skipped: 0 });
           importedUsers.length = 0;
+          taken = {};
           const given = new Map<string, Record<string, unknown>>(); // of this model: a row sent to another shard is not there to be read yet
           for (const model of order) {
             const spec = byKey.get(model)!;
             given.clear();
-            const others: string[] = [];
             for (const row of tables[model]!) {
               const id = String(row.id);
               const there = given.get(id) ?? ((await tx.findOne({ model, where: [{ field: "id", value: row.id as string }] })) as Record<string, unknown> | null);
               if (there) {
-                if (isAnother(model, row, there)) others.push(id);
+                if (numeric && maybeAnother(model, row, there)) (taken[model] ??= []).push(id);
                 result.skipped++;
                 continue;
               }
@@ -3025,8 +3033,6 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
               result.imported[model] = (result.imported[model] ?? 0) + 1;
               if (model === "user") importedUsers.push(id);
             }
-            // Before the rows that name them.
-            if (others.length) throw new Error(anotherThere(model, others));
           }
           // A copy, not a sign-up: the profile-sync trigger's journal rows go too, in the same transaction, so the
           // outbox alarm never recovers them as `create`s (no hook ran, none should). One statement for the whole
@@ -3039,7 +3045,9 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         const error = e instanceof Error ? e.message : String(e);
         return { ok: false, error: e instanceof Error && e.name === AUTH_PARTIAL_COMMIT ? `${error}: the rows written before that stay; import again (rows that are there are skipped)` : error };
       }
-      return result;
+      if (!Object.keys(taken).length) return result;
+      console.warn(maybeTakenLine(taken));
+      return { ...result, maybeTaken: taken };
     }
 
     async adminUsers(q: UserQuery = {}) {

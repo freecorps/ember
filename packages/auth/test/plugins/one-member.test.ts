@@ -221,9 +221,9 @@ describe.each([1, 4])("N = %i", (N) => {
       const twin = await w.double(X.member);
       expect(await load([row(X.user, "owner", X.member), row(X.user, "owner", twin)])).toEqual({ ok: true, imported: {}, skipped: 2 });
       expect(await roles(X.user)).toEqual(["member", "member"]);
-      // An id that is somebody else's row there by now: refused by that id (#1145), or this person would be left out in silence.
+      // An id that is somebody else's row there by now is skipped as well: it makes nobody a member twice.
       const moved = await w.make("member", X.id, w.rowsOf.member(X.id, await w.userOn(1)));
-      expect(await load([row(X.user, "owner", moved)])).toEqual({ ok: false, error: expect.stringContaining(`the member ids "${moved}" belong to other rows here`) });
+      expect(await load([row(X.user, "owner", moved)])).toEqual({ ok: true, imported: {}, skipped: 1 });
     });
 
     it.runIf(N > 1 && shard !== 1)("somebody makes them a member after the import looked: it says that it failed", async () => {

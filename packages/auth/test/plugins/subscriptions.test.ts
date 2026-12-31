@@ -176,15 +176,11 @@ describe.each([1, SUBS_SHARDS])("N = %i", (N) => {
     const refused = (id: string) => ({ ok: false, error: expect.stringMatching(new RegExp(`a user and an organization would both have the id "${id}".*another id`)) });
     expect(await home.importAuthTables({ tables: { user: [user(both), user(rnd())], organization: [organization(both)] } })).toEqual(refused(both));
     expect(await runInDurableObject(home, (_i, s) => s.storage.sql.exec(`SELECT 1 FROM "user" WHERE "id" = ?`, both).toArray())).toEqual([]);
-    const rows = { user: [user(first)], organization: [organization(other)] };
-    expect(await home.importAuthTables({ tables: rows })).toMatchObject({ ok: true, imported: { user: 1, organization: 1 } });
+    expect(await home.importAuthTables({ tables: { user: [user(first)], organization: [organization(other)] } })).toMatchObject({ ok: true, imported: { user: 1, organization: 1 } });
     expect(await home.importAuthTables({ tables: { organization: [organization(first)] } })).toEqual(refused(first));
     expect(await home.importAuthTables({ tables: { user: [user(other)] } })).toEqual(refused(other));
     // Rows already there are skipped as ever.
-    expect(await home.importAuthTables({ tables: rows })).toMatchObject({ ok: true, skipped: 2 });
-    // An organization with that id already, which is another one (#1145).
-    const others = { organization: [{ ...organization(other), createdAt: 1 }] };
-    expect(await home.importAuthTables({ tables: others })).toEqual({ ok: false, error: expect.stringContaining(`the organization ids "${other}" belong to other rows here`) });
+    expect(await home.importAuthTables({ tables: { user: [user(first)], organization: [organization(other)] } })).toMatchObject({ ok: true, skipped: 2 });
   });
 
   // At N = 4 on shard 0, where rows with ids from elsewhere live (`placement.ts`).
