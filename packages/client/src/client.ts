@@ -1485,22 +1485,35 @@ export class EmberClient {
   // ---------------------------------------------------------------------------------------------- auth
 
   /**
-   * Replace the token source (sign in / out / switch user). Open sockets re-auth (`{t:"auth"}`) in place. For another
-   * user, the values of the one before leave the screen, and mutations wait until the shard has taken the new token. Until the
-   * new source has answered it may be the same user's, so what is subscribed stays, and is kept up to date (but with
-   * `otherPerson`). A mutation called before that answer runs as whom it is for. `undefined` is a sign-out, for offline
-   * storage too: not for a session that is still loading.
+   * Replace the token source (sign in / out / switch user). Open sockets re-auth (`{t:"auth"}`) in place, and mutations wait
+   * until the shard has taken the new token. `undefined` is a sign-out, for offline storage too: not for a session that is
+   * still loading.
    *
-   * `otherPerson`: the source is of somebody else than the one before. That one's values leave the screen now, and nobody
-   * is given them while the new source is asked. Nothing is signed out: what is asked meanwhile waits for the new token.
-   * If it turns out to be the same person after all, the values are read again. It goes before `samePerson`.
-   *
-   * `samePerson`: the source is another one, and who is signed in is not (another active organization, a session that says
-   * something new). What is on the screen stays, and calls wait for the new source's token, as they always do. Only what the
-   * new claims change starts over. It is checked: when the source answers for somebody else, or for nobody, everything of
-   * the one before goes then. It counts for nothing where nothing can be checked (no token yet, one that does not say whose it is, a refused one).
+   * **Say whose the new source is when you know it.** The client does not until the source answers. With neither option it
+   * may be the same user's: what is subscribed stays and is kept up to date, and is given to what subscribes meanwhile. If it
+   * then answers for another user, the values of the one before were on the screen until that moment. A mutation called
+   * before that answer runs as whom it is for.
    */
-  setAuth(fetcher: AuthTokenFetcher | undefined, options?: { samePerson?: boolean; otherPerson?: boolean }): void {
+  setAuth(
+    fetcher: AuthTokenFetcher | undefined,
+    options?: {
+      /**
+       * The source is another one, and who is signed in is not (another active organization, a session that says something
+       * new). What is on the screen stays, and calls wait for the new source's token, as they always do. Only what the new
+       * claims change starts over. It is checked: when the source answers for somebody else, or for nobody, everything of
+       * the one before goes then. It counts for nothing where nothing can be checked (no token yet, one that does not say
+       * whose it is, a refused one).
+       */
+      samePerson?: boolean;
+      /**
+       * The source is of somebody else than the one before, with no sign-out in between. That one's values leave the screen
+       * now, and nobody is given them while the new source is asked. Nothing is signed out: what is asked meanwhile waits
+       * for the new token. If it turns out to be the same person after all, the values are read again. It goes before
+       * `samePerson`.
+       */
+      otherPerson?: boolean;
+    },
+  ): void {
     const other = !!fetcher && options?.otherPerson === true;
     if (fetcher && options?.samePerson && !other && this.renewsWith(fetcher)) return;
     this.renewing = false;

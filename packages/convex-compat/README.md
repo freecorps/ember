@@ -202,6 +202,9 @@ What is not the same as in Convex, and is not refused either:
   is signed in now. A result that came with a server render does that too when the client had asked anything before
   `setAuth`: what it was asked then was asked as nobody, and the sign-in is a change of user. Give the page's token first
   (`initialToken`, or `setAuth` before the first call), and the rendered result stays.
+- **Another user with no sign-out in between** (a sign-in in another tab, say): until the new `fetchAccessToken` has
+  answered it may be the same user's, so live queries keep the previous user's values, up to date. Convex's `setAuth` has no
+  way to say whose it is: call `clearAuth()` first where that matters.
 
 These throw, and are type errors: `consistentQuery` of `ConvexHttpClient`, and the options `reportDebugInfoToConvex` and
 `onServerDisconnectError` of `ConvexReactClient` (`ember: { onError }` hears of every error that is no call's). The

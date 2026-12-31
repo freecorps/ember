@@ -52,16 +52,25 @@ The optimistic update itself (`store.getAllQueries` / `store.setQuery`) is in
 - `watchPaginatedQuery` for paginated queries (what `usePaginatedQuery` is built on). When the server refuses a page's
   cursor (`InvalidCursor`: a deploy or the query's own data gave the query another index, order or `eq` value) the list
   starts over from its first page, with no error shown.
-- `setAuth(source, { samePerson: true })`: another token source of whoever is signed in, for a session that now says
-  something else (another active organization, a role). What is on the screen stays, and calls wait for the new token. A
-  plain `setAuth` empties the screen at once, since the new source may answer for someone else. The client checks it: when
-  the source answers for somebody else, everything of the one before goes then. (Until then it is on the screen, so say it
-  only when you know it.)
-- `setAuth(source, { otherPerson: true })`: the token source of somebody else than whoever is signed in. That one's values
-  leave the screen and the client now. A plain `setAuth` does not know whose the new source is: until it answers, what
-  is subscribed is kept up to date for the one before, and a component that subscribes meanwhile is given it. Nothing is
-  signed out in between (as `clearAuth()` before `setAuth` would do, which leaves `fromAuth` queries with an error until the
-  source answers): what is asked meanwhile waits for the new token. What the device has stored stays there, as with a plain `setAuth`.
+- `setAuth(source)` replaces the token source. The client cannot know whose the new one is before it answers, so **say it
+  when your app knows**:
+
+  | The new source is | Call | Until it answers |
+  | --- | --- | --- |
+  | another user's | `setAuth(source, { otherPerson: true })` | the values of the one before are gone, and nobody is given them |
+  | the same user's, with other claims (another active organization, a role) | `setAuth(source, { samePerson: true })` | what is on the screen stays, also in a React Query cache |
+  | not known whose | `setAuth(source)` | taken for the same user's: subscriptions keep the values they have, **up to date, and a component that subscribes meanwhile is given them** |
+  | nobody's | `setAuth(undefined)` or `clearAuth()` | signed out |
+
+  - A plain `setAuth` for another user therefore shows values of the one before for as long as the new source takes, which
+    is long when it fails and is asked again. After `clearAuth()` there is nothing left to show, so an app whose users
+    always sign out first needs no option.
+  - `otherPerson` signs nobody out in between, as `clearAuth()` before `setAuth` would (which leaves `fromAuth` queries with
+    an error until the source answers): what is asked meanwhile waits for the new token. What the device has stored stays
+    there, as with a plain `setAuth`. If it is the same person after all, the values are read again.
+  - `samePerson` is checked: when the source answers for somebody else, everything of the one before goes then. Until then
+    it is on the screen, so say it only when you know it. Calls wait for the new token.
+  - `EmberAuthProvider` (`@freecorps/ember-auth/react`) and `bindEmberAuth` (`@freecorps/ember-react-native`) say it for you.
 - `watchAuth(client)`: whether the client is signed in, as a store (`subscribe`, `getSnapshot`) of
   `{ status: "loading" | "authenticated" | "unauthenticated" | "refused", refreshing }`. It opens no connection, so
   `"authenticated"` means "there is a token and every request carries it"; one that the server then refuses, with
