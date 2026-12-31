@@ -33,7 +33,7 @@
  * every session slide), or an answer for a session signed out or switched away while it was in flight. Answers that
  * start a session (sign-in, sign-up, impersonation) are never re-issues.
  */
-import type { EmberClient } from "@freecorps/ember-client";
+import { rateLimited, type EmberClient } from "@freecorps/ember-client";
 import { base64ToBytes, redirected } from "@freecorps/ember-values";
 import { tokenEnd } from "@freecorps/ember-values/token-end";
 import { loadAsyncStorage, type AsyncStorageLike } from "./modules.ts";
@@ -153,8 +153,11 @@ export class AuthError extends Error {
   constructor(
     /** Of Better Auth's answer; 0 for `REDIRECTED`, which is none. */
     readonly status: number,
+    /** Better Auth's; `RateLimited` for every 429 (`isRateLimited`). */
     readonly code: string,
     message: string,
+    /** Of a 429: how long to wait, when the answer said it. */
+    readonly data?: { readonly retryAfterMs?: number } | undefined,
   ) {
     super(message);
     this.name = "AuthError";
@@ -455,6 +458,10 @@ export class EmberAuthClient {
       }
     }
     if (stored) await stored;
+    if (res.status === 429) {
+      const { code, data: wait } = rateLimited(res);
+      throw new AuthError(429, code, String(data?.message ?? "too many requests"), wait);
+    }
     if (!res.ok) {
       throw new AuthError(res.status, String(data?.code ?? `HTTP_${res.status}`), String(data?.message ?? res.statusText ?? "auth request failed"));
     }

@@ -14,6 +14,8 @@
 // the Worker has). So does `fetchToken({ fresh: true })`, which `EmberClient` asks after a `revoked` refusal and which
 // skips the cache, once a grant was received.
 
+import { rateLimited } from "@freecorps/ember-client";
+
 type Storage = { getItem(key: string): string | null; setItem(key: string, value: string): void; removeItem(key: string): void };
 
 export type AuthOptions = {
@@ -94,6 +96,8 @@ export function createAuth(opts: AuthOptions) {
       keep(null); // a /token or /get-session that issued none: the held grant is not the latest
     }
     if (g !== "" && res.ok && (path === "/token" || path === "/get-session") && sent.session === session && sent.resets === resets) afterReset = false;
+    // Better Auth's rate limiter. `EmberClient` waits as long as it says before it asks `fetchToken` again.
+    if (res.status === 429) throw rateLimited(res, data?.message);
     if (!res.ok) throw Object.assign(new Error(data?.message ?? `Request failed (${res.status})`), { status: res.status });
     return { data, token: res.headers.get("set-auth-token") };
   }
@@ -123,7 +127,7 @@ export function createAuth(opts: AuthOptions) {
     },
     /**
      * The token source for `new EmberClient({ auth })`: a JWT, or null when signed out (no session, or the server
-     * answered 401: the session ended). Any other failure (network, 5xx) throws: the client keeps the token it has and
+     * answered 401: the session ended). Any other failure (network, 429, 5xx) throws: the client keeps the token it has and
      * tries again, and the identity does not change.
      */
     async fetchToken(o?: { fresh?: boolean }): Promise<string | null> {

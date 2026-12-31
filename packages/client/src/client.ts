@@ -567,6 +567,8 @@ interface Conn {
   slowed?: boolean;
   /** The Worker refuses another socket until then (`err` with `retryAfterMs`), and with which token it was asked: undefined when it was not told (no `tokenInUpgrade`), so that no other helps. */
   hold?: { until: number; token: string | null | undefined } | undefined;
+  /** Its next try waits for the token source, which asked not to be called before (`sourceWait`). */
+  forSource?: boolean;
   steadyTimer?: ReturnType<typeof setTimeout> | null;
   epoch: string | null;
   /** Subscriptions registered on the current socket, by qid. */
@@ -730,6 +732,8 @@ const UNSUBSCRIBE_GRACE_MAX = 64;
 const RECONNECT_SPREAD_MS = 250;
 /** The longest wait that a server may ask of the next socket (`retryAfterMs`). */
 const MAX_HOLD_MS = 60_000;
+/** The longest that a token source may ask not to be called again (`data.retryAfterMs` of a `RateLimited` error). */
+const MAX_SOURCE_WAIT_MS = 3_600_000;
 /** After a 1013 close, a socket that stays open this long ends the kept backoff (catalog §5, slice 4c). */
 const STEADY_MS = 60_000;
 /** Longest wait between refreshes that keep getting the same token back. */
@@ -1025,6 +1029,8 @@ export class EmberClient {
   private authWatchers: Set<() => void> | undefined;
   /** Refreshes that were due and got the same token back: the next one backs off (`armRefresh`). */
   private refreshMisses = 0;
+  /** The token source was rate limited, and is not called before `until`: whoever asks meanwhile gets that `error`. */
+  private limited: { until: number; error: unknown } | undefined;
   /** The page is hidden (the app in the background), and a retry of the source waits for it to be back, or the network. */
   private hidden = false;
   private refreshOwed = false;
@@ -1495,6 +1501,7 @@ export class EmberClient {
     this.tokenError = null;
     this.tokenInFlight = null;
     this.refreshMisses = 0;
+    this.limited = undefined;
     // The new source answers for itself: it may well give the token refused before (accepted since).
     this.refused = null;
     // Hydrated values belong to the request that rendered them: not to whoever signs in now.
@@ -1568,6 +1575,7 @@ export class EmberClient {
     this.token = null;
     this.tokenKnown = false;
     this.tokenInFlight = null;
+    this.limited = undefined;
     // What the function before still says is not used: who waits for it is given this one's answer.
     this.tokenApplied = this.tokenSeq;
     for (const over of [...this.overtaken]) over();
@@ -1634,9 +1642,13 @@ export class EmberClient {
       return Promise.resolve(null);
     }
     if (this.tokenInFlight && (!fresh || this.tokenInFlightFresh)) return this.tokenInFlight;
+    // Rate limited: it is not asked before the time it said. What it gave last holds meanwhile (null too: signed out).
+    const waits = this.sourceWait() > 0;
+    if (waits && !fresh && this.holds()) return Promise.resolve(this.token);
     const gen = this.authGen;
-    const fetcher = this.authFetcher;
-    const seq = ++this.tokenSeq;
+    const fetcher = waits ? () => Promise.reject(this.limited!.error) : this.authFetcher;
+    // (The failure is the one that was told: `sourceFailed`.)
+    const seq = waits ? this.tokenSeq : ++this.tokenSeq;
     let p: Promise<string | null> | null = null;
     // A fetcher that throws synchronously settles `p` before it is stored: it must not stay in flight.
     let settled = false;
@@ -1691,15 +1703,16 @@ export class EmberClient {
         }
         return t;
       } catch (e) {
+        if (gen === this.authGen && !waits) this.limit(e);
         if (gen === this.authGen && !this.tokenKnown) {
           this.tokenError = e instanceof Error ? e : new Error(String(e));
           queueMicrotask(() => this.emitClaims());
           // Mutations, subscriptions and channels wait to know who they run as: asked again (with the backoff). So does a
           // subscription that is live as the user before, and one that has no shard until the token names it.
-          if (this.renewing || this.claimListeners.size || this.pending.some((p) => p.held) || [...this.conns.values()].some((c) => c.authRefused?.size || (c.ready && c.qids.size) || this.chans.has(c.shard))) this.retrySource();
+          if (this.renewing || this.claimListeners.size || this.pending.some((p) => p.held) || [...this.conns.values()].some((c) => c.authRefused?.size || (c.ready && c.qids.size) || this.chans.has(c.shard))) this.retrySource(!waits);
         } else if (gen === this.authGen && this.token) {
           // A renewal that failed is asked for again (with the backoff), not only once a request is refused.
-          this.refreshMisses++;
+          if (!waits) this.refreshMisses++;
           this.armRefresh(this.token);
         }
         throw e;
@@ -2051,19 +2064,40 @@ export class EmberClient {
     const before = this.options.refreshAuthBeforeExpiryMs ?? 30_000;
     if (before === false || !token || this.closed) return;
     const end = this.endOf(token);
-    if (end === null) return;
+    // Rate limited: whoever asked wanted another one than this, so the source is asked again as soon as it may be.
+    const waits = this.sourceWait() > 0;
+    if (end === null && !waits) return;
     // Same token again from a due refresh (a fetcher caching it until closer to `exp`): 2 s, 4 s, ... up to 30 s,
     // instead of asking every second; a new token resets it.
-    this.askLater(Math.max(1_000, this.refreshBackoff(), end - Date.now() - before));
+    this.askLater(Math.max(1_000, this.refreshBackoff(), waits ? 0 : end! - Date.now() - before));
   }
 
   private refreshBackoff(): number {
-    return this.refreshMisses > 0 ? Math.min(REFRESH_BACKOFF_MAX_MS, 1_000 * 2 ** this.refreshMisses) : 0;
+    return Math.max(this.sourceWait(), this.refreshMisses > 0 ? Math.min(REFRESH_BACKOFF_MAX_MS, 1_000 * 2 ** this.refreshMisses) : 0);
   }
 
-  private retrySource(): void {
+  /** What the source failed with asks for a wait. (By its shape: the error may come from another copy, or from the app.) */
+  private limit(e: unknown): void {
+    const { code, data } = (e ?? {}) as { code?: unknown; data?: { retryAfterMs?: unknown } | null };
+    const ms = code === "RateLimited" ? Number(data?.retryAfterMs) : 0;
+    this.limited = ms > 0 ? { until: Date.now() + Math.min(MAX_SOURCE_WAIT_MS, ms), error: e } : undefined;
+  }
+
+  /** How long the source is not to be asked yet. */
+  private sourceWait(): number {
+    const left = this.limited ? this.limited.until - Date.now() : 0;
+    // (More than the longest wait: the device's clock was set back.)
+    return left > 0 && left <= MAX_SOURCE_WAIT_MS ? left : 0;
+  }
+
+  /** What the source said last still goes: it has not ended, and the server did not refuse it. */
+  private holds(): boolean {
+    return this.tokenKnown && !this.expired() && (!this.token || this.token !== this.refused);
+  }
+
+  private retrySource(missed: boolean): void {
     if (this.refreshTimer) clearTimeout(this.refreshTimer);
-    this.refreshMisses++;
+    if (missed) this.refreshMisses++;
     this.askLater(this.refreshBackoff());
   }
 
@@ -2113,6 +2147,8 @@ export class EmberClient {
       // The app keeps the one before from the shard, not this one maybe: no waiting for the retry. (One that is connecting
       // opens with it. And the tries still count: a source whose tokens all differ would else put an end to the backoff.)
       else if (conn.state !== "connecting" && this.reopens(conn)) this.restart(conn, conn.attempt);
+      // It waited for the source, which has answered (or was replaced).
+      else if (conn.state === "waiting" && conn.forSource) this.restart(conn, conn.attempt);
       // The refusal was said to the source before, and this one's token is of the same user: it is theirs too, until the next try.
       else if (conn.state === "waiting" && conn.shut && conn.shut.gen !== this.authGen) this.keptOut(conn, conn.shut);
     }
@@ -4326,6 +4362,7 @@ export class EmberClient {
     }
     // (Before the backoff, whose jitter spreads those who were refused together.)
     delay += this.heldFor(conn);
+    conn.forSource = this.sourceWait() > 0 && !this.holds();
     conn.state = "waiting";
     this.clearTimer(conn, "retryTimer");
     conn.retryTimer = setTimeout(() => {
@@ -4335,9 +4372,9 @@ export class EmberClient {
     this.emitState();
   }
 
-  /** How long the Worker would still refuse a socket. */
+  /** How long the Worker would still refuse a socket, or the source would have no token for it. */
   private heldFor({ hold }: Conn): number {
-    return hold ? Math.min(Math.max(0, hold.until - Date.now()), MAX_HOLD_MS) : 0;
+    return Math.min(MAX_HOLD_MS, Math.max(hold ? hold.until - Date.now() : 0, this.holds() ? 0 : this.sourceWait()));
   }
 
   /**
@@ -4888,6 +4925,7 @@ export class EmberClient {
           continue;
         }
         this.clearTimer(conn, "retryTimer");
+        conn.forSource = this.sourceWait() > 0 && !this.holds();
         conn.state = "waiting";
         conn.retryTimer = setTimeout(() => {
           conn.retryTimer = null;

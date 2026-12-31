@@ -183,7 +183,7 @@ Not covered: the README and types in `node_modules/@freecorps/ember-auth` (TanSt
 | `Ember adds the jwt() plugin itself` | `jwt()` in `plugins` | remove it |
 | type error on `"auth:member"` or `fromAuth("org")` | `ember.replicate` or `organization()` is missing, or codegen has not run | fix `auth.config.ts`, `npx ember codegen` |
 | `AuthMigrationError` | a changed plugin or field could lose data in the `Auth` object | undo that change; new tables and columns are fine |
-| 429 on sign-in after a deploy | 3 tries per 10 s, address and path; off in `ember dev` | `rateLimit` in `defineAuth` |
+| 429 on sign-in after a deploy | 3 tries per 10 s, address and path; off in `ember dev` | `rateLimit` in `defineAuth`; the answer's `X-Retry-After` header says how many seconds to wait |
 
 ## What it does not have
 
