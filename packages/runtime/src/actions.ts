@@ -68,7 +68,7 @@ export interface ShardApi extends FileRpc, ExternalIndexRpc {
   mutation(shard: string, fn: string, args: unknown, identity: Identity | null, internal?: boolean, opts?: { caller?: boolean; system?: boolean; dedupKey?: string; codeVersion?: string }): Promise<MutationOutcome>;
   /** Whether the shard holds anything of the app's (`Engine.occupied`): asked before an operator's action. */
   holdsRows(shard: string): Promise<boolean>;
-  enqueueJob(shard: string, job: JobInput, codeVersion?: string): Promise<{ id: string | null; behind?: WireError }>;
+  enqueueJob(shard: string, job: JobInput): Promise<{ id: string | null }>;
   cancelJob(shard: string, id: string): Promise<boolean>;
   getScheduled(shard: string, id: string): Promise<ScheduledFunction | null>;
   listScheduled(shard: string, o?: ListScheduledOptions): Promise<ScheduledFunction[]>;
@@ -626,9 +626,7 @@ export class ActionRunner {
       if (bad && !bad.ok) throw callError(bad.error);
       if (!Number.isFinite(runAt)) throw new ActionCallError("ValidationError", "Scheduled time must be a finite number");
       const jobId = makeId("job", Date.now(), Math.random);
-      const job = { fn: name, args: own(args ?? {}), kind: f.type as "mutation" | "action", runAt, jobId };
-      const r = await this.behind.ask(() => api().enqueueJob(shard, job, callerVersion(this.env).codeVersion), (x) => x.behind !== undefined);
-      if (r.behind) throw callError(r.behind);
+      const r = await api().enqueueJob(shard, { fn: name, args: own(args ?? {}), kind: f.type as "mutation" | "action", runAt, jobId });
       return r.id ?? jobId;
     };
     const scheduler: ActionScheduler = {

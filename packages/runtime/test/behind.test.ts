@@ -98,17 +98,9 @@ describe("the deploy reaches the shard while its caller tries again", () => {
     expect([res.status, await res.json()]).toMatchObject([200, { ok: true, value: 0 }]);
   });
 
-  it("ctx.runMutation and ctx.runQuery of an action, and ctx.scheduler", async () => {
+  it("ctx.runMutation and ctx.runQuery of an action", async () => {
     const shard = await old("org:behind-action");
     expect(await post("action", { fn: "next:call", args: { body: "a" }, shard }, { reach: true })).toMatchObject({ status: 200, body: { ok: true, value: 1 } });
-    const jobs = await old("org:behind-jobs");
-    const e = envOf({ reach: true });
-    const runner = new ActionRunner(nextConfig, e, (s) => e.SHARD.get(env.SHARD.idFromName(s)) as unknown as ShardApi);
-    expect(await runner.run("next:later", { ms: 0 }, jobs, null, { internal: true, system: true })).toMatchObject({ ok: true });
-    await vi.waitFor(async () => {
-      await runAlarm(shardStub(jobs));
-      expect(await rows(jobs)).toBe(1);
-    }, { timeout: 10_000 });
   });
 
   it("an operator's run", async () => {
@@ -145,22 +137,30 @@ describe("what is not tried again", () => {
     expect(r.body.results.some((x: object) => "behind" in x)).toBe(false);
   });
 
-  it("a job that is due later than a minute is taken, a cron's is asked for again by System's alarm", async () => {
-    const shard = await old("org:behind-job");
-    const job = { fn: "next:addInternal", args: { body: "j" }, kind: "mutation" as const };
-    expect(await shardStub(shard).enqueueJob(shard, { ...job, runAt: Date.now() + 3_600_000 }, "test-version-2")).toEqual({ id: expect.any(String) });
-    expect(await shardStub(shard).enqueueJob(shard, job, "test-version-2")).toEqual({ id: null, behind: expect.objectContaining(deploying) });
-    expect(await shardStub(shard).enqueueJob(shard, job, "test-version-1")).toEqual({ id: expect.any(String) });
+  it("a job is taken at once, an action's and a cron's: it fails there as any job does, and runs once the deploy has come", async () => {
+    const [mine, cron] = [await old("org:behind-jobs"), await old("org:behind-cron")];
+    for (const shard of [mine, cron]) alwaysByHand(shardStub(shard));
+    const seen: Seen = [];
+    const e = envOf({ seen });
+    const runner = new ActionRunner(nextConfig, e, (s) => e.SHARD.get(env.SHARD.idFromName(s)) as unknown as ShardApi);
+    expect(await runner.run("next:later", { ms: 0 }, mine, null, { internal: true, system: true })).toMatchObject({ ok: true });
+    expect(seen).toEqual([{ id: expect.any(String) }]);
 
-    const cron = await old("org:behind-cron");
     const system = env.SYSTEM.get(env.SYSTEM.idFromName("system-behind"));
     setEmberConfig({ ...nextConfig, crons: [{ name: "new", schedule: "* * * * *", shard: cron, fn: "next:addInternal", args: { body: "c" } } as CronDef] });
     await runInDurableObject(system, (i) => void ((i as unknown as { env: object }).env = envOf()));
-    const minute = Math.floor(Date.now() / 60_000) * 60_000;
-    expect(await system.tick(minute)).toMatchObject({ dispatched: [], errors: [{ name: "new", message: expect.stringContaining("Nothing ran: try again") }] });
-    await evicted(shardStub(cron));
-    expect(await runAlarm(system)).toBe(true);
-    expect((await system.state()).find((c) => c.name === "new")).toMatchObject({ last_error: null });
+    expect(await system.tick(Math.floor(Date.now() / 60_000) * 60_000)).toMatchObject({ dispatched: [{ name: "new" }], errors: [] });
+
+    const jobs = (shard: string) => runInDurableObject(shardStub(shard), (_i, s) => s.storage.sql.exec("SELECT state, attempts, last_error FROM _jobs").toArray());
+    for (const shard of [mine, cron]) {
+      await runAlarm(shardStub(shard));
+      expect(await jobs(shard), shard).toMatchObject([{ state: "pending", attempts: 1, last_error: expect.stringContaining("FunctionNotFound") }]);
+      await evicted(shardStub(shard));
+      await vi.waitFor(async () => {
+        await runAlarm(shardStub(shard));
+        expect(await rows(shard)).toBe(1);
+      }, { timeout: 10_000 });
+    }
   });
 });
 

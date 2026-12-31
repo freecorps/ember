@@ -32,8 +32,6 @@ export const BEHIND_MS = 10_000;
 const RETRY_AFTER_MS = 5_000;
 /** The waits between two tries: 250 ms, doubled up to this. */
 const MAX_WAIT_MS = 4_000;
-/** A job due later than this is taken: the shard will most likely run the caller's version by then. */
-export const BEHIND_JOB_MS = 60_000;
 
 /**
  * The answer for `fn`, which this shard does not have, to a caller of another version. Null when the two are the same, or one is

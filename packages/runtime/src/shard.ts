@@ -207,7 +207,7 @@ import { SESSION_ASK_PAGE, SESSION_GAP_MS, SESSION_INBOX_DDL, sessionApplied, se
 import { ACCEPT_TRIAL, acceptedOf, acceptedUnusable, acceptHalfSaved, TRIAL_DUE, TRIAL_RUNNING, UPGRADE, VERIFY_SCHEMA, type AcceptAnswer, type AcceptResult, type PartialWriteAccepted } from "./accept.ts";
 import { AHEAD_MARKER_KEY, aheadFinishDecision, isAheadMarker, type AheadMarker, type BookmarkRow, type RestoreCopies, type RestoreFinishInfo, type RestoreOutcome, type RestorePrepared, type RestoreRpc } from "./restore.ts";
 import { settled, within } from "./slow-sends.ts";
-import { BEHIND_JOB_MS, BEHIND_MS, BehindWait, behindError, codeVersionOf } from "./behind.ts";
+import { BEHIND_MS, BehindWait, behindError, codeVersionOf } from "./behind.ts";
 
 // The module-level `env` of the app's `./_generated/server` reads this isolate's env (module-env.ts).
 installModuleEnv();
@@ -10267,16 +10267,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return this.isRevoked(identity) ? revokedError() : null;
   }
 
-  /**
-   * `id`: the job id, or null when its dedup key / id is already taken. `behind`: nothing was scheduled, since the job is due within
-   * a minute and this shard, on another version of the app than the caller (`codeVersion`), does not have its function.
-   */
-  async enqueueJob(shard: string, job: JobInput, codeVersion?: string): Promise<{ id: string | null; behind?: WireError }> {
+  /** `id`: the job id, or null when its dedup key / id is already taken. */
+  async enqueueJob(shard: string, job: JobInput): Promise<{ id: string | null }> {
     this.setShardName(shard);
     if (this.refused) throw Object.assign(new Error(this.refused.message), { code: this.refused.code });
     const runAt = job.runAt ?? Date.now();
-    const behind = runAt < Date.now() + BEHIND_JOB_MS && !this.engine.functionInfo(job.fn) ? behindError(this.env, codeVersion, job.fn) : null;
-    if (behind) return { id: null, behind };
     this.armFirst(runAt);
     const id = this.insertJob({ ...job, runAt });
     this.armAlarm(undefined, true);
