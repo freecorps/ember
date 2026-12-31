@@ -19,7 +19,7 @@ vi.mock("typescript", async (original) => {
   };
   // (What is walked again and again of what is known already asks nothing else.)
   const isIdentifier: typeof ts.isIdentifier = (node): node is tsTypes.Identifier => {
-    count.looks++;
+    if (++count.looks > 5 * count.most) throw new Error(`a node asked more than ${5 * count.most} times whether it is a name`);
     return ts.isIdentifier(node);
   };
   const createProgram = (...args: unknown[]) => {
@@ -273,6 +273,31 @@ ${Array.from({ length: n / 3 }, (_, l) => {
   return `function f${k}(x: string): Promise<string> { if (x) return f${k + 1}(x); return f${k + 2}(x); }\n${helper(k + 1)}${helper(k + 2)}`;
 }).join("")}export const q = query({ args: {}, handler: async () => await f0("a") });
 `;
+/** `n` functions that are not `async`, and a query that awaits the first: what each of them gives back. */
+const handOn = (n: number, body: (i: number, next: (by: number) => string) => string, type = "", more = "") => `import { query } from "./_generated/server";
+import { svc } from "acme-svc";
+const encoder = new TextEncoder();
+async function hash(x: string): Promise<string> { return String(new Uint8Array(${HASHES.slice(0, -1)}).length); }
+async function real(x: string): Promise<string> {${WAITS} return x; }
+${Array.from({ length: n }, (_, i) => `function f${i}(x: string)${type} { ${body(i, (by) => `f${(i + by) % n}(x)`)} }\n`).join("")}${more}export const q = query({ args: {}, handler: async () => await f0("a") });
+`;
+const TYPED = ": Promise<string>";
+const inCircle = (last: string) => (n: number) => handOn(n, (i, next) => `if (x === "${i}") return hash(x); return x ? ${next(1)} : ${i === n - 1 ? last : next(2)};`, TYPED);
+/** `n` helpers that hand one object of no known type to each other, three ways at each step, and what each does with it. */
+const inRecord = (n: number) => `import { query, type QueryCtx } from "./_generated/server";
+import { svc } from "acme-svc";
+${Array.from({ length: n }, (_, i) => `function f${i}(ctx: QueryCtx, x: string): Promise<any> { if (x === "${i}") return ctx.db.get(x as any); return ${i === n - 1 ? "svc.load(x)" : "RULES[x]!(ctx, x)"}; }\n`).join("")}const RULES: Record<string, (ctx: QueryCtx, x: string) => Promise<any>> = { ${Array.from({ length: n }, (_, i) => `f${i}`).join(", ")} };
+export const q = query({ args: {}, handler: async (ctx, args: any) => await f0(ctx, args.x) });
+`;
+const handRound = (n: number, does: string) => `import { query } from "./_generated/server";
+${Array.from({ length: n }, (_, i) => `async function f${i}(kit: any, x: string): Promise<unknown> { if (x === "z") return ${does}; ${[1, 2, 3].map((by) => `if (x === "${by}") return await f${(i + by) % n}(kit, x);`).join(" ")} return x; }\n`).join("")}export const q = query({ args: {}, handler: async (ctx) => await f0({ db: ctx.db }, "a") });
+`;
+/** `n` objects that each have what the one before has, and a `run` of their own that calls it. */
+const spread = (n: number) => `import { query } from "./_generated/server";
+const encoder = new TextEncoder();
+async function hash(x: string): Promise<string> { ${HASHES} return x; }
+${Array.from({ length: n }, (_, i) => `const o${i} = { ${i ? `...o${i - 1}, ` : ""}run: async (x: string): Promise<string> => ${i ? `await o${i - 1}.run(x)` : "await hash(x)"} };\n`).join("")}export const q = query({ args: {}, handler: async (ctx, args: any) => await o${n - 1}.run(args.x) });
+`;
 const PICK = {
   "../node_modules/pick-kit/package.json": '{ "name": "pick-kit", "version": "0.0.0", "types": "index.d.ts" }',
   "../node_modules/pick-kit/index.d.ts": "export declare function pick<T>(db: unknown, f: (id: any) => Promise<T>): Promise<T[]>;\nexport declare function tally(n: number): number;\n",
@@ -396,6 +421,32 @@ const limiter = new RateLimiter(components.rateLimiter, { ask: { kind: "token bu
     for (const w of [small, large]) expect(w.manual).toEqual([expect.stringContaining(why)]);
     // (Less than the square: each that drops out of those that become synchronous is asked anew.)
     expect(large.nodes / small.nodes).toBeLessThan(16);
+  });
+  // (What a function that is not `async` hands on was asked once for each way through those that it gives back: 28 of them took 7 seconds, and 30 twice that.)
+  it.each<[string, (n: number) => string, string | undefined]>([
+    ["give back one of the next two", (n) => handOn(n, (i, next) => `return ${i + 2 < n ? `x ? ${next(1)} : ${next(2)}` : "hash(x)"};`), undefined],
+    ["give back any of the next six", (n) => handOn(n, (i, next) => `${[1, 2, 3, 4, 5, 6].map((k) => `if (x === "${k}") return ${i + k < n ? next(k) : "hash(x)"}; `).join("")}return x;`), undefined],
+    ["do so in a circle", inCircle("hash(x)"), undefined],
+    ["do so in a circle with a call of no known type", inCircle("svc.load(x)"), "awaits `svc.load(x)`, of no known type"],
+    ["do so before such a call, whose type each of them has", (n) => handOn(n, (i, next) => `if (x === "${i}") return hash(x); return ${i + 2 < n ? `x ? ${next(1)} : ${next(2)}` : "svc.load(x)"};`), 'awaits `f0("a")`, of no known type'],
+    ["do so in a circle with one that stays async", inCircle("real(x)"), "query q stays async because it awaits `f0`"],
+    ["are in one record, and call any of it", inRecord, "query q stays async because it awaits `svc.load(x)`, of no known type"],
+  ])("grows with the functions that %s, not with the ways through them", (_, code, why) => {
+    const [small, large] = [30, 120].map((n) => workOf({ "a.ts": code(n) }, 4_000_000)) as [Work, Work];
+    for (const w of [small, large]) expect(w.manual).toEqual(why ? [expect.stringContaining(why)] : []);
+    // (Of each of them all that it leads to is asked: that is the square, and no more.)
+    expect(large.nodes / small.nodes).toBeLessThan(20);
+  });
+  // (Who hands an object to a helper was followed twelve steps up, on each way: three helpers that call each other took minutes.)
+  it.each([["loads by it", "await kit.db.load(x)"], ["reads a member of it", "kit.load"]])("grows with the helpers that hand an object round, each of which %s", (_, does) => {
+    const [small, large] = [20, 80].map((n) => workOf({ "a.ts": handRound(n, does) }, 4_000_000)) as [Work, Work];
+    for (const w of [small, large]) expect(w.manual).toEqual([expect.stringContaining("query q stays async because it awaits `f0`")]);
+    expect(large.looks / small.looks).toBeLessThan(16);
+  });
+  it("grows with the objects that have what the one before has, each with a function of the same name", () => {
+    const [small, large] = [20, 80].map((n) => workOf({ "a.ts": spread(n) }, 4_000_000)) as [Work, Work];
+    for (const w of [small, large]) expect(w.manual).toEqual([expect.stringContaining("query q stays async because it awaits `run`")]);
+    expect(large.looks / small.looks).toBeLessThan(10);
   });
   const ORDERS = [[0, 1, 2, 3], [3, 2, 1, 0], [1, 3, 0, 2], [2, 0, 3, 1]];
   const inOrder = (by: number[]) => (all: string[]) => by.map((i) => all[i]!);

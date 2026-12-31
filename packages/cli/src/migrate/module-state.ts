@@ -226,16 +226,17 @@ export class ModuleState {
       else of.refs.push(n);
     }
   }
-  /** The functions, the classes and the enums of the app that `e` may give, and that no call makes; `open`: it may give another, which is not seen. */
-  private carriers(e: ts.Expression, seen: readonly ts.Node[] = []): { all: ts.Node[]; open?: ts.Expression | undefined } {
+  /** The functions, the classes and the enums of the app that `e` may give, and that no call makes; `open`: it may give another, which is not seen. (`met`: how deep each was asked. Asked again as deep, or deeper, it says nothing new.) */
+  private carriers(e: ts.Expression, depth = 0, met = new Map<ts.Node, number>()): { all: ts.Node[]; open?: ts.Expression | undefined } {
     const x = skipOuter(e);
     const none = { all: [] };
-    if (seen.includes(x) || seen.length > 12) return none;
+    if (depth > 12 || (met.get(x) ?? Infinity) <= depth) return none;
+    met.set(x, depth);
     const t = this.a.checker.getTypeAtLocation(x);
     const isFn = this.parts(t).some((y) => y.getCallSignatures().length + y.getConstructSignatures().length > 0);
     const isOpen = !!(t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown));
     const some = (xs: readonly (ts.Expression | null | undefined)[]): { all: ts.Node[]; open?: ts.Expression | undefined } => {
-      const of = xs.flatMap((y) => (y ? [this.carriers(y, [...seen, x])] : []));
+      const of = xs.flatMap((y) => (y ? [this.carriers(y, depth + 1, met)] : []));
       return { all: [...new Set(of.flatMap((y) => y.all))], open: of.find((y) => y.open)?.open };
     };
     const ofCall = (d: ts.Node): boolean => ((f) => !!f && !this.isCalledAtLoad(f))(fnOf(d));
@@ -972,14 +973,14 @@ export class ModuleState {
     return all ? all.every((y) => this.isData(y)) : this.isData(x);
   }
   /** What may be under `key` in what `e` gives, an object that a literal of the app makes, by each call where it is a parameter. */
-  private partsOf(e: ts.Expression, key: string, depth = 0): readonly ts.Expression[] | undefined {
+  private partsOf(e: ts.Expression, key: string, depth = 0, known = new Map<ts.Node, { depth: number; parts: readonly ts.Expression[] }>()): readonly ts.Expression[] | undefined {
     const x = skipOuter(e);
     if (depth > 12) return undefined;
     if (ts.isObjectLiteralExpression(x)) {
       let out: readonly ts.Expression[] | undefined = [];
       for (const p of x.properties) {
         if (ts.isSpreadAssignment(p)) {
-          const more: readonly ts.Expression[] | undefined = this.partsOf(p.expression, key, depth + 1);
+          const more: readonly ts.Expression[] | undefined = this.partsOf(p.expression, key, depth + 1, known);
           out = out && more && [...out, ...more];
         } else if (keyOf(p.name) === undefined) return undefined;
         else if (keyOf(p.name) === key) out = ts.isPropertyAssignment(p) ? [p.initializer] : ts.isShorthandPropertyAssignment(p) ? [p.name] : undefined;
@@ -988,11 +989,21 @@ export class ModuleState {
     }
     const d = ts.isIdentifier(x) ? this.a.declOf(x) : undefined;
     if (!d || !this.a.inProject(d) || this.a.references.isWritten(d)) return undefined;
-    if (ts.isVariableDeclaration(d)) return d.initializer && ts.isIdentifier(d.name) ? this.partsOf(d.initializer, key, depth + 1) : undefined;
+    if (ts.isVariableDeclaration(d)) return d.initializer && ts.isIdentifier(d.name) ? this.partsOf(d.initializer, key, depth + 1, known) : undefined;
     const i = ts.isParameter(d) && isFnNode(d.parent) && !d.dotDotDotToken && !d.initializer ? paramsOf(d.parent).indexOf(d) : -1;
     const calls = i < 0 ? undefined : this.callsOf(d.parent as FnNode);
-    const all = calls?.map((c) => (c.arguments[i] && !c.arguments.slice(0, i + 1).some(ts.isSpreadElement) ? this.partsOf(c.arguments[i], key, depth + 1) : undefined));
-    return all?.length && all.every((y) => y) ? all.flatMap((y) => y!) : undefined;
+    if (!calls?.length) return undefined;
+    // (One that is not known is enough, and what was found from further down holds here: functions that hand it round have many ways through them.)
+    const hit = known.get(d);
+    if (hit && hit.depth >= depth) return hit.parts;
+    const all = new Set<ts.Expression>();
+    for (const c of calls) {
+      const parts = c.arguments[i] && !c.arguments.slice(0, i + 1).some(ts.isSpreadElement) ? this.partsOf(c.arguments[i], key, depth + 1, known) : undefined;
+      if (!parts) return undefined;
+      for (const y of parts) all.add(y);
+    }
+    known.set(d, { depth, parts: [...all] });
+    return [...all];
   }
   /** Whether what `e` gives is an object that a literal of the app makes, by each call where it is a parameter, without an accessor. */
   private isLiteral(e: ts.Expression, depth = 0): boolean {

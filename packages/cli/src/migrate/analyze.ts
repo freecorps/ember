@@ -139,6 +139,15 @@ export type Klass = {
 };
 /** Why a function that only hashes stays as it is, and the root of that (`Analysis.hashStays`). */
 type HashStays = { why: string; root: NonNullable<Klass["root"]> };
+/** How often `Analysis.hashStays` looks at functions again for one question, before it takes what they said last. */
+const MOST_AGAIN = 1_000;
+/**
+ * Of a function that `Analysis.handsOn` looks at: what it asked that is in a circle or leads into one, whether that is all of it, and whether what was
+ * left out can only add what is handed on.
+ */
+type Way = { met: Set<unknown>; isWhole: boolean; isSure: boolean };
+type Answers = { handed: Map<FnNode, { out: Klass | undefined; met: ReadonlySet<unknown> }>; nothing: Set<FnNode> };
+const newAnswers = (): [Answers, Answers] => [{ handed: new Map(), nothing: new Set() }, { handed: new Map(), nothing: new Set() }];
 
 export const isFnNode = (n: ts.Node): n is FnNode =>
   ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isArrowFunction(n) || ts.isMethodDeclaration(n);
@@ -550,8 +559,12 @@ export class Analysis {
   symbolOf(n: ts.Node): ts.Symbol | undefined {
     // `{ x }`: the value, not the property, also when it is asked of the name.
     const p = ts.isIdentifier(n) && n.parent && ts.isShorthandPropertyAssignment(n.parent) && n.parent.name === n ? n.parent : n;
-    return ts.isShorthandPropertyAssignment(p) ? this.checker.getShorthandAssignmentValueSymbol(p) : this.checker.getSymbolAtLocation(p);
+    if (this.symbols.has(p)) return this.symbols.get(p);
+    const s = ts.isShorthandPropertyAssignment(p) ? this.checker.getShorthandAssignmentValueSymbol(p) : this.checker.getSymbolAtLocation(p);
+    this.symbols.set(p, s);
+    return s;
   }
+  private readonly symbols = new Map<ts.Node, ts.Symbol | undefined>();
   /** The declaration a name refers to, through imports (undefined when it does not resolve). */
   declOf(n: ts.Node): ts.Declaration | undefined {
     if (this.decls.has(n)) return this.decls.get(n);
@@ -2152,13 +2165,26 @@ export class Analysis {
    * (`const sign = (loan: string) => hash(loan)`), when the same is so of each use of that one: else, the use of that one is given.
    */
   asPromise(fn: FnNode): ts.Identifier | null | undefined {
-    if (this.asking.has(fn)) return undefined; // (one that calls itself)
+    if (this.asking.has(fn) || this.noUse.has(fn)) return undefined; // (one that calls itself)
+    const isFirst = !this.asking.size;
+    if (isFirst) this.noUseYet.clear();
     this.asking.add(fn);
     const use = this.useAsPromise(fn);
     this.asking.delete(fn);
+    if (use === undefined) {
+      this.noUse.add(fn);
+      this.noUseYet.add(fn);
+    } else if (isFirst) for (const f of this.noUseYet) this.noUse.delete(f);
     return use;
   }
   private readonly asking = new Set<FnNode>();
+  /**
+   * Those of which `asPromise` found no such use. One that was found in a circle rests on those that were asked then, above it: a use of one of them
+   * ends the whole question, so it holds as long as that goes on, and for good when the first one that was asked has none either. Else those that
+   * were found on the way (`noUseYet`) are asked again.
+   */
+  private readonly noUse = new Set<FnNode>();
+  private readonly noUseYet = new Set<FnNode>();
   /** The functions that are not `async` and give back the Promise of one that `asPromise` was asked of. */
   private readonly givesBack = new Set<FnNode>();
   /** Of each function, those that give back its Promise and may be synchronous with it. */
@@ -2669,7 +2695,10 @@ export class Analysis {
     // Promise there is always truthy in Convex and a document or null once synchronous, so the result would change.
     const field = ts.isPropertyAccessExpression(e) ? this.caches.readBy(e) : undefined;
     if (field) return this.caches.klass(field, this.home);
-    if (ts.isConditionalExpression(e)) return join(this.classify(e.whenTrue, depth + 1), this.classify(e.whenFalse, depth + 1));
+    if (ts.isConditionalExpression(e)) {
+      const one = this.classify(e.whenTrue, depth + 1);
+      return one.k === "promise" ? one : join(one, one.k === "unknown" ? this.besideUnknown(e.whenFalse, depth + 1) : this.classify(e.whenFalse, depth + 1));
+    }
     if (ts.isBinaryExpression(e) && LOGICAL.has(e.operatorToken.kind)) {
       const left = this.classify(e.left, depth + 1);
       // (A slot, or an entry of a cache, that may be empty: `cache.get(key) ?? load(key)`, rewritten to ask for that.)
@@ -2730,7 +2759,10 @@ export class Analysis {
       if (k.k !== "promise") return k;
       // `const rule = RULES[kind]; await rule.open(input)`: each function that the records hold there.
       const fns = this.runsAt(callee);
-      if (fns) return fns.map((g) => this.callOf(g, e, depth) ?? this.inLoader(g) ?? this.neverWaits(g, k)).reduce(join);
+      if (fns) {
+        const of = (g: FnNode): Klass => this.callOf(g, e, depth) ?? this.inLoader(g) ?? this.neverWaits(g, k);
+        return fns.slice(1).reduce((all, g) => (all.k === "promise" ? all : join(all, all.k === "unknown" ? this.unasked(e, () => of(g)) : of(g))), of(fns[0]!));
+      }
       return (this.typeless ? undefined : this.inField(e)) ?? this.unfollowed(e, k);
     }
     if (ts.isNewExpression(e) && ts.isIdentifier(e.expression) && e.expression.text === "Promise") return { k: "promise", why: "`new Promise` (only an action can wait on it)", io: true, root: { kind: "new-promise", at: e } };
@@ -2743,6 +2775,27 @@ export class Analysis {
     const k = this.byType(e);
     return k.k === "promise" && !this.typeless ? (this.inField(e) ?? k) : k;
   }
+  /**
+   * The same of what is beside something `unknown`, where only a Promise says more: so nobody asks what is handed on by the functions that it calls
+   * (`handsOn`), which is never a Promise. Without this, one unknown call in a circle of functions is looked for again at each branch.
+   */
+  private besideUnknown(e: ts.Expression, depth: number): Klass {
+    const x = skipOuter(e);
+    if (ts.isConditionalExpression(x) && depth <= 12) return join(this.besideUnknown(x.whenTrue, depth + 1), this.besideUnknown(x.whenFalse, depth + 1));
+    const k = ts.isCallExpression(x) ? this.unasked(x, () => this.classify(x, depth)) : undefined;
+    // (A Promise that is found after that is one only when nothing is handed on.)
+    return k && k.k !== "promise" ? k : this.classify(e, depth);
+  }
+  private notAsked: ts.CallExpression | undefined;
+  private unasked(call: ts.CallExpression, run: () => Klass): Klass {
+    const { notAsked } = this;
+    this.notAsked = call;
+    try {
+      return run();
+    } finally {
+      this.notAsked = notAsked;
+    }
+  }
   /** The function whose reasons are being asked for (`ownBlocks`). */
   private home: FnNode | undefined;
   private readonly inLet = new Set<ts.VariableDeclaration>();
@@ -2751,6 +2804,7 @@ export class Analysis {
     const d = this.declOf(e);
     if (!d || !ts.isVariableDeclaration(d) || !this.inProject(d) || !ts.isVariableDeclarationList(d.parent)) return undefined;
     if (!fnOf(d)) return this.byType(e).k !== "promise" ? undefined : { k: "promise", why: `\`${e.text}\` (${this.where(d)}), a Promise kept at module level: ${MODULE_WHY}`, root: { kind: "promise-cache", at: d } };
+    this.way.met.add(d);
     if (this.inLet.has(d)) return { k: "sync" }; // `p = p ?? load()`: what the other values are
     const values = this.held.assigned(d);
     if (!values?.length) return undefined;
@@ -2828,10 +2882,22 @@ export class Analysis {
   /** What a call of `f` is by what is known of `f`; undefined for a function that never waited (its type says). */
   private callOf(f: FnNode, e: ts.CallExpression, depth: number): Klass | undefined {
     const c = this.candidateOf(f);
-    if (c) return this.sync.has(f) ? ((c.mixed && this.callbacksBlock(e, c, depth)) ?? this.ofLoader(c) ?? this.handsOn(f) ?? { k: "sync" }) : { k: "promise", why: this.cascadeWhat(c), io: c.blockers.some((b) => b.io), via: c };
+    if (c) return this.sync.has(f) ? ((c.mixed && this.callbacksBlock(e, c, depth)) ?? this.ofLoader(c) ?? (this.notAsked === e ? undefined : this.handsOn(f)) ?? { k: "sync" }) : { k: "promise", why: this.cascadeWhat(c), io: c.blockers.some((b) => b.io), via: c };
     const isKnown = isAsync(f) || promiseReturn(f) || !!this.candidates.get(f)?.callbacks;
     const hash = isKnown ? undefined : this.hashStays(f);
-    return isKnown || hash ? { k: "promise", why: this.asyncFnWhat(f, hash), root: { kind: "async-function", at: e, decl: f } } : undefined;
+    if (!isKnown && !hash) return undefined;
+    const root = { kind: "async-function", at: e, decl: f } as const;
+    if (!this.asked.size && !this.handing.size) return { k: "promise", why: this.asyncFnWhat(f, hash), root };
+    // (`hashStays` passes over most of these by their root alone, and `handsOn` over all. To say why is to ask `hashStays` of that one too: only when it is read.)
+    let why: string | undefined;
+    const say = (): string => (why ??= this.asyncFnWhat(f, hash));
+    return {
+      k: "promise",
+      get why() {
+        return say();
+      },
+      root,
+    };
   }
   /**
    * What keeps from being synchronous what a function gives that runs what it is given: `io()` of `const io = once(() => fetch(url))`.
@@ -2853,6 +2919,7 @@ export class Analysis {
   private loadsOf(by: Candidate): Klass | undefined {
     const hit = this.loads.get(by);
     if (hit !== undefined) return hit ?? undefined;
+    this.way.met.add(by);
     // (A load that calls what the same loader gave: any other load that stays a Promise is found where it is given.)
     if (this.loading.has(by)) return void (this.isLoadCut = true);
     this.loading.add(by);
@@ -2912,19 +2979,72 @@ export class Analysis {
   }
 
   private readonly handing = new Set<FnNode>();
-  /** What a function that never was async gives of a call of no known function: who waits on it, waits on that. */
+  /**
+   * What a function that never was async gives of a call of no known function: who waits on it, waits on that. One that is looked at now, above it or
+   * itself, counts as `undefined`, so in a circle the answer depends on the way there. It is taken again, while one question goes on, only where
+   * asking again would give the same:
+   * - `handed`: what was found without one that is looked at now. It keeps those that a circle leads through (`met`), as `hashStaysIn` does.
+   * - `nothing`: one that hands on nothing, but for what those above it may, which were left out. Those are still looked at, or hand on nothing either:
+   *   what one hands on goes to all that wait for it, and ends the question. Where it does not (`x ? of(x) : fetch(x)` is a Promise whatever `of` hands
+   *   on), somebody is asked after something was found (`hands`), and all these are forgotten.
+   */
   private handsOn(f: FnNode): Klass | undefined {
-    if (isAsync(f) || this.typeless || this.handing.has(f)) return undefined;
+    if (isAsync(f) || this.typeless) return undefined;
+    const above = this.way;
+    if (this.handing.has(f)) {
+      above.met.add(f);
+      return undefined;
+    }
+    if (!this.handing.size) this.answers = newAnswers();
+    else if (this.hands !== this.handsBefore) for (const x of this.answers) x.nothing.clear();
+    const found = (this.handsBefore = this.hands);
+    // (What a `let` waits on is asked in another way below another `let`: `waitsOn`.)
+    const { handed, nothing } = this.answers[this.inLet.size ? 1 : 0];
+    const before = handed.get(f);
+    if (before && ![...before.met].some((x) => this.isLookedAt(x))) {
+      for (const x of before.met) above.met.add(x);
+      if (before.out) this.hands++;
+      return before.out;
+    }
+    if (nothing.has(f)) {
+      above.isWhole = false;
+      return undefined;
+    }
+    const own: Way = { met: new Set(), isWhole: true, isSure: true };
+    this.way = own;
     this.handing.add(f);
+    let out: Klass | undefined;
     try {
       for (const r of this.returnsOf(f)) {
         const k = r && this.classify(r);
-        if (k && k.k === "unknown" && this.callsUnknown(k.root?.at)) return k;
+        if (k && k.k === "unknown" && this.callsUnknown(k.root?.at)) out = k;
+        if (out) break;
       }
-      return undefined;
     } finally {
       this.handing.delete(f);
+      this.way = above;
     }
+    if (out) this.hands++;
+    else if (this.hands !== found) own.isSure = false;
+    if (own.met.size) own.met.add(f);
+    if (own.isWhole && ![...own.met].some((x) => this.isLookedAt(x))) handed.set(f, { out, met: own.met });
+    else if (!out && own.isSure && ![...own.met].some((x) => this.isValueLookedAt(x))) nothing.add(f);
+    for (const x of own.met) above.met.add(x);
+    above.isWhole &&= own.isWhole;
+    above.isSure &&= own.isSure;
+    return out;
+  }
+  private answers = newAnswers();
+  /** How often something was found to be handed on, so far and when `nothing` was last known to hold. */
+  private hands = 0;
+  private handsBefore = 0;
+  private way: Way = { met: new Set(), isWhole: true, isSure: true };
+  private isLookedAt(x: unknown): boolean {
+    return this.handing.has(x as FnNode) || this.isValueLookedAt(x);
+  }
+  /** The same of what is no function. What such a one holds is not counted in `hands`, so nothing in `nothing` may rest on it. */
+  private isValueLookedAt(x: unknown): boolean {
+    return this.inLet.has(x as ts.VariableDeclaration) || this.following.has(x as ts.VariableDeclaration) || this.loading.has(x as Candidate);
   }
 
   // ------------------------------------------------------------------------------------------ WebCrypto
@@ -3439,6 +3559,7 @@ export class Analysis {
       if (init) {
         // Not only what the const starts as: every value added to it later is an element too.
         const d = this.declOf(e) as ts.VariableDeclaration;
+        this.way.met.add(d);
         if (this.following.has(d)) return []; // `ps.push(...ps)`: its elements are being checked already
         this.following.add(d);
         try {
@@ -3586,6 +3707,11 @@ export class Analysis {
     // (Asked anew each time: the answer changes with what is synchronous so far.)
     if (!this.asked.size) {
       this.settled.clear();
+      if (this.triedAgain > MOST_AGAIN) for (const g of this.tried.keys()) this.tangled.add(g);
+      if (this.triedFor !== this.sync.size) this.tried.clear();
+      else for (const g of this.tried.keys()) if (!this.tangled.has(g)) this.tried.delete(g);
+      this.triedFor = this.sync.size;
+      this.triedAgain = 0;
       this.circle = { met: new Set(), isWhole: true };
     }
     const { known } = this;
@@ -3602,22 +3728,31 @@ export class Analysis {
    * - `known`, only among functions that await each other: one `undefined` is that of all that wait for it. One that is looked at on one way and not on
    *   the other leads here, where this one is looked at, so it says `undefined` on both. But what was asked on the way there is not what would be
    *   asked now, so nothing that takes such an answer is `settled` (`isWhole`).
+   * - `tried`, in a circle that was gone through `MOST_AGAIN` times for one question: from there on, what each of it said last. The reason may be another
+   *   one than on this way, and one that said nothing counts as one that stays.
    */
   private hashStaysIn(f: FnNode): HashStays | undefined {
     const above = this.circle;
     if (this.asked.has(f)) {
       above.met.add(f);
+      this.way.isWhole = this.way.isSure = false;
       return undefined;
     }
     const isOpen = (g: FnNode): boolean => this.asked.has(g);
     const before = this.settled.get(f);
     if (before && ![...before.met].some(isOpen)) {
       for (const g of before.met) above.met.add(g);
+      if (before.met.size) this.way.isWhole = this.way.isSure = false;
       return before.out;
     }
     if (this.known.has(f)) {
       above.isWhole = false;
+      this.way.isWhole = this.way.isSure = false;
       return this.known.get(f);
+    }
+    if (this.asked.size && this.tried.has(f) && (this.tangled.has(f) || ++this.triedAgain > MOST_AGAIN)) {
+      above.isWhole = this.way.isWhole = this.way.isSure = false;
+      return this.tried.get(f) ?? { why: "is one of many functions that call each other, too many to follow each way through them", root: { kind: "async-function", at: f, decl: f } };
     }
     const own = { met: new Set<FnNode>(), isWhole: true };
     this.circle = own;
@@ -3628,6 +3763,7 @@ export class Analysis {
     if (own.met.size) own.met.add(f);
     if (own.isWhole && ![...own.met].some(isOpen)) this.settled.set(f, { out, met: own.met });
     this.known.set(f, out);
+    this.tried.set(f, out);
     for (const g of own.met) above.met.add(g);
     above.isWhole &&= own.isWhole;
     return out;
@@ -3638,6 +3774,11 @@ export class Analysis {
   private circle = { met: new Set<FnNode>(), isWhole: true };
   private readonly settled = new Map<FnNode, { out: HashStays | undefined; met: ReadonlySet<FnNode> }>();
   private known = new Map<FnNode, HashStays | undefined>();
+  private readonly tried = new Map<FnNode, HashStays | undefined>();
+  private triedAgain = 0;
+  /** How many functions were synchronous when that was said: of those in `tangled` it is kept as long. */
+  private triedFor = -1;
+  private readonly tangled = new Set<FnNode>();
   private stays(f: FnNode): HashStays | undefined {
     const c = this.candidates.get(f);
     if (!(isAsync(f) || this.givesBack.has(f)) || this.takesAction(f)) return undefined;
@@ -3706,6 +3847,22 @@ export class Analysis {
    * what the others wait on is not looked at.
    */
   ownBlocks(fn: FnNode, until?: (block: { klass: Klass }) => boolean): Array<{ node: ts.Node; klass: Klass; verb: string }> {
+    if (!this.handing.size) return this.blocksOf(fn, until);
+    // (Asked while `handsOn` goes on: what is found here becomes another answer there, so nothing is kept from one for the other.)
+    const { answers, way } = this;
+    const own: Way = { met: new Set(), isWhole: true, isSure: true };
+    this.answers = newAnswers();
+    this.way = own;
+    try {
+      return this.blocksOf(fn, until);
+    } finally {
+      Object.assign(this, { answers, way });
+      for (const x of own.met) way.met.add(x);
+      way.isWhole &&= own.isWhole;
+      way.isSure &&= own.isSure && own.isWhole && ![...own.met].some((x) => this.isLookedAt(x));
+    }
+  }
+  private blocksOf(fn: FnNode, until?: (block: { klass: Klass }) => boolean): Array<{ node: ts.Node; klass: Klass; verb: string }> {
     const out: Array<{ node: ts.Node; klass: Klass; verb: string }> = [];
     const { home } = this; // (what a call of another is may ask this of that one)
     this.home = fn;
@@ -4560,12 +4717,12 @@ export class Analysis {
     const is = this.settleKlass(n, 0);
     return is && is.k !== "sync" && is.why ? { why: is.why } : undefined;
   }
-  /** Whether what this names or calls gave a Promise, and gives the value once the functions in `sync` are synchronous. */
-  private isValueNow(e: ts.Expression, depth = 0): boolean {
+  /** Whether what this names or calls gave a Promise, and gives the value once the functions in `sync` are synchronous. (`seen`: the functions that were asked: they may give back each other's.) */
+  private isValueNow(e: ts.Expression, depth = 0, seen = new Set<FnNode>()): boolean {
     const x = skipOuter(e);
     if (ts.isIdentifier(x)) {
       const init = depth < 8 ? this.constInit(x) : undefined;
-      return !!init && this.isValueNow(init, depth + 1);
+      return !!init && this.isValueNow(init, depth + 1, seen);
     }
     if (!ts.isCallExpression(x) || this.promiseStatic(x) || isSettle(x)) return false;
     if (this.isSyncCtxCall(x) || this.isQueryTerminal(x) || this.components.turnCtx(x)) {
@@ -4575,7 +4732,8 @@ export class Analysis {
     }
     const f = this.functionOf(x.expression);
     const c = f && this.candidates.get(f);
-    return !!c && !c.mixed && this.converts(c) && (isAsync(f) || this.returnsOf(f).some((r) => !!r && this.isValueNow(r, depth + 1)));
+    if (!c || c.mixed || !this.converts(c)) return false;
+    return isAsync(f) || (!seen.has(f) && !!seen.add(f) && this.returnsOf(f).some((r) => !!r && this.isValueNow(r, 0, seen)));
   }
 
   /** Whether a function around `c` stays async for a reason that is not in it: `c` could not change anyway. */
