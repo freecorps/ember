@@ -1434,7 +1434,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       } finally {
         clearTimeout(timer);
       }
-      const skipped = transaction(() => bootIdFloors(sql, this.options, triggersCurrent(sql, idFloorDDL(this.options)), field));
+      const skipped = transaction(() => bootIdFloors(sql, this.options, triggersCurrent(sql, idFloorDDL(this.options)), field, Date.now()));
       if (skipped) console.warn("ember: auth: this object may have been restored to an earlier time, so its integer ids go on after a gap: none that was given since is given again");
     }
 

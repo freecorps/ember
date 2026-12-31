@@ -4,14 +4,17 @@
  */
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import type { AuthCommandIn, AuthCommandOut } from "../../src/commands.ts";
-import { GAP, GAP_MANY, ID_FLOOR_TABLE } from "../../src/id-floor.ts";
+import { GAP, GAP_MANY, ID_FLOOR_TABLE, idFloorDDL, LEAST_MS, RATE, RATE_MANY } from "../../src/id-floor.ts";
 import type { AuthRpc, DeferredAuthClass } from "../../src/worker.ts";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { bootIdFloorsBefore1145 } from "../node/id-floor-before-1145.ts";
 import { ORIGIN, password, rnd } from "./helpers.ts";
 import { generations, serialInit, tenantOne, tenantSerial } from "./worker.ts";
 
 type Row = Record<string, unknown>;
 const NAME = "auth";
+/** One step up, less than a minute after the last (#1145). */
+const SHORT = (LEAST_MS / 1_000) * RATE;
 const stub = () => env.AUTH_TENANT_SERIAL.get(env.AUTH_TENANT_SERIAL.idFromName(NAME));
 const sql = (q: string, ...args: SqlStorageValue[]) => runInDurableObject(stub(), (_i, s) => s.storage.sql.exec(q, ...args).toArray() as Row[]);
 /** The object starts again; `boot`: its boot is over. */
@@ -171,13 +174,47 @@ it("a restore: the ids given since are not given again, and a start without one 
   // The same time again: not the ids given since the first restore either.
   await restore(at, "00000003");
   expect([await organization(owner.token), (await person()).id]).toEqual([next + GAP, nextUser.id + GAP]);
-  // It cannot be read, where it could: once. Read again, and still the same: none.
-  for (const [g, skipped] of [[null, GAP], [null, 0], ["00000003", 0], ["00000004", GAP]] as const) {
+  // It cannot be read, where it could: once. Read again, and still the same: none. One step up from there: by the time.
+  for (const [g, skipped] of [[null, GAP], [null, 0], ["00000003", 0], ["00000004", SHORT]] as const) {
     const before = (await person()).id;
     generations.set(NAME, g);
     await restart();
     expect([g, (await person()).id - before - 1]).toEqual([g, skipped]);
   }
+});
+
+it("a start a step up skips what the object can have made since the last one; a rollback takes whole gaps, as this version does after it", async () => {
+  const floors = async () => Object.fromEntries((await sql(`SELECT "model", "id", "at", "skipped" FROM "${ID_FLOOR_TABLE}" WHERE "model" IN ('user', 'session')`)).map((r) => [r.model, r])) as Record<string, Row>;
+  const kept = async () => JSON.parse(String((await sql(`SELECT "value" FROM "_ember_auth_meta" WHERE "key" = 'id_floor'`))[0]!.value)) as { field: string; steps: number; time?: number };
+  const field = (n: number) => n.toString(16).padStart(8, "0");
+  const { steps, field: was, time } = await kept();
+  const from = Number.parseInt(was, 16);
+  const before = await floors();
+  // An hour asleep.
+  await sql(`UPDATE "_ember_auth_meta" SET "value" = json_set("value", '$.time', ?) WHERE "key" = 'id_floor'`, time! - 3_600_000);
+  generations.set(NAME, field(from + 1));
+  await restart();
+  const after = await floors();
+  for (const [model, rate] of [["user", RATE], ["session", RATE_MANY]] as const) {
+    const skipped = Number(after[model]!.skipped) - Number(before[model]!.skipped);
+    // By the object's own clock: an hour, and the time that this test has taken.
+    expect([model, skipped >= 3_600 * rate, skipped < 3_900 * rate, after[model]!.at]).toEqual([model, true, true, steps + 1]);
+  }
+  // The version before, on this object's own SQL, as its boot: a step, and the trigger takes it to the line.
+  await runInDurableObject(stub(), async (i, s) => {
+    const { options } = i as unknown as { options: Parameters<typeof idFloorDDL>[0] };
+    s.storage.transactionSync(() => bootIdFloorsBefore1145(s.storage.sql, options, true, field(from + 2)));
+  });
+  const line = (n: number) => ({ user: n * GAP, session: n * GAP_MANY });
+  const skippedNow = async () => Object.fromEntries(Object.entries(await floors()).map(([m, r]) => [m, r!.skipped]));
+  expect([await skippedNow(), await kept()]).toEqual([line(steps + 2), { field: field(from + 2), steps: steps + 2 }]);
+  const rolledBack = Number((await floors()).user!.id);
+  expect(rolledBack).toBeGreaterThanOrEqual(Number(after.user!.id) + GAP);
+  // This one again, a step up: it has no time to go by.
+  generations.set(NAME, field(from + 3));
+  await restart();
+  expect(await skippedNow()).toEqual(line(steps + 3));
+  expect((await person()).id).toBeGreaterThan(rolledBack + GAP);
 });
 
 describe("what a plugin creates and deletes in its `init`, which runs before the boot is over", () => {
@@ -222,7 +259,7 @@ describe("what a plugin creates and deletes in its `init`, which runs before the
     await o.run((sql) => sql.exec(`DELETE FROM "user" WHERE "id" = 8`));
     expect(await start()).toEqual([9, 10]);
     generations.set(`init-floor-${first}`, "00000001");
-    expect(await start()).toEqual([11 + GAP, 12 + GAP]);
+    expect(await start()).toEqual([11 + SHORT, 12 + SHORT]);
     expect(await o.start(false)).toEqual([]);
   });
 

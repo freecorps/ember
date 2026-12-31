@@ -102,6 +102,7 @@
     "bench:refresh-prune": "vitest run -c bench/vitest.workerd.config.ts",
     "bench:test-harness": "AUTH_BENCH=bench/test-harness.ts vitest run -c bench/vitest.config.ts --reporter=default",
     "bench:org-full": "AUTH_BENCH=bench/org-full.ts vitest run -c bench/vitest.workerd.config.ts",
+    "bench:id-rate": "AUTH_BENCH=bench/id-rate.ts AUTH_BENCH_APP=plugins vitest run -c bench/vitest.workerd.config.ts",
     "bench:org-delete": "AUTH_BENCH=bench/org-delete.ts vitest run -c bench/vitest.config.ts",
     "test:model:directory": "bun test/directory-model/job.ts"
   },

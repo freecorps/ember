@@ -746,14 +746,22 @@ export default defineConfig({ test: { server: { deps: { inline: [/better-auth/, 
 - **An integer id is never given twice** (`advanced.database.generateId: "serial"`), not even the newest one once its row
   is deleted, so ids can have gaps. What Ember does not know: on an `Auth` object from before this version, an id whose
   row was deleted then and that nothing in the object names any more; and a row that your own SQL replaces (`REPLACE`).
-  After a restore of the object to an earlier time the ids go on after a gap: 16.7 million (2^24), and 4.3 billion (2^32)
-  for sessions and verifications, or a multiple of it. Ember sees a restore by a change of the object's bookmark, which
-  Cloudflare does not document as a mark of one. It also changes without one, with the same gap, at nearly every start
-  after 80 s or more without a call: 2 to 14 times an hour on one object in production. After 128 such starts the ids are
-  above 2^31, those of sessions and verifications after one: do not keep these ids in a 32-bit column. A bookmark that cannot be read, or does not come within 2 s,
-  counts as a restore too, once until it can be read again. Text ids, the default, are not affected.
-  **Before the upgrade of an app with integer ids**, check the columns and the code that keep one in 32 bits: at the first
-  start after it, the ids can go up by a large number at once (a bookmark's field above 100 is some 2 billion).
+  After a restore of the object to an earlier time the ids go on after a gap. Ember sees a restore by a change of the
+  object's bookmark, which Cloudflare does not document as a mark of one, and which also changes without one, at nearly
+  every start after 80 s or more without a call. So there are two gaps:
+  - **By the time**, at such a start: 1,000 ids for each second since the last change (4,000 for sessions and
+    verifications), at least a minute's and at most a whole gap. One object creates fewer than that. However many the
+    starts are, that is up to 86 million ids a day, and 2^31 after some 25 days (6 for sessions and verifications).
+  - **A whole gap**, 16.7 million (2^24), and 4.3 billion (2^32) for sessions and verifications, for each change since the
+    first, when the time does not say enough: after a restore to before the last change, a clock that went back, a bookmark
+    that cannot be read or does not come within 2 s (once, until it can be read again), and the first change after a
+    rollback to a version that did not keep the time. Then the ids go up at once by all that the short gaps left out.
+
+  So do not keep these ids in a 32-bit column. Text ids, the default, are not affected. An id could still be given twice
+  after a restore that erases more rows than such a gap: a loop of your own code can create that many in a few seconds.
+  **Before the upgrade of an app with integer ids** from a version without this rule, check the columns and the code that
+  keep one in 32 bits: at the first start after it, the ids can go up by a large number at once (a bookmark's field above
+  100 is some 2 billion).
 - **An `Auth` object restored to an earlier time** (with Cloudflare's own point-in-time restore: Ember has no command for
   this object) sends every organization's shard its rows again, at its next start. Members who joined after that time leave
   the shard, and changes made since the restore arrive. Three things need you:
