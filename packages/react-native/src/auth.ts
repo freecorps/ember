@@ -238,10 +238,12 @@ export class EmberAuthClient {
   private state: AuthState = { status: "loading", user: null };
   private readonly listeners = new Set<() => void>();
   private readonly identityListeners = new Set<() => void>();
-  /** @internal The session that began last took the place of another user's, or of one whose user was not known yet (`bindEmberAuth`). */
-  otherPerson = false;
-  /** @internal How many times the session became another one, or none: whether a client that was not bound meanwhile missed one. */
+  /** @internal How many times the session became another one, or none (`bindEmberAuth`). */
   changes = 0;
+  /** @internal How many times somebody else signed in than the last one, or than one who was not known; sign-outs in between or not. */
+  people = 0;
+  /** Whose the last session was, once it is over. */
+  private last: { userId: string | undefined } | null = null;
   private readonly loaded: Promise<void>;
 
   constructor(private readonly opts: EmberAuthClientOptions) {
@@ -324,11 +326,15 @@ export class EmberAuthClient {
     const error = (x: AuthState) => (x.status === "loading" ? x.error?.message : undefined);
     const same = s.status === this.state.status && s.user === this.state.user && error(s) === error(this.state);
     if (!same) this.state = s;
+    const plain = same ? [] : [...this.listeners];
+    const identity = changed ? [...this.identityListeners] : [];
+    // At a sign-in a bound client goes first: it has to have left the user before when a plain listener asks it for something.
+    // At a sign-out the screen goes first, or what it shows gets the error of who is not signed in.
+    const [first, then] = s.status === "signedOut" ? [plain, identity] : [identity, plain];
     try {
-      // First: a bound client has to have left the user before when a plain listener asks it for something.
-      if (changed) for (const l of [...this.identityListeners]) l();
+      for (const l of first) l();
     } finally {
-      if (!same) for (const l of [...this.listeners]) l();
+      for (const l of then) l();
     }
   }
 
@@ -380,7 +386,8 @@ export class EmberAuthClient {
     if (jwt && token && this.sessionToken === token && !this.jwt && !this.jwtInFlight) this.jwt = this.arrived(jwt);
     if (changed) {
       this.changes++;
-      this.otherPerson = !!token && this.state.status === "signedIn" && (userBefore === undefined || userBefore !== user?.id);
+      if (this.state.status === "signedIn") this.last = { userId: userBefore };
+      if (token && this.last && (this.last.userId === undefined || this.last.userId !== user?.id)) this.people++;
     }
     this.setState(token ? { status: "signedIn", user } : { status: "signedOut", user: null }, changed);
   }
@@ -692,8 +699,11 @@ interface Binding {
   /** 0: none in place. */
   count: number;
   off: () => void;
-  /** Whom the client was left with when the last one went. */
-  left?: { changes: number; signedIn: boolean; userId: string | undefined };
+  /**
+   * What the client was last told: `changes` and `people` of then, and whether it was a sign-out (it has nobody's values,
+   * and no source to get any). A binding without `initial` tells it nothing of what it missed.
+   */
+  told: { changes: number; people: number; signedOut: boolean };
 }
 /** By client and auth client: binding the same pair twice shares one listener. */
 const bindings = new WeakMap<object, WeakMap<EmberAuthClient, Binding>>();
@@ -712,21 +722,23 @@ export function bindEmberAuth(client: Pick<EmberClient, "setAuth">, auth: EmberA
   let byAuth = bindings.get(client);
   if (!byAuth) bindings.set(client, (byAuth = new WeakMap()));
   let b = byAuth.get(auth);
-  if (!b) byAuth.set(auth, (b = { count: 0, off: () => undefined }));
-  const follow = (otherPerson: boolean) => (otherPerson ? client.setAuth(auth.fetchToken, { otherPerson: true }) : client.setAuth(auth.getState().status === "signedOut" ? undefined : auth.fetchToken));
-  if (opts.initial) {
-    const left = b.count === 0 && b.left?.changes !== auth.changes ? b.left : undefined;
-    if (!left) client.setAuth(auth.fetchToken);
-    else follow(left.signedIn && auth.getState().status === "signedIn" && (left.userId === undefined || left.userId !== auth.userId()));
-  }
-  if (b.count++ === 0) b.off = auth.onIdentityChange(() => follow(auth.otherPerson));
+  if (!b) byAuth.set(auth, (b = { count: 0, off: () => undefined, told: { changes: auth.changes, people: auth.people, signedOut: false } }));
   const mine = b;
+  const follow = () => {
+    const { told } = mine;
+    const { changes, people } = auth;
+    const signedOut = changes !== told.changes && auth.getState().status === "signedOut";
+    if (!signedOut && !told.signedOut && people !== told.people) client.setAuth(auth.fetchToken, { otherPerson: true });
+    else client.setAuth(signedOut ? undefined : auth.fetchToken);
+    mine.told = { changes, people, signedOut };
+  };
+  if (opts.initial) follow();
+  if (mine.count++ === 0) mine.off = auth.onIdentityChange(follow);
   let done = false;
   return () => {
     if (done) return;
     done = true;
     if (--mine.count > 0) return;
     mine.off();
-    mine.left = { changes: auth.changes, signedIn: auth.getState().status === "signedIn", userId: auth.userId() };
   };
 }

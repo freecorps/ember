@@ -47,10 +47,10 @@ export function ConvexBetterAuthProvider({
     }
   };
   const user = useRef(userId);
-  // Another user's session: what the client has of the one before goes now, not once the new token is here (#1122). Convex's
-  // `setAuth` cannot say it. (Only for another session: `userId` is a token's subject at first, which need not be the user's id.)
+  // Another user's session: what the client has of the one before goes with the next `setAuth`, not once the new token is here
+  // (#1122). (Only for another session: `userId` is a token's subject at first, which need not be the user's id.)
   const other = () => {
-    if (user.current && userId && user.current !== userId) (client as Partial<ConvexReactClient>).ember?.setAuth(() => new Promise(() => {}), { otherPerson: true });
+    if (user.current && userId && user.current !== userId) (client as Partial<ConvexReactClient>).otherPerson = true;
   };
   // (After `other`, which is below.)
   useEffect(() => void (user.current = userId));

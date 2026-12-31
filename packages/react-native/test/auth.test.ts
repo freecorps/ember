@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
+import { FUNCTION_SHARD, type FunctionReference } from "@freecorps/ember-client";
 import { FakeEmberServer } from "@freecorps/ember-client/testing";
-import { AuthError, bindEmberAuth, createEmberAuthClient, createEmberClient, isRateLimited, secureTokenStore, unsafeRef } from "../src/index.ts";
+import { AuthError, bindEmberAuth, createEmberAuthClient, createEmberClient, isRateLimited, secureTokenStore, unsafeRef, type EmberAuthClient } from "../src/index.ts";
 import { jwtPayload } from "../src/auth.ts";
 import { fakeSecureStore } from "./fakes.ts";
 
@@ -436,36 +437,111 @@ describe("races and bindings", () => {
     expect([told.mock.calls.length, first.getState().user?.id]).toEqual([1, "u2"]);
   });
 
-  it("bound again with `initial`: it is given what happened to the session meanwhile", async () => {
-    const { first: auth, show, hold, gate, ana, bob } = await anaOnScreen();
-    const { client, setAuth, shown, seen } = await show(auth, false);
-    const again = () => bindEmberAuth(client, auth, { initial: true });
-    again()();
-    // Nothing happened, and the same person signed in again: what is on the screen stays.
-    again()();
+  it("a sign-out reaches the screen before the client: what it shows gets no error of who is not signed in", async () => {
+    const { first: auth, show, bob } = await anaOnScreen();
+    const { client } = await show(auth);
+    // In the shard of whoever is signed in (`shard: { user: fromAuth("sub") }`).
+    const mine = { ...unsafeRef<"query">("users:me"), [FUNCTION_SHARD]: { kind: "user", fromClaim: "sub" } } as unknown as FunctionReference<"query", "public", Record<string, never>, string | null>;
+    const shown: unknown[] = [];
+    const off = client.subscribe(mine, {}, {}, (s) => shown.push(s.status === "error" ? s.error?.code : s.status === "loading" ? "loading" : s.value));
+    await vi.waitFor(() => expect(shown).toEqual(["u1"]));
+    const order: string[] = [];
+    auth.onIdentityChange(() => order.push(`session ${auth.getState().status}`));
+    auth.subscribe(() => {
+      order.push(`screen ${auth.getState().status}`);
+      if (auth.getState().status === "signedOut") off();
+    });
     await auth.signOut();
-    await auth.signInEmail(ana);
-    again()();
-    expect(setAuth.mock.calls).toEqual([[auth.fetchToken], [auth.fetchToken], [auth.fetchToken]]);
-    expect(shown).not.toContain("loading");
-    // Somebody else, also with a sign-out in between that the client did not hear of.
-    await auth.signOut();
-    const { id } = (await auth.signUpEmail(bob))!;
-    hold();
-    again()();
-    expect(setAuth).toHaveBeenLastCalledWith(auth.fetchToken, { otherPerson: true });
-    expect([shown.at(-1), seen()]).toEqual(["loading", []]);
-    gate.open();
-    await vi.waitFor(() => expect(shown.at(-1)).toBe(id));
-    // A sign-out.
-    await auth.signOut();
-    again()();
-    expect(setAuth).toHaveBeenLastCalledWith(undefined);
-    // From nobody to somebody is no other person.
-    await auth.signInEmail(ana);
-    again()();
-    expect(setAuth).toHaveBeenLastCalledWith(auth.fetchToken);
+    await auth.signUpEmail(bob);
+    expect(shown).toEqual(["u1"]);
+    expect(order).toEqual(["screen signedOut", "session signedOut", "session signedIn", "screen signedIn"]);
     await client.close();
+  });
+
+  describe("bound again with `initial`", () => {
+    /** What a client is told by one more binding. */
+    const again = (client: Parameters<typeof bindEmberAuth>[0] & { setAuth: { mock: { calls: unknown[][] } } }, auth: EmberAuthClient) => {
+      const before = client.setAuth.mock.calls.length;
+      bindEmberAuth(client, auth, { initial: true })();
+      const told = client.setAuth.mock.calls.slice(before);
+      expect(told).toHaveLength(1);
+      return told[0]![1] ? "somebody else" : told[0]![0] ? "a source" : "a sign-out";
+    };
+
+    it("nothing of the user before is shown", async () => {
+      const { first: auth, show, hold, gate, bob } = await anaOnScreen();
+      const { client, setAuth, shown, seen } = await show(auth, false);
+      bindEmberAuth(client, auth)();
+      await auth.signOut();
+      await auth.signUpEmail(bob);
+      hold();
+      bindEmberAuth(client, auth, { initial: true })();
+      expect(setAuth.mock.calls).toEqual([[auth.fetchToken, { otherPerson: true }]]);
+      expect([shown.at(-1), seen()]).toEqual(["loading", []]);
+      gate.open();
+      await vi.waitFor(() => expect(shown.at(-1)).toBe("u2"));
+      expect(shown).toEqual(["u1", "loading", "u2"]);
+      await client.close();
+    });
+
+    it("the client is told what it missed, and no more", async () => {
+      const { first: auth, ana, bob } = await anaOnScreen();
+      const client = { setAuth: vi.fn() };
+      expect(again(client, auth)).toBe("a source");
+      expect(again(client, auth)).toBe("a source");
+      await auth.signInEmail(ana);
+      expect(again(client, auth)).toBe("a source");
+      await auth.signOut();
+      await auth.signInEmail(ana);
+      expect(again(client, auth)).toBe("a source");
+      await auth.signUpEmail(bob);
+      expect(again(client, auth)).toBe("somebody else");
+      expect(again(client, auth)).toBe("a source");
+      // The client may have moved to Ana by its own source meanwhile.
+      await auth.signInEmail(ana);
+      await auth.signInEmail(bob);
+      expect(again(client, auth)).toBe("somebody else");
+      await auth.signOut();
+      expect(again(client, auth)).toBe("a sign-out");
+      // From nobody to somebody is no other person.
+      await auth.signInEmail(ana);
+      expect(again(client, auth)).toBe("a source");
+    });
+
+    it("a binding without it in between, which tells the client nothing, does not count", async () => {
+      const { first: auth, ana, bob } = await anaOnScreen();
+      const client = { setAuth: vi.fn() };
+      expect(again(client, auth)).toBe("a source");
+      await auth.signUpEmail(bob);
+      bindEmberAuth(client, auth)();
+      expect(client.setAuth).toHaveBeenCalledTimes(1);
+      expect(again(client, auth)).toBe("somebody else");
+      // Nor while such a one is in place, and the same person signs in again.
+      await auth.signInEmail(ana);
+      const off = bindEmberAuth(client, auth);
+      await auth.signInEmail(ana);
+      off();
+      expect(client.setAuth).toHaveBeenCalledTimes(3);
+      expect(client.setAuth).toHaveBeenLastCalledWith(auth.fetchToken, { otherPerson: true });
+    });
+
+    it("the first one was there before the store had answered, or while nobody was signed in and the client had the source", async () => {
+      const { make, ana, bob } = await anaOnScreen();
+      const loading = make(); // a restart
+      const client = { setAuth: vi.fn() };
+      expect([again(client, loading), loading.getState().status]).toEqual(["a source", "loading"]);
+      await loading.ready();
+      expect(loading.getState().status).toBe("signedIn");
+      await loading.signUpEmail(bob);
+      expect(again(client, loading)).toBe("somebody else");
+
+      await loading.signOut();
+      const other = { setAuth: vi.fn() };
+      bindEmberAuth(other, loading)();
+      await loading.signInEmail(ana);
+      await loading.signInEmail(bob);
+      expect(again(other, loading)).toBe("somebody else");
+    });
   });
 
   it("createEmberClient({ auth }) follows sign-in/out by itself until close(); a second binding of the pair adds no setAuth", async () => {
