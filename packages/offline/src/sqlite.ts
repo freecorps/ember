@@ -16,7 +16,8 @@
 // Cold start: `open()` reads only the main database (metadata, the pending queue, the shard list: what the client's
 // `hello` waits for); a shard's records are read when the store first needs that shard (`openShard`). A shard left
 // with nothing (no records, rows, log or pending mutation) after a commit that removed some has its database deleted
-// (`remove`, when the factory can delete; the file of `opfs-sahpool` goes back to the pool). New databases use
+// (`remove`, when the factory can delete; the file of `opfs-sahpool` goes back to the pool). `clear()` does so for a
+// shard with pending mutations too, and rewrites a file that stays (`scrub`): no text of its rows is left. New databases use
 // `auto_vacuum = INCREMENTAL`, with an `incremental_vacuum` every `VACUUM_EVERY` commits that freed pages. A database
 // created before keeps the mode it has (SQLite changes it only with a `VACUUM`): see contracts.md "Offline".
 
@@ -49,8 +50,8 @@ export interface SqliteStorageOptions extends OfflineOptions {
   /** Shard databases kept open at once (least recently used closed first). Default 8. */
   maxOpenShards?: number;
   /**
-   * Deletes a database by name: a shard left empty has its database removed, and `clear()` that of one it can neither open nor
-   * empty. Without it, both stay. Not for files that other connections of yours have open: one of them would go on
+   * Deletes a database by name: a shard left empty has its database removed, and `clear()` that of every shard, also of one it can
+   * neither open nor empty. Without it, they stay, and `clear()` writes each anew, without what was deleted. Not for files that other connections of yours have open: one of them would go on
    * with a file that is no longer there, and with what it held.
    */
   remove?: RemoveSqlite;
@@ -264,11 +265,12 @@ export class SqliteBackend implements OfflineBackend {
 
   /**
    * After a commit that removed something: a shard left with nothing (no records, log, rows, nor a pending mutation
-   * for it) has its database closed, unregistered and deleted (with `remove`; a driver that cannot be closed stays).
+   * for it) has its database closed, deleted and unregistered (with `remove`; a driver that cannot be closed stays).
    * Returns whether it went. Never throws: the commit before it is durable, and a cleanup that fails leaves the shard
-   * registered and on disk (reopened by its next use), never half gone.
+   * registered (its next use opens it, or a new one). `cleared`: also with a pending mutation, which is in the main database, and
+   * would only save the next use from making the file again.
    */
-  private removeIfEmpty(shard: string, s: ShardDb): boolean {
+  private removeIfEmpty(shard: string, s: ShardDb, cleared = false): boolean {
     const d = s.driver;
     const close = d.close?.bind(d);
     const dbName = this.known.get(shard);
@@ -277,7 +279,7 @@ export class SqliteBackend implements OfflineBackend {
       const hasRow = (sql: string) => d.exec(sql).rows.length > 0;
       if (hasRow(`SELECT 1 FROM "_ember_local_queries" LIMIT 1`) || hasRow(`SELECT 1 FROM "_ember_local_log" LIMIT 1`)) return false;
       for (const t of Object.keys(this.schema.manifest.tables)) if (hasRow(`SELECT 1 FROM "${t.replace(/"/g, '""')}" LIMIT 1`)) return false;
-      for (const r of this.db.exec(`SELECT "record" FROM "_ember_local_pending"`).rows) {
+      for (const r of cleared ? [] : this.db.exec(`SELECT "record" FROM "_ember_local_pending"`).rows) {
         if ((decodeJson(String(r.record)) as { shard?: unknown }).shard === shard) return false;
       }
     } catch {
@@ -291,20 +293,48 @@ export class SqliteBackend implements OfflineBackend {
     // Closed: whatever comes next, the next use opens it again.
     this.shards.delete(shard);
     this.prepared.delete(shard);
-    try {
-      this.db.exec(`DELETE FROM "_ember_local_shards" WHERE "shard" = ?`, shard);
-    } catch {
-      // Still registered (and on disk): it stays known, reopened under the same name.
-      return false;
-    }
-    this.known.delete(shard);
-    this.freed.delete(dbName);
+    // The file first, as in `discard`: one that stays is in the list still, and the next `clear()` finds it.
     try {
       this.removeDb(dbName);
     } catch {
-      // Left on disk: empty, and opened again under the same name if the shard comes back.
+      return false;
+    }
+    this.freed.delete(dbName);
+    try {
+      this.db.exec(`DELETE FROM "_ember_local_shards" WHERE "shard" = ?`, shard);
+      this.known.delete(shard);
+    } catch {
+      // Still registered: its next use makes a new file under the same name.
     }
     return true;
+  }
+
+  /**
+   * After `clear()`, where the file of a shard stays: SQLite overwrites nothing that it deletes, so the text of the rows is in
+   * the bytes of the file still. The full-text indexes are emptied (a deleted row leaves its words in them), then `VACUUM` writes the
+   * database anew, without its free pages, and the checkpoint cuts the WAL to nothing. It costs by what is left, which is
+   * nothing: 10 ms after 40,000 rows, and a few pages of the disk. (`secure_delete` instead makes the commit itself write more, so
+   * that `clear()` fails on a disk with less room, and leaves those words.) Never throws: the rows are gone from every query, and on a full disk, or with
+   * the file open elsewhere, the next `clear()` does it.
+   */
+  private scrub(shard: string): void {
+    const attempt = (f: () => unknown): void => {
+      try {
+        f();
+      } catch {
+        /* the rest may still work */
+      }
+    };
+    attempt(() => {
+      const { driver } = this.shard(shard);
+      const tables = driver.exec(`SELECT "name", "sql" FROM sqlite_master WHERE "type" = 'table' AND "sql" IS NOT NULL ORDER BY "name"`).rows.map((r) => ({ name: String(r.name), sql: String(r.sql) }));
+      const quoted = (name: string) => `"${name.replace(/"/g, '""')}"`;
+      // A table that left the schema with rows in it is kept by the migration.
+      for (const { name } of tables) if (!name.startsWith("_") && !name.includes("__") && !Object.hasOwn(this.schema.manifest.tables, name)) attempt(() => driver.exec(`DELETE FROM ${quoted(name)}`));
+      for (const { name, sql } of tables) if (/^CREATE VIRTUAL TABLE[^(]* USING fts5\(/i.test(sql)) attempt(() => driver.exec(`INSERT INTO ${quoted(name)} (${quoted(name)}) VALUES ('rebuild')`));
+      // (The second is for a `VACUUM` that failed: it frees what it can without a copy.)
+      for (const sql of ["VACUUM", "PRAGMA incremental_vacuum", "PRAGMA wal_checkpoint(TRUNCATE)"]) attempt(() => driver.exec(sql));
+    });
   }
 
   /**
@@ -375,8 +405,10 @@ export class SqliteBackend implements OfflineBackend {
     });
     if (after === false) return false;
     if (c.all || c.prune || c.drop?.length || c.delete?.length) {
-      if (!c.put?.length && !c.upsert?.length && this.removeIfEmpty(shard, s)) return null;
-      this.vacuumSoon(this.known.get(shard) ?? shard, s.driver);
+      const cleared = c.all === true && !c.put?.length && !c.upsert?.length;
+      if (!c.put?.length && !c.upsert?.length && this.removeIfEmpty(shard, s, cleared)) return null;
+      if (cleared) this.scrub(shard);
+      else this.vacuumSoon(this.known.get(shard) ?? shard, s.driver);
     }
     return after;
   }

@@ -5,11 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { stableStringify } from "@freecorps/ember-client";
-import type { SqlDriver } from "@freecorps/ember-server";
+import { defineSchema, defineTable, v, type LocalSchema, type SqlDriver } from "@freecorps/ember-server";
 import { createNodeSqliteDriver } from "@freecorps/ember-server/testing";
 import { engineServer, offlineQueries, schema } from "./app.ts";
 import { NodeExpoDatabase } from "./backends.ts";
-import { SqliteBackend, sqliteStorage, VACUUM_EVERY } from "../src/sqlite.ts";
+import { SQLITE_COMPANIONS, SqliteBackend, sqliteStorage, VACUUM_EVERY } from "../src/sqlite.ts";
 import { expoSqliteStorage } from "../src/expo-sqlite.ts";
 
 const dirs: string[] = [];
@@ -229,15 +229,20 @@ describe("empty shard databases go; new ones vacuum incrementally", () => {
     await s.load();
     await s.applyPatch(upd("org:1", list));
     await s.applyPatch(upd("org:2", list));
-    // org:2 has a pending mutation: it stays even when it holds nothing else.
+    // org:2 has a pending mutation: its file stays when its last value goes, and `clear()` takes it.
     await s.persistPending.put({ mid: "x", shard: "org:2", fn: "messages:send", args: {}, createdAt: 1, identity: null } as never);
     expect(files(dir)).toHaveLength(3);
+    const be = (s as unknown as { backend: SqliteBackend }).backend;
+    const { queries } = be.openShard("org:2");
+    be.commit("org:2", { drop: queries.map((x) => x.key), delete: (list as Array<{ _id: string }>).map((d) => ({ table: "messages", id: d._id })) });
+    expect([removed, files(dir).length]).toEqual([[], 3]);
     await s.clear();
-    expect(removed).toHaveLength(1);
-    expect(files(dir)).toHaveLength(2);
+    expect(removed).toHaveLength(2);
+    expect(files(dir)).toEqual(["m.db"]);
+    expect((await s.persistPending.load()).map((x) => x.mid)).toEqual(["x"]);
     // Written again: a new database, under the same name.
     await s.applyPatch(upd("org:1", list, 2));
-    expect(files(dir)).toHaveLength(3);
+    expect(files(dir)).toHaveLength(2);
     expect((await s.runQueryLocally(req("org:1")))!.value).toEqual(list);
     await s.close();
     // Without `remove`, empty databases stay.
@@ -272,13 +277,13 @@ describe("empty shard databases go; new ones vacuum incrementally", () => {
     await s.load();
     const be = (s as unknown as { backend: SqliteBackend }).backend;
     const known = (be as unknown as { known: Map<string, string> }).known;
-    for (const step of [/DELETE FROM "_ember_local_shards"/, /SELECT 1 FROM "_ember_local_log"/]) {
+    for (const [step, went] of [[/SELECT 1 FROM "_ember_local_log"/, 0], [/DELETE FROM "_ember_local_shards"/, 1]] as const) {
       await s.applyPatch(upd("org:1", list));
       breakAt = step;
       // The drop commits; the cleanup after it fails: the commit still succeeds.
       await expect(s.clear()).resolves.toBeUndefined();
       breakAt = null;
-      expect(removed).toEqual([]);
+      expect(removed).toHaveLength(went);
       expect(known.has("org:1")).toBe(true);
       expect((await s.runQueryLocally(req("org:1")))!.value).toEqual([]);
     }
@@ -286,7 +291,7 @@ describe("empty shard databases go; new ones vacuum incrementally", () => {
     await s.applyPatch(upd("org:1", list, 2));
     expect((await s.runQueryLocally(req("org:1")))!.value).toEqual(list);
     await s.clear();
-    expect(removed).toHaveLength(1);
+    expect(removed).toHaveLength(2);
     expect(known.has("org:1")).toBe(false);
     await s.close();
   });
@@ -427,6 +432,117 @@ describe("empty shard databases go; new ones vacuum incrementally", () => {
       await next.load();
       expect((await next.runQueryLocally(req("org:1")))!.value).toEqual(list);
       await next.close();
+    });
+  });
+
+  describe("clear() leaves no text of a shard in the bytes of its files (#1132)", () => {
+    const WORDS = ["firstsecret", "latersecret", "oldsecret"];
+    /** `old`: the shard was made by a version of the app whose schema had one table more. */
+    const device = async (journal: string, o: { remove?: (path: string) => void; onExec?: (sql: string) => void } = {}) => {
+      const dir = tmp();
+      const make = (s: LocalSchema = schema) =>
+        sqliteStorage({
+          schema: s as typeof schema,
+          queries: offlineQueries,
+          name: "m",
+          open: (n) => {
+            const d = createNodeSqliteDriver(join(dir, `${n}.db`));
+            d.exec(`PRAGMA journal_mode = ${journal}`);
+            return { exec: (sql, ...p) => (n !== "m" && o.onExec?.(sql), d.exec(sql, ...p)), transaction: (f) => d.transaction(f), close: () => d.close?.() };
+          },
+          ...(o.remove ? { remove: (n: string) => o.remove!(join(dir, `${n}.db`)) } : {}),
+        });
+      const more = defineSchema({ tables: { ...schema.tables, left: defineTable({ body: v.string() }).searchIndex("words", { searchField: "body" }) } });
+      const before = make(more);
+      await before.load();
+      (before as unknown as { backend: SqliteBackend }).backend.commit("org:1", { upsert: [{ table: "left", doc: { _id: "left_01HZY3Q8W5ABCDEFGHJKMNPQ01", _creationTime: 1, body: "oldsecret" } }] });
+      await before.close();
+      const s = make();
+      await s.load();
+      const srv = engineServer();
+      for (let i = 0; i < 40; i++) srv.m("messages:send", { channel: "a", body: `firstsecret ${i} ${"x".repeat(300)}` });
+      await s.applyPatch(upd("org:1", srv.q("messages:list", { channel: "a" })));
+      // Rows that went before `clear()` are in free pages of the file.
+      for (let i = 0; i < 40; i++) srv.m("messages:send", { channel: "b", body: `latersecret ${i} ${"x".repeat(300)}` });
+      await s.applyPatch(upd("org:1", srv.q("messages:list", { channel: "b" }), 2));
+      await s.persistPending.put({ mid: "x", shard: "org:1", fn: "messages:send", args: {}, createdAt: 1, identity: null } as never);
+      /** The files of the shard with such a word in their bytes, while the store is open. */
+      const told = () => {
+        const out: string[] = [];
+        for (const f of readdirSync(dir).filter((x) => x !== "m.db" && !x.startsWith("m.db-"))) {
+          const bytes = readFileSync(join(dir, f)).toString("latin1");
+          for (const w of WORDS) if (bytes.includes(w)) out.push(`${w} in ${f.replace(/^m-\w+/, "")}`);
+        }
+        return out;
+      };
+      return { s, srv, told, left: () => files(dir).filter((f) => f !== "m.db"), usable: async () => {
+        const list = srv.q("messages:list", { channel: "a" });
+        await s.applyPatch(upd("org:1", list, 3));
+        expect((await s.runQueryLocally(req("org:1")))!.value).toEqual(list);
+        const args = { q: "firstsecret" };
+        const found = await s.runQueryLocally({ shard: "org:1", fn: "messages:search", args, argsJson: JSON.stringify(args), identity: null });
+        expect((found!.value as unknown[]).length).toBeGreaterThan(0);
+        expect((await s.persistPending.load()).map((x) => x.mid)).toEqual(["x"]);
+        await s.close();
+      } };
+    };
+
+    it.each(["WAL", "DELETE"])("a mutation waits in it, and the file can go: it goes (%s)", async (journal) => {
+      const { s, told, left, usable } = await device(journal, { remove: (p) => ["", ...SQLITE_COMPANIONS].forEach((x) => rmSync(p + x, { force: true })) });
+      for (const w of WORDS) expect(told().join()).toContain(w);
+      await s.clear();
+      expect([told(), left()]).toEqual([[], []]);
+      await usable();
+    });
+
+    it.each([["WAL", "nothing deletes files"], ["DELETE", "nothing deletes files"], ["WAL", "the file cannot be deleted"], ["DELETE", "the file cannot be deleted"]])("the file stays, without them (%s, %s)", async (journal, why) => {
+      let stuck = true;
+      const remove = (p: string) => {
+        if (stuck) throw new Error("EPERM");
+        for (const x of ["", ...SQLITE_COMPANIONS]) rmSync(p + x, { force: true });
+      };
+      const { s, told, left, usable } = await device(journal, why === "nothing deletes files" ? {} : { remove });
+      for (const w of WORDS) expect(told().join()).toContain(w);
+      await s.clear();
+      expect([told(), left()]).toEqual([[], [expect.stringMatching(/^m-/)]]);
+      stuck = false;
+      // It is in the list of shards still: the next one deletes it, where that works by then.
+      await s.clear();
+      expect(left()).toHaveLength(why === "nothing deletes files" ? 1 : 0);
+      await usable();
+    });
+
+    it("expo-sqlite, which keeps its statements prepared and has the file in WAL mode", async () => {
+      const dir = tmp();
+      const s = expoSqliteStorage({ schema, queries: offlineQueries, name: "m", openDatabaseSync: (n) => new NodeExpoDatabase(join(dir, n)), deleteDatabaseSync: null });
+      await s.load();
+      const srv = engineServer();
+      for (let i = 0; i < 40; i++) srv.m("messages:send", { channel: "a", body: `firstsecret ${i} ${"x".repeat(300)}` });
+      await s.applyPatch(upd("org:1", srv.q("messages:list", { channel: "a" })));
+      const shard = () => readdirSync(dir).filter((f) => !f.startsWith("m.db"));
+      const told = () => shard().filter((f) => readFileSync(join(dir, f)).includes("firstsecret"));
+      expect(told()).not.toEqual([]);
+      await s.clear();
+      expect(told()).toEqual([]);
+      expect(shard().length).toBeGreaterThan(0);
+      await s.close();
+    });
+
+    it.each(["WAL", "DELETE"])("a disk that is full by then: clear() works as it did, and the next one takes the rest (%s)", async (journal) => {
+      let full = false;
+      const { s, told, usable } = await device(journal, {
+        onExec: (sql) => {
+          if (full && /^(VACUUM|PRAGMA|INSERT INTO "\w+__\w+")/.test(sql)) throw new Error("database or disk is full");
+        },
+      });
+      full = true;
+      await s.clear();
+      expect((await s.runQueryLocally(req("org:1")))!.value).toEqual([]);
+      expect(told()).not.toEqual([]);
+      full = false;
+      await s.clear();
+      expect(told()).toEqual([]);
+      await usable();
     });
   });
 
