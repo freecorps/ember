@@ -11,7 +11,7 @@ import { engineServer, offlineQueries, schema } from "./app.ts";
 import { NodeExpoDatabase } from "./backends.ts";
 import { SQLITE_COMPANIONS, SqliteBackend, sqliteStorage, VACUUM_EVERY } from "../src/sqlite.ts";
 import { createOfflineStorage } from "../src/store.ts";
-import { expoSqliteStorage } from "../src/expo-sqlite.ts";
+import { expoSqliteDriver, expoSqliteStorage } from "../src/expo-sqlite.ts";
 
 const prng = (seed: number) => {
   let a = seed * 0x9e3779b9;
@@ -282,13 +282,14 @@ describe("empty shard databases go; new ones vacuum incrementally", () => {
     await s.load();
     const be = (s as unknown as { backend: SqliteBackend }).backend;
     const known = (be as unknown as { known: Map<string, string> }).known;
-    for (const step of [/DELETE FROM "_ember_local_shards"/, /SELECT 1 FROM "_ember_local_log"/]) {
+    // (Its file goes first. Where the list keeps the shard then, its next use makes a new file.)
+    for (const [step, gone] of [[/SELECT 1 FROM "_ember_local_log"/, 0], [/DELETE FROM "_ember_local_shards"/, 1]] as const) {
       await s.applyPatch(upd("org:1", list));
       breakAt = step;
       // The drop commits; the cleanup after it fails: the commit still succeeds.
       await expect(s.clear()).resolves.toBeUndefined();
       breakAt = null;
-      expect(removed).toEqual([]);
+      expect(removed).toHaveLength(gone);
       expect(known.has("org:1")).toBe(true);
       expect((await s.runQueryLocally(req("org:1")))!.value).toEqual([]);
     }
@@ -296,15 +297,13 @@ describe("empty shard databases go; new ones vacuum incrementally", () => {
     await s.applyPatch(upd("org:1", list, 2));
     expect((await s.runQueryLocally(req("org:1")))!.value).toEqual(list);
     await s.clear();
-    expect(removed).toHaveLength(1);
+    expect(removed).toHaveLength(2);
     expect(known.has("org:1")).toBe(false);
     await s.close();
   });
 
-  it.each(["WAL", "DELETE"])("what a tab stores in a shard that another one cleared since is in a file on the list (%s)", async (journal) => {
+  it.each(["WAL", "DELETE"].flatMap((j) => [[j, "first uses it then"], [j, "has used it before"]] as const))("what a tab stores in a shard that another one cleared since is in a file on the list (%s, it %s)", async (journal, use) => {
     const dir = tmp();
-    const tried: string[] = [];
-    let meanwhile: (() => void) | undefined;
     const make = async () => {
       const open = (n: string) => {
         const d = createNodeSqliteDriver(join(dir, `${n}.db`));
@@ -313,9 +312,8 @@ describe("empty shard databases go; new ones vacuum incrementally", () => {
       };
       const remove = (n: string) => {
         for (const x of ["", ...SQLITE_COMPANIONS]) rmSync(join(dir, `${n}.db${x}`), { force: true });
-        meanwhile?.();
       };
-      const s = sqliteStorage({ schema, queries: offlineQueries, name: "m", open, remove });
+      const s = sqliteStorage({ schema, queries: offlineQueries, name: "m", open, remove, maxOpenShards: 1 });
       await s.load();
       return s;
     };
@@ -325,20 +323,12 @@ describe("empty shard databases go; new ones vacuum incrementally", () => {
     await a.applyPatch(upd("org:1", rows));
     // It reads the list as it starts, and first uses the shard after the other one has cleared it.
     const b = await make();
-    // While the file goes, nobody else can put the shard on the list.
-    const other = createNodeSqliteDriver(join(dir, "m.db"));
-    meanwhile = () => {
-      try {
-        other.exec(`INSERT OR IGNORE INTO "_ember_local_shards" ("shard", "db") VALUES ('org:1', 'x')`);
-        tried.push("listed");
-      } catch (e) {
-        tried.push((e as Error).message);
-      }
-    };
+    if (use === "has used it before") {
+      await b.runQueryLocally(req("org:1"));
+      // (Another one is opened in its place.)
+      await b.applyPatch(upd("org:2", []));
+    }
     await a.clear();
-    meanwhile = undefined;
-    other.close?.();
-    expect(tried).toEqual(["database is locked"]);
     expect(files(dir)).toEqual(["m.db"]);
     await b.applyPatch(upd("org:1", rows, 2));
     expect(told()).not.toEqual([]);
@@ -349,6 +339,63 @@ describe("empty shard databases go; new ones vacuum incrementally", () => {
     expect(told()).toEqual([]);
     expect(files(dir)).toEqual(["m.db"]);
     await c.close();
+  });
+
+  const DRIVERS = { node: (path: string) => createNodeSqliteDriver(path), expo: (path: string) => expoSqliteDriver(new NodeExpoDatabase(path)) };
+  describe.each(["WAL", "DELETE", "PERSIST"].flatMap((j) => (["node", "expo"] as const).map((d) => [j, d] as const)))("another connection has the main database (%s, the driver of %s)", (journal, which) => {
+    const device = async (maxOpenShards = 8) => {
+      const dir = tmp();
+      const open = (n: string) => {
+        const d = DRIVERS[which](join(dir, `${n}.db`));
+        d.exec(`PRAGMA journal_mode = ${journal}`);
+        return d;
+      };
+      const remove = (n: string) => ["", ...SQLITE_COMPANIONS].forEach((x) => rmSync(join(dir, `${n}.db${x}`), { force: true }));
+      const s = sqliteStorage({ schema, queries: offlineQueries, name: "m", open, remove, maxOpenShards });
+      await s.load();
+      const put = (mid: string) => s.persistPending.put({ mid, shard: "org:9", fn: "messages:send", args: {}, createdAt: 1, identity: null } as never);
+      const queue = () => {
+        const d = createNodeSqliteDriver(join(dir, "m.db"));
+        const mids = d.exec(`SELECT "mid" FROM "_ember_local_pending" ORDER BY "seq"`).rows.map((r) => r.mid);
+        d.close?.();
+        return mids;
+      };
+      return { s, put, queue, other: createNodeSqliteDriver(join(dir, "m.db")) };
+    };
+
+    it("which reads while clear() runs, or while mutations are stored: what is stored after it is on the disk", async () => {
+      const { s, put, queue, other } = await device();
+      await put("before");
+      await s.applyPatch(upd("org:1", [{ _id: "messages_01HZY3Q8W5ABCDEFGHJKMNPQ01", _creationTime: 1, channel: "a", body: "x" }]));
+      const reads = () => (other.exec("BEGIN"), other.exec(`SELECT * FROM "_ember_local_pending"`));
+      reads();
+      await s.clear();
+      other.exec("COMMIT");
+      await put("after clear");
+      expect(queue()).toEqual(["before", "after clear"]);
+      // Two at once are one transaction, whose commit fails (but for WAL). It must not stay open.
+      reads();
+      const batch = await Promise.allSettled([put("one"), put("two")]);
+      other.exec("COMMIT");
+      const stored = batch.every((x) => x.status === "fulfilled");
+      expect(stored).toBe(journal === "WAL");
+      await put("last");
+      expect(queue()).toEqual(["before", "after clear", ...(stored ? ["one", "two"] : []), "last"]);
+      other.close?.();
+      await s.close();
+    });
+
+    it("for itself: a shard that is on the list is read all the same", async () => {
+      const { s, other } = await device(1);
+      const rows = [{ _id: "messages_01HZY3Q8W5ABCDEFGHJKMNPQ01", _creationTime: 1, channel: "a", body: "x" }];
+      await s.applyPatch(upd("org:1", rows));
+      await s.applyPatch(upd("org:2", rows));
+      other.exec("BEGIN EXCLUSIVE");
+      expect((await s.runQueryLocally(req("org:1")))!.value).toEqual(rows);
+      other.exec("ROLLBACK");
+      other.close?.();
+      await s.close();
+    });
   });
 
   it.each(["WAL", "DELETE"])("a file that cannot be deleted while another connection writes to the main database: the next clear() finds it (#1169, %s)", async (journal) => {

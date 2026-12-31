@@ -189,10 +189,18 @@ export class SqliteBackend implements OfflineBackend {
       return s;
     }
     let dbName = this.known.get(shard);
-    // (Asked each time that it is opened: another connection may have taken it off the list, with its file.)
-    if (!dbName || !this.db.exec(`SELECT 1 FROM "_ember_local_shards" WHERE "shard" = ?`, shard).rows.length) {
-      dbName ??= `${this.name}-${sha256Hex(shard).slice(0, 24)}`;
-      this.db.exec(`INSERT OR IGNORE INTO "_ember_local_shards" ("shard", "db") VALUES (?, ?)`, shard, dbName);
+    const list = (db: string) => this.db.exec(`INSERT OR IGNORE INTO "_ember_local_shards" ("shard", "db") VALUES (?, ?)`, shard, db);
+    if (dbName) {
+      // Another connection may have taken it off the list, with its file. (A read goes on where the list cannot be asked.)
+      const db = dbName;
+      attempt(() => {
+        if (this.db.exec(`SELECT 1 FROM "_ember_local_shards" WHERE "shard" = ?`, shard).rows.length) return;
+        this.prepared.delete(shard);
+        list(db);
+      });
+    } else {
+      dbName = `${this.name}-${sha256Hex(shard).slice(0, 24)}`;
+      list(dbName);
       this.known.set(shard, dbName);
     }
     // Room first: the new connection never makes one more than `maxOpenShards` open, even for a moment.
@@ -314,17 +322,19 @@ export class SqliteBackend implements OfflineBackend {
     this.shards.delete(shard);
     this.prepared.delete(shard);
     this.freed.delete(dbName);
-    // Both or none: while the file may be there the shard stays on the list, for the next `clear()` (#1169), and no other connection
-    // lists the shard, for a new file of its own, between the two.
+    // The file first: while it may be there, the shard stays on the list, for the next `clear()` (#1169).
     try {
-      this.db.transaction(() => {
-        this.db.exec(`DELETE FROM "_ember_local_shards" WHERE "shard" = ?`, shard);
-        this.removeDb!(dbName);
-      });
+      this.removeDb(dbName);
     } catch {
       return "left";
     }
-    this.known.delete(shard);
+    // (Not both in a transaction: a driver whose commit fails and leaves it open would lose the mutations stored after it.)
+    try {
+      this.db.exec(`DELETE FROM "_ember_local_shards" WHERE "shard" = ?`, shard);
+      this.known.delete(shard);
+    } catch {
+      // On the list without a file: its next use makes a new one under the same name.
+    }
     return true;
   }
 

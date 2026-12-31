@@ -3,7 +3,7 @@
 
 import { createHash } from "node:crypto";
 import { DatabaseSync, StatementSync } from "node:sqlite";
-import { Undos, type SqlDriver, type SqlRawResult, type SqlResult, type SqlRow, type SqlValue } from "./driver.ts";
+import { Undos, undoSavepoint, type SqlDriver, type SqlRawResult, type SqlResult, type SqlRow, type SqlValue } from "./driver.ts";
 import { memoManifestHash } from "./schema.ts";
 
 export type NodeSqliteDriver = SqlDriver & {
@@ -100,8 +100,7 @@ export function createNodeSqliteDriver(path = ":memory:"): NodeSqliteDriver {
         return out;
       } catch (e) {
         undone = true;
-        db.exec(`ROLLBACK TO ${name}`);
-        db.exec(`RELEASE ${name}`);
+        undoSavepoint((sql) => db.exec(sql), name);
         throw e;
       } finally {
         depth--;
