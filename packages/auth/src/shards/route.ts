@@ -26,7 +26,7 @@ import {
   type PlaceKey,
 } from "../routing.ts";
 import type { CredentialLookup, PasswordPlan } from "../password.ts";
-import { precheckForStub, type PasswordPlanPrecheck } from "../rate-limit-precheck.ts";
+import { precheckForStub, type LimiterState, type PasswordPlanPrecheck } from "../rate-limit-precheck.ts";
 import { withoutInternalHeaders } from "../refresh/wire.ts";
 import type { AuthRpc } from "../worker.ts";
 
@@ -517,7 +517,7 @@ export async function routedFetch(
   /** `ember.refresh` mode `"worker"` (#217 c4b): the shard's refresh path sends the request and reads its answer. */
   deliver?: (request: Request, shard: number, plan: PasswordPlan | undefined, routing: AuthRouteOptions) => Promise<Response>,
   /** #288: check Better Auth's rate limiter before Worker-side hashing, without counting twice across a redirect. */
-  rateLimit?: { early?: boolean; alreadyChecked?: boolean },
+  rateLimit?: { early?: boolean; alreadyChecked?: boolean; limiter?: LimiterState },
 ): Promise<Response> {
   const r = await routeRequest(host, request, route, env);
   let rateLimitChecked = rateLimit?.alreadyChecked === true;
@@ -538,6 +538,7 @@ export async function routedFetch(
     const precheck: PasswordPlanPrecheck | undefined =
       checkEarly || rateLimitChecked
         ? precheckForStub(stub, rateLimitChecked, {
+            limiter: rateLimit?.limiter,
             onChecked: () => {
               rateLimitChecked = true;
             },

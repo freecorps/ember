@@ -29,7 +29,7 @@ import { appClaimsOf, type AppClaims } from "./app-claims.ts";
 import { withFetchTimeout } from "./fetch-timeout.ts";
 import { hiddenFieldsOf, hiddenUserFieldsOf, withoutHidden } from "./hidden.ts";
 import { EMBER_SESSION_ENDPOINT, LOCAL_DEV_VAR, mintsRoute, ownDeleteUser, RATE_LIMIT_PROBE_PLUGIN, resolveAuthOptions, sessionClaims, sessionFromRow, signsIn, strictSessionRequest, userPasswordHooks, withoutCachedSession, withoutSession, type CapturedSession, type PasswordHooks, type UserChangeEvent } from "./options.ts";
-import { authRoutes, routerBasePath, type AuthRoutes } from "./routes.ts";
+import { authRoutePatterns, authRoutes, routerBasePath, type RouteTable } from "./routes.ts";
 import { isDisabledAuthPath, workerRefreshOffReason } from "./disabled-paths.ts";
 import { baseSecretOf, isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, parseJwksEnv, rotatedSecretsOf, secretOf, staticIssuer, staticSettingsOfResolved, stringEnv, type AuthStaticSettings } from "./settings.ts";
 import {
@@ -986,17 +986,18 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         // Only with the refresh on: an app without `ember.refresh` adds no hook.
         ...(refreshOnOf(settings, config) ? { captureSession: { wanted: () => captureStore.getStore() !== undefined, capture: captureInto } } : {}),
         ...(placement ? { shards: placement } : {}),
-        ...(layout && typeof self === "number"
-          ? {
-              rateLimitStorage: routedRateLimit({
+        // (Also at N = 1, for the bucket's key: `routePattern`.)
+        rateLimitStorage:
+          layout && typeof self === "number"
+            ? routedRateLimit({
                 n: layout.n,
                 self,
                 placeKey: placeKeyOf,
                 local: (m) => this.#consumeLocal(m),
                 remote: (k, m) => authStub<AuthRpc>(env, bindingName, instance, at(k)).consume(m),
-              }),
-            }
-          : {}),
+              })
+            : { consume: (key, rule) => this.#consumeLocal({ key, rule }) },
+        routePattern: (path) => this.#routePattern(path),
       });
       jwksTable = jwksNames(this.options);
       if (usesNumericIds(this.options)) {
@@ -1265,7 +1266,29 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     }
 
     /** The route table and what the router reads from the context, built once (`#routable`). */
-    #router: Promise<{ routes: AuthRoutes; basePath: string; skipTrailingSlashes: boolean }> | undefined;
+    #router: Promise<RouteTable> | undefined;
+
+    #routes(): Promise<RouteTable> {
+      return (this.#router ??= (async () => {
+        const ctx = (await this.auth.$context) as { baseURL?: string; options: BetterAuthOptions };
+        return {
+          routes: authRoutes(this.auth.api),
+          pattern: authRoutePatterns(this.auth.api),
+          basePath: routerBasePath(ctx.baseURL, ctx.options.basePath),
+          skipTrailingSlashes: ctx.options.advanced?.skipTrailingSlashes ?? false,
+        };
+      })());
+    }
+
+    /** The limiter's bucket of a route with path parameters (#291); without the table, the path's own. */
+    async #routePattern(path: string): Promise<string | undefined> {
+      try {
+        return (await this.#routes()).pattern(path);
+      } catch {
+        this.#router = undefined;
+        return undefined;
+      }
+    }
 
     /**
      * Whether Better Auth's router serves this request (`routes.ts`), asked by the rate limiter's rules: a path no
@@ -1274,15 +1297,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      */
     async #routable(request: Request): Promise<boolean> {
       try {
-        this.#router ??= (async () => {
-          const ctx = (await this.auth.$context) as { baseURL?: string; options: BetterAuthOptions };
-          return {
-            routes: authRoutes(this.auth.api),
-            basePath: routerBasePath(ctx.baseURL, ctx.options.basePath),
-            skipTrailingSlashes: ctx.options.advanced?.skipTrailingSlashes ?? false,
-          };
-        })();
-        const { routes, basePath, skipTrailingSlashes } = await this.#router;
+        const { routes, basePath, skipTrailingSlashes } = await this.#routes();
         return routes(request, basePath, skipTrailingSlashes);
       } catch {
         this.#router = undefined; // a failed init is not cached: the next request tries again
@@ -2554,6 +2569,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     }
 
     async rateLimitCheck(request: RateLimitRequest): Promise<RateLimitCheckResult> {
+      // The Worker does not know: its build saw the config in Node, and this object's is the one that runs (#454).
+      if (this.options.rateLimit?.enabled === false) return false;
       return bounded(() => this.#checkRateLimit(request));
     }
 

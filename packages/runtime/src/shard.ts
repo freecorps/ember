@@ -111,7 +111,7 @@ import {
 import { ActionRunner, ephemeralJobs, actionDispatch, type ShardApi } from "./actions.ts";
 import { withTimeout, type RpcBudget } from "./directory-merge.ts";
 import { callerId, sameIdentityClaims, tokenId } from "./identity.ts";
-import { heldBack, renewalTime, TokenChecks, type Asker, type Checked } from "./token-checks.ts";
+import { heldBack, renewalTime, TokenChecks, unreported, type Asker, type Checked } from "./token-checks.ts";
 import { invocationBudget } from "./directory-reader.ts";
 import {
   ANON,
@@ -9584,8 +9584,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (fresh) fresh = outsideIdentity(fresh);
     } catch (e) {
       const message = messageOf(e);
-      console.error(`ember: mutation ${fn} on ${this.shardName}: auth_unavailable: ${message}`);
-      this.reportError("mutation", fn, { code: "auth_unavailable", message }, e);
+      if (!unreported(e)) {
+        console.error(`ember: mutation ${fn} on ${this.shardName}: auth_unavailable: ${message}`);
+        this.reportError("mutation", fn, { code: "auth_unavailable", message }, e);
+      }
       return { code: "auth_unavailable", message: "the session could not be checked: retry" };
     }
     if (!fresh || fresh.subject !== att.identity.subject) return { code: "unauthenticated", message: "the session is no longer valid" };
@@ -9642,7 +9644,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       return { identity: null, revoked: true };
     } catch (e) {
       // (One that the hook holds back is as many as its client sends.)
-      if (heldBack(e) === null) console.error(`ember: a socket of ${this.shardName ?? "?"}: auth_unavailable: ${messageOf(e)}`);
+      if (heldBack(e) === null && !unreported(e)) console.error(`ember: a socket of ${this.shardName ?? "?"}: auth_unavailable: ${messageOf(e)}`);
       return { identity: null, revoked: false, unavailable: true };
     }
   }
