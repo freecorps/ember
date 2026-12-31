@@ -237,3 +237,96 @@ export const ask${i} = action({ args: { id: v.id("docs") }, handler: async (ctx:
     expect(out[`see${i}`]!.converted).toEqual(out[`see${i}`]!.original);
   });
 });
+
+/**
+ * A helper of the module that becomes synchronous itself, and reads after its hash what it was given (#787): who asks is the action that calls
+ * it. `$`: the number of the case, so that each hash has its own item.
+ */
+describe("a race of a helper that becomes synchronous itself", () => {
+  const SHARED = `type Plan = { at: string; n: number };
+type Kept = { all: string[] };
+const late = async (p: Plan) => { for (let i = 0; i < 3; i++) await turn(); p.at = "z"; };
+const looks = async (p: Plan, to: string[]) => { for (let i = 0; i < 3; i++) await turn(); to.push(p.at); };\n`;
+  const TAG = `const tag$ = async (p: Plan) => { const key = await hash$("a"); return p.at + key; };`;
+  const COUNTS = `const counts$ = async (p: Plan) => { p.n++; await hash$("a"); return p.n; };`;
+  const SEES = `const sees$ = async (p: Plan) => { await hash$("a"); return p.n; };`;
+  const TAGGER = `class Tagger$ { constructor(private p: Plan) {} async tag() { const key = await hash$("a"); return this.p.at + key; } async twice() { return (await this.tag()) + "!"; } }`;
+  const PLAN = `const plan: Plan = { at: "a", n: 0 };`;
+  type Row = readonly [what: string, more: string, body: string, ...item: string[]];
+  const OTHER: readonly Row[] = [
+    ["a call that was started before it", TAG, "void late(plan); const tag = await tag$(plan); return { tag };", "`p.at`", "`late(plan)`"],
+    ["one beside it in a list", TAG, "return await Promise.all([tag$(plan), late(plan)]);", "`p.at`", "`late(plan)`"],
+    ["by way of another helper", `${TAG} const outer$ = async (p: Plan) => { const x = await tag$(p); return x + 1; };`, "void late(plan); return await outer$(plan);", "`p.at`", "`late(plan)`"],
+    ["a method", `const kit$ = { tag: async (p: Plan) => { const key = await hash$("a"); return p.at + key; } };`, "void late(plan); return await kit$.tag(plan);", "`p.at`", "`late(plan)`"],
+    ["what it changes, and the other reads", `const sets$ = async (p: Plan) => { await hash$("a"); p.at = "y"; };`, "const to: string[] = []; const l = looks(plan, to); await sets$(plan); await l; return to;", '`p.at = "y"`', "`looks(plan, to)`"],
+    ["one beside it in a helper that is given both", `const both$ = async (f: () => Promise<string>, g: () => Promise<string>) => await Promise.all([f(), g()]);`, `return await both$(async () => { const key = await hash$("a"); return plan.at + key; }, async () => { await late(plan); return ""; });`, "`plan.at`", "`g()`"],
+    ["another run of it", COUNTS, "return await Promise.all([1, 2].map(async () => await counts$(plan)));", "`p.n`", "`p.n++`"],
+    ["another run of it, started later", COUNTS, "const x = counts$(plan); await turn(); const y = counts$(plan); return [await x, await y];", "`p.n`", "`p.n++`"],
+    ["another run of who calls it", SEES, "return await Promise.all([1, 2].map(async () => { plan.n++; return await sees$(plan); }));", "`p.n`", "`plan.n++`"],
+    ["another run of it, given a list that the first one replaces", `const next$ = async (n: number, had: string[], st: { all: string[] }) => { const key = await hash$("a"); st.all = [...had, key + n]; };`, "const st = { all: [] as string[] }; await Promise.all([1, 2].map(async (n) => await next$(n, st.all, st))); return st.all.length;", "`st.all = [...had, key + n]`", "`st.all`"],
+    ["one that the helper above it started", `${TAG} const mid$ = async (p: Plan) => { void late(p); return await tag$(p); };`, "return await mid$(plan);", "`p.at`", "`late(p)`"],
+    ["one that the helper two above it started", `${TAG} const mid$ = async (p: Plan) => await tag$(p); const top$ = async (p: Plan) => { void late(p); return await mid$(p); };`, "return await top$(plan);", "`p.at`", "`late(p)`"],
+    ["a method that reads a field", `class Tagger$ { p: Plan; constructor(p: Plan) { this.p = p; } async tag() { const key = await hash$("a"); return this.p.at + key; } }`, "const t = new Tagger$(plan); return (await Promise.all([t.tag(), late(plan)]))[0];", "`return this.p.at + key;`", "`late(plan)`"],
+    ["a method of an object that is made there", TAGGER, "void late(plan); return await new Tagger$(plan).tag();", "`return this.p.at + key;`", "`late(plan)`"],
+    ["a method, of what another method sets", `class Tagger$ { at = "a"; async tag() { const key = await hash$("a"); return this.at + key; } async late() { for (let i = 0; i < 3; i++) await turn(); this.at = "z"; } }`, "const t = new Tagger$(); void t.late(); return await t.tag();", "`return this.at + key;`", "`t.late()`"],
+    ["a method that reads what its object has", TAGGER, "const t = new Tagger$(plan); void late(plan); return await t.tag();", "`return this.p.at + key;`", "`late(plan)`"],
+    ["a method that another of the class calls", TAGGER, "const t = new Tagger$(plan); void late(plan); return await t.twice();", "`return this.p.at + key;`", "`late(plan)`"],
+    ["another run of it, given what the first one sets", `const bump$ = async (n: number, st: Plan) => { const key = await hash$("a"); st.n = n + 1; return key; };`, "await Promise.all([1, 2].map(async () => await bump$(plan.n, plan))); return plan.n;", "`st.n = n + 1`", "`plan.n`"],
+    ...([
+      ["a pattern takes out of it a number", `({ n }: Plan, st: Plan) => { await hash$("a"); st.n = n + 1; }`, "plan, plan", "`st.n = n + 1`", "`plan`"],
+      ["a pattern takes out what is in it", `({ st: { n }, put }: { st: Plan; put: (n: number) => void }) => { await hash$("a"); put(n + 1); }`, "{ st: plan, put: (n) => { plan.n = n; } }", "`put(n + 1)`", "`plan`"],
+      ["a pattern copies", `({ at, ...more }: Plan, st: Plan) => { await hash$("a"); st.n = more.n + at.length; }`, "plan, plan", "`st.n = more.n + at.length`", "`plan`"],
+      ["a parameter reads where it is given none", `(st: Plan, was = st.n) => { await hash$("a"); st.n = was + 1; }`, "plan", "`st.n = was + 1`", "`st.n`"],
+      ["a pattern reads where it is given none", `(st: Plan, { was = st.n }: { was?: number }) => { await hash$("a"); st.n = was + 1; }`, "plan, {}", "`st.n = was + 1`", "`st.n`"],
+    ] as const).map(([what, f, given, at, by]) => [`another run of it, where ${what}`, `const next$ = async ${f};`, `await Promise.all([1, 2].map(async () => await next$(${given}))); return plan.n;`, at, by] as const),
+    ["another run of it, where a pattern takes out a list that is replaced", `const next$ = async ({ all }: Kept, st: Kept) => { await hash$("a"); st.all = [...all, "x"]; };`, `const st: Kept = { all: [] }; await Promise.all([1, 2].map(async () => await next$(st, st))); return st.all.length;`, '`st.all = [...all, "x"]`', "`st`"],
+    ["another run of it, given what a getter makes", `class Shot$ { n = 0; get snap() { return { n: this.n }; } } const next$ = async (was: { n: number }, st: Shot$) => { await hash$("a"); st.n = was.n + 1; };`, "const st = new Shot$(); await Promise.all([1, 2].map(async () => await next$(st.snap, st))); return st.n;", "`st.n = was.n + 1`", "`st.snap`"],
+    ["another run of it, given what the first one sets, by a helper that waits first", `const bump$ = async (n: number, st: Plan) => { const key = await hash$("a"); st.n = n + 1; return key; }; const one$ = async (n: number, st: Plan) => { await turn(); return await bump$(n, st); };`, "await Promise.all([1, 2].map(async (n) => { for (let i = 0; i < n * 2; i++) await turn(); await one$(plan.n, plan); })); return plan.n;", "`st.n = n + 1`", "`plan.n`"],
+  ];
+  const AS_IT_WAS: readonly Row[] = [
+    ["another object of the class", TAGGER, `const t = new Tagger$(plan); void late({ at: "q", n: 0 }); return await t.tag();`],
+    ["a helper that puts it in its place of a list", `const at$ = async (c: string, i: number, out: string[]) => { out[i] = await hash$(c); };`, `const out: string[] = []; await Promise.all(["a", "b"].map((c, i) => at$(c, i, out))); return out;`],
+    ["one that pushes it", `const push$ = async (c: string, out: string[]) => { const h = await hash$(c); out.push(h); };`, `const out: string[] = []; await Promise.all(["a", "b"].map((c) => push$(c, out))); return out.sort();`],
+    ["one that sets it in a map", `const set$ = async (c: string, out: Map<string, string>) => { const h = await hash$(c); out.set(c, h); };`, `const out = new Map<string, string>(); await Promise.all(["a", "b"].map((c) => set$(c, out))); return [...out].sort();`],
+    ["one that sets it under a name", `const key$ = async (c: string, out: Record<string, string>) => { const h = await hash$(c); out[c] = h; };`, `const out: Record<string, string> = {}; await Promise.all(["a", "b"].map((c) => key$(c, out))); return out;`],
+    ["one that counts", `const count$ = async (c: string, st: { n: number }) => { const h = await hash$(c); st.n++; return h; };`, `const st = { n: 0 }; await Promise.all(["a", "b"].map((c) => count$(c, st))); return st;`],
+    ["one that keeps those that are bad", `const check$ = async (c: string, bad: string[]) => { if ((await hash$(c)) !== c) bad.push(c); };`, `const bad: string[] = []; await Promise.all(["a", "b"].map((c) => check$(c, bad))); return bad.sort();`],
+    ["one that asks which it has seen", `const once$ = async (c: string, seen: Set<string>) => { const h = await hash$(c); if (seen.has(h)) return null; seen.add(h); return h; };`, `const seen = new Set<string>(); const all = await Promise.all(["a", "a"].map((c) => once$(c, seen))); return all.filter((h) => h !== null);`],
+    ["one that is given it in an object", `const in$ = async (c: string, to: { out: string[] }) => { const h = await hash$(c); to.out.push(h); };`, `const kept = { out: [] as string[] }; await Promise.all(["a", "b"].map((c) => in$(c, { out: kept.out }))); return kept.out.sort();`],
+    ["one that is given a function that keeps it", `const each$ = async (c: string, put: (h: string) => void) => { const h = await hash$(c); put(h); };`, `const out: string[] = []; await Promise.all(["a", "b"].map((c) => each$(c, (h) => out.push(h)))); return out.sort();`],
+    ["one below a helper that waits first", `const row$ = async (r: string, o: string[]) => { const h = await hash$(r); o.push(h); }; const one$ = async (r: string, o: string[]) => { await turn(); await row$(r, o); };`, `const o: string[] = []; await Promise.all(["a", "b"].map(async (u) => { await turn(); await one$(u, o); })); return o.sort();`],
+    ["one that takes out of an object what it fills", `const fill$ = async (c: string, { out, seen }: { out: string[]; seen: Set<string> }) => { const h = await hash$(c); if (!seen.has(h)) out.push(h); seen.add(h); };`, `const out: string[] = []; const seen = new Set<string>(); await Promise.all(["a", "b"].map((c) => fill$(c, { out, seen }))); return out.sort();`],
+    ["one that takes out what it fills, of an object that has a name", `const fill$ = async (c: string, { list }: { list: string[] }) => { const h = await hash$(c); list.push(h); };`, `const to = { list: [] as string[] }; await Promise.all(["a", "b"].map((c) => fill$(c, to))); return to.list.sort();`],
+    ["one that has a list where it is given none", `const own$ = async (c: string, out: string[] = []) => { const h = await hash$(c); out.push(h); return out; };`, `const out: string[] = []; await Promise.all(["a", "b"].map((c) => own$(c, out))); return out.sort();`],
+    ["the other is given another object", TAG, `void late({ at: "q", n: 0 }); return await tag$(plan);`],
+    ["the other is over", TAG, "await late(plan); return await tag$(plan);"],
+    ["the other comes after it", TAG, "const t = await tag$(plan); await late(plan); return t;"],
+    ["it reads before its hash", `const b4$ = async (p: Plan) => { const at = p.at; return at + (await hash$("a")); };`, "void late(plan); return await b4$(plan);"],
+    ["the hash is given what was read", "", `void late(plan); return await hash$(plan.at);`],
+    ["runs of it that only read", TAG, "return await Promise.all([1, 2].map(async () => await tag$(plan)));"],
+    ["runs of it in turn", COUNTS, "const x = await counts$(plan); const y = await counts$(plan); return [x, y];"],
+    ["runs of it with an object each", COUNTS, `return await Promise.all([1, 2].map(async (n) => await counts$({ at: "a", n })));`],
+    ["runs of who calls it, of which each puts its own in a list", TAG, `const out: string[] = []; await Promise.all([1, 2].map(async (n) => { out.push(await tag$({ at: String(n), n })); })); return out.sort();`],
+  ];
+  const all = [...OTHER, ...AS_IT_WAS];
+  let a: Awaited<ReturnType<typeof app>>;
+  let out: Awaited<ReturnType<typeof compare>>;
+  beforeAll(async () => {
+    const text = all.map(([, more, body], i) => `${PRE(i)}${more}\nexport const ask$ = action({ args: { id: v.id("docs") }, handler: async (_ctx: ActionCtx): Promise<any> => { ${PLAN} ${body} } });\n`.replaceAll("$", String(i)));
+    a = await app("races-helper", `${HEAD}const encoder = new TextEncoder();\nconst turn = () => Promise.resolve();\n${SHARED}${text.join("")}`);
+    out = await compare(a, all.map((_, i) => ({ fn: `ask${i}`, kind: "action" as const })), ["ana"]);
+  });
+  const itemsOf = (i: number) => manualOf(a.r).filter((m) => m.includes(`mutation add${i} `));
+  it.each(OTHER.map(([what, , , at, by], i) => [what, i, at!, by!] as const))("is an item: %s", (_, i, at, by) => {
+    expect(out[`ask${i}`]!.original[0]).toHaveProperty("value");
+    expect(out[`ask${i}`]!.converted).toEqual(out[`ask${i}`]!.original);
+    expect(itemsOf(i)).toEqual([expect.stringContaining(`before ${at} (b.ts:`)]);
+    expect(itemsOf(i)[0]).toContain(by);
+  });
+  it.each(AS_IT_WAS.map(([what], i) => [what, i + OTHER.length] as const))("is none, and answers the same: %s", (_, i) => {
+    expect(itemsOf(i)).toEqual([]);
+    expect(a.r.outputs["b.ts"]).not.toContain(`async function hash${i}(`);
+    expect(out[`ask${i}`]!.original[0]).toHaveProperty("value");
+    expect(out[`ask${i}`]!.converted).toEqual(out[`ask${i}`]!.original);
+  });
+});

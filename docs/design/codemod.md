@@ -84,7 +84,7 @@ runs (`test/migrate-awaits.test.ts`, over `test/migrate-oracle.ts`: what the ori
 | File | What it decides |
 |---|---|
 | `migrate/total.ts` | The closed list of what cannot fail (a new form needs a row in `test/migrate-hash.test.ts`) |
-| `migrate/races.ts` | What is read sooner than it was, once the hash waits no more (`test/migrate-races.test.ts`, `-found`, `-left`, `-packages`) |
+| `migrate/races.ts` | What is read sooner than it was, once the hash waits no more (`test/migrate-races.test.ts`, `-found`, `-left`, `-packages`). `before` asks it of a hash in a helper that becomes synchronous itself: what the helper reads after it is looked for among what runs beside each call of the helper, on the way up to what stays async, and another run of the helper counts unless the first is over (`isAtOnce`). What a call only names is not read there (`isNaming`: `out`, of `hashInto(chunk, i, out)`), or each helper that fills what it is given would have an item; what the helper's parameters read as it is called is (`takesOut`: `{ n }`, `was = st.n`), however many helpers are between (`isBelow`). `this`, of a method, is what the call has before its dot |
 | `migrate/action-calls.ts` | `ctx.runQuery` and the like in an action give a new value, which nothing left running reaches (`test/migrate-action-calls.test.ts`) |
 | `migrate/left.ts` | Calls left under way with the `ctx` (`test/migrate-left-under-way.test.ts`; that a `ctx` ends with its function: `packages/server/test/ended-ctx.test.ts`) |
 
@@ -95,7 +95,7 @@ In Convex a load starts where it is called and answers where it is awaited; sync
 | File | What it decides |
 |---|---|
 | `migrate/started.ts` | A Promise that is not awaited where it is made keeps its function async, unless the way it is written is on the list (`judge`) and `touches.ts` shows that the calls beside it do not mind (`test/migrate-started.test.ts`, `-again` what a second run does, `-table` every way by everything done with it) |
-| `migrate/held.ts` | A kept Promise, and a caught `Promise.all` of writes, which becomes server `runAll`: `tells` for what a cache or a slot holds, `early` for an element (`test/migrate-held-forms.test.ts` also makes random ones; `migrate-held.test.ts`, `migrate-promise-all.test.ts`, `migrate-early-throw.test.ts`, `migrate-insert-order.test.ts`) |
+| `migrate/held.ts` | A kept Promise, and a caught `Promise.all` of writes, which becomes server `runAll`: `tells` for what a cache or a slot holds, `early` for an element; `throwsAtOnce`: the list of what may throw as a later element of a caught list is made (`runsAtOnce`: what code of the app it runs; `isRisky`: what fails by itself). That one is a list of what is wrong: of what cannot fail it would refuse `row.title.trim()` (`test/migrate-held-forms.test.ts` also makes random ones; `migrate-held.test.ts`, `migrate-promise-all.test.ts`, `migrate-early-throw.test.ts`, `migrate-insert-order.test.ts`) |
 | `migrate/caches.ts` | A cache of Promises, in a variable, in a field of a per-call object, or in a module's `WeakMap` keyed by `ctx`, or by a value that a builder keeps for its triggers. The last rests on a new `ctx` per call: `packages/server/test/ctx-identity.test.ts` (`test/migrate-caches.test.ts`, `migrate-cache-shapes.test.ts`, `migrate-rule-records.test.ts`, `migrate-once.test.ts`). `asPromise`: what a function that never waits does with an entry; a test of one by a name is refused there. `presence`, and `planHas` of held.ts: elsewhere a test is written as `has`, but for one that only decides whether to load that key (`isReload`), and is refused where something that is put there is not known to be a Promise (`unsure`). No type of a result says that an entry is there (`migrate-cache-entries.test.ts`) |
 | `migrate/kept.ts` | Where a failed load may be asked for again: the cache holds `keep(...)` of `packages/server/src/keep.ts` (`test/migrate-kept-*.test.ts`) |
 | `migrate/one-load.ts`, `migrate/set-again.ts` | Whether calls that take turns ask for the same load, and whether a member may be set in between (`test/migrate-one-load.test.ts`) |
@@ -114,10 +114,10 @@ Calls that took turns in Convex run one after the other in Ember. `migrate/touch
 - It also says when an item of a `Promise.all` writes its own row by what it read of it, over a list that may have one id twice: `started.ts` makes that an item to
   review (`test/migrate-shared-rows.test.ts`).
 - What the database gave is data, all the way down: `test/migrate-rows.test.ts`, `migrate-accessor-rows.test.ts`.
-- An object behind a `Proxy` goes by the types that the app says it is, too: by a type guard, a cast, or an `any` that is followed to it (`rename`; `test/migrate-said-types.test.ts`, which also has each function of the language that asks a `Proxy` for something). A getter that is put on an object goes by them in both directions.
+- An object behind a `Proxy` goes by the types that the app says it is, too: by a type guard, a cast, or an `any` that is followed to it (`rename`, and `typesHeldBy` for what was put in an `any` and is read out of it by any member; `test/migrate-said-types.test.ts`, which also has each function of the language that asks a `Proxy` for something). A getter that is put on an object goes by them in both directions.
 - What two calls share is asked by the value, not by its type or its name: an object behind the type of a text (`texts`), one that is twice in a list (`hasTwice`), a
-  regular expression with a `y` (`isRestarted`, asked only in an app that has one): `test/migrate-shared-values.test.ts`. `hasTwice` lists what is wrong and not what is right:
-  a list of which nothing is known is most often a list of rows, so the forms that it misses stand in the guide.
+  regular expression with a `y` (`isRestarted`, asked only in an app that has one, or that makes one in a way that does not show it: `isRegExpGiven`, `compiled`): `test/migrate-shared-values.test.ts`. `hasTwice` lists what is wrong and not what is right:
+  a list of which nothing is known is most often a list of rows, so the forms that it misses convert, with the item to review `parallel-writes`, which asks a person whether two are the same.
 - A rule that refuses is tried on handlers with Convex's generated types too, `test/migrate-ordinary.test.ts`: none of them may get an item.
 
 | File | What it decides for `touches.ts` |

@@ -178,7 +178,7 @@ export class StartedCalls {
         if (ts.isCallExpression(n) && waits) this.call(n, root, gives);
         const left = (ts.isCallExpression(n) || ts.isNewExpression(n)) && !a.typeless ? this.left.why(n) : undefined;
         if (left) this.add(root, n, "calls", left, n);
-        if (ts.isCallExpression(n) && a.subtleMethod(n)) this.sooner(root, n, true); // (what the hash itself started before it)
+        if (ts.isCallExpression(n) && a.subtleMethod(n)) this.within.push([root, n]);
         if (ts.isExpression(n) && waits && this.holds(n)) this.taken(n, n, root, gives);
       });
       if (!c.parent) this.names(root);
@@ -188,6 +188,10 @@ export class StartedCalls {
     for (const [f, root] of gives) {
       a.at = f;
       for (const e of a.callers.records.ends(f)) this.end(e, f, root, gives);
+    }
+    for (const [root, n] of this.within.splice(0)) {
+      a.at = n;
+      if (!this.found.has(root.node)) this.sooner(root, n, true);
     }
     for (const n of this.alone) {
       a.at = n;
@@ -352,8 +356,10 @@ export class StartedCalls {
     // (Actions call the original of one that gets a copy, which waits as it did.)
     // (In a helper that only hashes, and is synchronous too: what it started before its hash is asked there.)
     if (!by || stays || a.isMixed(by.node)) this.sooner(root, call as ts.CallExpression);
-    else if (rootOf(by).pure) this.sooner(root, call as ts.CallExpression, true);
+    else if (rootOf(by).pure) this.within.push([root, call as ts.CallExpression]);
   }
+  /** The hashes in what becomes synchronous too, asked last: what is found of the two calls themselves says more. */
+  private within: Array<readonly [root: Candidate, n: ts.CallExpression]> = [];
   /** `const key = await hash(title); return key + shelf.at`, in a function that stays async, beside a call that changes `shelf` (races.ts). `isWithin`: in one that becomes synchronous too. */
   private sooner(root: Candidate, n: ts.CallExpression, isWithin = false): void {
     const { a } = this;

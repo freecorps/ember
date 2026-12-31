@@ -249,6 +249,8 @@ function mayThrow(b: ts.Node): boolean {
 const hasLeave = (n: ts.Node): boolean => !isFnNode(n) && (ts.isReturnStatement(n) || ts.isThrowStatement(n) || ts.isBreakStatement(n) || ts.isContinueStatement(n) || !!ts.forEachChild(n, (x) => hasLeave(x) || undefined));
 
 /** What a reference tests, when it asks whether the slot is empty: the expression to replace and its replacement. */
+/** `row` of `row._id`, `row[key]`, and not of `row?._id`. */
+const isMemberOf = (x: ts.Node): boolean => (ts.isPropertyAccessExpression(x.parent) || ts.isElementAccessExpression(x.parent)) && x.parent.expression === x && !x.parent.questionDotToken;
 export function testOf(r: ts.Expression): { node: ts.Expression; to: "empty" | "full"; strict?: "null" | "undefined" } | undefined {
   const x = outer(r);
   const p = x.parent;
@@ -1935,7 +1937,8 @@ export class Held {
   }
   /**
    * The `throw` that `n` comes to before there is a Promise, by what is written: one of a function that is not `async`, there or
-   * in another such that it calls. (`early` has what may fail in any other way too.)
+   * in another such that it runs (`runsAtOnce`), or what is there to fail in the language (`isRisky`). (`early` has what may fail in any other way
+   * too: with Convex's own types that is most code, `row.title.trim()` among it. So this is a list of what may fail, and what it lacks is in the guide.)
    */
   throwsAtOnce(n: ts.Node, seen = new Set<ts.Node>()): ts.Node | undefined {
     let at: ts.Node | undefined;
@@ -1947,20 +1950,106 @@ export class Held {
         for (const y of [x.catchClause, x.finallyBlock]) if (y) visit(y, isCaught);
         return;
       }
-      if (ts.isCallExpression(x) && !isCaught) {
-        const fns = this.callees(x.expression);
+      if (!isCaught) {
         // (One that is not found may throw.)
-        if (!fns && this.isUnseen(x)) return void (at = x);
-        for (const f of fns ?? []) {
-          if (at || seen.has(f) || isAsync(f) || (f as ts.FunctionDeclaration).asteriskToken || !f.body) continue;
+        // (`super(text)` is of the class above, that `runsAtOnce` goes through where it is the app's.)
+        if ((ts.isCallExpression(x) && x.expression.kind !== ts.SyntaxKind.SuperKeyword && !this.callees(x.expression) && this.isUnseen(x)) || this.isRisky(x)) return void (at = x);
+        for (const f of this.runsAtOnce(x)) {
+          if (at || seen.has(f)) continue;
           seen.add(f);
-          at = this.throwsAtOnce(f.body, seen);
+          at = this.throwsAtOnce(f, seen);
         }
       }
       ts.forEachChild(x, (y) => visit(y, isCaught));
     };
     visit(n, false);
     return at;
+  }
+  /**
+   * The code that `x` runs and is over with, of functions that are not `async`: of the one that is called, of those that a method of the language is
+   * given (`ids.map(need)`), of a getter, of what makes an object of a class, and of a generator that is gone through there.
+   */
+  private runsAtOnce(x: ts.Node): ts.Node[] {
+    const { a } = this;
+    const isRun = (f: ts.Node | undefined): f is FnNode => !!f && isFnNode(f) && !!f.body && !isAsync(f);
+    if (ts.isPropertyAccessExpression(x)) return (a.symbolOf(x.name)?.declarations ?? []).flatMap((d) => (ts.isGetAccessor(d) && d.body && writeOf(x) === undefined ? [d.body] : []));
+    if (!ts.isCallExpression(x) && !ts.isNewExpression(x)) return [];
+    const out: ts.Node[] = [];
+    if (ts.isNewExpression(x)) {
+      const seen = new Set<ts.Node>();
+      for (let c = ts.isIdentifier(skipOuter(x.expression)) ? a.declOf(skipOuter(x.expression)) : undefined; c && ts.isClassLike(c) && !seen.has(c); ) {
+        seen.add(c);
+        for (const m of c.members) {
+          if (ts.isConstructorDeclaration(m) && m.body) out.push(m.body);
+          else if (ts.isPropertyDeclaration(m) && m.initializer && !m.modifiers?.some((q) => q.kind === ts.SyntaxKind.StaticKeyword)) out.push(m.initializer);
+        }
+        const base: ts.ExpressionWithTypeArguments | undefined = c.heritageClauses?.find((h) => h.token === ts.SyntaxKind.ExtendsKeyword)?.types[0];
+        c = base && ts.isIdentifier(base.expression) ? a.declOf(base.expression) : undefined;
+      }
+    } else {
+      const p = outer(x).parent;
+      const isGone = ts.isSpreadElement(p) || (ts.isForOfStatement(p) && p.expression === outer(x)) || (ts.isCallExpression(p) || ts.isNewExpression(p) ? p.expression !== outer(x) : ts.isPropertyAccessExpression(p));
+      for (const f of this.callees(x.expression) ?? []) if (isRun(f) && (!(f as ts.FunctionDeclaration).asteriskToken || isGone)) out.push(f.body!);
+    }
+    const by = a.checker.getResolvedSignature(x)?.declaration;
+    if (by && a.program.isSourceFileDefaultLibrary(by.getSourceFile()) && !isSettle(x))
+      for (const e of x.arguments ?? []) for (const f of (ts.isSpreadElement(e) ? undefined : a.eachFns(e)) ?? []) if (isRun(f) && !(f as ts.FunctionDeclaration).asteriskToken) out.push(f.body!);
+    return out;
+  }
+  /**
+   * What fails by itself where the app says that it may: a member of what a `!` or a cast says is there and its type does not (`row!._id`,
+   * `rows[0]!._id`, `(row as Row)._id`, `const it = row!; it._id`), of a place of a list by its number (`rows[0]._id`, `const [first] = rows`), and `JSON.parse(text)`, `BigInt(text)`, `new URL(text)`, `decodeURIComponent(text)`.
+   */
+  private isRisky(x: ts.Node): boolean {
+    const { a } = this;
+    if (ts.isCallExpression(x) || ts.isNewExpression(x)) {
+      const name = skipOuter(x.expression).getText().replace(/^globalThis\./, "");
+      const [text] = x.arguments ?? [];
+      const isMade = !text || ts.isStringLiteralLike(skipOuter(text)) || ts.isNumericLiteral(skipOuter(text)) || (name === "JSON.parse" && /^JSON\.stringify\(/.test(skipOuter(text).getText()));
+      const by = /^(JSON\.parse|BigInt|URL|RegExp|atob|decodeURI|decodeURIComponent)$/.test(name) && !isMade ? a.checker.getResolvedSignature(x)?.declaration : undefined;
+      if (by && !a.inProject(by)) return true;
+      // (`go!()`, `Object.keys(row!)`; `idOf(row!)`, where that reads `row._id` and does not ask.)
+      if (this.isSaidToBe(x.expression) || (/^Object\.(keys|values|entries)$/.test(name) && !!text && this.isSaidToBe(text))) return true;
+      return (
+        ts.isCallExpression(x) &&
+        (this.callees(x.expression) ?? []).some((f) => !isAsync(f) && x.arguments.some((e, i) => {
+          const d = paramsOf(f)[i];
+          return !!d && ts.isIdentifier(d.name) && this.isSaidToBe(e) && !a.refsOf(d).some((r) => testOf(r)) && a.refsOf(d).some((r) => isMemberOf(outer(r)));
+        }))
+      );
+    }
+    if (!(ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x)) || x.questionDotToken) return false;
+    return this.isSaidToBe(x.expression);
+  }
+  /** Whether only the app says that `e` is there: `row!`, `row as Row` of a `Row | null`, `rows[0]`, and a name of one. */
+  private isSaidToBe(of: ts.Expression): boolean {
+    const { a } = this;
+    /** A list that may be empty for all that the app asks: `rows.length` is nowhere. */
+    const isList = (e: ts.Expression) => {
+      const d = a.checker.isArrayType(a.checker.getTypeAtLocation(e)) ? a.declOf(skipOuter(e)) : undefined;
+      const isAsked = d && (ts.isVariableDeclaration(d) || ts.isParameter(d) || ts.isBindingElement(d)) && a.refsOf(d).some((r) => ts.isPropertyAccessExpression(outer(r).parent) && (outer(r).parent as ts.PropertyAccessExpression).name.text === "length");
+      return a.checker.isArrayType(a.checker.getTypeAtLocation(e)) && !isAsked;
+    };
+    const isSaid = (e: ts.Expression, depth = 0): boolean => {
+      let y = e;
+      while (ts.isParenthesizedExpression(y)) y = y.expression;
+      if (ts.isNonNullExpression(y) || ts.isAsExpression(y) || ts.isTypeAssertionExpression(y)) {
+        const t = a.checker.getTypeAtLocation(y.expression);
+        const isLeftOut = a.checker.getNonNullableType(t) !== t && a.checker.getNonNullableType(a.checker.getTypeAtLocation(y)) === a.checker.getTypeAtLocation(y);
+        return isLeftOut || (ts.isNonNullExpression(y) && ts.isElementAccessExpression(skipOuter(y.expression))) || isSaid(y.expression, depth);
+      }
+      // (`rows[0]._id`: a list may be shorter. Of `rows[i]` that is not asked.)
+      if (ts.isElementAccessExpression(y)) return ts.isNumericLiteral(skipOuter(y.argumentExpression)) && isList(y.expression);
+      if (!ts.isIdentifier(y) || depth > 4) return false;
+      const d = a.declOf(y);
+      // (`if (!first) return null;`)
+      if (d && (ts.isVariableDeclaration(d) || ts.isBindingElement(d)) && a.refsOf(d).some((r) => testOf(r))) return false;
+      if (d && ts.isBindingElement(d) && ts.isArrayBindingPattern(d.parent) && !d.initializer && !d.dotDotDotToken) return ts.isVariableDeclaration(d.parent.parent) && !!d.parent.parent.initializer && isList(d.parent.parent.initializer);
+      // (`let it: Row; it = row!;`)
+      const later = d && ts.isVariableDeclaration(d) ? a.refsOf(d).flatMap((r) => ((p) => (ts.isBinaryExpression(p) && p.left === outer(r) && p.operatorToken.kind === ts.SyntaxKind.EqualsToken ? [p.right] : []))(outer(r).parent)) : [];
+      return [a.constInit(y) ?? (d && ts.isVariableDeclaration(d) ? d.initializer : undefined), ...later].some((e) => !!e && isSaid(e, depth + 1));
+    };
+    return isSaid(of);
   }
   /**
    * What of an element may throw, or do something else, as it is made, before there is a Promise. An `async` function does

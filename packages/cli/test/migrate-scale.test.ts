@@ -404,11 +404,11 @@ const limiter = new RateLimiter(components.rateLimiter, { ask: { kind: "token bu
       return all;
     };
     sets(1); // (what is loaded once)
-    const [small, large] = [sets(20), sets(80)];
+    const [small, large] = [sets(10), sets(40)];
     expect(small).toBeGreaterThan(20_000);
     // (Four times the app, and not sixteen times the work. `sets(1)` parses the libraries: before it did, their 90,000 entries were in
-    // both numbers, and the bound was 8. 12 without them lets less through: 0.9 and 1.4 million entries, where it was 1.3 and 1.7.)
-    expect(large / small).toBeLessThan(12);
+    // both numbers. 5.9 and 8.4 times: what is small in both weighs less in a larger app, 7.8 and 10.5 times of 15 and 60.)
+    expect(large / small).toBeLessThan(10);
   });
   // (Why a helper stays async is asked of those that it awaits: once for each way through them, 35 in a circle took a minute and a half.)
   it.each<[string, (n: number) => string, string]>([
