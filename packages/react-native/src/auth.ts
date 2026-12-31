@@ -326,15 +326,16 @@ export class EmberAuthClient {
     const error = (x: AuthState) => (x.status === "loading" ? x.error?.message : undefined);
     const same = s.status === this.state.status && s.user === this.state.user && error(s) === error(this.state);
     if (!same) this.state = s;
-    const plain = same ? [] : [...this.listeners];
-    const identity = changed ? [...this.identityListeners] : [];
+    const none = new Set<() => void>();
+    const [plain, identity] = [same ? none : this.listeners, changed ? this.identityListeners : none];
     // At a sign-in a bound client goes first: it has to have left the user before when a plain listener asks it for something.
     // At a sign-out the screen goes first, or what it shows gets the error of who is not signed in.
     const [first, then] = s.status === "signedOut" ? [plain, identity] : [identity, plain];
+    // (Copied when its turn comes: who is taken off by one of the first is not told.)
     try {
-      for (const l of first) l();
+      for (const l of [...first]) l();
     } finally {
-      for (const l of then) l();
+      for (const l of [...then]) l();
     }
   }
 

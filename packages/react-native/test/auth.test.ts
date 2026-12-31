@@ -458,6 +458,21 @@ describe("races and bindings", () => {
     await client.close();
   });
 
+  it("a client that a plain listener unbinds at a sign-out is not told of it", async () => {
+    const { first: auth, bob } = await anaOnScreen();
+    const client = { setAuth: vi.fn() };
+    const unbind = bindEmberAuth(client, auth);
+    auth.subscribe(unbind);
+    await auth.signOut();
+    expect(client.setAuth).not.toHaveBeenCalled();
+    // The other way round at a sign-in: a session's listener takes a plain one off.
+    const plain = vi.fn();
+    const off = auth.subscribe(plain);
+    auth.onIdentityChange(off);
+    await auth.signUpEmail(bob);
+    expect(plain).not.toHaveBeenCalled();
+  });
+
   describe("bound again with `initial`", () => {
     /** What a client is told by one more binding. */
     const again = (client: Parameters<typeof bindEmberAuth>[0] & { setAuth: { mock: { calls: unknown[][] } } }, auth: EmberAuthClient) => {
