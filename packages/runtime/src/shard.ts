@@ -783,6 +783,11 @@ export interface ShardStatus {
   shard: string;
   /** Schema version the code expects (this deploy). */
   expectedVersion: string;
+  /**
+   * Id of the Worker version whose code this shard runs (`EMBER_VERSION`), which right after a deploy may still be the one before it:
+   * `ember deploy --wait` compares it (#1142). Absent without the binding.
+   */
+  codeVersion?: string;
   /** Schema version stored in the shard (null = never migrated). */
   schemaVersion: string | null;
   /** The stored version is the expected one and no index is still backfilling. */
@@ -10318,6 +10323,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   private statusNow(shard: string): ShardStatus {
     const expectedVersion = this.cfg.schema.manifest.version;
+    const codeVersion = deployVersionId(this.env);
     const schemaVersion = this.getMeta("schema_version");
     // A shard that only reads (`readOnlyStop`): neither `_ember_indexes` nor `_ember_migrations` is read.
     const hasIndexes = !this.readOnlyStop && this.driver.exec("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = '_ember_indexes'").rows.length > 0;
@@ -10348,6 +10354,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return {
       shard,
       expectedVersion,
+      ...(codeVersion ? { codeVersion } : {}),
       schemaVersion,
       ready: !this.refused && schemaVersion === expectedVersion && staged.length === 0,
       staged,

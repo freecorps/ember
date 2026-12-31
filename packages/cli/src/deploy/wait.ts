@@ -1,5 +1,5 @@
 // `ember deploy --wait`: polls `GET /api/_ember/status` (admin token) for a sample of shards until each one runs
-// the new schema with no index still backfilling, and fails loudly when a shard refused the migration.
+// the new code and schema with no index still backfilling, and fails loudly when a shard refused the migration.
 //
 // Waking a shard is what migrates it (PLAN §11 step 5), so the poll itself drives the sample. Shards not in the
 // sample migrate when they next wake.
@@ -11,6 +11,8 @@ import { directFetch, Redirected } from "../direct-fetch.ts";
 export interface ShardStatus {
   shard: string;
   expectedVersion: string;
+  /** Id of the Worker version whose code this shard runs. Absent on older runtimes. */
+  codeVersion?: string;
   schemaVersion: string | null;
   ready: boolean;
   staged: Array<{ table: string; index: string; kind: string; cursor: number; until: number }>;
@@ -19,7 +21,7 @@ export interface ShardStatus {
   version: number;
   databaseSize: number;
 }
-type StatusResponse = { ok: true; expectedVersion: string; shards: ShardStatus[] };
+type StatusResponse = { ok: true; expectedVersion: string; codeVersion?: string; shards: ShardStatus[] };
 
 export class MigrationRefusedError extends Error {
   override readonly name = "MigrationRefusedError";
@@ -41,6 +43,12 @@ export interface WaitOptions {
   shards?: string[];
   /** Schema version of this deploy. */
   expectedVersion: string;
+  /**
+   * The Worker version of this deploy (#1142): a deploy that changes no table has the schema of the one before it, whose code then looks
+   * ready. `active`: the version now in service when it came after that one, else null. Asked when another version answers: a secret
+   * written since (the deploy's own JWKS, `ember env set`) makes a version of its own with the same code.
+   */
+  code?: { version: string; active: () => Promise<string | null> };
   timeoutMs?: number;
   intervalMs?: number;
   fetch?: typeof fetch;
@@ -65,8 +73,15 @@ export async function waitForShards(o: WaitOptions): Promise<ShardStatus[]> {
   const deadline = now() + (o.timeoutMs ?? 5 * 60_000);
   const qs = new URLSearchParams(shards.map((s) => ["shard", s]));
   const endpoint = apiUrl(checkCredentialUrl(o.url), `/api/_ember/status?${qs}`).href;
+  const current = new Set(o.code ? [o.code.version] : []);
+  const isCurrent = async (version: string) => {
+    if (current.has(version)) return true;
+    const active = await o.code!.active();
+    if (active) current.add(active);
+    return current.has(version);
+  };
   let last = "";
-  let lastStatus: ShardStatus[] = [];
+  let lastShards = "";
   for (;;) {
     let line: string;
     try {
@@ -80,15 +95,22 @@ export async function waitForShards(o: WaitOptions): Promise<ShardStatus[]> {
       } else if (body.expectedVersion !== o.expectedVersion) {
         // The previous version still serves this request (propagation, or a gradual split).
         line = `waiting for the new version to serve requests (schema ${body.expectedVersion.slice(0, 12)} still live)`;
+      } else if (o.code && body.codeVersion && !(await isCurrent(body.codeVersion))) {
+        line = `waiting for the new version to serve requests (version ${body.codeVersion.slice(0, 8)} still live)`;
       } else {
-        lastStatus = body.shards;
-        const refused = body.shards.filter((s) => s.migrationError);
+        // Of a runtime that says nothing of its code, only the schema is compared. A Worker that does say it is the new one: a shard
+        // that does not is behind it, on an older runtime.
+        const behind = new Set<ShardStatus>();
+        if (o.code && body.codeVersion) for (const s of body.shards) if (!s.codeVersion || !(await isCurrent(s.codeVersion))) behind.add(s);
+        const say = (s: ShardStatus) => `${s.shard}: ${behind.has(s) ? `still runs the code of ${s.codeVersion ? `version ${s.codeVersion.slice(0, 8)}` : "an older version"}` : describe(s)}`;
+        // What an older version refused says nothing of this one.
+        const refused = body.shards.filter((s) => s.migrationError && !behind.has(s));
         if (refused.length) throw new MigrationRefusedError(refused);
-        if (body.shards.every((s) => s.ready)) {
+        if (!behind.size && body.shards.every((s) => s.ready)) {
           log(`  shards ready: ${body.shards.map((s) => s.shard).join(", ")}`);
           return body.shards;
         }
-        line = body.shards.map((s) => `${s.shard}: ${describe(s)}`).join("; ");
+        line = lastShards = body.shards.map(say).join("; ");
       }
     } catch (e) {
       if (e instanceof MigrationRefusedError || e instanceof Redirected || (e instanceof Error && /EMBER_ADMIN_TOKEN/.test(e.message))) throw e;
@@ -97,7 +119,7 @@ export async function waitForShards(o: WaitOptions): Promise<ShardStatus[]> {
     if (line !== last) log(`  ${line}`);
     last = line;
     if (now() >= deadline) {
-      throw new Error(`Timed out waiting for shards (${shards.join(", ")}): ${lastStatus.length ? lastStatus.map((s) => `${s.shard}: ${describe(s)}`).join("; ") : line}`);
+      throw new Error(`Timed out waiting for shards (${shards.join(", ")}): ${lastShards || line}`);
     }
     await sleep(o.intervalMs ?? 2000);
   }

@@ -1341,12 +1341,17 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
     }
     return armed ? { dueArm: armed } : {};
   };
+  /** `id`, the version now in service, or null when it is one from before this deploy (the list of deployments lags behind). */
+  const laterVersion = (id: string | null) => (id && !current.activeVersions.some((v) => v.version_id === id) ? id : null);
   const waitShards = async () => {
     if (!wait) return undefined;
     const base = wait.url ?? url;
     if (!base) throw new Error("--wait: no deployment URL known (workers.dev disabled?); pass --url");
     log(`waiting for shards to migrate (schema ${schemaVersion.slice(0, 12)})...`);
+    // A split keeps shards on the version before it, and a new Worker has none: nothing to compare.
+    const uploaded = splitDeploy() ? null : versionId;
     return waitForShards({
+      ...(uploaded ? { code: { version: uploaded, active: async () => laterVersion(await activeVersion(client, worker).catch(() => null)) } } : {}),
       url: base,
       adminToken: adminToken!,
       expectedVersion: schemaVersion,

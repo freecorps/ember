@@ -165,6 +165,8 @@ describe("migration status", () => {
     const ok = await status([]);
     expect(ok.status).toBe(200);
     expect(ok.body.shards.map((s: any) => s.shard)).toEqual(["global:main"]);
+    // The Worker and each shard say which version's code they run (EMBER_VERSION, vitest.config.ts): right after a deploy the two may differ (#1142).
+    expect([ok.body.codeVersion, ok.body.shards[0].codeVersion]).toEqual(["test-version-1", "test-version-1"]);
     expect(ok.body.shards[0]).toMatchObject({ ready: true, schemaVersion: ok.body.expectedVersion, migrationError: null, staged: [] });
   });
 
