@@ -341,6 +341,7 @@ Secrets live on the `ember-<project>-<env>` Worker, take effect immediately, and
 | [docs/design/e2ee.md](docs/design/e2ee.md) | End-to-End Encryption threat model, cryptography, sigchains, Key Transparency, and migrations |
 | [docs/PERFORMANCE.md](docs/PERFORMANCE.md) | Measured performance benchmarks and improvements |
 | [docs/migrate-from-convex.md](docs/migrate-from-convex.md) | Guide for `ember migrate convex` |
+| [docs/upgrade-0.14.md](docs/upgrade-0.14.md) | What to look for in an app, and in its environment, on the way from 0.13.5 to 0.14 |
 | [docs/RELEASING.md](docs/RELEASING.md) | Packaging, export conditions, and npm release process |
 | [docs/spikes/](docs/spikes) | Prototype evidence, Cloudflare production benchmarks, and E2EE overhead measurements |
 
