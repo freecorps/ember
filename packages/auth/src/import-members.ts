@@ -1,5 +1,6 @@
 /**
- * What an import checks about its `member` rows before it writes any (#611): `one-member.ts` refuses the second row of a
+ * What an import checks about its rows. Of those skipped, since their id is there: which look like another row
+ * (`maybeAnother`, #1145). Of its `member` rows, before it writes any (#611): `one-member.ts` refuses the second row of a
  * person in an organization, and here is which rows those are. Not in that file: a config file reaches it (`defineAuth`),
  * and `adapter.ts` must stay out of its imports (test/node/config-entry.test.ts).
  */
@@ -46,3 +47,30 @@ export async function doubledMembers(db: Reads, rows: readonly Row[]): Promise<s
   if (!said.length) return null;
   return `these member rows would make somebody a member of an organization twice, so nothing was imported. ${said.slice(0, NAMED).join("; ")}${said.length > NAMED ? `; and ${said.length - NAMED} more` : ""}. Keep one row for each, the one with the role the person should have, and import again`;
 }
+
+/** What tells a row of a model from another one, besides when it was made. */
+const KEYS: Record<string, readonly string[]> = {
+  user: ["email"],
+  account: ["providerId", "accountId"],
+  session: ["token"],
+  organization: ["slug"],
+  member: ["organizationId", "userId"],
+};
+const instant = (v: unknown) => (typeof v === "string" || typeof v === "number" || v instanceof Date ? new Date(v).getTime() : NaN);
+
+/**
+ * Whether the row `there` looks like another than the imported `row` of the same id (#1145): not known to
+ * be made at the same time, and with other keys. After a restore an integer id can have gone to somebody who signed up since. Only a hint, never a reason to
+ * stop: a script that writes the present time on each run, for a person who changed their email since, looks the same.
+ */
+export function maybeAnother(model: string, row: Row, there: Row): boolean {
+  const times = [instant(row.createdAt), instant(there.createdAt)] as const;
+  if (times[0] === times[1]) return false;
+  return (KEYS[model] ?? []).some((k) => row[k] != null && there[k] != null && String(row[k]).toLowerCase() !== String(there[k]).toLowerCase());
+}
+
+/** What the log says of them. */
+export const maybeTakenLine = (taken: Record<string, string[]>) =>
+  `ember: auth: an import skipped rows whose id is there already, on a row with other keys that is not known to be made at the same time: ${Object.entries(taken)
+    .map(([model, ids]) => `${model} ${list(ids.slice(0, NAMED))}${ids.length > NAMED ? ` and ${ids.length - NAMED} more` : ""}`)
+    .join("; ")}. Each may be the same one with, say, a changed email, or somebody else who got the id after a restore: then the imported rows that name it are theirs now`;

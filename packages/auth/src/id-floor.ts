@@ -9,10 +9,24 @@
  * - The first boot takes the highest id that the rows, the references to them and what waits to be sent still show. An id
  *   that was deleted before that, and that nothing names, cannot be known.
  * - A restore to an earlier time takes the floors back too. So a boot compares the first field of the object's bookmark
- *   with the one it kept, and skips a number of ids (`GAP`) for each step between them: two restores to one time go on from
- *   two places. **This rests on an assumption:** that a restore moves that field up, by one or more. Cloudflare documents
- *   only that bookmarks compare in the order of time. The field was also seen to move without a restore, how often is not
- *   measured, and each step costs the gap.
+ *   with the one it kept, and skips ids when it is another. **This rests on an assumption:** that a restore moves that field
+ *   up, by one or more. Cloudflare documents only that bookmarks compare in the order of time.
+ *
+ * **How many.** The field also moves by one at nearly every start after 80 s without a call (#1011), which nothing tells from
+ * a restore. Every floor goes above all the ids ever given, those of erased times too, in one of two ways (#1145):
+ *
+ * - **The line**: the count of steps so far times `GAP`. No floor is ever above it, so its next step is above whatever was
+ *   given before, on any time that a restore left behind, and by whatever version (one before #1145 takes a gap a step).
+ * - **By the time**, for one step up since a start whose time is kept and is not later than now. Then no other start came
+ *   between: only the rows made since that one can be erased, no more than the object can make in that time (`RATE`).
+ *
+ * **What neither knows: an erased row that came with an id of its own** (`importAuthTables`). One such row moves the highest
+ * id by any distance, and a restore to before it leaves nothing that says so: ids go on below it, or among the imported ones.
+ * It is the distance that counts, not how many rows there were. Once a row with an id above them all is there again, every
+ * new one goes above that: importing again, before anybody signs up, is the remedy (README).
+ *
+ * After two steps or more the object is on the line again, with all that the short gaps left out: a time that was erased may
+ * have been there. A gap by the time alone would end among the ids of a rollback, or of starts that each had their own.
  */
 import type { BetterAuthOptions } from "better-auth";
 import { REPLICA_JOURNAL_TABLE, tableSpecs, USER_JOURNAL_TABLE, usesNumericIds, type SqlLike, type TableSpec } from "./ddl.ts";
@@ -27,15 +41,30 @@ interface Kept {
   field?: string;
   /** The boots since then could not. */
   unread?: true;
-  /** The steps of that field so far, each a gap of every model (`at` in the floors' table: those it has had). */
+  /** The steps of that field so far, each a `GAP` of the line (`at` in the floors' table: those that a model has had). */
   steps: number;
+  /** When `field` was read first. None: unread since, or a version before #1145 ran last, which drops it. The next step is then to the line. */
+  time?: number;
 }
 
-/** Skipped for each step of the bookmark's field: more than the rows of the 30 days that a restore can reach (6.5 a second all along). */
+/** What a step adds to the line: more than the rows that an object numbers in the 30 days that a restore can reach (6.5 a second all along). */
 export const GAP = 2 ** 24;
 /** Of `session` and `verification`, whose rows can be that many. */
 export const GAP_MANY = 2 ** 32;
+/**
+ * Ids skipped for each second since the last step, of a gap by the time. Above what one object numbers itself: in production
+ * about 250 sign-ups or 360 sign-ins a second, by their CPU time (docs/PERFORMANCE.md); on a laptop, with nothing before the
+ * object, 580 new users and 1,340 verifications (bench/id-rate.ts). A loop of the app's own code can make 18,000: more of it
+ * than the gap, and then erased, is what stays open.
+ */
+export const RATE = 1_000;
+/** Of `session` and `verification`. */
+export const RATE_MANY = 4_000;
+/** A gap by the time is never for less: two machines' clocks differ, and rows can come in a burst. (Starts that move the field alone are 80 s apart.) */
+export const LEAST_MS = 60_000;
 const MANY = new Set(["session", "verification"]);
+/** The model of each kind that every app has: its `skipped` is what each model of the kind has had, but for one whose plugin was away. */
+const [ONE, ONE_MANY] = ["user", "session"];
 
 /** The fields that hold another row's id, whether or not the plugin declares the reference. */
 const NAMES: Record<string, readonly string[]> = {
@@ -76,6 +105,31 @@ export function idFloorDDL(options: BetterAuthOptions): string[] {
       ];
     }),
   ];
+}
+
+/**
+ * `skipped`: the ids that a model has skipped so far, in all. A version before #1145 knows neither the column nor the time:
+ * it adds a `GAP` for each step that a model lacks, from wherever the floor is. The trigger makes that what this version does:
+ * the line after a step of the field, and what the others have had for a plugin that is back. (Not where the ids near what
+ * JavaScript holds, 2^52: that gap was cut, `bootIdFloors`.)
+ */
+function addSkipped(sql: SqlLike): void {
+  const there = sql.exec(`SELECT 1 AS x FROM pragma_table_info(?) WHERE name = 'skipped'`, ID_FLOOR_TABLE).toArray().length > 0;
+  const name = `${ID_FLOOR_TABLE}:before-1145`;
+  const many = `"model" IN (${[...MANY].map(lit).join(", ")})`;
+  const gap = (n: string, of = "") => `(${n}) * CASE WHEN ${of}${many} THEN ${GAP_MANY} ELSE ${GAP} END`;
+  const line = (at: string, of = "") => `MIN(${gap(at, of)}, ${Number.MAX_SAFE_INTEGER})`;
+  const now = `COALESCE((SELECT o."skipped" FROM "${ID_FLOOR_TABLE}" o WHERE o."model" = CASE WHEN NEW.${many} THEN ${lit(ONE_MANY)} ELSE ${lit(ONE)} END AND o."model" <> NEW."model" AND o."at" = NEW."at"), ${line(`NEW."at"`, "NEW.")})`;
+  if (!there) {
+    sql.exec(`ALTER TABLE "${ID_FLOOR_TABLE}" ADD COLUMN "skipped" INTEGER NOT NULL DEFAULT 0`);
+    sql.exec(`UPDATE "${ID_FLOOR_TABLE}" SET "skipped" = ${line(`"at"`)}`);
+  }
+  const trigger =
+    `CREATE TRIGGER "${name}" AFTER UPDATE OF "at" ON "${ID_FLOOR_TABLE}" WHEN NEW."at" <> OLD."at" AND NEW."skipped" = OLD."skipped" AND NEW."id" < ${2 ** 52} BEGIN ` +
+      `UPDATE "${ID_FLOOR_TABLE}" SET "id" = NEW."id" - ${gap(`NEW."at" - OLD."at"`, "NEW.")} + ${now} - NEW."skipped", "skipped" = ${now} WHERE "model" = NEW."model"; END`;
+  if (sql.exec(`SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?`, name).toArray()[0]?.sql === trigger) return;
+  sql.exec(`DROP TRIGGER IF EXISTS "${name}"`);
+  sql.exec(trigger);
 }
 
 /** The id that a new row of the model goes above. */
@@ -131,10 +185,10 @@ function stepsOf(kept: Kept, now: string | null): number {
 
 /**
  * At boot, before the object numbers a row, in one transaction of the caller's. `current`: the triggers of `idFloorDDL` are
- * those in the database. `field`: the first of the object's bookmark, `null` when it cannot be read. Answers whether ids
- * were skipped.
+ * those in the database. `field`: the first of the object's bookmark, `null` when it cannot be read. `now`: the time. Answers
+ * whether ids were skipped.
  */
-export function bootIdFloors(sql: SqlLike, options: BetterAuthOptions, current: boolean, field: string | null): boolean {
+export function bootIdFloors(sql: SqlLike, options: BetterAuthOptions, current: boolean, field: string | null, now: number): boolean {
   const specs = tableSpecs(options);
   if (!current) {
     for (const stmt of idFloorDDL(options)) sql.exec(stmt);
@@ -150,23 +204,40 @@ export function bootIdFloors(sql: SqlLike, options: BetterAuthOptions, current: 
       sql.exec(`INSERT INTO "${ID_FLOOR_TABLE}" ("model", "tbl", "id", "at") VALUES (?, ?, ?, 0) ON CONFLICT ("model") DO UPDATE SET "tbl" = excluded."tbl", "id" = MAX("id", excluded."id")`, t.key, t.name, high.get(t.key)!);
     }
   }
+  addSkipped(sql);
   const [row] = sql.exec(`SELECT "value" FROM "_ember_auth_meta" WHERE "key" = ?`, ID_FLOOR_META).toArray();
   const kept: Kept = row ? JSON.parse(String(row.value)) : { steps: 0 };
   const more = stepsOf(kept, field);
-  const next: Kept = { ...(field !== null ? { field } : kept.field !== undefined ? { field: kept.field, unread: true } : {}), steps: kept.steps + more };
+  // The time goes with the field: one read again without a step keeps its own.
+  const next: Kept = {
+    ...(field !== null ? { field } : kept.field !== undefined ? { field: kept.field, unread: true } : {}),
+    steps: kept.steps + more,
+    ...(field !== null ? { time: more || kept.time === undefined ? now : kept.time } : {}),
+  };
   // With the floors: never the one without the other.
   if (JSON.stringify(next) !== row?.value) sql.exec(`INSERT OR REPLACE INTO "_ember_auth_meta" ("key", "value") VALUES (?, ?)`, ID_FLOOR_META, JSON.stringify(next));
   if (!next.steps) return false;
-  // A model whose plugin was not there at a step gets it when it is back: its floor waits, and so do its rows.
-  const had = new Map(sql.exec(`SELECT "model", "id", "at" FROM "${ID_FLOOR_TABLE}"`).toArray().map((r) => [String(r.model), r] as const));
+  const had = new Map(sql.exec(`SELECT "model", "id", "skipped" FROM "${ID_FLOOR_TABLE}"`).toArray().map((r) => [String(r.model), r] as const));
+  // One step up, no other start between, and a clock that did not go back.
+  const since = more === 1 && field !== null && kept.time !== undefined && kept.time <= now && BigInt(`0x${field}`) > BigInt(`0x${kept.field!}`) ? Math.max(now - kept.time, LEAST_MS) : null;
+  /** What a model of this kind has skipped after this boot. */
+  const total = (one: string, gap: number, rate: number) => {
+    const [before, line] = [Number(had.get(one)?.skipped ?? 0), Math.min(next.steps * gap, Number.MAX_SAFE_INTEGER)];
+    return !more ? before : since === null ? line : Math.min(before + Math.min(Math.ceil((since * rate) / 1000), gap), line);
+  };
+  const [few, many] = [total(ONE, GAP, RATE), total(ONE_MANY, GAP_MANY, RATE_MANY)];
   for (const t of specs) {
     const r = had.get(t.key);
-    if (!r || Number(r.at) >= next.steps) continue;
+    if (!r) continue;
+    const [to, gap] = MANY.has(t.key) ? [many, GAP_MANY] : [few, GAP];
+    // A model whose plugin was not there at a step gets it when it is back: its floor waited, and so did its rows. (The line
+    // ends at what JavaScript holds; from there on each step is a gap still.)
+    const skip = Math.max(to - Number(r.skipped), to === Number.MAX_SAFE_INTEGER ? more * gap : 0);
+    if (!skip) continue;
     const top = Math.max(Number(r.id), highest(sql, t.name));
-    // Always an integer that JavaScript holds, with as much room again above it. (Two restores to one time from fields so
-    // high, 2^28 steps and for `GAP_MANY` 2^20, would go on from one place.)
-    const gap = Math.min((next.steps - Number(r.at)) * (MANY.has(t.key) ? GAP_MANY : GAP), Math.floor((Number.MAX_SAFE_INTEGER - top) / 2));
-    sql.exec(`UPDATE "${ID_FLOOR_TABLE}" SET "id" = ?, "at" = ? WHERE "model" = ?`, top + gap, next.steps, t.key);
+    // Always an integer that JavaScript holds, with as much room again above it. (Once the line has ended, 2^29 steps and for
+    // `GAP_MANY` 2^21, two restores to one time can go on from one place for a model whose plugin is back.)
+    sql.exec(`UPDATE "${ID_FLOOR_TABLE}" SET "id" = ?, "at" = ?, "skipped" = ? WHERE "model" = ?`, top + Math.min(skip, Math.floor((Number.MAX_SAFE_INTEGER - top) / 2)), next.steps, to, t.key);
   }
   return more > 0;
 }

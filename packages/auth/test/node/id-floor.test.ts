@@ -8,8 +8,9 @@ import type { BetterAuthOptions } from "better-auth";
 import { organization } from "better-auth/plugins";
 import { afterAll, describe, expect, it } from "vitest";
 import { migrate, tableSpecs, type SqlLike } from "../../src/ddl.ts";
-import { bootIdFloors, GAP, GAP_MANY, ID_FLOOR_TABLE, idFloor, idFloorDDL } from "../../src/id-floor.ts";
+import { bootIdFloors, GAP, GAP_MANY, ID_FLOOR_META, ID_FLOOR_TABLE, idFloor, idFloorDDL, LEAST_MS, RATE, RATE_MANY } from "../../src/id-floor.ts";
 import { FEED_TABLE } from "../../src/refresh/feed.ts";
+import { bootIdFloorsBefore1145 } from "./id-floor-before-1145.ts";
 
 const options = { emailAndPassword: { enabled: true }, advanced: { database: { generateId: "serial" } }, plugins: [organization({ teams: { enabled: true } })] } as BetterAuthOptions;
 const AT = "2026-01-01T00:00:00.000Z";
@@ -24,13 +25,16 @@ function object(o: BetterAuthOptions = options, from = ":memory:") {
   const sql: SqlLike = { exec: (q, ...p) => { const rows = db.prepare(q).all(...(p as SQLInputValue[])) as Record<string, unknown>[]; return { toArray: () => rows }; } };
   sql.exec(`CREATE TABLE IF NOT EXISTS "_ember_auth_meta" ("key" TEXT PRIMARY KEY, "value" TEXT NOT NULL)`);
   migrate(sql, o);
-  /** As the Auth object's: one transaction, current when its triggers are there. */
-  const boot = (generation: string | null = "00000000") => {
+  /**
+   * As the Auth object's: one transaction, current when its triggers are there. Without a `now` no time is kept, so each step
+   * is a whole gap. `boots`: another version's.
+   */
+  const boot = (generation: string | null = "00000000", now?: number, boots: typeof bootIdFloors = bootIdFloors) => {
     const have = new Set(sql.exec(`SELECT sql FROM sqlite_master WHERE type = 'trigger'`).toArray().map((r) => r.sql));
     const current = idFloorDDL(o).every((stmt) => !stmt.startsWith("CREATE TRIGGER") || have.has(stmt));
     db.exec("BEGIN");
     try {
-      const skipped = bootIdFloors(sql, o, current, generation);
+      const skipped = boots(sql, o, current, generation, now as number);
       db.exec("COMMIT");
       return skipped;
     } catch (e) {
@@ -52,7 +56,8 @@ function object(o: BetterAuthOptions = options, from = ":memory:") {
     };
   };
   const user = (id: number) => sql.exec(`INSERT INTO "user" ("id", "name", "email", "emailVerified", "createdAt", "updatedAt") VALUES (?, 'Synthetic', ?, 0, ?, ?)`, id, `${id}@example.test`, AT, AT);
-  return { db, sql, boot, floors, user, saved };
+  const kept = () => JSON.parse(String(sql.exec(`SELECT "value" FROM "_ember_auth_meta" WHERE "key" = ?`, ID_FLOOR_META).toArray()[0]!.value)) as Record<string, unknown>;
+  return { db, sql, boot, floors, user, saved, kept };
 }
 
 describe("an object from before the floors", () => {
@@ -187,6 +192,21 @@ describe("the bookmark's first field", () => {
     }
   });
 
+  it.each([2 ** 21, 2 ** 29])("where the line has ended (field %i), a step of several is a gap for each still", (field) => {
+    const at = (n: number) => (field + n).toString(16);
+    const o = object();
+    o.boot("0");
+    o.boot(at(0));
+    const back = o.saved();
+    // Three starts, then a restore to before them, which moves the field on by one more: above every floor there was.
+    for (const n of [1, 2, 3]) o.boot(at(n));
+    const restored = back();
+    restored.boot(at(4));
+    const [was, is] = [o.floors(), restored.floors()];
+    expect(is.session! - was.session!).toBe(GAP_MANY);
+    expect(is.user! - was.user!).toBe(GAP);
+  });
+
   it("a plugin that is not there at that boot: its models get their gap when it is back", () => {
     const without = { ...options, plugins: [] } as BetterAuthOptions;
     const o = object();
@@ -220,6 +240,135 @@ describe("the bookmark's first field", () => {
     }
     expect(o.boot("00000002")).toBe(true);
     expect(o.floors()).toEqual(after(2));
+  });
+});
+
+describe("a step whose time is kept (#1145): what the object can have made since the last one, not a whole gap", () => {
+  const [SECOND, HOUR, DAY] = [1_000, 3_600_000, 86_400_000];
+  const T = Date.parse("2026-01-01T00:00:00.000Z");
+  const hex = (n: number) => n.toString(16).padStart(8, "0");
+  const few = (ms: number) => ({ user: (ms / SECOND) * RATE, organization: (ms / SECOND) * RATE, session: (ms / SECOND) * RATE_MANY, verification: (ms / SECOND) * RATE_MANY });
+  const some = (f: Record<string, unknown>) => ({ user: f.user, organization: f.organization, session: f.session, verification: f.verification });
+  /** On the line: whole gaps for each step. */
+  const line = (steps: number) => ({ user: steps * GAP, organization: steps * GAP, session: steps * GAP_MANY, verification: steps * GAP_MANY });
+
+  it("1,000 idle starts in a day skip a day's gap, as one start a day later would", () => {
+    const o = object();
+    o.boot(hex(0), T);
+    for (let i = 1; i <= 1_000; i++) expect(o.boot(hex(i), T + (i * DAY) / 1_000)).toBe(true);
+    expect(some(o.floors())).toEqual(few(DAY));
+    expect(o.floors().user).toBeLessThan(2 ** 31 / 20);
+  });
+
+  it("at least a minute's, whatever the clocks say, and at most a whole gap", () => {
+    const o = object();
+    o.boot(hex(0), T);
+    o.boot(hex(1), T);
+    expect(some(o.floors())).toEqual(few(LEAST_MS));
+    o.boot(hex(2), T + 365 * DAY);
+    expect(some(o.floors())).toEqual({ ...few(LEAST_MS), ...{ user: few(LEAST_MS).user + GAP, organization: few(LEAST_MS).user + GAP, session: few(LEAST_MS).session + GAP_MANY, verification: few(LEAST_MS).session + GAP_MANY } });
+  });
+
+  it("a start that finds the same field keeps the time of the first: the next gap is for all of it, and nothing is written", () => {
+    const o = object();
+    o.boot(hex(5), T);
+    const was = o.kept();
+    expect(o.boot(hex(5), T + HOUR)).toBe(false);
+    expect(o.kept()).toEqual(was);
+    const before = o.floors();
+    o.boot(hex(6), T + 2 * HOUR);
+    expect(o.floors().user! - before.user!).toBe(few(2 * HOUR).user);
+  });
+
+  it.each<[string, (o: ReturnType<typeof object>) => void]>([
+    ["two steps or more", (o) => o.boot(hex(10), T + 9 * HOUR)],
+    ["a clock that went back", (o) => (o.boot(hex(9), T - 1), o.boot(hex(10), T - 2))],
+    ["a field that went down", (o) => (o.boot(hex(7), T + 9 * HOUR), o.boot(hex(8), T - 1))],
+    ["a bookmark that cannot be read, once, and the next step after it", (o) => (o.boot(null, T + 9 * HOUR), o.boot(null, T + 9 * HOUR), o.boot(hex(9), T + 9 * HOUR))],
+    ["a rollback, whose starts take whole gaps, and the first step after the upgrade", (o) => (o.boot(hex(9), T + 9 * HOUR, bootIdFloorsBefore1145), expect(some(o.floors())).toEqual(line(9)), o.boot(hex(10), T + 9 * HOUR))],
+    ["a rollback with no step, and the first step after the upgrade", (o) => (o.boot(hex(8), T + 9 * HOUR, bootIdFloorsBefore1145), o.boot(hex(10), T + 9 * HOUR))],
+  ])("%s: a whole gap for each step, and what the short ones before left out", (_, then) => {
+    const o = object();
+    o.boot(hex(0), T - 8 * HOUR);
+    for (let i = 1; i <= 8; i++) o.boot(hex(i), T - (8 - i) * HOUR);
+    expect(some(o.floors())).toEqual(few(8 * HOUR));
+    then(o);
+    expect(some(o.floors())).toEqual(line(10));
+    // From there by the time again.
+    const { field, time } = o.kept() as { field: string; time: number };
+    o.boot(hex(Number.parseInt(field, 16) + 1), time + HOUR);
+    expect(o.floors().user! - 10 * GAP).toBe(few(HOUR).user);
+  });
+
+  it("an upgrade that finds the same field skips nothing: a restore to just before it would not know", () => {
+    const o = object();
+    o.boot(hex(3), T, bootIdFloorsBefore1145);
+    expect(o.boot(hex(3), T + HOUR)).toBe(false);
+    expect(some(o.floors())).toEqual(line(3));
+    expect(o.kept()).toEqual({ field: hex(3), steps: 3, time: T + HOUR });
+    o.boot(hex(4), T + 2 * HOUR);
+    expect(o.floors().user).toBe(3 * GAP + few(HOUR).user);
+  });
+
+  it("two restores to one time, a restore after idle starts, and one that is undone: above every id given before", () => {
+    const o = object();
+    let given = 0;
+    const make = (x: ReturnType<typeof object>, n: number) => {
+      const top = Math.max(idFloor(x.sql, "user")!, Number(x.sql.exec(`SELECT MAX("id") AS id FROM "user"`).toArray()[0]!.id ?? 0));
+      expect(top + 1).toBeGreaterThan(given);
+      x.user((given = top + n));
+    };
+    o.boot(hex(1), T);
+    make(o, 10);
+    const early = o.saved();
+    for (let i = 2; i <= 20; i++) (o.boot(hex(i), T + i * HOUR), make(o, 100));
+    const late = o.saved();
+    make(o, 50_000);
+    // Right after: nothing but the rows of this start is erased.
+    for (const [i, x] of [late(), early(), early(), late(), early()].entries()) (x.boot(hex(21 + i), T + 20 * HOUR + (i + 1) * 60 * SECOND), make(x, 50_000));
+  });
+
+  it("a plugin that is not there for some steps: its models get what the others had, also from a version before", () => {
+    const without = { ...options, plugins: [] } as BetterAuthOptions;
+    for (const back of [bootIdFloors, bootIdFloorsBefore1145]) {
+      const o = object();
+      o.boot(hex(0), T);
+      o.boot(hex(1), T + HOUR);
+      let away = o.saved()(without);
+      for (let i = 2; i <= 5; i++) away.boot(hex(i), T + i * HOUR);
+      away = away.saved()(options);
+      expect(away.floors().organization).toBe(few(HOUR).organization);
+      away.boot(hex(5), T + 6 * HOUR, back);
+      expect(some(away.floors())).toEqual(few(5 * HOUR));
+      // One that was never there.
+      const never = object(without);
+      for (let i = 0; i <= 5; i++) never.boot(hex(i), T + i * HOUR);
+      const added = never.saved()(options);
+      added.boot(hex(5), T + 6 * HOUR, back);
+      expect(some(added.floors())).toEqual(few(5 * HOUR));
+    }
+  });
+
+  it("the trigger for a version before is made again when it is gone", () => {
+    const o = object();
+    o.boot(hex(0), T);
+    const triggers = () => o.sql.exec(`SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name`).toArray().map((t) => String(t.name));
+    const all = triggers();
+    for (const t of all) o.sql.exec(`DROP TRIGGER "${t}"`);
+    o.boot(hex(0), T);
+    expect([triggers(), all.includes(`${ID_FLOOR_TABLE}:before-1145`)]).toEqual([all, true]);
+  });
+
+  it.each([false, true])("and when it alone is gone, or has another text (%s)", (other) => {
+    const o = object();
+    o.boot(hex(0), T);
+    const name = `${ID_FLOOR_TABLE}:before-1145`;
+    const text = () => o.sql.exec(`SELECT sql FROM sqlite_master WHERE name = ?`, name).toArray()[0]?.sql;
+    const was = text();
+    o.sql.exec(`DROP TRIGGER "${name}"`);
+    if (other) o.sql.exec(`CREATE TRIGGER "${name}" AFTER UPDATE ON "${ID_FLOOR_TABLE}" BEGIN SELECT 1; END`);
+    o.boot(hex(0), T);
+    expect([text(), typeof was]).toEqual([was, "string"]);
   });
 });
 

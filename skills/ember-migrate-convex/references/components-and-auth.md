@@ -40,6 +40,8 @@ What else changes, whatever the way:
   bring the users with their ids, or map the ids in `transform` of `import.config.ts`.
 - Users, accounts and sessions are not in a data import. The `Auth` object has the RPC methods `importUsers` and
   `importAuthTables` (types in `node_modules/@freecorps/ember-auth/dist/worker.d.ts`), and there is no command for them.
+  They skip a row whose id is there already. With integer ids, look at `maybeTaken` in the answer: ids that another
+  person may have by now.
 - Queries trust the token, which lives for 5 minutes, so a ban or a sign-out shows after that. A mutation or an action
   with `sensitive: true` checks the session at each call.
 - A cron, a job and a due handler have no identity, as in Convex.
