@@ -372,6 +372,102 @@ describe("races and bindings", () => {
     }
   });
 
+  /** Ana signed in on an app whose socket shows her, `/token` answering when `gate.held` resolves. */
+  async function anaOnScreen() {
+    const now = Date.now;
+    const server = fakeAuthServer({ now });
+    const ember = new FakeEmberServer({ verify: (t) => ({ subject: String(jwtPayload(t)!.sub) }), queries: { "users:me": (_db, _args, ctx) => ctx.identity?.subject ?? null } });
+    const gate: { held?: Promise<void> | undefined; open(): void } = { open: () => undefined };
+    const hold = () => void (gate.held = new Promise((r) => (gate.open = r)));
+    const fetch: typeof globalThis.fetch = async (input, init) => (String(input).endsWith("/token") && (await gate.held), server.fetch(input, init));
+    const store = secureTokenStore({ secureStore: fakeSecureStore() });
+    const make = () => createEmberAuthClient({ url: "https://app.example.com/", fetch, tokenStore: store, validateOnLoad: false });
+    const show = async (auth: ReturnType<typeof make>, bind = true) => {
+      const client = createEmberClient({ url: "https://app.example.com", auth: bind ? auth : auth.fetchToken, WebSocket: ember.WebSocket, connectivity: null, storage: "memory", heartbeat: false, defaultShard: "global:main" });
+      const seen = () => {
+        const into: unknown[] = [];
+        client.subscribe(unsafeRef<"query">("users:me"), {}, {}, (s) => into.push(s.status === "loading" ? "loading" : s.value));
+        return into;
+      };
+      const shown = seen();
+      await vi.waitFor(() => expect(shown.at(-1)).toBe("u1"));
+      return { client, setAuth: vi.spyOn(client, "setAuth"), seen, shown };
+    };
+    const first = make();
+    await first.signUpEmail({ email: "ana@x.dev", password: "pw-123456", name: "Ana" });
+    const [ana, bob] = [{ email: "ana@x.dev", password: "pw-123456" }, { email: "bob@x.dev", password: "pw-123456", name: "Bob" }];
+    return { first, make, show, hold, gate, ana, bob };
+  }
+
+  it("the same person signs in again before it is known whose the stored session is: what is on the screen stays", async () => {
+    const { make, show, ana } = await anaOnScreen();
+    const auth = make(); // a restart
+    await auth.ready();
+    const { client, setAuth, shown, seen } = await show(auth);
+    expect(auth.getState()).toEqual({ status: "signedIn", user: null });
+    await auth.signInEmail(ana);
+    expect(setAuth.mock.calls).toEqual([[auth.fetchToken]]);
+    expect([shown, seen()]).toEqual([["u1"], ["u1"]]);
+    await client.close();
+  });
+
+  it("a plain listener that asks for something as somebody else signs in is not given what the one before had", async () => {
+    const { first, show, hold, gate, bob } = await anaOnScreen();
+    const { client, seen } = await show(first);
+    let late: unknown[] | undefined;
+    first.subscribe(() => (late ??= seen()));
+    hold();
+    await first.signUpEmail(bob);
+    expect(late).toEqual([]);
+    gate.open();
+    await vi.waitFor(() => expect(late!.at(-1)).toBe("u2"));
+    expect(late).not.toContain("u1");
+    await client.close();
+  });
+
+  it("a listener of the session that throws leaves the plain ones told", async () => {
+    const { first, bob } = await anaOnScreen();
+    first.onIdentityChange(() => {
+      throw new Error("the app's");
+    });
+    const told = vi.fn();
+    first.subscribe(told);
+    await expect(first.signUpEmail(bob)).rejects.toThrow("the app's");
+    expect([told.mock.calls.length, first.getState().user?.id]).toEqual([1, "u2"]);
+  });
+
+  it("bound again with `initial`: it is given what happened to the session meanwhile", async () => {
+    const { first: auth, show, hold, gate, ana, bob } = await anaOnScreen();
+    const { client, setAuth, shown, seen } = await show(auth, false);
+    const again = () => bindEmberAuth(client, auth, { initial: true });
+    again()();
+    // Nothing happened, and the same person signed in again: what is on the screen stays.
+    again()();
+    await auth.signOut();
+    await auth.signInEmail(ana);
+    again()();
+    expect(setAuth.mock.calls).toEqual([[auth.fetchToken], [auth.fetchToken], [auth.fetchToken]]);
+    expect(shown).not.toContain("loading");
+    // Somebody else, also with a sign-out in between that the client did not hear of.
+    await auth.signOut();
+    const { id } = (await auth.signUpEmail(bob))!;
+    hold();
+    again()();
+    expect(setAuth).toHaveBeenLastCalledWith(auth.fetchToken, { otherPerson: true });
+    expect([shown.at(-1), seen()]).toEqual(["loading", []]);
+    gate.open();
+    await vi.waitFor(() => expect(shown.at(-1)).toBe(id));
+    // A sign-out.
+    await auth.signOut();
+    again()();
+    expect(setAuth).toHaveBeenLastCalledWith(undefined);
+    // From nobody to somebody is no other person.
+    await auth.signInEmail(ana);
+    again()();
+    expect(setAuth).toHaveBeenLastCalledWith(auth.fetchToken);
+    await client.close();
+  });
+
   it("createEmberClient({ auth }) follows sign-in/out by itself until close(); a second binding of the pair adds no setAuth", async () => {
     const { make } = setup();
     const auth = make();

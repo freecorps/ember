@@ -59,7 +59,9 @@ if (r.status === "granted") {
   `backgroundGraceMs`, 15 s by default, after the app goes to the background and resume on foreground). With an
   `EmberAuthClient` as `auth` the client follows its sign-in/sign-out by itself (`bindEmberAuth`, undone by `close()`).
   Signed out is `setAuth(undefined)`, which also empties the snapshot cache. A sign-in while another user is signed in (or
-  one that is not known yet) is given with `otherPerson`: nothing of that one is shown while the new token is asked for. A SecureStore that cannot be read is not
+  one that is not known yet) is given with `otherPerson`: nothing of that one is shown while the new token is asked for. A
+  binding of your own that comes back with `{ initial: true }` does the same for a sign-in that it missed. The listeners of
+  `onIdentityChange` run before those of `subscribe`. A SecureStore that cannot be read is not
   signed out: the state stays `loading`, with the store's `error` in it (`getState()`, `useEmberAuthToken()`), while it is
   read again, every 30 s at last. `fetchToken()` rejects until then. An app that gets `isLoading` with an `error` can show
   its sign-in screen: a sign-in and `signOut()` both end it. A sign-in that cannot be stored

@@ -240,6 +240,8 @@ export class EmberAuthClient {
   private readonly identityListeners = new Set<() => void>();
   /** @internal The session that began last took the place of another user's, or of one whose user was not known yet (`bindEmberAuth`). */
   otherPerson = false;
+  /** @internal How many times the session became another one, or none: whether a client that was not bound meanwhile missed one. */
+  changes = 0;
   private readonly loaded: Promise<void>;
 
   constructor(private readonly opts: EmberAuthClientOptions) {
@@ -317,11 +319,23 @@ export class EmberAuthClient {
     return () => this.identityListeners.delete(listener);
   }
 
-  private setState(s: AuthState): void {
+  /** `changed`: it is another session, or none. */
+  private setState(s: AuthState, changed = false): void {
     const error = (x: AuthState) => (x.status === "loading" ? x.error?.message : undefined);
-    if (s.status === this.state.status && s.user === this.state.user && error(s) === error(this.state)) return;
-    this.state = s;
-    for (const l of [...this.listeners]) l();
+    const same = s.status === this.state.status && s.user === this.state.user && error(s) === error(this.state);
+    if (!same) this.state = s;
+    try {
+      // First: a bound client has to have left the user before when a plain listener asks it for something.
+      if (changed) for (const l of [...this.identityListeners]) l();
+    } finally {
+      if (!same) for (const l of [...this.listeners]) l();
+    }
+  }
+
+  /** @internal Whose session it is: the state's user, else the `sub` of the cached JWT. Undefined: nobody's, or not known. */
+  userId(): string | undefined {
+    const id = this.state.user?.id ?? (this.jwt ? jwtPayload(this.jwt.token)?.sub : undefined);
+    return typeof id === "string" ? id : undefined;
   }
 
   /** `jwt`: the new session's first JWT, installed before anyone is told (a listener's `fetchToken()` finds it). */
@@ -331,6 +345,7 @@ export class EmberAuthClient {
     const before = this.sessionToken;
     const changed = token !== before;
     const { decided } = this;
+    const userBefore = this.userId();
     this.decided = true;
     this.sessionToken = token;
     this.jwt = null;
@@ -363,10 +378,11 @@ export class EmberAuthClient {
     } else await this.store.clear().catch(() => undefined);
     // Still this session (no sign-out or other sign-in while the store wrote) and no JWT fetched for it meanwhile.
     if (jwt && token && this.sessionToken === token && !this.jwt && !this.jwtInFlight) this.jwt = this.arrived(jwt);
-    const was = this.state;
-    if (changed) this.otherPerson = !!token && was.status === "signedIn" && (!was.user || was.user.id !== user?.id);
-    this.setState(token ? { status: "signedIn", user } : { status: "signedOut", user: null });
-    if (changed) for (const l of [...this.identityListeners]) l();
+    if (changed) {
+      this.changes++;
+      this.otherPerson = !!token && this.state.status === "signedIn" && (userBefore === undefined || userBefore !== user?.id);
+    }
+    this.setState(token ? { status: "signedIn", user } : { status: "signedOut", user: null }, changed);
   }
 
   // ------------------------------------------------------------------------------------------- http
@@ -499,8 +515,8 @@ export class EmberAuthClient {
    * present, equal the user the client knows (the state's, else the cached JWT's `sub`). Unknown on either side: no.
    */
   private namesSignedInUser(data: unknown, jwt: string | null): boolean {
-    const known = this.state.user?.id ?? (this.jwt ? jwtPayload(this.jwt.token)?.sub : undefined);
-    if (typeof known !== "string") return false;
+    const known = this.userId();
+    if (known === undefined) return false;
     const body = data && typeof data === "object" ? (data as { user?: { id?: unknown } | null }).user?.id : undefined;
     const sub = jwt ? jwtPayload(jwt)?.sub : undefined;
     if (body === undefined && sub === undefined) return false;
@@ -672,26 +688,38 @@ export function createEmberAuthClient(opts: EmberAuthClientOptions): EmberAuthCl
   return new EmberAuthClient(opts);
 }
 
-/** Bindings in place, by client and auth client: binding the same pair twice shares one listener. */
-const bindings = new WeakMap<object, Map<EmberAuthClient, { count: number; off: () => void }>>();
+interface Binding {
+  /** 0: none in place. */
+  count: number;
+  off: () => void;
+  /** Whom the client was left with when the last one went. */
+  left?: { changes: number; signedIn: boolean; userId: string | undefined };
+}
+/** By client and auth client: binding the same pair twice shares one listener. */
+const bindings = new WeakMap<object, WeakMap<EmberAuthClient, Binding>>();
 
 /**
  * Keeps `client`'s token source in step with `auth`: on sign-in/sign-out the client re-authenticates its open
  * sockets in place (`{t:"auth"}`) and its queries re-run under the new identity. `initial: true` also installs the
  * fetcher now (for a client created without `auth: authClient.fetchToken`). Returns an unsubscribe function.
  * Signed out, it is `setAuth(undefined)`: the snapshot cache is emptied too. A sign-in over another user's session is
- * given with `otherPerson`: nothing of that one is shown while the new token is asked for.
+ * given with `otherPerson`: nothing of that one is shown while the new token is asked for. So is one that happened while
+ * the pair was not bound, by the next binding with `initial: true`.
  * The same pair bound more than once (`createEmberClient({ auth })` and `useEmberAuthToken`) calls `setAuth` once
  * per change; the listener goes with the last unsubscribe.
  */
 export function bindEmberAuth(client: Pick<EmberClient, "setAuth">, auth: EmberAuthClient, opts: { initial?: boolean } = {}): () => void {
-  if (opts.initial) client.setAuth(auth.fetchToken);
   let byAuth = bindings.get(client);
-  if (!byAuth) bindings.set(client, (byAuth = new Map()));
-  const map = byAuth;
-  let b = map.get(auth);
-  if (b) b.count++;
-  else map.set(auth, (b = { count: 1, off: auth.onIdentityChange(() => (auth.otherPerson ? client.setAuth(auth.fetchToken, { otherPerson: true }) : client.setAuth(auth.getState().status === "signedOut" ? undefined : auth.fetchToken))) }));
+  if (!byAuth) bindings.set(client, (byAuth = new WeakMap()));
+  let b = byAuth.get(auth);
+  if (!b) byAuth.set(auth, (b = { count: 0, off: () => undefined }));
+  const follow = (otherPerson: boolean) => (otherPerson ? client.setAuth(auth.fetchToken, { otherPerson: true }) : client.setAuth(auth.getState().status === "signedOut" ? undefined : auth.fetchToken));
+  if (opts.initial) {
+    const left = b.count === 0 && b.left?.changes !== auth.changes ? b.left : undefined;
+    if (!left) client.setAuth(auth.fetchToken);
+    else follow(left.signedIn && auth.getState().status === "signedIn" && (left.userId === undefined || left.userId !== auth.userId()));
+  }
+  if (b.count++ === 0) b.off = auth.onIdentityChange(() => follow(auth.otherPerson));
   const mine = b;
   let done = false;
   return () => {
@@ -699,6 +727,6 @@ export function bindEmberAuth(client: Pick<EmberClient, "setAuth">, auth: EmberA
     done = true;
     if (--mine.count > 0) return;
     mine.off();
-    if (map.get(auth) === mine) map.delete(auth);
+    mine.left = { changes: auth.changes, signedIn: auth.getState().status === "signedIn", userId: auth.userId() };
   };
 }
