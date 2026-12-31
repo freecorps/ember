@@ -267,7 +267,7 @@ describe("a rate limited token source", () => {
     s.c.close();
   });
 
-  it.each([false, 30 * S])("a question that a hidden app owes goes with its source: the next person's is asked once (renewed ahead: %s)", async (ahead) => {
+  it.each<number | false>([false, 30 * S])("a question that a hidden app owes goes with its source: the next person's is asked once (renewed ahead: %s)", async (ahead) => {
     let revoked = false;
     let tell!: (e: ConnectivityEvent) => void;
     const s = start(() => mint("ana", 900), { refreshAuthBeforeExpiryMs: ahead, connectivity: { subscribe: (emit) => ((tell = emit), () => {}) } }, { revoked: () => revoked });
