@@ -4640,7 +4640,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const run = (async () => {
       try {
         const manifest = this.cfg.schema.manifest;
-        await drainBroadcast(this.driver, manifest, {
+        const { parked } = await drainBroadcast(this.driver, manifest, {
           deliver: async (target, args) => {
             if (REPLICAS_TEST_FLAG && replicasTest.pushRpcs !== undefined) replicasTest.pushRpcs++;
             const stub = shardStub(this.env, manifest, target) as unknown as Shard;
@@ -4649,6 +4649,14 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
             return out.value as ReplicaApplyResult;
           },
         });
+        if (parked) {
+          // Not awaited: this alarm turn and the next deliveries go on beside them.
+          const rearm = () => {
+            this.nextBcastAt = undefined;
+            this.armAlarm();
+          };
+          this.ctx.waitUntil(parked.catch((e) => this.parts.fail("broadcast", e)).then(rearm));
+        }
       } catch (e) {
         this.parts.fail("broadcast", e);
       } finally {
