@@ -4,14 +4,14 @@
  * runs under the request's `waitUntil`, or not at all (the cached keys keep verifying, an unknown `kid` still fetches).
  */
 import { exportJWK, generateKeyPair, SignJWT, type JSONWebKeySet, type JWK } from "jose";
-import { beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createVerifier } from "../../src/verify-core.ts";
 import { createVerifier as createBetterAuthVerifier } from "../../src/verify.ts";
 
 const TTL = 15 * 60_000;
 const COOLDOWN = 30_000;
 
-type Key = { kid: string; jwk: JWK; sign: (sub: string) => Promise<string> };
+type Key = { kid: string; jwk: JWK; sign: (sub: string, claims?: Record<string, unknown>) => Promise<string> };
 
 async function key(kid: string): Promise<Key> {
   const { publicKey, privateKey } = await generateKeyPair("EdDSA", { crv: "Ed25519" });
@@ -19,12 +19,10 @@ async function key(kid: string): Promise<Key> {
   return {
     kid,
     jwk,
-    sign: (sub) =>
-      new SignJWT({ sid: `s-${sub}` })
+    sign: (sub, claims) =>
+      new SignJWT({ sid: `s-${sub}`, iat: Math.floor(Date.now() / 1000), exp: Math.floor(Date.now() / 1000) + 3600, ...claims })
         .setProtectedHeader({ alg: "EdDSA", kid })
         .setSubject(sub)
-        .setIssuedAt()
-        .setExpirationTime("1h")
         .sign(privateKey),
   };
 }
@@ -327,6 +325,102 @@ describe("could not check vs invalid (#424)", () => {
     // A visible-ASCII opaque token is looked up as before.
     expect(await v.verifyDetailed("x".repeat(32))).toBeNull();
     expect(lookups).toBe(1);
+  });
+});
+
+describe("made-up kids hold the unknown-kid cooldown (#428)", () => {
+  const ISSUER = "https://app.test";
+  /** An issuer whose clock is the verifier's: `issue` signs as it does now, `forge` as anyone can. */
+  function world() {
+    const published = [k1.jwk];
+    const clock = { t: 1_700_000_000_000 };
+    const calls = { fetch: 0 };
+    /** Set: the next fetch reads the keys now, and answers when it resolves. */
+    let slow: Promise<void> | null = null;
+    const v = createVerifier({
+      issuer: ISSUER,
+      audience: ISSUER,
+      jwks: {
+        static: { keys: [k1.jwk] },
+        fetch: async () => {
+          calls.fetch++;
+          const keys = [...published];
+          await slow;
+          return { keys };
+        },
+      },
+      lookup: async () => null,
+      now: () => clock.t,
+    });
+    const issue = (k: Key, over: { iss?: string; aud?: string; exp?: number } = {}) => k.sign("ana", { iss: ISSUER, aud: ISSUER, iat: Math.floor(clock.t / 1000), ...over });
+    return { v, clock, calls, published, issue, forge: async () => issue({ ...k2, sign: (await key(`made-up-${Math.random()}`)).sign }), hold: (p: Promise<void> | null) => void (slow = p) };
+  }
+  const outcome = (p: Promise<{ subject: string } | null>) =>
+    p.then(
+      (i) => i?.subject ?? null,
+      (e: { code?: string; unreported?: boolean }) => (e.unreported ? e.code : e),
+    );
+  let logged: ReturnType<typeof vi.spyOn>;
+  beforeEach(() => void (logged = vi.spyOn(console, "error").mockImplementation(() => undefined)));
+  afterEach(() => logged.mockRestore());
+
+  it("a key rotated in during the cooldown is never answered invalid: could not check, then valid from the next fetch on, one fetch per cooldown", async () => {
+    const w = world();
+    expect(await outcome(w.v.verify(await w.forge()))).toBeNull(); // its own fetch, from after it: invalid
+    expect(w.calls.fetch).toBe(1);
+    w.clock.t += 10_000;
+    w.published.push(k2.jwk);
+    const token = await w.issue(k2);
+    const seen: unknown[] = [];
+    // 60 s of made-up kids, one before each request of the person whose key is new.
+    for (let i = 0; i < 60; i++) {
+      await outcome(w.v.verify(await w.forge()));
+      seen.push(await outcome(w.v.verify(token)));
+      w.clock.t += 1_000;
+    }
+    expect(seen).toEqual(seen.map((_, i) => (i < 20 ? "AuthUnavailable" : "ana")));
+    expect(w.calls.fetch).toBe(3);
+    // Said once per cooldown, not once per token.
+    expect(logged).toHaveBeenCalledTimes(2);
+  });
+
+  it("a token of a key that is gone stays invalid under the same attack: its client gets another one", async () => {
+    const w = world();
+    const old = await w.issue(k2);
+    w.clock.t += 10_000;
+    for (let i = 0; i < 40; i++) {
+      await outcome(w.v.verify(await w.forge()));
+      expect(await outcome(w.v.verify(old)), `after ${i} s`).toBeNull();
+      w.clock.t += 1_000;
+    }
+    expect(w.calls.fetch).toBe(2);
+  });
+
+  it("a token that joins a fetch from before it was issued: could not check, not invalid", async () => {
+    const w = world();
+    let answer!: () => void;
+    w.hold(new Promise((r) => (answer = r)));
+    const forged = w.v.verify(await w.forge());
+    await vi.waitFor(() => expect(w.calls.fetch).toBe(1)); // the keys are read, without k2
+    w.clock.t += 500;
+    w.published.push(k2.jwk);
+    const joined = outcome(w.v.verify(await w.issue(k2)));
+    await tick();
+    answer();
+    expect(await outcome(forged)).toBeNull();
+    expect(await joined).toBe("AuthUnavailable");
+    expect(w.calls.fetch).toBe(1);
+  });
+
+  it("a JWT that no key could make valid here (another issuer's or audience's, an expired one) is invalid with no fetch, also within the cooldown", async () => {
+    const w = world();
+    const others = [await w.issue(k2, { iss: "https://accounts.example" }), await w.issue(k2, { aud: "https://other.test" }), await w.issue(k2, { exp: Math.floor(Date.now() / 1000) - 1 })];
+    for (const t of others) expect(await outcome(w.v.verify(t))).toBeNull();
+    expect(w.calls.fetch).toBe(0);
+    await outcome(w.v.verify(await w.forge()));
+    w.clock.t += 10_000;
+    for (const t of others) expect(await outcome(w.v.verify(t))).toBeNull();
+    expect(w.calls.fetch).toBe(1);
   });
 });
 

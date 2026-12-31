@@ -12,7 +12,7 @@
  * cookie-cache decoder from the caller (`readCookieCache`), so `remoteAuth` (`@freecorps/ember-auth/remote`, SSO) has
  * no Better Auth in its bundle. `verify.ts` is this with the decoder wired in.
  */
-import { createLocalJWKSet, decodeProtectedHeader, jwtVerify, type JSONWebKeySet, type JWTPayload } from "jose";
+import { createLocalJWKSet, decodeJwt, decodeProtectedHeader, jwtVerify, type JSONWebKeySet, type JWTPayload } from "jose";
 import type { Identity } from "./types.ts";
 
 export type AuthVia = "jwt" | "cookie-cache" | "session";
@@ -191,6 +191,29 @@ const sessionIdentity = (s: SessionInfo, issuer: string | null | undefined, unti
  */
 export const authUnavailable = (why: string): Error => Object.assign(new Error(`AuthUnavailable: ${why}`), { name: "AuthUnavailable", code: "AuthUnavailable" });
 
+/** `authUnavailable` for what anyone can send as often as they like: the runtime then neither logs it nor tells `onError` (`unreported`). */
+const authUnavailableUnreported = (why: string): Error => Object.assign(authUnavailable(why), { unreported: true });
+
+/**
+ * How far the issuer's clock may be from this one's when a token's `iat` (whole seconds) is held against the start of a JWKS
+ * fetch (`keyCache`).
+ */
+const IAT_SKEW_MS = 5_000;
+
+/** What a JWT says of itself, its signature not looked at: null when no key could make it valid here (`jwtVerify`'s own checks). */
+function claimsToCheck(token: string, opts: { issuer?: string; audience?: string }): JWTPayload | null {
+  let p: JWTPayload;
+  try {
+    p = decodeJwt(token);
+  } catch {
+    return null;
+  }
+  if (opts.issuer !== undefined && p.iss !== opts.issuer) return null;
+  if (opts.audience !== undefined && !(Array.isArray(p.aud) ? p.aud : [p.aud]).includes(opts.audience)) return null;
+  if (typeof p.exp === "number" && p.exp * 1000 <= Date.now()) return null;
+  return p;
+}
+
 /** What a credential is made of (`verifyDetailed`): visible ASCII, nothing a header could refuse. */
 const VISIBLE_ASCII = /^[\x21-\x7e]+$/;
 
@@ -231,6 +254,10 @@ function keyCache(fetchKeys: () => Promise<JSONWebKeySet>, initial: JSONWebKeySe
   let raw: JSONWebKeySet | null = initial;
   let set = raw ? createLocalJWKSet(raw) : null;
   let fetchedAt = raw ? now() : 0;
+  /** When the fetch that brought `set` began: it has every key published before that. Embedded keys: not known. */
+  let askedAt = -Infinity;
+  /** The last line about a `kid` that could not be looked up. */
+  let toldAt = -Infinity;
   /** `raw` came from `jwks.fetch` (the issuer's current set), not from the deploy-time copy. */
   let fetched = false;
   let lastAttempt = 0;
@@ -269,6 +296,7 @@ function keyCache(fetchKeys: () => Promise<JSONWebKeySet>, initial: JSONWebKeySe
     if (running) return join(running);
     inflightAt = now();
     const mine = ++gen;
+    const began = now();
     const p: Promise<void> = (async () => {
       stats.jwksFetches++;
       try {
@@ -280,6 +308,7 @@ function keyCache(fetchKeys: () => Promise<JSONWebKeySet>, initial: JSONWebKeySe
           set = createLocalJWKSet(next);
           raw = next;
           fetchedAt = now();
+          askedAt = began;
           fetched = true;
           lastFailed = false;
         }
@@ -312,7 +341,26 @@ function keyCache(fetchKeys: () => Promise<JSONWebKeySet>, initial: JSONWebKeySe
     }
   };
 
+  /**
+   * What a token is whose `kid` the set in hand lacks, when no fetch may start for it: invalid if that set was asked for
+   * after the token was issued, and else not known (#428), for its key may have come since. Anyone can use up the fetches
+   * with random kids, and a 401 would sign out the people whose key was just rotated in: their client renews the token
+   * once, has one of the same key, and gives up; after a 503 it comes back. Each token still gets its answer: from the
+   * first fetch after it was issued. Only where the issuer is pinned: without one, a JWT of another system (a webhook's)
+   * cannot be told from the app's, and an HTTP route runs without an identity for it.
+   */
+  const unknownKid = (claims: JWTPayload, opts: { issuer?: string }, arrived: number): null => {
+    if (opts.issuer === undefined || typeof claims.iat !== "number") return null;
+    if (askedAt >= arrived || claims.iat * 1000 < askedAt - IAT_SKEW_MS) return null;
+    if (now() - toldAt >= cooldown) {
+      toldAt = now();
+      console.error(`ember: auth: a token names a signing key that the last JWKS lacks, and is newer than it: answered "could not be checked" until the next fetch (one per ${cooldown / 1000} s). A key was just rotated in, or someone sends made-up keys`);
+    }
+    throw authUnavailableUnreported("unknown signing key, and the JWKS was fetched before the token was issued");
+  };
+
   async function verifyJwt(token: string, opts: { issuer?: string; audience?: string }, waitUntil?: (p: Promise<unknown>) => void): Promise<JWTPayload | null> {
+    const arrived = now();
     if (!set) {
       // No keys yet: the fetch is awaited here, and handed to `waitUntil` too, so that one outliving this request's
       // wait (or the response) still lands instead of being cancelled with it.
@@ -336,6 +384,9 @@ function keyCache(fetchKeys: () => Promise<JSONWebKeySet>, initial: JSONWebKeySe
       return (await jwtVerify(token, used, opts)).payload;
     } catch (e) {
       if ((e as { code?: string }).code !== "ERR_JWKS_NO_MATCHING_KEY") return null;
+      // One that no key could make valid (another issuer's, an expired one) asks for no key.
+      const claims = claimsToCheck(token, opts);
+      if (!claims) return null;
       // A refresh already running (the TTL one) may bring the kid, or one has landed meanwhile: that set is tried
       // before the cooldown applies.
       const running = pending();
@@ -349,18 +400,20 @@ function keyCache(fetchKeys: () => Promise<JSONWebKeySet>, initial: JSONWebKeySe
           lastStale = now();
           await settledWithin(refresh(false), STUCK_REFRESH_MS);
         } else if (now() - lastAttempt < cooldown) {
-          // Within the cooldown of a fetch that failed: the kid could not be looked up (#424); of one that answered: unknown.
+          // Within the cooldown of a fetch that failed: the kid could not be looked up (#424); of one that answered: `unknownKid`.
           if (lastFailed) throw authUnavailable("unknown signing key, and the JWKS could not be refreshed");
-          return null;
+          return unknownKid(claims, opts, arrived);
         } else await settledWithin(refresh(), STUCK_REFRESH_MS);
       }
       try {
         return (await jwtVerify(token, set, opts)).payload;
       } catch (e2) {
-        // Still the set that lacked the kid, because the refresh failed or never settled: could not check (#424). A
-        // refresh that answered without the kid, or a token the new set refuses: invalid.
-        if (set === used && (e2 as { code?: string }).code === "ERR_JWKS_NO_MATCHING_KEY" && (lastFailed || pending())) throw authUnavailable("unknown signing key, and the JWKS could not be refreshed");
-        return null;
+        // A token the new set refuses: invalid.
+        if ((e2 as { code?: string }).code !== "ERR_JWKS_NO_MATCHING_KEY") return null;
+        // Still the set that lacked the kid, because the refresh failed or never settled: could not check (#424).
+        if (set === used && (lastFailed || pending())) throw authUnavailable("unknown signing key, and the JWKS could not be refreshed");
+        // The refresh answered without the kid: invalid, unless it was another request's, from before the token (#428).
+        return unknownKid(claims, opts, arrived);
       }
     }
   }
@@ -381,6 +434,7 @@ function keyCache(fetchKeys: () => Promise<JSONWebKeySet>, initial: JSONWebKeySe
       raw = staticKeys;
       set = raw ? createLocalJWKSet(raw) : null;
       fetchedAt = raw ? now() : 0;
+      askedAt = -Infinity;
       fetched = false;
       lastAttempt = 0;
       lastFailed = false;
