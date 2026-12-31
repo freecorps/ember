@@ -270,10 +270,14 @@ export class ConvexReactClient {
             : await fetchToken({ forceRefreshToken: true }).catch((e: unknown) => {
                 // A 429 of Better Auth says nothing of the session: the client asks again when it may (#289).
                 if (!isRateLimited(e)) return this.logger.error(e);
+                // (Nor did it bring anything that the next question could be given.)
                 forced--;
+                forcedAt = -Infinity;
                 throw e;
               });
         if (token && token !== before) return take(token);
+        // A renewal under way has given another one since. (Null: the session is gone, whatever that one is.)
+        if (token !== null && held && held !== before) return held;
         signOut();
         return null;
       }

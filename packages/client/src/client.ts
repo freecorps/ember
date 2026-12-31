@@ -644,8 +644,8 @@ interface Conn {
    * it was no longer good, so that any other is worth a try (else one of another access).
    */
   shut?: { token: string | null; ended: boolean; error: EmberError; gen: number } | undefined;
-  /** Refusals as revoked in a row (`revokedDelay`), the last one's time and `authGen`. */
-  revoked?: { tries: number; at: number; gen: number } | undefined;
+  /** Refusals as revoked in a row (`revokedDelay`), the last one's time, `authGen` and token. */
+  revoked?: { tries: number; at: number; gen: number; token: string | null | undefined } | undefined;
   /** The next connection's `hello` carries a fresh token (a `hello` refused as revoked). */
   freshNext?: boolean;
   /** The fresh `auth` scheduled after an `auth` refused as revoked. */
@@ -1053,9 +1053,10 @@ export class EmberClient {
   private refreshMisses = 0;
   /**
    * The token source was rate limited, and is not called before `until`: whoever asks meanwhile gets that `error`. `fresh`:
-   * so was a question of that kind, or it was turned away since, and no other token than the refused one has come.
+   * so was a question of that kind, or it was turned away since, and no other token than the refused one has come. `call`:
+   * the client chose the time (the source named none), and one call may still ask before it.
    */
-  private limited: { until: number; ms: number; error: unknown; fresh: boolean } | undefined;
+  private limited: { until: number; ms: number; error: unknown; fresh: boolean; call: boolean } | undefined;
   /** The page is hidden (the app in the background), and a retry of the source waits for it to be back, or the network. */
   private hidden = false;
   private refreshOwed = false;
@@ -1665,9 +1666,9 @@ export class EmberClient {
   /**
    * The fetcher's token, one fetch in flight at a time. `fresh` (a refusal as revoked) never joins a plain fetch in
    * flight (it may answer a token from before the revocation); a plain fetch joins either. `refused`: the token that a
-   * fresh one is asked in place of.
+   * fresh one is asked in place of. `retry`: a socket's own try, which leaves the question of a wait to a call (`limited`).
    */
-  private fetchToken(fresh = false, refused = this.token): Promise<string | null> {
+  private fetchToken(fresh = false, refused = this.token, retry = false): Promise<string | null> {
     if (!this.authFetcher) {
       // A request goes out anonymously: signing in later is an identity change.
       this.answeredAs ??= "anon";
@@ -1676,15 +1677,18 @@ export class EmberClient {
     if (this.tokenInFlight && (!fresh || this.tokenInFlightFresh)) return this.tokenInFlight;
     // Rate limited: it is not asked before the time it said. What it gave last holds meanwhile (null too: signed out), also
     // in place of an older one that was refused.
-    const waits = this.sourceWait() > 0;
+    let waits = this.sourceWait() > 0;
     if (waits && (!fresh || this.token !== refused) && this.holds()) return Promise.resolve(this.token);
-    if (waits) this.limited!.fresh ||= fresh;
+    const { limited } = this;
+    const again = limited?.fresh === true;
+    if (!waits) this.limited = undefined;
     else {
-      // The question that had no answer is asked again as it was: a source that keeps its token gives the revoked one to a
-      // plain question. (Not for any refused token: one that only expired is no reason for a fresh one.)
-      fresh ||= this.limited?.fresh === true;
-      this.limited = undefined;
+      limited!.fresh ||= fresh;
+      if (limited!.call && !retry) waits = limited!.call = false;
     }
+    // The question that had no answer is asked again as it was: a source that keeps its token gives the revoked one to a
+    // plain question. (Not for any refused token: one that only expired is no reason for a fresh one.)
+    if (!waits) fresh ||= again;
     const gen = this.authGen;
     const fetcher = waits ? () => Promise.reject(this.limited!.error) : this.authFetcher;
     // (The failure is the one that was told: `sourceFailed`.)
@@ -1709,13 +1713,13 @@ export class EmberClient {
           if (!this.tokenKnown) this.sourceAnswered(t);
           // (Another token that does not say who it is: taken for a renewal, as `sendAuth` does.)
           else if (this.token && ownerKey(this.token) !== ownerKey(t) && !(opaque(this.token) && opaque(t))) this.dropOthers(t);
-          if (changed) {
-            this.refreshMisses = 0;
-            // (Not the one that a fresh token was wanted in place of. Refused too, it is asked for afresh again.)
-            if (this.limited) this.limited.fresh = false;
-          }
+          if (changed) this.refreshMisses = 0;
           // A refresh was due (or overdue) and the fetcher had nothing newer: back off before asking again.
           else if (t && this.refreshDue(t)) this.refreshMisses++;
+          // It answers the call that asked in the wait. (Of a question from before the wait only another token counts: not the
+          // one that a fresh token was wanted in place of. Refused too, it is asked for afresh again.)
+          if (this.limited === limited) this.limited = undefined;
+          else if (changed && this.limited) this.limited.fresh = false;
           this.renewing = false;
           this.token = t;
           if (t) this.lasts = { token: t, end: tokenEnd(t, (this.options.refreshAuthBeforeExpiryMs ?? 30_000) || 0, this.lasts) };
@@ -1747,7 +1751,7 @@ export class EmberClient {
         }
         return t;
       } catch (e) {
-        if (gen === this.authGen && !waits) this.limit(e, fresh && this.token === refused);
+        if (gen === this.authGen && !waits) this.limit(e, fresh && this.token === refused, again);
         if (gen === this.authGen && !this.tokenKnown) {
           this.tokenError = e instanceof Error ? e : new Error(String(e));
           queueMicrotask(() => this.emitClaims());
@@ -2126,16 +2130,20 @@ export class EmberClient {
   }
 
   /**
-   * What the source failed with may ask for a wait. (Of two questions that overlapped, the longest one stands.) One that
-   * names no time, for a revoked token: the backoff's, since nothing else would ask again before that token is to be
-   * renewed once the sockets have given up (`revokedDelay`).
+   * What the source failed with may ask for a wait. (Of two questions that overlapped, the longest one stands.) A 429 that
+   * names no time, for a revoked token: the backoff's, since nothing else would ask again before that token is to be renewed
+   * once the sockets have given up (`revokedDelay`). So does whatever its next questions fail with (`again`).
    */
-  private limit(error: unknown, fresh: boolean): void {
+  private limit(error: unknown, fresh: boolean, again: boolean): void {
+    const is429 = isRateLimited(error);
+    const said = is429 ? error.data?.retryAfterMs : undefined;
+    const own = said === undefined && fresh && (is429 || again);
     // (Whole ms, as timers and the clock are: "10.0005" seconds would end after a timer for them.)
-    const ms = isRateLimited(error) ? Math.min(MAX_SOURCE_WAIT_MS, Math.ceil(Number(error.data?.retryAfterMs ?? (fresh ? this.missDelay() : 0)))) : 0;
+    const ms = own ? this.missDelay() : Math.min(MAX_SOURCE_WAIT_MS, Math.ceil(Number(said ?? 0)));
     const left = this.sourceWait();
     fresh ||= left > 0 && this.limited!.fresh;
-    if (ms > left) this.limited = { until: Date.now() + ms, ms, error, fresh };
+    // (One call in each wait: the one that asked in this wait does not let the next one ask.)
+    if (ms > left) this.limited = { until: Date.now() + ms, ms, error, fresh, call: own && !left };
     else if (left) this.limited!.fresh = fresh;
   }
 
@@ -2559,7 +2567,7 @@ export class EmberClient {
     const { authGen } = this;
     const ask = async (): Promise<ReauthOutcome> => {
       try {
-        await this.fetchToken(fresh, conn.lastToken);
+        await this.fetchToken(fresh, conn.lastToken, quiet);
       } catch (e) {
         if (authGen !== this.authGen) return "sent";
         // (Another question brought one since: this socket has not got it yet.)
@@ -2707,7 +2715,7 @@ export class EmberClient {
     const now = Date.now();
     const last = conn.revoked;
     const tries = last && last.gen === this.authGen && now - last.at <= REVOKED_RESET_MS ? last.tries : 0;
-    conn.revoked = { tries: tries + 1, at: now, gen: this.authGen };
+    conn.revoked = { tries: tries + 1, at: now, gen: this.authGen, token: conn.lastToken };
     if (tries > REVOKED_RETRIES) return null;
     return tries === 0 ? 0 : 1000 * 2 ** (tries - 1);
   }
@@ -4356,7 +4364,8 @@ export class EmberClient {
     // (`tokenNext`: the source gave it a moment ago, and that is why this socket starts over.)
     const known = conn.tokenNext === true && this.tokenKnown;
     conn.tokenNext = false;
-    const ask = (fresh: boolean) => (known && !fresh && this.tokenKnown ? Promise.resolve(this.token) : this.fetchToken(fresh));
+    // (Fresh: in place of the refused one. Another that has come since will do, and refused too, a fresh one is next.)
+    const ask = (fresh: boolean) => ((fresh ? this.token !== conn.revoked?.token && this.holds() : known && this.tokenKnown) ? Promise.resolve(this.token) : this.fetchToken(fresh, this.token, fresh));
     const upgrade = this.options.tokenInUpgrade === true;
     if (pipeline && !upgrade) {
       // Pipelined: the socket opens (DNS, TLS, upgrade) while the client still loads its storage (offline adapter,

@@ -277,15 +277,60 @@ describe("a rate limited token source", () => {
       s.c.close();
     });
 
-    it("calls do not reach the source between two of its questions", async () => {
+    it("an outage between the 429s does not end the asking", async () => {
+      let n = 0;
+      const s = await revoked(() => {
+        throw n++ % 2 ? new Error("503") : refusal({});
+      });
+      await pass(400 * S);
+      expect(s.asks.filter(([t, fresh]) => fresh && t > 64).length).toBeGreaterThanOrEqual(10);
+      s.now(() => mint("ana", 900));
+      await pass(31 * S);
+      expect([s.value, s.auth.getSnapshot().status]).toEqual(["ana", "authenticated"]);
+      s.c.close();
+    });
+
+    const kinds: [string, (c: ReturnType<typeof makeClient>) => Promise<unknown>][] = [
+      ["queries", (c) => c.query(me, {}, { transport: "http" })],
+      ["actions", (c) => c.action(unsafeRef<"action">("messages:act"), {})],
+      ["mutations", (c) => c.mutation(unsafeRef<"mutation">("messages:send"), { channel: "a", body: "hi" })],
+    ];
+    it.each(kinds)("%s in the wait: one may ask the source, the others do not reach it", async (_, call) => {
       const s = await revoked(untimed);
       await pass(100 * S);
       const n = s.asks.length;
       for (let i = 0; i < 60; i++) {
-        void s.c.query(me, {}).catch(() => undefined);
+        void call(s.c).catch(() => undefined);
         await pass(S);
       }
-      expect(s.asks.length - n).toBeLessThanOrEqual(3);
+      // (A wait of 30 s: the client's own question, and that of one call.)
+      expect([s.asks.length - n >= 3, s.asks.length - n <= 5]).toEqual([true, true]);
+      s.c.close();
+    });
+
+    it.each(kinds)("%s right after the limit is over do not wait for the client's next question", async (_, call) => {
+      // Moments all over a wait of 15 s and one of 30 s, before and after the socket gave up.
+      for (const over of [18, 30.5, 70, 90, 100, 119]) {
+        const s = await revoked(untimed);
+        await pass(over * S);
+        s.now(() => mint("ana", 900));
+        const said = call(s.c).then(() => "ok", (e: EmberError) => e.code);
+        await pass(32 * S);
+        // (The fake server knows no such action: it was reached, signed in.)
+        expect([over, ["ok", "not_found"].includes(await said) || (await said), s.value]).toEqual([over, true, "ana"]);
+        s.c.close();
+        vi.setSystemTime(START);
+      }
+    });
+
+    it("an answer to a call in the wait ends it: the source is not asked once more when it would have been over", async () => {
+      const s = await revoked(untimed);
+      await pass(100 * S);
+      s.now(() => mint("ana", 900));
+      const n = s.asks.length;
+      expect(await s.c.query(me, {}, { transport: "http" })).toBe("ana");
+      await pass(100 * S);
+      expect(s.asks.length - n).toBe(1);
       s.c.close();
     });
 
