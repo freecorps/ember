@@ -165,6 +165,8 @@ export interface EmberAuthHook {
     wrappedUnder: number | null;
     /** Transactions of the Auth object found saved halfway (docs/design/partial-writes.md §4, #493). */
     savedHalfway?: { first: number; last: number; times: number };
+    /** What Better Auth encrypted under another auth secret generation than the newest, by generation (#299). */
+    encrypted?: object;
     /** `ember.refresh` mode "worker" (#217 b5, §11 row 10): the claims version record, live sessions, D-b22's rate. */
     claimsVersion?: object;
     sessions?: number;

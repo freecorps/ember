@@ -1985,6 +1985,8 @@ async function handleSettings(request: Request, url: URL, deps: AdminDeps): Prom
       const refresh = {
         ...(typeof s.claimsVersion === "object" && s.claimsVersion !== null ? { claimsVersion: s.claimsVersion } : {}),
         ...(typeof s.savedHalfway === "object" && s.savedHalfway !== null ? { savedHalfway: s.savedHalfway } : {}),
+        // #299: what is still encrypted under older auth secrets, for `ember keys status` and before a generation is deleted.
+        ...(typeof s.encrypted === "object" && s.encrypted !== null ? { encrypted: s.encrypted } : {}),
         ...(typeof s.sessions === "number" ? { sessions: s.sessions } : {}),
         ...(typeof s.reconfirmRate === "number" ? { reconfirmRate: s.reconfirmRate } : {}),
         ...(typeof s.beyondSupportedScale === "boolean" ? { beyondSupportedScale: s.beyondSupportedScale } : {}),

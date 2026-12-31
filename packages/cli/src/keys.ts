@@ -32,13 +32,16 @@
 //                  A preflight (`GET /api/_ember/auth/status`) refuses before any change against a runtime or auth
 //                  package that cannot report its key material. Every older generation stays bound (#299): Better
 //                  Auth decrypts 2FA TOTP secrets and backup codes, and OAuth tokens under `encryptOAuthTokens`, with
-//                  the generation they were written under, and never re-encrypts them. The run ends once the Auth DO
+//                  the generation they were written under, and the Auth DO moves them to the newest one a week after it
+//                  is bound (`encrypted` in the status; packages/auth/src/reencrypt.ts). The run ends once the Auth DO
 //                  confirms (`wrappedUnder`, polled read-only after one rotation) that its readable key material is
 //                  wrapped under the new one (docs/design/auth-refresh.md §4.3, D-b12). Rotations must not run
 //                  concurrently (a generation is re-listed right before it is written).
 //   --auth-secret --prune-old-generations --yes
-//                  the old behaviour, opt-in: after that confirmation, deletes the generations older than the previous
-//                  one (generation 0 stays). A warning first names what becomes unreadable (`PRUNE_LOSS`). Each
+//                  opt-in: after that confirmation, deletes the generations older than the previous one (generation 0
+//                  stays), unless a look that the Auth DO made with the new one finds something under them
+//                  (`stillNeeded`). Refused before any change while the Auth DO still needs one (`checkPrune`). A
+//                  warning first names what becomes unreadable (`PRUNE_LOSS`). Each
 //                  generation is a Worker secret, and Cloudflare caps a Worker at 64 (Free) / 128 (Paid) variables and
 //                  secrets together: a write refused there is reported as such, nothing deleted.
 //
@@ -49,6 +52,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { embeddedJwksNote, embeddedJwksOf, publicJwk } from "./auth-jwks.ts";
 import type { CfClient } from "./deploy/cf.ts";
 import { emberCommand, type CommandTarget } from "./ember-command.ts";
+import { ago } from "./restore.ts";
 import { apiUrl, checkCredentialUrl } from "./secure-url.ts";
 import { checkRotateTokens, rotateTokens } from "./token-keys.ts";
 import { halfwayLine, isSavedHalfway, type SavedHalfway } from "./halfway.ts";
@@ -106,14 +110,75 @@ export function planRotation(secretNames: string[], name: string, keep0 = false)
   };
 }
 
-/**
- * What deleting an `EMBER_AUTH_SECRET` generation makes unreadable for good (#299): Better Auth decrypts with the
- * generation a value was encrypted under and never re-encrypts it.
- */
+/** What deleting an `EMBER_AUTH_SECRET` generation loses for good (#299), past what the Auth DO knows of and moves first. */
 export const PRUNE_LOSS =
-  "data Better Auth encrypted under a deleted generation becomes unreadable for good: two-factor TOTP secrets and backup codes " +
-  "(users who enrolled while it was current can no longer pass two-factor), account OAuth tokens stored with `account.encryptOAuthTokens`, " +
-  "and anything else a plugin encrypts with the auth secret; nothing re-encrypts them yet (#299)";
+  "data encrypted under a deleted generation becomes unreadable for good; the Auth object moves two-factor TOTP secrets and backup codes, " +
+  "account OAuth tokens stored with `account.encryptOAuthTokens` and the encrypted client secrets of the OAuth provider plugin to the newest generation, " +
+  "and none is deleted while one of these needs it (#299), but it does not know what other plugins, or your own code, encrypt with the auth secret, " +
+  "and a restore of the Auth object to before that move brings back values that need the deleted generation";
+
+/** What else Better Auth encrypted, by generation (`EncryptedStatus` of `@freecorps/ember-auth`, #299). */
+type EncryptedStatus = { newest: number; under: Record<string, number>; state: "counting" | "waiting" | "moving" | "done"; unreadable?: number[]; movesAt?: number; countedAt?: number; inCookies?: true };
+
+function encryptedOf(v: unknown): EncryptedStatus | undefined {
+  const e = v as Partial<EncryptedStatus> | null | undefined;
+  if (typeof e !== "object" || e === null || typeof e.newest !== "number" || typeof e.under !== "object" || e.under === null) return undefined;
+  if (e.state !== "counting" && e.state !== "waiting" && e.state !== "moving" && e.state !== "done") return undefined;
+  return {
+    newest: e.newest,
+    under: Object.fromEntries(Object.entries(e.under).map(([g, n]) => [g, Number(n)])),
+    state: e.state,
+    ...(Array.isArray(e.unreadable) ? { unreadable: e.unreadable.map(Number) } : {}),
+    ...(typeof e.movesAt === "number" ? { movesAt: e.movesAt } : {}),
+    ...(typeof e.countedAt === "number" ? { countedAt: e.countedAt } : {}),
+    ...(e.inCookies === true ? { inCookies: true } : {}),
+  };
+}
+const day = (ms: number) => `${new Date(ms).toISOString().slice(0, 16)}Z`;
+
+/**
+ * Before any change of `--auth-secret --prune-old-generations` (#299): throws while the Auth DO still has something under a
+ * generation that is due for deletion, or cannot say. What no bound secret decrypts is no reason to keep one: it answers so.
+ */
+function checkPrune(names: string[], e: EncryptedStatus | undefined, status: string, log: (l: string) => void): void {
+  const { remove } = planRotation(names, "EMBER_AUTH_SECRET", true);
+  if (!remove.length) return;
+  const gens = generations(names, "EMBER_AUTH_SECRET");
+  const newest = gens[gens.length - 1]!.gen;
+  const no = (why: string) => new Error(`--prune-old-generations would delete ${remove.join(", ")}, and ${why}; nothing was changed. Without --prune-old-generations the rotation keeps every generation, which is safe`);
+  if (!e) throw no("the Auth object does not say what is still encrypted under them (an older @freecorps/ember-auth or @freecorps/ember-runtime): update both and redeploy");
+  if (e.inCookies) {
+    throw no("`account.storeAccountCookie` is on: the browsers have encrypted OAuth tokens too, Better Auth sets that cookie again with the same ones as long as a session is used, and nobody can count them. To delete them, turn the option off, deploy, wait until the last of these cookies has ended (`session.cookieCache.maxAge`, 5 minutes by default), and run this again");
+  }
+  if (e.newest !== newest) throw no(`the Auth object runs with generation ${e.newest} as its newest, not ${newest}: wait for the last version of the Worker to serve, and check ${status}`);
+  if (e.state === "counting") throw no(`the Auth object is still counting what is encrypted under them: look again with ${status}`);
+  const { needed, lost } = heldUnder(remove, e);
+  if (needed) {
+    throw no(`something still needs them: ${needed}. The Auth object moves them to generation ${newest} ${e.state === "waiting" && e.movesAt ? `from ${day(e.movesAt)} on, a week after it was bound` : "now"}: run this again once ${status} shows none`);
+  }
+  if (lost) log(`  warning: ${lost} (2FA secrets, OAuth tokens): no bound secret decrypts them, so they are lost with or without this deletion, unless a generation that was overwritten is bound again with its old value`);
+}
+
+/** What is under the generations `remove`: `needed` where the Auth DO can decrypt any of it, or did not say that it cannot. */
+function heldUnder(remove: string[], e: EncryptedStatus): { needed: string; lost: string } {
+  const held = generations(remove, "EMBER_AUTH_SECRET").filter((g) => (e.under[g.gen] ?? 0) > 0);
+  const said = (lost: boolean) => held.filter((g) => !!e.unreadable?.includes(g.gen) === lost).map((g) => `${values(e.under[g.gen]!)} under ${g.name}`).join(", ");
+  return { needed: said(false), lost: said(true) };
+}
+
+/**
+ * After the rotation, before the deletion: why `remove` has to stay, or null. The Auth DO looks at every row again once it
+ * runs with the new generation. A look from before says less: a token refresh that was asking its provider while its row
+ * moved writes back what it had read, and a generation that nothing could use may have its old value back.
+ */
+function stillNeeded(remove: string[], gen: number, e: EncryptedStatus | undefined): { why: string; again: "soon" | "counting" | null } | null {
+  if (!e) return { why: "the Auth object does not say what is still encrypted under them", again: "soon" };
+  if (e.newest !== gen) return { why: `the Auth object still runs with generation ${e.newest} as its newest`, again: "soon" };
+  if (e.state === "counting") return { why: "the Auth object is still counting what is encrypted under them", again: "counting" };
+  const { needed } = heldUnder(remove, e);
+  return needed ? { why: `something needs them: ${needed}`, again: null } : null;
+}
+const values = (n: number) => `${n} value${n === 1 ? "" : "s"}`;
 
 /** Cloudflare's cap on a Worker's environment variables and secrets together. */
 const WORKER_VARS_CAP = "64 on Workers Free, 128 on Workers Paid, variables and secrets together";
@@ -170,9 +235,11 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
   // auth package must report the Auth DO's key material, which is how the rotation is confirmed before any deletion.
   // N Auth shards (from the preflight's status): the messages name the shards, never "an older runtime".
   let shardedTier = false;
+  let encrypted: EncryptedStatus | undefined;
   if (kinds.has("auth-secret")) {
     const st = await readAuthStatus(f, o.url, o.adminToken);
     if (!st.ok) throw new Error(`keys rotate --auth-secret: ${st.message}; nothing was changed`);
+    encrypted = st.status.encrypted;
     // N Auth shards (#217 c6c, auth-sharding.md §7.3): every shard must answer before a secret is written, and the
     // runtime must rotate on every shard (else the rotation could not be confirmed, and everyone is signed out for nothing).
     if (st.missing.length) {
@@ -218,6 +285,7 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
   // Read once: no rotation below changes what the others look up in it, and each lists again right before its write.
   const names = await secretNames(o.client, o.worker);
   if (kinds.has("auth-secret") && !names.includes("EMBER_AUTH_SECRET")) throw new Error("--auth-secret: this Worker has no EMBER_AUTH_SECRET (no local Auth DO)");
+  if (kinds.has("auth-secret") && o.pruneOldGenerations) checkPrune(names, encrypted, emberCommand(o.target, "keys status"), log);
 
   // Another run rotates a finished kind once more, and a prune then deletes the key that signed until this run. So an
   // error names the kinds that finished, and the command for those that did not start.
@@ -376,7 +444,7 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
     const { fresh, remove: due } = await beforeWrite("auth-secret", "EMBER_AUTH_SECRET", plan.next, true);
     // #299: older generations stay bound unless the operator opts in to deleting them. Both lists from the listing
     // the write is checked against, so every message names the generations bound at write time (Mira 4933239721).
-    const remove = o.pruneOldGenerations ? due : [];
+    let remove = o.pruneOldGenerations ? due : [];
     const older = generations(fresh, "EMBER_AUTH_SECRET").map((g) => g.name);
     if (o.pruneOldGenerations) {
       // The loss warning only when a generation is due for deletion (Gitar 4933191061).
@@ -468,8 +536,30 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
       throw new Error(`keys rotate: the Auth DO has not confirmed generation ${gen} (${why}); ${plan.next} is bound and signs; ${kept}. ${next}`);
     }
     out.jwt = { ...out.jwt!, wrappedUnder: last.wrappedUnder };
-    // Deleting a generation is safe for the JWT and grant keys only: other data Better Auth encrypts under it (2FA
-    // secrets and backup codes, encrypted OAuth tokens) is not re-encrypted (#299). Only on --prune-old-generations.
+    // Only on --prune-old-generations (#299), and only by a look that the Auth DO made with the new generation.
+    let needed: ReturnType<typeof stillNeeded> = null;
+    // A new version is there within seconds. A whole count takes a turn of the alarm for each 2,000 rows: up to 5 minutes.
+    for (let soon = 20, counting = 60; remove.length; ) {
+      const st = await readAuthStatus(f, o.url, o.adminToken);
+      needed = st.ok ? stillNeeded(remove, gen, st.missing.length ? undefined : st.status.encrypted) : { why: `auth/status failed: ${st.message}`, again: st.permanent ? null : "soon" };
+      if (!needed?.again) break;
+      if (needed.again === "counting") {
+        if (!counting) break;
+        if (counting-- % 12 === 0) log(`  auth-secret: ${needed.why}; waiting, up to 5 minutes for a whole count`);
+        await sleep(5000);
+      } else {
+        if (!--soon) break;
+        log(`  auth-secret: ${needed.why}; waiting`);
+        await sleep(1500);
+      }
+    }
+    if (needed) {
+      log(
+        `  warning: auth-secret: NOT pruned: ${needed.why}. ${remove.join(", ")} stay${remove.length === 1 ? "s" : ""} bound, which is safe (older generations only decrypt). ` +
+          `The rotation itself is done: do not run it again now, it would sign everyone out again. The Auth object moves what is left in a week; once ${emberCommand(o.target, "keys status")} shows nothing under them, the next rotation with --prune-old-generations deletes them`,
+      );
+      remove = [];
+    }
     // A failed deletion names what was deleted and what stays bound: the rotation itself is done (Mira 4933239747).
     const pruned: string[] = [];
     for (const n of remove) {
@@ -491,7 +581,7 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
     if (remove.length) log(`  auth-secret: pruned ${remove.join(", ")} (--prune-old-generations): ${PRUNE_LOSS}`);
     const stays = older.filter((n) => !remove.includes(n));
     if (stays.length) {
-      log(`  auth-secret: kept ${stays.join(", ")} bound: they decrypt what Better Auth encrypted under them (2FA secrets and backup codes, OAuth tokens under encryptOAuthTokens; #299)`);
+      log(`  auth-secret: kept ${stays.join(", ")} bound: they decrypt what Better Auth encrypted under them (2FA secrets and backup codes, OAuth tokens under encryptOAuthTokens; #299). The Auth object moves that to ${plan.next} in a week (${emberCommand(o.target, "keys status")} shows what is left)`);
     }
     return `--auth-secret (${plan.next} signs)`;
   };
@@ -977,7 +1067,7 @@ async function readAuthStatus(
   } catch (e) {
     return { ok: false, message: `GET /api/_ember/auth/status failed: ${(e as Error).message}`, permanent: false, network: true };
   }
-  const body = (await r.json().catch(() => ({}))) as { ok?: boolean; grantKey?: unknown; wrappedUnder?: unknown; shards?: unknown; missingShards?: unknown; staticJwks?: unknown; staticSource?: unknown; savedHalfway?: unknown; error?: { code: string; message: string } };
+  const body = (await r.json().catch(() => ({}))) as { ok?: boolean; grantKey?: unknown; wrappedUnder?: unknown; shards?: unknown; missingShards?: unknown; staticJwks?: unknown; staticSource?: unknown; savedHalfway?: unknown; encrypted?: unknown; error?: { code: string; message: string } };
   if (!r.ok || !body.ok) {
     if (r.status === 404 && body.error?.code === "not_found") return { ok: false, message: "this runtime has no auth/status endpoint (an older @freecorps/ember-runtime): update it and redeploy", permanent: true };
     if (r.status === 501) return { ok: false, message: "this @freecorps/ember-auth does not report its key status: update it and redeploy", permanent: true };
@@ -993,11 +1083,12 @@ async function readAuthStatus(
   const gens = Array.isArray(body.shards) ? (body.shards as Array<{ shard?: unknown; wrappedUnder?: unknown }>).map((s) => ({ shard: Number(s.shard), wrappedUnder: typeof s.wrappedUnder === "number" ? s.wrappedUnder : null })) : [];
   const staticJwks = typeof body.staticJwks === "string" || body.staticJwks === null ? { staticJwks: body.staticJwks } : {};
   const staticSource = body.staticSource === "settings" || body.staticSource === "env" || body.staticSource === null ? { staticSource: body.staticSource as "settings" | "env" | null } : {};
-  return { ok: true, status: { grantKey, wrappedUnder, ...(isSavedHalfway(body.savedHalfway) ? { savedHalfway: body.savedHalfway } : {}) }, sharded: Array.isArray(body.shards), missing, gens, ...staticJwks, ...staticSource };
+  const encrypted = encryptedOf(body.encrypted);
+  return { ok: true, status: { grantKey, wrappedUnder, ...(encrypted ? { encrypted } : {}), ...(isSavedHalfway(body.savedHalfway) ? { savedHalfway: body.savedHalfway } : {}) }, sharded: Array.isArray(body.shards), missing, gens, ...staticJwks, ...staticSource };
 }
 
 /** The Auth DO's key material (`AuthKeyStatus` of `@freecorps/ember-auth`). */
-type AuthKeyStatus = { grantKey: "ok" | "unreadable" | "absent"; wrappedUnder: number | null; savedHalfway?: SavedHalfway };
+type AuthKeyStatus = { grantKey: "ok" | "unreadable" | "absent"; wrappedUnder: number | null; encrypted?: EncryptedStatus; savedHalfway?: SavedHalfway };
 
 export interface KeysStatusOptions {
   /** To compare with the generations bound to the Worker (optional: without a Cloudflare account, not compared). */
@@ -1018,10 +1109,26 @@ export interface KeysStatus {
   newestGeneration?: number;
   /** Every `EMBER_AUTH_SECRET` generation bound to the Worker, oldest first (same condition). */
   boundGenerations?: number[];
+  /** What else Better Auth encrypted (2FA secrets, OAuth tokens, …), by generation (#299). Absent with one generation bound, or an older auth package. */
+  encrypted?: EncryptedStatus;
   /** N Auth shards: the ones that did not answer (`grantKey` is then the answering shards' worst, not the tier's). */
   missingShards?: number[];
   /** One Auth DO: transactions of it found saved halfway (#493). N Auth shards: `ember auth shards status`. */
   savedHalfway?: SavedHalfway;
+}
+
+/** What `ember keys status` says of 2FA secrets, OAuth tokens and what else Better Auth encrypted (#299). */
+function encryptedLines(e: EncryptedStatus): string[] {
+  const under = Object.entries(e.under).filter(([, n]) => n > 0);
+  const what = "2FA secrets, OAuth tokens and other encrypted values";
+  const left = under.map(([g, n]) => `${n} under generation ${g}`).join(", ");
+  const lines = [`  ${what}: ${e.state === "counting" ? `still being counted${left ? ` (so far ${left})` : ""}` : left || `none under another generation than ${e.newest}`}${e.countedAt ? ` (counted ${ago(Math.max(0, Date.now() - e.countedAt))})` : ""}`];
+  if (e.inCookies) lines.push("    the browsers have encrypted OAuth tokens too (`account.storeAccountCookie`), which nobody can count: no older generation can be pruned while that is on");
+  if (e.state === "counting" || !left) return lines;
+  if (e.state === "waiting") lines.push(`    moving to generation ${e.newest} from ${e.movesAt ? day(e.movesAt) : "a week after it was bound"} on: do not delete older generations before`);
+  else if (e.state === "moving") lines.push(`    moving to generation ${e.newest} now: do not delete older generations yet`);
+  if (e.unreadable?.length) lines.push(`    no bound secret decrypts those under generation ${e.unreadable.join(", ")} (it was deleted or overwritten): they are left as they are`);
+  return lines;
 }
 
 /**
@@ -1036,8 +1143,8 @@ export async function keysStatus(o: KeysStatusOptions): Promise<KeysStatus> {
   checkCredentialUrl(o.url);
   const st = await readAuthStatus(o.fetch ?? fetch, o.url, o.adminToken);
   if (!st.ok) throw new Error(`keys status: ${st.message}`);
-  const { grantKey, wrappedUnder, savedHalfway } = st.status;
-  const out: KeysStatus = { grantKey, wrappedUnder, ...(savedHalfway ? { savedHalfway } : {}), ...(st.missing.length ? { missingShards: st.missing } : {}) };
+  const { grantKey, wrappedUnder, savedHalfway, encrypted } = st.status;
+  const out: KeysStatus = { grantKey, wrappedUnder, ...(encrypted ? { encrypted } : {}), ...(savedHalfway ? { savedHalfway } : {}), ...(st.missing.length ? { missingShards: st.missing } : {}) };
   if (o.client && o.worker) {
     try {
       const gens = generations(await secretNames(o.client, o.worker), "EMBER_AUTH_SECRET");
@@ -1054,9 +1161,10 @@ export async function keysStatus(o: KeysStatusOptions): Promise<KeysStatus> {
   log(`  grant key: ${grantKey === "absent" ? "none yet (Worker-side refresh not used)" : grantKey}${partial}`);
   log(`  key material wrapped under: ${wrappedUnder === null ? "-" : `auth secret generation ${wrappedUnder}`}${out.newestGeneration !== undefined ? ` (newest bound: ${out.newestGeneration})` : ""}`);
   if (out.boundGenerations) {
-    // #299: the older ones still decrypt what Better Auth encrypted under them (2FA secrets, encrypted OAuth tokens).
     log(`  auth secret generations bound: ${out.boundGenerations.join(", ")} (the newest signs; every older one decrypts what was encrypted under it)`);
   }
+  if (encrypted) for (const line of encryptedLines(encrypted)) log(line);
+  else if (out.newestGeneration) log("  2FA secrets and OAuth tokens: not known under which generation (an older @freecorps/ember-auth or @freecorps/ember-runtime, or an Auth shard that did not say)");
   if (wrappedUnder !== null && out.newestGeneration !== undefined && wrappedUnder < out.newestGeneration) {
     log("  note: older than the newest bound generation; the Auth DO re-wraps it at its next boot or key rotation. Do not delete older generations by hand");
   }

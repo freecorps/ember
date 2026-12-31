@@ -864,7 +864,13 @@ export default defineConfig({ test: { server: { deps: { inline: [/better-auth/, 
   place of an option it throws as the file loads, so auth answers 500. Inside a callback it throws when Better Auth calls
   it, which does not close what the callback guards: an `after` hook runs once the user is stored, and the error of an
   `async` `sendVerificationEmail` is only logged (the command leaves it without `async`, so Better Auth answers 500). A test goes on without them ([how](#before-every-option-is-ported)). `todo("…", "plugin")` takes the place of an element of `plugins`.
-- Turnstile on sign-up / sign-in: `ember.json` `auth.turnstile`. Rotating keys: `ember keys rotate`.
+- Turnstile on sign-up / sign-in: `ember.json` `auth.turnstile`. Rotating keys: `ember keys rotate`. After
+  `--auth-secret`, what Better Auth encrypted under the older secret (2FA secrets and backup codes, tokens under
+  `encryptOAuthTokens`, encrypted client secrets of `oauthProvider`) moves to the new one by itself, a week later:
+  until then a rollback to before the rotation still reads it. `ember keys status` says how much is left, and how old
+  that count is (a day at most, as a rule). What your own code or another plugin encrypts with the auth secret does not
+  move, and needs the older generation. With `account.storeAccountCookie` and `encryptOAuthTokens` the browsers have
+  encrypted tokens too, so older generations cannot be pruned while both are on.
 
 Contracts: [`docs/design/contracts.md`](https://github.com/freecorps/ember/blob/main/docs/design/contracts.md):
 "Auth", "Auth commands", "Session events", "Turnstile in auth", "Key rotation". Examples:
