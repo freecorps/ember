@@ -2,7 +2,8 @@
 // group-moving updates and deletes, reactive per group, staged backfill on migration.
 
 import { describe, expect, test } from "vitest";
-import { compareValues, encodeKey } from "@freecorps/ember-values";
+import { compareBytes, compareValues, encodeKey } from "@freecorps/ember-values";
+import { AggregateMaintainer, aggregatesOf } from "../src/aggregate.ts";
 import { createNodeSqliteDriver } from "../src/testing.ts";
 import {
   createEngine,
@@ -36,6 +37,7 @@ const schema = defineSchema({
 });
 type DM = DataModelFromSchema<typeof schema>;
 
+const M = (handler: (db: any) => unknown) => mutationGeneric({ handler: (ctx: any) => handler(ctx.db) }) as any;
 const Q = (handler: (db: any) => unknown) => queryGeneric({ handler: (ctx: QueryCtx) => handler(ctx.db) }) as any;
 
 /** Recomputes an aggregate from the documents (the oracle). */
@@ -323,6 +325,229 @@ describe("aggregates: migration backfill", () => {
       tx((db) => db.delete(five));
       expect(per().min.amount).toBe(9);
       expect(entries()).toBe(1);
+    });
+  });
+
+  describe("text with half a surrogate pair, which is read back as another text", () => {
+    const texts = defineSchema({
+      tables: {
+        t: defineTable({ s: v.string(), n: v.number(), tag: v.optional(v.string()), o: v.optional(v.object({ s: v.string() })) })
+          .index("by_s", ["s"])
+          .aggregate("count", { by: ["s"] })
+          .aggregate("all", { by: ["s", "o.s"], sum: ["n"], min: ["tag"], max: ["n", "tag"] }),
+      },
+    });
+    const start = () => {
+      const s = fresh({ schema: texts });
+      const agg = (name: string, group: unknown[]) => s.run((db: any) => db.aggregate("t", name).get(group)).value as any;
+      const rows = () => ["t__count", "t__all", "t__all__mm"].map((x) => Number(s.sql(`SELECT count(*) AS n FROM "${x}"`)[0]!.n));
+      return { ...s, agg, rows };
+    };
+    /** What 0.13.5 left in the aggregates for these documents: their groups are of the text as it was given. */
+    const asBefore = (s: ReturnType<typeof start>, docs: Record<string, unknown>[]) => {
+      for (const x of ["t__count", "t__all", "t__all__mm"]) s.driver.exec(`DELETE FROM "${x}"`);
+      const m = new AggregateMaintainer((sql, ...p) => s.driver.exec(sql, ...p).rows, "t", s.engine.manifest.tables.t!.document);
+      for (const spec of aggregatesOf(s.engine.manifest.tables.t!)) for (const d of docs) m.apply(spec, null, { _id: "x", _creationTime: 1, ...d } as any);
+    };
+
+    test.each(["patch", "replace", "delete"])("%s takes the document out of its group", (how) => {
+      const s = start();
+      const id = s.insert("t", { s: "a\ud800", n: 1, tag: "\udc00", o: { s: "x\ud800" } });
+      const read = s.run((db) => db.get(id as any)).value as any;
+      expect(s.agg("count", ["a\ud800"]).count).toBe(1);
+      expect(s.agg("count", [read.s]).count).toBe(1);
+      // (A field without a column of its own is stored as JSON, and comes back as it was.)
+      expect(s.agg("all", [read.s, "x\ud800"])).toMatchObject({ count: 1, sum: { n: 1 }, max: { tag: read.tag } });
+      expect(s.agg("all", [read.s, "x\ufffd"]).count).toBe(0);
+      expect(s.run((db: any) => db.aggregate("t", "all").range((q: any) => q.eq("s", "a\ud800"))).value).toMatchObject([{ group: [read.s, "x\ud800"], count: 1 }]);
+      if (how === "delete") s.del(id);
+      else s.tx((db: any) => db[how](id, { s: "b", n: 1 }));
+      expect(s.agg("count", ["a\ud800"]).count).toBe(0);
+      expect(s.agg("count", ["b"]).count).toBe(how === "delete" ? 0 : 1);
+      if (how !== "delete") s.del(id);
+      expect(s.rows()).toEqual([0, 0, 0]);
+    });
+
+    const REBUILD = /version up to 0\.13\.5 .* Build the aggregate anew from the documents: deploy the schema with another name for it, or without it and then with it again$/;
+
+    test("groups that 0.13.5 made: every read has them, and a document of one is not taken out of a group that does not count it", () => {
+      const s = start();
+      const half = { s: "a\ud800", n: 1, tag: "\udc00" };
+      const [old, other] = [half, { s: "a\ud801", n: 5 }].map((d) => s.insert("t", d));
+      asBefore(s, [half, { s: "a\ud801", n: 5 }]);
+      const read = (s.run((db) => db.get(old as any)).value as any).s;
+      const seen = (build?: (q: any) => unknown, o = {}) => (s.run((db: any) => db.aggregate("t", "all").range(build, o)).value as any[]).map((r) => [r.group[0], r.count]);
+      for (const text of ["a\ud800", "a\udfff", read]) {
+        expect(s.agg("count", [text]).count).toBe(2);
+        expect(s.agg("all", [text, undefined])).toMatchObject({ count: 2, sum: { n: 6 }, max: { n: 5 } });
+        expect(seen((q) => q.eq("s", text))).toEqual([["a\ud800", 1], ["a\ud801", 1]]);
+      }
+      // A newer one is counted under the text that it is read with, and a reader of the group is told.
+      const got = s.run((db: any) => db.aggregate("t", "all").get(["a\ud800", undefined]));
+      const listed = s.run((db: any) => db.aggregate("t", "all").range((q: any) => q.eq("s", read), { limit: 1 }));
+      const w = s.tx((db) => db.insert("t", half as any));
+      expect([got, listed].map((x) => s.engine.matches(x.readSet, w.changes))).toEqual([true, true]);
+      expect(listed.readSet.every((x: any) => compareBytes(x.lo, encodeKey([read])) <= 0 && compareBytes(encodeKey([read]), x.hi) < 0)).toBe(true);
+      expect(s.agg("all", [read, undefined])).toMatchObject({ count: 3, sum: { n: 7 } });
+      const three = [["a\ud800", 1], ["a\ud801", 1], [read, 1]];
+      for (const o of [{}, { limit: 2 }, { limit: 3 }, { order: "desc" }, { order: "desc", limit: 2 }]) {
+        const want = "order" in o ? [...three].reverse() : three;
+        expect(seen((q) => q.eq("s", read), o), JSON.stringify(o)).toEqual(want.slice(0, "limit" in o ? o.limit : 3));
+      }
+      expect(seen()).toEqual(three);
+      // Nothing says which of the three an older version counted.
+      for (const id of [old!, other!, w.value]) {
+        expect(() => s.del(id)).toThrow(REBUILD);
+        expect(() => s.patch(id, { s: "b" })).toThrow(REBUILD);
+        expect(() => s.patch(id, { n: 9 })).toThrow(REBUILD);
+      }
+      // What the aggregate does not look at can change, and so can every other group.
+      const plain = s.insert("t", { s: "a", n: 1 });
+      s.del(plain);
+      expect(s.agg("all", [read, undefined])).toMatchObject({ count: 3, sum: { n: 7 } });
+      expect(s.run((db: any) => db.query("t").collect()).value).toHaveLength(3);
+    });
+
+    test.each(["another name", "without it, and then with it"])("the rebuild that the error names repairs the table: %s", (how) => {
+      const s = start();
+      const docs = [{ s: "a\ud800", n: 1, tag: "\udc00" }, { s: "a\ud800", n: 2 }, { s: "a\ufffd", n: 3, tag: "x" }, { s: "b", n: 4 }];
+      const ids = docs.map((d) => s.insert("t", d));
+      asBefore(s, docs);
+      expect(() => s.del(ids[0]!)).toThrow(REBUILD);
+      const [count, all] = how === "another name" ? ["count2", "all2"] : ["count", "all"];
+      const table = () => defineTable({ s: v.string(), n: v.number(), tag: v.optional(v.string()), o: v.optional(v.object({ s: v.string() })) }).index("by_s", ["s"]);
+      const deploy = (t: ReturnType<typeof table>) => {
+        const engine = createEngine({ schema: defineSchema({ tables: { t } }), driver: s.driver });
+        engine.migrate();
+        while (!engine.backfillStep(2).done);
+        return engine;
+      };
+      if (how !== "another name") deploy(table());
+      const e = deploy(table().aggregate(count!, { by: ["s"] }).aggregate(all!, { by: ["s", "o.s"], sum: ["n"], min: ["tag"], max: ["n", "tag"] }) as never);
+      const agg = (name: string, group: unknown[]) => e.runQuery(Q((db: any) => db.aggregate("t", name).get(group)), {}).value as any;
+      expect(agg(count!, ["a\ud800"]).count).toBe(3);
+      expect(agg(all!, ["a\ud800", undefined])).toMatchObject({ count: 3, sum: { n: 6 }, max: { n: 3 } });
+      e.runMutation(M((db: any) => db.patch(ids[0], { s: "b" })), {});
+      expect([agg(count!, ["a\ud800"]).count, agg(count!, ["b"]).count]).toEqual([2, 2]);
+      for (const id of ids) e.runMutation(M((db: any) => db.delete(id)), {});
+      expect([count, all, `${all}__mm`].map((x) => Number(s.sql(`SELECT count(*) AS n FROM "t__${x}"`)[0]!.n))).toEqual([0, 0, 0]);
+    });
+
+    test("a sum of a nested field, however many U+FFFD are before the half pair, and a group with more values than a mutation may write", () => {
+      const nested = defineSchema({ tables: { t: defineTable({ s: v.string(), o: v.object({ n: v.number() }) }).aggregate("sums", { by: ["s"], sum: ["o.n"], min: ["o.n"] }) } });
+      const s = fresh({ schema: nested });
+      const spec = aggregatesOf(s.engine.manifest.tables.t!)[0]!;
+      const agg = () => s.run((db: any) => db.aggregate("t", "sums").get([text])).value as any;
+      const text = `${"\ufffd".repeat(100)}\ud800`;
+      const docs = Array.from({ length: 4100 }, (_, n) => ({ s: text, o: { n } }));
+      const id = s.insert("t", docs[3]!);
+      for (const x of ["t__sums", "t__sums__mm"]) s.driver.exec(`DELETE FROM "${x}"`);
+      new AggregateMaintainer((sql, ...p) => s.driver.exec(sql, ...p).rows, "t", s.engine.manifest.tables.t!.document).addAll(spec, docs.map((d) => ({ _id: "x", _creationTime: 1, ...d })) as any);
+      const want = { count: 4100, sum: { "o.n": (4099 * 4100) / 2 }, min: { "o.n": 0 } };
+      expect(agg()).toMatchObject(want);
+      const asked: string[] = [];
+      const { exec } = s.driver;
+      s.driver.exec = (sql, ...p) => (/__sums"/.test(sql) && asked.push(sql), exec(sql, ...p));
+      agg();
+      expect(asked.length).toBeLessThan(6);
+      // One that shares only the first few with its neighbour, and has no older group.
+      s.insert("t", { s: "\ufffd\ue000", o: { n: 1 } });
+      asked.length = 0;
+      expect((s.run((db: any) => db.aggregate("t", "sums").get(["\ufffd".repeat(100)])).value as any).count).toBe(0);
+      expect(asked.length).toBeLessThan(6);
+      expect(() => s.del(id)).toThrow(REBUILD);
+      expect(agg()).toMatchObject(want);
+      s.insert("t", { s: text, o: { n: 7 } });
+      expect(agg()).toMatchObject({ count: 4101, sum: { "o.n": (4099 * 4100) / 2 + 7 } });
+    });
+
+    test("a group of 0.13.5 is found among random texts, by all that is written there and nothing else", () => {
+      const UNITS = ["a", "b", "\ud7ff", "\ud800", "\ud801", "\udfff", "\ue000", "\ufffc", "\ufffd", "\ufffd", "\uffff", "\ud83d\ude00", "\0"];
+      let twins = 0;
+      for (let seed = 1; seed <= 40; seed++) {
+        const r = prng(seed);
+        const text = () => Array.from({ length: Math.floor(r() * 5) }, () => UNITS[Math.floor(r() * UNITS.length)]!).join("");
+        const s = fresh({ schema: defineSchema({ tables: { t: defineTable({ s: v.string(), u: v.string() }).aggregate("two", { by: ["s", "u"] }) } }) });
+        const asRead = (x: string) => String(s.driver.exec("SELECT ? AS x", x).rows[0]!.x);
+        const docs = Array.from({ length: 60 }, () => ({ s: text(), u: r() < 0.7 ? "" : text() }));
+        const m = new AggregateMaintainer((sql, ...p) => s.driver.exec(sql, ...p).rows, "t", s.engine.manifest.tables.t!.document);
+        for (const d of docs) m.apply(aggregatesOf(s.engine.manifest.tables.t!)[0]!, null, { _id: "x", _creationTime: 1, ...d } as any);
+        for (const d of [...docs, { s: text(), u: "" }]) {
+          const same = docs.filter((x) => asRead(x.s) === asRead(d.s) && asRead(x.u) === asRead(d.u)).length;
+          if (d.s !== asRead(d.s)) twins++;
+          expect((s.run((db: any) => db.aggregate("t", "two").get([d.s, d.u])).value as any).count, `seed ${seed}, ${JSON.stringify(d)}`).toBe(same);
+          const listed = s.run((db: any) => db.aggregate("t", "two").range((q: any) => q.eq("s", d.s))).value as any[];
+          expect(listed.reduce((n, x) => n + x.count, 0), `seed ${seed}, ${JSON.stringify(d)}`).toBe(docs.filter((x) => asRead(x.s) === asRead(d.s)).length);
+        }
+      }
+      expect(twins).toBeGreaterThan(300);
+    });
+
+    test("a value that 0.13.5 wrote leaves min and max with its document", () => {
+      const s = start();
+      const docs = [{ s: "a", n: 1, tag: "z\ud800" }, { s: "a", n: 2, tag: "b" }];
+      const [id] = docs.map((d) => s.insert("t", d));
+      asBefore(s, docs);
+      s.del(id!);
+      expect(s.agg("all", ["a", undefined])).toMatchObject({ count: 1, min: { tag: "b" }, max: { tag: "b" } });
+    });
+
+    test.each(["t__count", "t__all"])("a document whose group is in no row is refused, with the same way out: %s", (gone) => {
+      const s = start();
+      const id = s.insert("t", { s: "a", n: 1 });
+      s.driver.exec(`DELETE FROM "${gone}"`);
+      expect(() => s.del(id)).toThrow(/the aggregate does not count it\. .* deploy the schema with another name for it/);
+      expect(s.run((db: any) => db.query("t").collect()).value).toHaveLength(1);
+    });
+
+    test.each([["new documents", false], ["documents of 0.13.5 and new ones", true]])("random writes over %s always equal a recomputation", (_, older) => {
+      const TEXTS = ["a", "a\ufffd", "a\ud800", "a\ud801", "\ud800\udc00", "\ud800\ud800", "\ufffd\ud801", "\ufffd\ufffd", "a\udc00b", ""];
+      const flat = (x: unknown) => JSON.parse(JSON.stringify(x ?? null).replace(/\\ud[89a-f]../g, "\ufffd"));
+      let refused = 0;
+      for (let seed = 1; seed <= 12; seed++) {
+        const r = prng(seed);
+        const pick = () => TEXTS[Math.floor(r() * TEXTS.length)]!;
+        const doc = () => ({ s: pick(), n: Math.floor(r() * 5), ...(r() < 0.7 ? { tag: pick() } : {}) });
+        const s = start();
+        const old = Array.from({ length: 8 }, doc);
+        const ids = old.map((d) => s.insert("t", d));
+        if (older) asBefore(s, old);
+        const check = (step: number) => {
+          const docs = (s.run((db: any) => db.query("t").collect()).value as any[]).map((d) => ({ ...d, "o.s": undefined }));
+          for (const g of oracle(docs, ["s", "o.s"], ["n"], ["tag"], ["n", "tag"])) {
+            const { group, ...want } = g;
+            const got = s.agg("all", group);
+            // The least and greatest of the texts that 0.13.5 wrote are those of the texts as they were given, whose order is another.
+            if (older) for (const x of [got, want]) delete x.min.tag, delete x.max.tag;
+            expect(flat(got), `seed ${seed}, step ${step}, ${JSON.stringify(group)}`).toEqual(flat(want));
+            expect(s.agg("count", [group[0]]).count, `seed ${seed}, step ${step}`).toBe(want.count);
+          }
+        };
+        /** Done, or refused with nothing changed (`check`): only where an older version may have counted it. */
+        const allowed = (f: () => unknown): boolean => {
+          try {
+            f();
+            return true;
+          } catch (e) {
+            if (!older) throw e;
+            expect(String((e as Error).message)).toMatch(REBUILD);
+            refused++;
+            return false;
+          }
+        };
+        check(0);
+        for (let i = 1; i <= 25; i++) {
+          const at = Math.floor(r() * ids.length);
+          if (r() < 0.3 || !ids.length) ids.push(s.insert("t", doc()));
+          else if (r() < 0.3) allowed(() => s.del(ids[at]!)) && ids.splice(at, 1);
+          else allowed(() => s.patch(ids[at]!, r() < 0.5 ? { s: pick() } : doc()));
+          check(i);
+        }
+        for (const id of ids) allowed(() => s.del(id));
+        check(26);
+        if (!older) expect(s.rows(), `seed ${seed}: nothing is left`).toEqual([0, 0, 0]);
+      }
+      expect(refused > 0).toBe(older);
     });
   });
 

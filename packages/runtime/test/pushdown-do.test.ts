@@ -1,7 +1,8 @@
 // PR 3b on DO SQLite (workerd): `.filter()` pushed to SQLite gives the same documents, read sets and usage as JS,
 // with `rowsRead` as the Durable Object counts it; `DoSqlDriver.execRaw` gives `exec`'s rows as arrays.
 import { runInDurableObject } from "cloudflare:test";
-import { createEngine, mutationGeneric, queryGeneric } from "@freecorps/ember-server";
+import { createEngine, defineSchema, defineTable, mutationGeneric, queryGeneric, v } from "@freecorps/ember-server";
+import { encodeKey } from "@freecorps/ember-values";
 import { describe, expect, it } from "vitest";
 import { getEmberConfig } from "../src/config.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
@@ -110,6 +111,50 @@ describe("filter pushdown on DO SQLite", () => {
     expect(out.diffs).toEqual([]);
     expect(out.compared).toBe(360);
     expect(out.nonEmpty).toBeGreaterThan(30);
+  });
+
+  it("half a surrogate pair reads back as three U+FFFD here: an aggregate, a trigger and a subscription go by what is read", async () => {
+    const out = await runInDurableObject(shardStub("pushdown:half"), (_i, state) => {
+      const schema = defineSchema({
+        tables: { half: defineTable({ s: v.string(), n: v.number() }).index("by_s", ["s", "n"]).aggregate("per_s", { by: ["s"] }).aggregate("sums", { by: ["s"], sum: ["n"], max: ["s"] }) },
+      });
+      const seen: unknown[] = [];
+      const engine = createEngine({ schema, functions: {}, driver: new DoSqlDriver(state.storage), triggers: { half: (_ctx: unknown, c: any) => void seen.push([c.oldDoc?.s ?? null, c.newDoc?.s ?? null]) } as any });
+      engine.migrate();
+      const tx = (h: (db: any) => unknown) => engine.runMutation(mutationGeneric({ handler: (ctx: any) => h(ctx.db) }) as any, {});
+      const q = (h: (db: any) => unknown) => engine.runQuery(queryGeneric({ handler: (ctx: any) => h(ctx.db) }) as any, {});
+      const byText = () => q((db) => db.query("half").withIndex("by_s", (x: any) => x.eq("s", "a\ud800")).collect());
+      const counts = () => ["per_s", "sums"].map((a) => (q((db) => db.aggregate("half", a).get(["a\ud800"])).value as { count: number }).count);
+      const id = tx((db) => db.insert("half", { s: "a\ud800", n: 1 })).value as string;
+      const first = { counts: counts(), read: (byText().value as any[])[0].s };
+      tx((db) => db.patch(id, { n: 2 }));
+      const found = byText();
+      const left = tx((db) => db.patch(id, { s: "b" }));
+      const second = { found: (found.value as any[]).length, counts: counts(), told: engine.matches(found.readSet, left.changes) };
+      tx((db) => db.delete(id));
+      // As 0.13.5 left it: the group of the text as it was given, with this document in it.
+      const old = tx((db) => db.insert("half", { s: "a\ud800", n: 5 })).value as string;
+      const [given, read] = [encodeKey(["a\ud800"]), encodeKey(["a\ufffd\ufffd\ufffd"])];
+      for (const t of ["half__per_s", "half__sums"]) state.storage.sql.exec(`UPDATE "${t}" SET "key" = ? WHERE "key" = ?`, given, read);
+      const third = { counts: counts() };
+      let refused = "";
+      try {
+        tx((db) => db.delete(old));
+      } catch (e) {
+        refused = (e as Error).message;
+      }
+      const rows = ["half__per_s", "half__sums"].map((t) => state.storage.sql.exec(`SELECT count(*) AS n FROM "${t}"`).one().n);
+      return { first, second, third, refused, rows, seen: seen.slice(0, 5) };
+    });
+    const read = "a\ufffd\ufffd\ufffd";
+    expect(out).toEqual({
+      first: { counts: [1, 1], read },
+      second: { found: 1, counts: [0, 0], told: true },
+      third: { counts: [1, 1] },
+      refused: expect.stringContaining("Build the aggregate anew from the documents"),
+      rows: [1, 1],
+      seen: [[null, read], [read, read], [read, "b"], ["b", null], [null, read]],
+    });
   });
 
   it("execRaw: exec's rows as arrays (a new array per row, BLOBs as Uint8Array), the same counters", async () => {

@@ -2,11 +2,11 @@
 // mutations (capturing row changes and scheduled jobs), group-commits batches, migrates the schema, and decides
 // whether a commit's changes can affect a recorded read set.
 
-import { ESCAPE, inKeyRange, pointRange, rangeFor, stringifyValue, toJSONValue, toSqlValue, valueSize, validate, type JSONValue, type ObjectShape, type Shape, type ValidateOptions, withDefaults } from "@freecorps/ember-values";
+import { decodeKey, encodeKey, ESCAPE, pointRange, rangeFor, stringifyValue, toJSONValue, toSqlValue, valueSize, validate, type JSONValue, type ObjectShape, type Shape, type ValidateOptions, withDefaults } from "@freecorps/ember-values";
 import { AggregateMaintainer, aggregateDoc, aggregateReader, aggregatesOf, aggregateTable, type AggregateSpec } from "./aggregate.ts";
 import { lit, q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import { writeShapeOf } from "./variants.ts";
-import { CLASSIC_STORAGE, dbIndexesOf, docKey, indexFields, indexKey, readSetFields, readSetSparse, selectById, storedKeyOf, storedKeys, type CompactFormat, type StoredKey, type TableStorage } from "./ddl.ts";
+import { CLASSIC_STORAGE, dbIndexesOf, docKey, indexFields, keySpan, readSetFields, readSetSparse, selectById, spanMeets, storedKeyOf, storedKeys, type CompactFormat, type KeySpan, type StoredKey, type TableStorage } from "./ddl.ts";
 import { failUpgrade, planUpgrade, queueUpgrade, upgradeStates, upgradeStep, type UpgradeEstimate, type UpgradeOptions, type UpgradeProgress, type UpgradeState } from "./upgrade.ts";
 import { stopUpgrade, upgradeTables } from "./upgrade-state.ts";
 import { rowidAt, rowidOf, rowidOfId, slotOf, storageWith, STORAGE_FORMAT_CONVERTED, storageConverted, storageAhead, storageTooNew, timeOf } from "./storage.ts";
@@ -1675,7 +1675,7 @@ class EngineImpl implements Engine {
           throw new EmberError("IndexNotReady", `Aggregate ${table}.${name} is still backfilling and cannot be read yet`);
         }
         touched?.add(aggregateTable(table, name));
-        return aggregateReader({ exec: tx.exec, readSet: tx.readSet, table, spec, document: t.manifest.document });
+        return aggregateReader({ exec: tx.exec, readSet: tx.readSet, table, spec, document: t.manifest.document, stored: (field, x) => this.storedValue(tx.exec, t, field, x) });
       },
       /**
        * How far this shard's copy of a `.replicated()` (or replica) table is. Reactive through the table's rows: a
@@ -1797,13 +1797,17 @@ class EngineImpl implements Engine {
           const id = (after ?? before)!._id;
           const prev = changes.get(`${pseudo}:${id}`);
           changes.set(`${pseudo}:${id}`, { table: pseudo, id, before: prev ? prev.before : before, after });
-        });
+        }, (field, x) => this.storedValue(tx.exec, t, field, x));
         maintainers.set(t.name, m);
       }
       return m;
     };
-    /** `row`: the row as written (`writtenRow`), kept in the read cache; none: the cached one is dropped. `archived`: it is not deleted, so its files stay named. */
-    const record = (table: string, id: string, before: Doc | null, after: Doc | null, rowid: number, row?: SqlRow, archived = false) => {
+    /**
+     * `row`: the row as written (`writtenRow`), kept in the read cache; none: the cached one is dropped. `archived`: it is not deleted, so its files stay named.
+     * `given`: the document that was written. Everything here goes by it as it is read from now on, or its next write would take away another key.
+     */
+    const record = (table: string, id: string, before: Doc | null, given: Doc | null, rowid: number, row?: SqlRow, archived = false) => {
+      const after = given && !row ? this.storedDoc(tx.exec, this.table(table), given) : given;
       if (row && tx.rows) remember(tx.rows, id, row);
       else tx.rows?.delete(id);
       const prev = changes.get(id);
@@ -2012,16 +2016,21 @@ class EngineImpl implements Engine {
     };
     /**
      * The key a write must set for index `ix` (of the new document): undefined when it is the stored one, null to clear
-     * it (a sparse index's document lost one of its fields). The stored key is `before`'s (it was written from the same
+     * it (a sparse index's document lost one of its fields). `given`: the fields that a patch names (none: all are written). The stored key is `before`'s (it was written from the same
      * document), so it is compared from the documents, without reading the `_k_*` BLOB, except in the rare case
      * `keyOfBefore` refuses (then `stored` reads it).
      */
-    const keyChanged = (t: ReturnType<EngineImpl["table"]>, before: Doc, doc: Doc, ix: StoredKey, stored: (column: string) => SqlValue | undefined): Uint8Array | null | undefined => {
+    const keyChanged = (t: ReturnType<EngineImpl["table"]>, before: Doc, doc: Doc, ix: StoredKey, stored: (column: string) => SqlValue | undefined, given?: readonly string[]): Uint8Array | null | undefined => {
       // A key a staged backfill has not written yet (NULL: every write outside a window sets it) is left to the
       // backfill, which writes every row it reaches. Below, documents with the same key fields mean no write either.
       if (!keyOfBefore(t, before, ix.fields)) {
         const storedKey = stored(ix.column);
-        const key = storedKeyOf(ix, doc);
+        let key = storedKeyOf(ix, doc);
+        // A text that the patch does not name keeps the key it was written with, which `before` no longer says: a query by that text finds the row still.
+        if (key && given && storedKey instanceof Uint8Array) {
+          const was = decodeKey(storedKey);
+          key = encodeKey(ix.fields.map((f, i) => (typeof was[i] === "string" && !given.includes(f.split(".")[0]!) ? was[i] : fieldOf(doc, f))));
+        }
         // A sparse index's NULL is also "not in the index": the document entering it sets its key.
         if (storedKey == null) return ix.sparse && key ? key : undefined;
         if (key === null) return null;
@@ -2105,7 +2114,7 @@ class EngineImpl implements Engine {
      * so the row's changed values are the ones `rowValues` would give. `_json` is recomputed whole whenever the
      * document has fields outside the schema (`normalize` drops them, as a full rewrite does).
      */
-    const patchValues = (t: ReturnType<EngineImpl["table"]>, before: Doc, doc: Doc, keys: Iterable<string>, stored: (column: string) => SqlValue | undefined): Array<[string, SqlValue]> => {
+    const patchValues = (t: ReturnType<EngineImpl["table"]>, before: Doc, doc: Doc, keys: readonly string[], stored: (column: string) => SqlValue | undefined): Array<[string, SqlValue]> => {
       const out: Array<[string, SqlValue]> = [];
       let json = false;
       const indexes = new Set<number>();
@@ -2128,7 +2137,7 @@ class EngineImpl implements Engine {
       if (json) out.push(["_json", encodeJsonOnly(t.layout, doc)]);
       for (const i of indexes) {
         const ix = t.keyIndexes[i]!;
-        const key = keyChanged(t, before, doc, ix, stored);
+        const key = keyChanged(t, before, doc, ix, stored, keys);
         if (key !== undefined) out.push([ix.column, key]);
       }
       return out;
@@ -2462,6 +2471,22 @@ class EngineImpl implements Engine {
       },
     };
     return write;
+  }
+
+  /** `x` as it will be read once `field` holds it: half a surrogate pair comes back from a TEXT column as U+FFFD, how many depends on the platform. */
+  private storedValue(exec: Tx["exec"], t: TableRuntime, field: string, x: unknown): unknown {
+    if (typeof x !== "string" || storesAsIs(x) || t.layout.column(field)?.spec.cls !== "text") return x;
+    return exec("SELECT ? AS s", x)[0]!.s;
+  }
+
+  /** `doc` as it will be read once it is written (`storedValue`): the same object when nothing changes. */
+  private storedDoc(exec: Tx["exec"], t: TableRuntime, doc: Doc): Doc {
+    let out = doc;
+    for (const { field } of t.layout.columns) {
+      const x = this.storedValue(exec, t, field, doc[field]);
+      if (x !== doc[field] && typeof x === "string") out = { ...out, [field]: x };
+    }
+    return out;
   }
 
   /**
@@ -3446,7 +3471,7 @@ class EngineImpl implements Engine {
   matches(readSet: ReadSet, changes: RowChange[]): boolean {
     const helpers: MatchHelpers = { field: (doc, path) => fieldOf(doc, path) };
     for (const change of changes) {
-      const keyCache = new Map<string, [Uint8Array | null, Uint8Array | null]>();
+      const keyCache = new Map<string, [KeySpan | null, KeySpan | null]>();
       for (const entry of readSet) {
         if (entry.table !== change.table) continue;
         if (entry.kind === "db") {
@@ -3456,13 +3481,13 @@ class EngineImpl implements Engine {
           if (!keys) {
             // A sparse index: a version missing one of its fields is in no range of it (null).
             const sparse = readSetSparse(this.manifest, entry.table, entry.index);
-            keys = [change.before ? indexKey(change.before, fields, sparse) : null, change.after ? indexKey(change.after, fields, sparse) : null];
+            keys = [change.before ? keySpan(change.before, fields, sparse) : null, change.after ? keySpan(change.after, fields, sparse) : null];
             keyCache.set(entry.index, keys);
           }
           // Before in range: the row may leave (or change inside) the result; after in range: it may enter.
           const [kb, ka] = keys;
-          if (kb && inKeyRange(kb, entry.lo, entry.hi) && passes(entry.filter, change.before!)) return true;
-          if (ka && inKeyRange(ka, entry.lo, entry.hi) && passes(entry.filter, change.after!)) return true;
+          if (kb && spanMeets(kb, entry.lo, entry.hi) && passes(entry.filter, change.before!)) return true;
+          if (ka && spanMeets(ka, entry.lo, entry.hi) && passes(entry.filter, change.after!)) return true;
         } else {
           if (!this.tables.has(entry.table)) return true;
           const kind = this.kinds.get(entry.kind);
