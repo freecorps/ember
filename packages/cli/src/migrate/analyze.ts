@@ -137,6 +137,8 @@ export type Klass = {
   /** Report only: a root (reason class, the node it is keyed on, the declaration of an async non-candidate). */
   root?: { kind: RootKind; at: ts.Node; decl?: FnNode };
 };
+/** Why a function that only hashes stays as it is, and the root of that (`Analysis.hashStays`). */
+type HashStays = { why: string; root: NonNullable<Klass["root"]> };
 
 export const isFnNode = (n: ts.Node): n is FnNode =>
   ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isArrowFunction(n) || ts.isMethodDeclaration(n);
@@ -2827,7 +2829,9 @@ export class Analysis {
   private callOf(f: FnNode, e: ts.CallExpression, depth: number): Klass | undefined {
     const c = this.candidateOf(f);
     if (c) return this.sync.has(f) ? ((c.mixed && this.callbacksBlock(e, c, depth)) ?? this.ofLoader(c) ?? this.handsOn(f) ?? { k: "sync" }) : { k: "promise", why: this.cascadeWhat(c), io: c.blockers.some((b) => b.io), via: c };
-    return isAsync(f) || promiseReturn(f) || this.candidates.get(f)?.callbacks || this.hashStays(f) ? { k: "promise", why: this.asyncFnWhat(f), root: { kind: "async-function", at: e, decl: f } } : undefined;
+    const isKnown = isAsync(f) || promiseReturn(f) || !!this.candidates.get(f)?.callbacks;
+    const hash = isKnown ? undefined : this.hashStays(f);
+    return isKnown || hash ? { k: "promise", why: this.asyncFnWhat(f, hash), root: { kind: "async-function", at: e, decl: f } } : undefined;
   }
   /**
    * What keeps from being synchronous what a function gives that runs what it is given: `io()` of `const io = once(() => fetch(url))`.
@@ -3578,24 +3582,63 @@ export class Analysis {
    * Of an async function that awaits nothing but hashes (or others like it), or one that gives back the Promise of such: what keeps it as it is, there or in one of those. A call
    * that has no synchronous form, or the use that would see its value where its Promise was.
    */
-  hashStays(f: FnNode): { why: string; root: NonNullable<Klass["root"]> } | undefined {
-    if (this.asked.has(f)) return undefined;
-    this.asked.add(f);
-    const out = this.stays(f);
-    this.asked.delete(f);
+  hashStays(f: FnNode): HashStays | undefined {
+    // (Asked anew each time: the answer changes with what is synchronous so far.)
+    if (!this.asked.size) this.settled.clear();
+    const { known } = this;
+    this.known = new Map();
+    const out = this.hashStaysIn(f);
+    this.known = known;
     return out;
   }
-  private readonly asked = new Set<FnNode>();
-  private stays(f: FnNode): { why: string; root: NonNullable<Klass["root"]> } | undefined {
+  /**
+   * The same, for what one that is looked at awaits or returns, each of which is looked at once, however many ways lead to it. The answer of one that is
+   * in no circle is right on every way (`settled`). In a circle, one that is open counts as `undefined`, so what is said there depends on the way: it is
+   * kept only among functions that wait for each other (`known`), where one `undefined` is that of all that wait for it, on each way.
+   */
+  private hashStaysIn(f: FnNode): HashStays | undefined {
+    const open = this.asked.get(f);
+    if (open !== undefined) {
+      this.lowest = Math.min(this.lowest, open);
+      return undefined;
+    }
+    if (this.settled.has(f)) return this.settled.get(f);
+    const before = this.known.get(f);
+    if (before) {
+      this.lowest = Math.min(this.lowest, before.lowest);
+      return before.out;
+    }
+    const above = this.lowest;
+    const depth = this.asked.size;
+    this.lowest = Infinity;
+    this.asked.set(f, depth);
+    const out = this.stays(f);
+    this.asked.delete(f);
+    // (Only functions below it were met again, not itself.)
+    if (this.lowest > depth) this.settled.set(f, out);
+    // (What only met itself has met none of those above.)
+    const lowest = this.lowest < depth ? this.lowest : Infinity;
+    this.known.set(f, { out, lowest });
+    this.lowest = Math.min(lowest, above);
+    return out;
+  }
+  /** The functions that are looked at now, each with how many are above it. */
+  private readonly asked = new Map<FnNode, number>();
+  /** The place in `asked` of the highest one that was met again since the function looked at was opened. */
+  private lowest = Infinity;
+  private readonly settled = new Map<FnNode, HashStays | undefined>();
+  private known = new Map<FnNode, { out: HashStays | undefined; lowest: number }>();
+  private stays(f: FnNode): HashStays | undefined {
     const c = this.candidates.get(f);
     if (!(isAsync(f) || this.givesBack.has(f)) || this.takesAction(f)) return undefined;
     if (c) {
       // (What gives back the Promise of another stays for its own reason, and the other for this one.)
-      const all = c.pure && !this.sync.has(f) ? this.ownBlocks(f) : [];
-      const own = all.find(({ klass: { root } }) => !(root?.decl && this.passedOn.get(root.decl)?.has(f))) ?? all[0];
+      const isOwn = ({ klass: { root } }: { klass: Klass }): boolean => !(root?.decl && this.passedOn.get(root.decl)?.has(f));
+      const all = c.pure && !this.sync.has(f) ? this.ownBlocks(f, isOwn) : [];
+      const own = all.find(isOwn) ?? all[0];
       return own?.klass.root && { why: `stays ${isAsync(f) ? "async" : "as it is"} because it ${own.verb} ${own.klass.why}`, root: own.klass.root };
     }
-    let out: ReturnType<Analysis["hashStays"]>;
+    let out: HashStays | undefined;
     let isHash = true;
     let waits = false;
     forEachDirect(f, (n) => {
@@ -3609,7 +3652,7 @@ export class Analysis {
       const own = ts.isCallExpression(x) && !method ? this.functionOf(skipOuter(x.expression)) : undefined;
       if (method && !this.cryptoPlan(x as ts.CallExpression)) out ??= { why: `${verb} ${cryptoWhy(method, x as ts.CallExpression)}`, root: { kind: "promise-method", at: (x as ts.CallExpression).expression } };
       else if (own && !(this.candidates.get(own)?.pure && this.sync.has(own))) {
-        const inner = this.hashStays(own);
+        const inner = this.hashStaysIn(own);
         if (inner) out ??= { why: `${verb} \`${this.nameOf(own)}\` (${this.where(own)}), which ${inner.why}`, root: inner.root };
         else isHash = false;
       } else if (!method && !own) isHash = false;
@@ -3621,13 +3664,13 @@ export class Analysis {
     return use && { why: `only hashes, and has a use that is not known to do the same with its value as with its Promise: \`${useText(use)}\` (${this.where(use)}). Await that call where it is`, root: { kind: "started-promise", at: outerOf(use).parent } };
   }
   /** An async function outside the candidates, named with why it stays so. */
-  asyncFnWhat(f: FnNode): string {
+  asyncFnWhat(f: FnNode, stays?: HashStays): string {
     const action = this.isActionOnly(f);
     // A helper that takes callbacks is not reported on its own: what keeps it async is said here.
     const c = this.candidates.get(f);
     const b = c?.callbacks && !this.sync.has(f) ? firstBlocker(c) : undefined;
     if (b && !b.via) return `\`${this.nameOf(f)}\` (${this.where(f)}), which stays async because it ${b.why}`;
-    const hash = this.hashStays(f);
+    const hash = stays ?? this.hashStays(f);
     if (hash) return `\`${this.nameOf(f)}\` (${this.where(f)}), which ${hash.why}`;
     const used = this.callers.unseen(f);
     return `\`${this.nameOf(f)}\` (${this.where(f)}), ${action ? "an action-only function (it takes an ActionCtx)" : used ? `an async function that is not a database helper: ${OTHERS} (${this.useWhat(f)})` : "an async function that is not a database helper"}`;
@@ -3649,15 +3692,19 @@ export class Analysis {
 
   /**
    * The awaits and returns of `fn`'s own body that stay a Promise (given the current `sync` set), in source order; then
-   * what it does with a Promise that it does not await (started.ts). `verb`: what it does, before `klass.why`.
+   * what it does with a Promise that it does not await (started.ts). `verb`: what it does, before `klass.why`. With `until`, none after the first that it takes:
+   * what the others wait on is not looked at.
    */
-  ownBlocks(fn: FnNode): Array<{ node: ts.Node; klass: Klass; verb: string }> {
+  ownBlocks(fn: FnNode, until?: (block: { klass: Klass }) => boolean): Array<{ node: ts.Node; klass: Klass; verb: string }> {
     const out: Array<{ node: ts.Node; klass: Klass; verb: string }> = [];
     const { home } = this; // (what a call of another is may ask this of that one)
     this.home = fn;
     const waits = this.waitsOnReturn(fn);
+    let isDone = false;
     const add = (n: ts.Node, r: Klass, returned: boolean) => {
-      if (r.k === "promise" || r.k === "unknown") out.push({ node: n, klass: r, verb: returned ? "returns" : "awaits" });
+      if (r.k !== "promise" && r.k !== "unknown") return;
+      out.push({ node: n, klass: r, verb: returned ? "returns" : "awaits" });
+      isDone = !!until?.({ klass: r });
     };
     const check = (n: ts.Node, e: ts.Expression, returned: boolean) => {
       const r = this.classify(e);
@@ -3666,6 +3713,7 @@ export class Analysis {
     };
     const generator = isAsync(fn) && !!(fn as ts.FunctionDeclaration).asteriskToken;
     forEachDirect(fn, (n) => {
+      if (isDone) return;
       if (ts.isAwaitExpression(n)) check(n, n.expression, false);
       else if (ts.isForOfStatement(n) && n.awaitModifier) {
         if (!this.isQueryValue(n.expression)) add(n, this.eachOf(n.expression), false);
@@ -3673,7 +3721,11 @@ export class Analysis {
       else if (ts.isVariableDeclarationList(n) && (n.flags & ts.NodeFlags.AwaitUsing) === ts.NodeFlags.AwaitUsing) add(n, { k: "promise", why: "an `await using`", root: { kind: "promise-type", at: n } }, false);
       else if (ts.isReturnStatement(n) && n.expression) check(n, n.expression, true);
     });
-    if (fn.body && !ts.isBlock(fn.body)) check(fn.body, fn.body, true);
+    if (fn.body && !ts.isBlock(fn.body) && !isDone) check(fn.body, fn.body, true);
+    if (isDone) {
+      this.home = home;
+      return out;
+    }
     for (const h of this.held.hazards(fn)) if (h.fired) out.push({ node: h.node, klass: { k: "promise", why: h.why, root: { kind: "held-promise", at: h.node } }, verb: "awaits" });
     for (const k of this.caches.blocks(fn, out.map((x) => x.klass))) out.push({ ...k, verb: "uses" });
     this.home = home;
