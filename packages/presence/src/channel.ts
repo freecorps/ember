@@ -27,6 +27,12 @@ export type DefaultCursor = Infer<typeof defaultCursor>;
  */
 export type PresenceMessage<C = DefaultCursor> = { k: "typing"; key: string; on: boolean } | { k: "cursor"; key: string; at: C | null };
 
+/**
+ * @internal The `key` of a `typing: off` that asks the others where their cursors are: a client that was not in for a
+ * while, and is the same member as before. A form that every deployed validator takes, and that an older client ignores.
+ */
+export const REPEAT = "?";
+
 /** The validator of the presence messages, with `cursor` as the shape of a cursor. */
 export function presenceMessage<C extends GenericValidator = typeof defaultCursor>(cursor?: C): Validator<PresenceMessage<Infer<C>>> {
   const at = (cursor ?? defaultCursor) as GenericValidator;

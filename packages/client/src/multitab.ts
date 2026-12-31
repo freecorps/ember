@@ -45,6 +45,11 @@
 // answered `unchanged` to the first tab's `resume`, a diff it could not apply) and the tab's resume does not fit, the
 // tab's subscription goes to the shard on its own, as without sharing.
 //
+// Last words. Tabs of one group are one member of a channel, so nobody else learns that one of them is gone while another
+// is in. A tab gives what to say then ahead, with its join (`last`, `LastWords`), and the leader publishes it when the tab
+// is out and others are in. The leader says in `opened` that it takes them (`words`): one with the version before would
+// send the frame to the shard, so it gets none, and says nothing for a tab that is gone.
+//
 // The leader's own tab talks to it in-process (a microtask), not over the BroadcastChannel loopback.
 //
 // Qids are rewritten per virtual socket (`<vid>~<qid>`) on the shared socket and routed back, so nothing sent for a
@@ -74,7 +79,7 @@
 import type { WebSocketConstructor, WebSocketLike } from "./client.ts";
 import { CHANNEL_KEEPALIVE_MS } from "./channels.ts";
 import { jwtPayload, tokenEnd } from "./jwt.ts";
-import { MAX_BATCH_BYTES, MAX_BATCH_MESSAGES, PING, PONG } from "./protocol.ts";
+import { MAX_BATCH_BYTES, MAX_BATCH_MESSAGES, PING, PONG, type LastWord } from "./protocol.ts";
 import { FrameQueue } from "./zframe.ts";
 
 /** The part of `navigator.locks` (Web Locks API) used here. */
@@ -164,8 +169,8 @@ const E = "ember-ws/1";
 
 type Ctl = { e: typeof E; k: "leader"; lid: string } | { e: typeof E; k: "cid?"; from: string } | { e: typeof E; k: "cid"; to: string; id: string };
 type ToLeader = { e: typeof E; k: "open"; from: string; vid: string; url: string; protocols?: string[] } | { e: typeof E; k: "send"; from: string; vid: string; data: string } | { e: typeof E; k: "close"; from: string; vid: string };
-/** Every leader → tab message carries the leader's `lid`: a tab only takes them from the leader its socket is with. */
-type ToTab = { e: typeof E; k: "opened"; vid: string; lid: string } | { e: typeof E; k: "msg"; vid: string; lid: string; data: string } | { e: typeof E; k: "closed"; vid: string; lid: string; code: number; reason: string };
+/** Every leader → tab message carries the leader's `lid`: a tab only takes them from the leader its socket is with. `words`: it takes `last` frames (`LastWords`), which an older leader would send to the shard. */
+type ToTab = { e: typeof E; k: "opened"; vid: string; lid: string; words?: true } | { e: typeof E; k: "msg"; vid: string; lid: string; data: string } | { e: typeof E; k: "closed"; vid: string; lid: string; code: number; reason: string };
 
 /** Close codes of virtual sockets (the client reconnects after any of them). */
 const CLOSE_LEADER_GONE = 4100;
@@ -470,7 +475,7 @@ export class MultiTab {
       // Only from the current leader (a late `opened` of the one before would tie the socket to a leader that is gone).
       if (this.leaderLid !== null && m.lid !== this.leaderLid) return;
       this.leaderLid = m.lid;
-      s.attached(m.lid);
+      s.attached(m.lid, m.words === true);
     } else if (m.k === "msg" && typeof m.data === "string") s.deliver(m.data, m.vid, m.lid);
     else if (m.k === "closed") s.remoteClosed(m.lid, this.leaderLid, typeof m.code === "number" ? m.code : CLOSE_LEADER_GONE, typeof m.reason === "string" ? m.reason : "");
   };
@@ -595,6 +600,7 @@ class VirtualSocket implements WebSocketLike {
   private state = 0;
   private readonly vid: string;
   private lid: string | null = null;
+  private words = false;
   /** Identity of the `hello` this socket sent (undefined until it did). */
   private helloKey: string | undefined;
   private direct: WebSocketLike | null = null;
@@ -627,9 +633,15 @@ class VirtualSocket implements WebSocketLike {
     return this.mode === "attached";
   }
 
+  /** @internal Its leader takes `last` frames: what it says for this tab once that is gone (`LastWords`). */
+  get keepsWords(): boolean {
+    return this.mode === "attached" && this.words;
+  }
+
   /** @internal The leader took it. */
-  attached(lid: string): void {
+  attached(lid: string, words: boolean): void {
     if (this.mode !== "attaching") return;
+    this.words = words;
     this.clearTimer();
     this.mode = "attached";
     this.lid = lid;
@@ -783,6 +795,8 @@ interface Member {
   chans: Set<string>;
   /** Channels whose member list changed while its token had expired: a fresh `joined` once it renews. */
   stale: Set<string>;
+  /** By channel, what to publish there for it once it is out and others are in (`LastWords`). */
+  words: Map<string, LastWord[]>;
 }
 
 /**
@@ -797,6 +811,8 @@ interface GroupChan {
   joined: { self: string; members: Map<string, Record<string, unknown>> } | null;
   /** The member state the shard holds (JSON, from its last `joined`; undefined: none): never one it has not accepted. */
   state: string | undefined;
+  /** Last words of tabs that are out, which the shard refused (by tab and handle): said again once it takes something of the channel. */
+  unsaid: Map<string, { m: Member; word: LastWord }>;
 }
 
 /**
@@ -810,6 +826,8 @@ interface ChanRef {
   ch: string;
   c: GroupChan;
   msg?: Record<string, unknown>;
+  /** It is this last word, of a tab that is out (`m`). */
+  word?: LastWord;
   tabRef?: number | undefined;
   /** True when this in-flight `join` carries no `state` (another stateless `join` can coalesce onto it). */
   stateless?: boolean;
@@ -1064,10 +1082,10 @@ class Leader {
     const member = this.members.get(id);
     if (m.k === "open" && typeof m.url === "string") {
       if (!member) {
-        this.members.set(id, { tab: m.from, vid: m.vid, url: m.url, ...(Array.isArray(m.protocols) ? { protocols: m.protocols } : {}), token: null, end: null, expiredTold: false, auths: 0, barred: -1, before: new Set(), later: [], group: null, waiting: null, subs: new Set(), keyed: new Map(), chans: new Set(), stale: new Set() });
+        this.members.set(id, { tab: m.from, vid: m.vid, url: m.url, ...(Array.isArray(m.protocols) ? { protocols: m.protocols } : {}), token: null, end: null, expiredTold: false, auths: 0, barred: -1, before: new Set(), later: [], group: null, waiting: null, subs: new Set(), keyed: new Map(), chans: new Set(), stale: new Set(), words: new Map() });
         this.watchTab(m.from);
       }
-      this.toTab(m.from, { e: E, k: "opened", vid: m.vid, lid: this.lid });
+      this.toTab(m.from, { e: E, k: "opened", vid: m.vid, lid: this.lid, words: true });
     } else if (m.k === "send" && typeof m.data === "string") {
       if (!member) return this.toTab(m.from, { e: E, k: "closed", vid: m.vid, lid: this.lid, code: CLOSE_LEADER_GONE, reason: "unknown socket" });
       this.onMemberFrame(member, m.data);
@@ -1118,23 +1136,32 @@ class Leader {
     // Out of every shared query (the last one out unsubscribes it).
     const left: string[] = [];
     for (const mq of [...m.keyed.keys()]) this.leave(g, m, mq, left);
-    // Out of its channels (the last tab out leaves it on the shard).
-    const leaves = [...m.chans].filter((ch) => this.leaveChan(g, m, ch));
+    // Out of its channels (the last tab out leaves it on the shard, and the others hear its last words).
+    const said: unknown[] = [];
+    const leaves = [...m.chans].filter((ch) => this.leaveChan(g, m, ch, said));
     m.chans.clear();
     if (g.closed) return;
     if (!g.members.size) return this.end(g, 1000, "no tabs left");
     if (unsub) this.unsubShared(g, [...m.subs, ...left]);
-    if (unsub && g.ready && leaves.length) this.flush(g, leaves.map((ch) => ({ t: "leave", ch })), g.batch);
+    if (unsub && g.ready) this.flush(g, [...said, ...leaves.map((ch) => ({ t: "leave", ch }))], g.batch);
     m.subs.clear();
   }
 
-  /** `m` out of a channel of its group: true when it was the last tab in it (the shard should hear `leave`). */
-  private leaveChan(g: Group, m: Member, ch: string): boolean {
+  /**
+   * `m` out of a channel of its group: true when it was the last tab in it (the shard should hear `leave`). Else what it
+   * left to be said goes to `out`: the member stays, so nobody else learns that this tab is gone.
+   */
+  private leaveChan(g: Group, m: Member, ch: string, out: unknown[]): boolean {
+    const words = m.words.get(ch) ?? [];
+    m.words.delete(ch);
     const c = g.chans.get(ch);
     if (!c) return false;
-    c.in.delete(m);
+    const was = c.in.delete(m);
     c.waiting.delete(m);
-    if (c.in.size || c.waiting.size) return false;
+    if (c.in.size || c.waiting.size) {
+      if (was) for (const word of words) out.push(this.pub(g, m, ch, c, word.data, { word }));
+      return false;
+    }
     g.chans.delete(ch);
     return true;
   }
@@ -1526,6 +1553,10 @@ class Leader {
         case "q":
           out.push({ ...msg, qid: prefix(m.vid, msg.qid) });
           continue;
+        case "last":
+          // (Never the shard's: only a leader that takes it gets one.)
+          if (typeof msg.ch === "string" && Array.isArray(msg.words)) m.words.set(msg.ch, msg.words as LastWord[]);
+          continue;
         case "join":
         case "leave":
         case "pub": {
@@ -1661,7 +1692,7 @@ class Leader {
     }
     if (msg.t === "join") {
       let c = g.chans.get(ch);
-      if (!c) g.chans.set(ch, (c = { in: new Set(), waiting: new Set(), joined: null, state: undefined }));
+      if (!c) g.chans.set(ch, (c = { in: new Set(), waiting: new Set(), joined: null, state: undefined, unsaid: new Map() }));
       m.chans.add(ch);
       const state = "state" in msg ? JSON.stringify(msg.state) : undefined;
       // Answered here only when no other join of this channel is on its way to the shard: one in flight may still
@@ -1691,7 +1722,7 @@ class Leader {
     }
     if (msg.t === "leave") {
       if (!m.chans.delete(ch)) return;
-      if (this.leaveChan(g, m, ch)) out.push(msg);
+      if (this.leaveChan(g, m, ch, out)) out.push(msg);
       return;
     }
     const c = g.chans.get(ch);
@@ -1700,9 +1731,25 @@ class Leader {
       back.push(withRef({ t: "err", code: "not_joined", message: `join ${ch} before publishing to it`, ch }, tabRef));
       return;
     }
-    const user = c.joined.members.get(c.joined.self)?.user ?? null;
-    const relay = { t: "msg", ch, from: c.joined.self, user, data: msg.data };
-    out.push({ ...msg, ref: this.chanRef(g, { m, ch, c, msg: relay, tabRef }) });
+    out.push(this.pub(g, m, ch, c, msg.data, { tabRef }));
+  }
+
+  /** A `pub` for the shard, of `m`; the other tabs in the channel get it once it is `published`. */
+  private pub(g: Group, m: Member, ch: string, c: GroupChan, data: unknown, r: Pick<ChanRef, "tabRef" | "word">): Record<string, unknown> {
+    const { self, members } = c.joined!;
+    const msg = { t: "msg", ch, from: self, user: members.get(self)?.user ?? null, data };
+    return { t: "pub", ch, data, ref: this.chanRef(g, { m, ch, c, msg, ...r }) };
+  }
+
+  /**
+   * The shard takes messages of the channel again: the last words that it refused. Not one whose handle is in again, on the
+   * tab's next socket: what that one said since would be taken back. (Another handle of that tab may be gone.)
+   */
+  private sayAgain(g: Group, ch: string, c: GroupChan): void {
+    if (!c.unsaid.size) return;
+    const again = [...c.unsaid.values()].filter(({ m, word }) => ![...c.in].some((x) => x.tab === m.tab && x.words.get(ch)?.some((w) => w.id === word.id)));
+    c.unsaid.clear();
+    this.flush(g, again.map(({ m, word }) => this.pub(g, m, ch, c, word.data, { word })), g.batch);
   }
 
   private chanRef(g: Group, r: ChanRef): number {
@@ -1732,6 +1779,7 @@ class Leader {
       case "published": {
         if (!r?.msg) return;
         for (const m of c.in) if (m !== r.m) to(m, r.msg);
+        this.sayAgain(g, ch, c);
         return;
       }
       case "joined": {
@@ -1744,6 +1792,7 @@ class Leader {
         for (const m of [...c.in, ...c.waiting]) to(m, withRef(msg, tabRefOf(m)));
         for (const m of c.waiting) c.in.add(m);
         c.waiting.clear();
+        this.sayAgain(g, ch, c);
         return;
       }
       case "members": {
@@ -1778,6 +1827,11 @@ class Leader {
         }
         return;
       default:
+        if (r?.word) {
+          // Its token had ended (a `joined` follows the next one), or too much was sent at once.
+          if (msg.code === "auth_expired" || msg.code === "rate_limited") c.unsaid.set(`${r.m.tab}\u0000${r.word.id}`, { m: r.m, word: r.word });
+          return;
+        }
         if (r) {
           // This tab's own refusal (a `pub`, or a state update: the shared socket stays in, with the state it had).
           if (!r.m.chans.has(ch)) return;

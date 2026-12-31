@@ -11,7 +11,7 @@
  */
 import { unencodable } from "@freecorps/ember-values";
 import { EmberError } from "./errors.ts";
-import type { ClientMessage, ServerMessage } from "./protocol.ts";
+import type { ClientMessage, LastWord, LastWords, ServerMessage } from "./protocol.ts";
 
 /** A member of a channel: one per socket. `user` is the subject of its identity (null: anonymous). */
 export interface ChannelMember<S = unknown> {
@@ -69,6 +69,16 @@ export interface Channel<T = unknown, S = unknown> {
   leave(): void;
 }
 
+/**
+ * The last word of a handle, given ahead (#808, for `Presence`, whose `last-word.ts` reads it): a message for the others once
+ * it has left, if its member stays in (another handle, or another tab with `multiTab`). Said by `leave()`, or once the channel
+ * is back when it could not be said then; and by the leader tab for a tab that is gone. Again: in place of the one before.
+ * Under a symbol, and only for this handle with this `publish`: one that an app wraps or patches does not take it (it would go
+ * out behind the app's `publish`). Configurable, for a `Proxy` that gives something else for it.
+ */
+const LAST_WORD = Symbol.for("ember.channel.lastWord");
+let handleIds = 0;
+
 /** What the channels need from the client. */
 export interface ChannelHost {
   /** The shard of a channel (the default shard when none is given); throws without one. */
@@ -93,6 +103,8 @@ export interface ChannelHost {
   /** Whether that is who the client is signed in as now (or signed out). */
   mine(as: unknown): boolean;
   send(shard: string, m: ClientMessage): void;
+  /** To the leader tab, when the socket is one of its (`multiTab`); nothing otherwise. */
+  keep(shard: string, m: LastWords): void;
   report(e: EmberError, shard: string): void;
   /** The first channel of the shard is joined now: its socket must start sending often enough for the shard's TTL. */
   joinedFirst?(shard: string): void;
@@ -121,6 +133,12 @@ interface Entry {
   before: readonly ChannelMember[];
   listeners: Set<(m: ChannelMessage) => void>;
   watchers: Set<() => void>;
+  /** The last word of each handle that gave one (`Channel.lastWord`). */
+  words: Map<object, LastWord>;
+  /** Those of handles that left while the channel was not in, with others still there: said once it is back on this socket. */
+  unsaid: LastWord[];
+  /** The user of its member when it was last in (undefined: it never was): those words are of theirs. */
+  user: string | null | undefined;
   retry: ReturnType<typeof setTimeout> | null;
   /** `Channels.gen` when its last `join` went out, until a `joined` answers (null: none waits). */
   sentGen: number | null;
@@ -176,7 +194,7 @@ export class Channels {
     const key = `${shard}\u0000${name}`;
     let e = this.entries.get(key);
     if (!e) {
-      e = { shard, name, handles: 0, state: undefined, accepted: undefined, asked: null, status: "connecting", error: null, tokenRefused: false, self: null, byId: new Map(), members: EMPTY, before: EMPTY, listeners: new Set(), watchers: new Set(), retry: null, sentGen: null };
+      e = { shard, name, handles: 0, state: undefined, accepted: undefined, asked: null, status: "connecting", error: null, tokenRefused: false, self: null, byId: new Map(), members: EMPTY, before: EMPTY, listeners: new Set(), watchers: new Set(), words: new Map(), unsaid: [], user: undefined, retry: null, sentGen: null };
       this.entries.set(key, e);
       let set = this.byShard.get(shard);
       if (!set) this.byShard.set(shard, (set = new Set()));
@@ -186,7 +204,7 @@ export class Channels {
     if (opts.state !== undefined) e.state = { v: opts.state };
     const entry = e;
     const { before } = e;
-    const mine = { listeners: new Set<(m: ChannelMessage) => void>(), watchers: new Set<() => void>(), left: false };
+    const mine = { id: handleIds++, listeners: new Set<(m: ChannelMessage) => void>(), watchers: new Set<() => void>(), left: false };
     this.host.ensure(shard);
     if (entry.handles === 1 || opts.state !== undefined) this.sendJoin(entry);
     const handle: Channel<T, S> = {
@@ -199,10 +217,7 @@ export class Channels {
       self: () => (mine.left || entry.status !== "joined" ? null : entry.self),
       publish: (data: T) => {
         sendable(data, "data");
-        // (Never `joined` on a socket that runs as the user before: `pause`, `onAuth`.)
-        if (mine.left || entry.status !== "joined" || !this.host.ready(shard)?.ephemeral) return false;
-        this.host.send(shard, { t: "pub", ch: name, data });
-        return true;
+        return !mine.left && this.publish(entry, data);
       },
       setState: (state: S) => {
         sendable(state, "state");
@@ -237,11 +252,37 @@ export class Channels {
         mine.left = true;
         for (const l of mine.listeners) entry.listeners.delete(l);
         for (const w of mine.watchers) entry.watchers.delete(w);
+        const word = entry.words.get(mine);
+        if (word) {
+          entry.words.delete(mine);
+          // (Not said now: a leader tab goes on keeping it, and says it if the `leave` of the last handle comes first.)
+          if (this.publish(entry, word.data)) this.keepWords(entry);
+          else entry.unsaid.push(word);
+        }
         if (--entry.handles > 0) return;
         this.forget(entry, true);
       },
     };
-    return handle;
+    const give = (data: T): void => {
+      sendable(data, "data");
+      if (mine.left) return;
+      entry.words.set(mine, { id: mine.id, data });
+      this.keepWords(entry);
+    };
+    const { publish } = handle;
+    return Object.defineProperty(handle, LAST_WORD, { value: (asked: object) => (asked === handle && handle.publish === publish ? give : undefined), configurable: true });
+  }
+
+  private publish(e: Entry, data: unknown): boolean {
+    // (Never `joined` on a socket that runs as the user before: `pause`, `onAuth`.)
+    if (e.status !== "joined" || !this.host.ready(e.shard)?.ephemeral) return false;
+    this.host.send(e.shard, { t: "pub", ch: e.name, data });
+    return true;
+  }
+
+  /** What the leader tab says if this one is gone: all of it, in place of what it had. */
+  private keepWords(e: Entry): void {
+    if (this.host.ready(e.shard)?.ephemeral) this.host.keep(e.shard, { t: "last", ch: e.name, words: [...e.unsaid, ...e.words.values()] });
   }
 
   private forget(e: Entry, sendLeave: boolean): void {
@@ -269,6 +310,8 @@ export class Channels {
     if (r.refused) return this.refuse(e, r.refused, true);
     // It would go out as the user before: `onAuth` sends it.
     if (r.foreign) return this.host.ask(e.shard);
+    // (With the join, since a socket's leader knows nothing of the one before.)
+    if (e.status !== "joined" && (e.words.size || e.unsaid.length)) this.keepWords(e);
     const ref = this.nextRef++;
     this.host.send(e.shard, e.state ? { t: "join", ch: e.name, state: e.state.v, ref } : { t: "join", ch: e.name, ref });
     e.asked = { ref, state: e.state };
@@ -302,6 +345,7 @@ export class Channels {
     e.error = error;
     e.tokenRefused = tokenRefused;
     e.self = null;
+    e.unsaid = []; // (its member is out, and what the others had of it)
     e.byId.clear();
     e.members = EMPTY;
     return true;
@@ -382,6 +426,8 @@ export class Channels {
     this.floors.delete(shard);
     for (const e of this.byShard.get(shard) ?? []) {
       e.asked = null;
+      // Its member goes with the socket; a shared one stays, and the leader has said these.
+      e.unsaid = [];
       if (e.status === "joined") e.status = "connecting";
       else if (!this.triedAgain(e)) continue;
       this.notify(e);
@@ -485,6 +531,13 @@ export class Channels {
         const me = e.byId.get(m.self);
         e.accepted = me && me.state !== undefined ? { v: me.state } : undefined;
         this.rebuild(e);
+        // (Not as another user: what the one before showed goes with them.)
+        const same = me?.user === e.user;
+        e.user = me?.user;
+        if (e.unsaid.length) {
+          for (const w of e.unsaid.splice(0)) if (same) this.publish(e, w.data);
+          this.keepWords(e);
+        }
         this.notify(e);
         if (first) this.host.joinedFirst?.(shard);
         return true;

@@ -1379,6 +1379,189 @@ describe("client.channel()", () => {
       expect([heard, got]).toEqual([["bia: hi"], []]);
     });
 
+    describe("a handle's last word (#808)", () => {
+      /** As `Presence` gives it (its `last-word.ts`). */
+      const lastWord = (ch: object, data: string) => (ch as { [k: symbol]: (ch: object) => (data: string) => void })[Symbol.for("ember.channel.lastWord")]!(ch)(data);
+      /** Tabs of ana's, the first one the leader, and bia elsewhere; all in `room:lw`, bia writing down what she hears. */
+      async function room(opts: Parameters<typeof server>[0] = {}, tabOf: (t: FakeTab) => FakeTab = (t) => t) {
+        const s = server(opts);
+        const browser = new FakeBrowser();
+        const join = async () => {
+          const t = browser.tab();
+          let net!: (e: ConnectivityEvent) => void;
+          const c = tabClient(s, "user:ana", tabOf(t), { openTimeoutMs: 2_000, clientIdTimeoutMs: 100 }, { connectivity: { subscribe: (e) => ((net = e), () => {}) } });
+          await until(() => c.tabRole === "leader" || c.tabRole === "follower");
+          const ch = c.channel<string>("room:lw");
+          const got: string[] = [];
+          ch.subscribe((m) => got.push(m.data));
+          await until(() => ch.status() === "joined");
+          return { t, c, ch, got, net };
+        };
+        const a = await join();
+        const b = await join();
+        const bia = client(s, "user:bia").channel<string>("room:lw");
+        const heard: string[] = [];
+        bia.subscribe((m) => heard.push(m.data));
+        await until(() => bia.members().length === 2);
+        return { s, browser, a, b, bia, heard, join };
+      }
+      type Tab = Awaited<ReturnType<typeof room>>["b"];
+      const never = () => new Promise<string>(() => {});
+
+      it.each<[string, (b: Tab) => void]>([
+        ["leaves", (b) => b.ch.leave()],
+        ["closes its client", (b) => b.c.close()],
+        ["crashes", (b) => b.t.crash()],
+        ["signs out", (b) => b.c.setAuth(undefined)],
+        ["signs out, then leaves", (b) => (b.c.setAuth(undefined), b.ch.leave())],
+        ["leaves while its new source has not answered", (b) => (b.c.setAuth(never), b.ch.leave())],
+      ])("multiTab: said once to the others and to the tabs that stay, when its tab %s", async (_how, go) => {
+        const { s, a, b, bia, heard } = await room();
+        lastWord(b.ch, "first");
+        lastWord(b.ch, "bye");
+        await elapse(20);
+        expect(heard).toEqual([]);
+        const ana = a.ch.self();
+        go(b);
+        await until(() => heard.length > 0 && a.got.length > 0);
+        await elapse(50);
+        expect([heard, a.got]).toEqual([["bye"], ["bye"]]);
+        expect(bia.members().map((m) => m.id)).toContain(ana);
+        // The leader's own business: the shard does not know the frame (the fake keeps one it cannot read as text).
+        expect(s.history.flatMap((ws) => ws.sent).filter((m) => JSON.stringify(m).includes("last"))).toEqual([]);
+      });
+
+      it("multiTab: the last tab in the channel leaves it and says nothing", async () => {
+        const { s, a, b, bia, heard } = await room();
+        lastWord(b.ch, "bye");
+        a.ch.leave();
+        await elapse(20);
+        b.t.crash();
+        await until(() => bia.members().length === 1);
+        expect([heard, sent(s, "pub")]).toEqual([[], []]);
+      });
+
+      it("multiTab: given again to the leader of the next socket", async () => {
+        const { s, a, b, heard } = await room();
+        lastWord(b.ch, "bye");
+        await elapse(20);
+        const n = s.history.length;
+        s.history.find((ws) => ws.identity?.subject === "ana")!.drop();
+        await until(() => s.history.length > n && a.ch.status() === "joined" && b.ch.status() === "joined");
+        b.t.crash();
+        await until(() => heard.length === 1);
+        expect(heard).toEqual(["bye"]);
+      });
+
+      it("multiTab: one that the shard refused for the rate is said again once it takes a message", async () => {
+        let full = true;
+        let refused = 0;
+        const { a, b, heard } = await room({ ephemeral: { payload: (d) => (d === "bye" && full ? (refused++, "rate_limited") : undefined) } });
+        lastWord(b.ch, "bye");
+        await elapse(20);
+        b.t.crash();
+        await until(() => refused > 0);
+        expect(heard).toEqual([]);
+        full = false;
+        a.ch.publish("more");
+        await until(() => heard.length === 2);
+        expect(heard).toEqual(["more", "bye"]);
+      });
+
+      it("multiTab: one that the shard refused is not said again for a handle that is back, but for another one of its tab that is not", async () => {
+        // Refused: what the leader says for both handles, and what the tab says for the one that left, once it is back.
+        const refused: string[] = [];
+        const refuse = new Set(["bye 1", "bye 2"]);
+        const { a, b, heard } = await room({ batch: true, ephemeral: { payload: (d) => (refuse.has(d as string) ? (refused.push(d as string), "rate_limited") : undefined) } });
+        const other = b.c.channel<string>("room:lw");
+        lastWord(b.ch, "bye 1");
+        lastWord(other, "bye 2");
+        await elapse(20);
+        b.net("offline");
+        await until(() => refused.length === 2);
+        other.leave();
+        b.net("online");
+        await until(() => b.ch.status() === "joined" && refused.length === 3);
+        refuse.clear();
+        // (As a `Presence` that is back: in one batch.)
+        b.ch.publish("where is everybody?");
+        b.ch.publish("here");
+        await until(() => heard.includes("bye 2"));
+        a.ch.publish("after");
+        await until(() => heard.includes("after"));
+        await elapse(50);
+        expect(refused).toEqual(["bye 1", "bye 2", "bye 2"]);
+        expect(heard).toEqual(["where is everybody?", "here", "bye 2", "after"]);
+        // Its word is still there for when it goes.
+        b.t.crash();
+        await until(() => heard.at(-1) === "bye 1");
+      });
+
+      it.each([
+        ["dropped when someone else signs in", { sub: "eve", org: "a" }, []],
+        ["said when the same user is back with other claims, as in another org", { sub: "ana", org: "b" }, ["ana's"]],
+      ])("one client: a word that could not be said is %s", async (_, next, said) => {
+        const jwt = (claims: object) => `x.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.y`;
+        const s = server({ verify: (t) => ({ subject: (JSON.parse(Buffer.from(t.split(".")[1]!, "base64url").toString()) as { sub: string }).sub }) });
+        const a = client(s, jwt({ sub: "ana", org: "a" }));
+        const [h1, h2] = [a.channel<string>("room:lw"), a.channel<string>("room:lw")];
+        await until(() => h1.status() === "joined");
+        lastWord(h1, "ana's");
+        let answer!: (t: string) => void;
+        a.setAuth(() => new Promise<string>((r) => (answer = r)));
+        h1.leave();
+        answer(jwt(next));
+        await until(() => h2.status() === "joined");
+        await elapse(20);
+        expect([h2.members()[0]?.user, sent(s, "pub").map((m) => (m as { data?: unknown }).data)]).toEqual([next.sub, said]);
+      });
+
+      it("multiTab: a leader tab with the version before gets no `last`, which it would send to the shard", async () => {
+        const posted: string[] = [];
+        // What the leader answers to `open` as that version did.
+        const older = (t: FakeTab): FakeTab =>
+          Object.assign(Object.create(t) as FakeTab, {
+            BroadcastChannel: class extends t.BroadcastChannel {
+              override postMessage(m: unknown): void {
+                const { words: _, ...rest } = m as { words?: true; data?: unknown };
+                if (typeof rest.data === "string") posted.push(rest.data);
+                super.postMessage(rest);
+              }
+            },
+          });
+        const { b, bia, heard } = await room({}, older);
+        lastWord(b.ch, "bye");
+        await elapse(20);
+        expect(posted.filter((d) => d.includes('"last"'))).toEqual([]);
+        // Said by the tab itself, when it can.
+        b.ch.leave();
+        await until(() => heard.length === 1);
+        expect([heard, bia.members().length]).toEqual([["bye"], 2]);
+      });
+
+      it("one client: said by the handle that leaves; not in then, once the channel is back, if another handle is there", async () => {
+        const s = server();
+        const a = client(s, "user:ana");
+        const [h1, h2, h3] = [a.channel<string>("room:lw"), a.channel<string>("room:lw"), a.channel<string>("room:lw")];
+        const bia = client(s, "user:bia").channel<string>("room:lw");
+        const heard: string[] = [];
+        bia.subscribe((m) => heard.push(m.data));
+        await until(() => bia.members().length === 2 && h1.status() === "joined");
+        for (const [i, h] of [h1, h2, h3].entries()) lastWord(h, `bye ${i + 1}`);
+        h1.leave();
+        await until(() => heard.length === 1);
+        let answer!: (t: string) => void;
+        a.setAuth(() => new Promise<string>((r) => (answer = r)));
+        h2.leave();
+        await elapse(20);
+        expect(heard).toEqual(["bye 1"]);
+        answer("user:ana");
+        await until(() => h3.status() === "joined");
+        await until(() => heard.length === 2);
+        expect(heard).toEqual(["bye 1", "bye 2"]);
+      });
+    });
+
     it("multiTab: concurrent stateless joins coalesce to one shard join, and a refusal notifies every waiting tab", async () => {
       const s = server({ ephemeral: { authorize: (_id, name) => name === "room:open" } });
       const browser = new FakeBrowser();

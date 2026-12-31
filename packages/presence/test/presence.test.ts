@@ -139,7 +139,7 @@ describe("Presence", () => {
       return (user: string | null) => answer(user && `user:${user}`);
     };
 
-    it("one that left the surface meanwhile is gone; one that rests is shown again when it moves", async () => {
+    it("one that left the surface meanwhile is gone; one that rests is shown again by itself", async () => {
       const { client, presence } = setup();
       const ca = client("ana");
       const a = presence(ca);
@@ -153,11 +153,8 @@ describe("Presence", () => {
       b.moveCursor(null);
       await until(() => z.cursors().length === 1);
       answer("ana");
-      await until(() => a.status() === "joined");
-      expect(a.cursors()).toEqual([]);
-      z.moveCursor({ x: 3, y: 3 });
-      await until(() => a.cursors().length === 1);
-      expect(a.cursors()[0]).toMatchObject({ user: "zoe", at: { x: 3, y: 3 } });
+      await until(() => a.status() === "joined" && a.cursors().length === 1);
+      expect(a.cursors()[0]).toMatchObject({ user: "zoe", at });
       // Its own never left the others.
       expect(z.cursors().map((c) => c.user)).toEqual(["ana"]);
     });

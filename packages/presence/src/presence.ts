@@ -11,7 +11,8 @@
 // shows the members does not re-render on a cursor move (`useSyncExternalStore` in `/react`).
 
 import type { Channel, ChannelMember, ChannelMessage, ChannelOptions, ChannelStatus } from "@freecorps/ember-client";
-import type { DefaultCursor, PresenceMessage } from "./channel.ts";
+import { REPEAT, type DefaultCursor, type PresenceMessage } from "./channel.ts";
+import { lastWordOf } from "./last-word.ts";
 import { sendable } from "./sendable.ts";
 
 /** What `Presence` needs of the client (an `EmberClient`). */
@@ -49,9 +50,6 @@ export interface Cursor<C = DefaultCursor> {
 
 const EMPTY: readonly never[] = Object.freeze([]);
 
-/** The instances open per client, by shard and room. */
-const ROOMS = new WeakMap<ChannelSource, Map<string, Set<Presence<never, never>>>>();
-
 function randomKey(): string {
   const b = new Uint8Array(6);
   globalThis.crypto.getRandomValues(b);
@@ -62,12 +60,16 @@ function randomKey(): string {
 
 type Listener = () => void;
 
+/** How long a resting cursor waits before it is shown again to a client that asks for it, with those that ask meanwhile. */
+const ANSWER_MS = 250;
+
 export class Presence<S = unknown, C = DefaultCursor> {
   readonly room: string;
   /** This instance (a tab): its typing and cursor are told apart from the other tabs of the same member by it. */
   readonly key = randomKey();
   private readonly ch: Channel<PresenceMessage<C>, S>;
   private readonly opts: Required<Pick<PresenceOptions, "cursorThrottleMs" | "typingTimeoutMs" | "cursorTimeoutMs">>;
+  private readonly lastWord: ((m: PresenceMessage<C>) => void) | undefined;
   private readonly offs: Array<() => void> = [];
   private closed = false;
 
@@ -89,21 +91,19 @@ export class Presence<S = unknown, C = DefaultCursor> {
   private cursorSentAt = 0;
   private cursorTimer: ReturnType<typeof setTimeout> | null = null;
 
-  /** The other instances over the same channel of the same client. */
-  private readonly peers: Set<Presence<never, never>>;
-  /** Instances closed while the channel was not joined: the others in the room are told that their cursors are gone. */
-  private readonly gone: string[] = [];
+  /** A cursor was on the surface: the others may show one of this instance. */
+  private pointed = false;
+  /** Others asked for the cursors: when the last one did, and the answer to all of them. */
+  private askedAt = 0;
+  private answerTimer: ReturnType<typeof setTimeout> | null = null;
+  /** This client's member id when it was last in. */
+  private lastSelf: string | null = null;
 
   constructor(client: ChannelSource, room: string, opts: PresenceOptions<S> = {}) {
     this.room = room;
     this.opts = { cursorThrottleMs: opts.cursorThrottleMs ?? 50, typingTimeoutMs: opts.typingTimeoutMs ?? 5_000, cursorTimeoutMs: opts.cursorTimeoutMs ?? 0 };
     this.ch = client.channel<PresenceMessage<C>, S>(room, { ...(opts.shard !== undefined ? { shard: opts.shard } : {}), ...(opts.state !== undefined ? { state: opts.state } : {}) });
-    let rooms = ROOMS.get(client);
-    if (!rooms) ROOMS.set(client, (rooms = new Map()));
-    const at = JSON.stringify([this.ch.shard, room]);
-    this.peers = rooms.get(at) ?? new Set();
-    rooms.set(at, this.peers.add(this as unknown as Presence<never, never>));
-    this.offs.push(() => this.peers.delete(this as unknown as Presence<never, never>) && !this.peers.size && rooms.delete(at));
+    this.lastWord = lastWordOf(this.ch);
     this.offs.push(this.ch.subscribe((m) => this.onMessage(m)));
     this.offs.push(this.ch.onChange(() => this.onChannel()));
     this.onChannel();
@@ -184,6 +184,11 @@ export class Presence<S = unknown, C = DefaultCursor> {
 
   private sendCursor(): void {
     this.cursorSentAt = Date.now();
+    if (this.cursorAt !== null && !this.pointed) {
+      this.pointed = true;
+      // Should this tab be gone while its member stays (another tab's, or another instance's), the others hear it all the same.
+      this.lastWord?.({ k: "cursor", key: this.key, at: null });
+    }
     this.ch.publish({ k: "cursor", key: this.key, at: this.cursorAt });
   }
 
@@ -192,15 +197,11 @@ export class Presence<S = unknown, C = DefaultCursor> {
     if (this.closed) return;
     this.closed = true;
     if (this.typingOn) this.ch.publish({ k: "typing", key: this.key, on: false });
-    const gone = this.cursorAt !== null && !this.ch.publish({ k: "cursor", key: this.key, at: null }) ? [...this.gone, this.key] : this.gone;
-    for (const t of [this.typingTimer, this.cursorTimer, this.sweepTimer]) if (t) clearTimeout(t);
-    this.typingTimer = this.cursorTimer = this.sweepTimer = null;
+    // (With a channel that takes last words, `leave` says it, or whoever is there once it can be said.)
+    if (this.cursorAt !== null && !this.lastWord) this.ch.publish({ k: "cursor", key: this.key, at: null });
+    for (const t of [this.typingTimer, this.cursorTimer, this.sweepTimer, this.answerTimer]) if (t) clearTimeout(t);
+    this.typingTimer = this.cursorTimer = this.sweepTimer = this.answerTimer = null;
     for (const off of this.offs.splice(0)) off();
-    // (Without another one, its member leaves, and the cursors with it.)
-    for (const p of this.peers) {
-      p.gone.push(...gone);
-      break;
-    }
     this.ch.leave();
     this.typingBy.clear();
     this.cursorBy.clear();
@@ -219,29 +220,35 @@ export class Presence<S = unknown, C = DefaultCursor> {
     this.lastMembers = members;
     this.lastStatus = status;
     if (!membersChanged) return;
-    // Typing and cursors of members that left go with them.
-    const ids = new Set(members.map((m) => m.id));
+    // Typing and cursors of members that left go with them, and those of a member that is someone else now.
+    const ids = new Map(members.map((m) => [m.id, m.user]));
     let t = false;
-    for (const [k, e] of this.typingBy) if (!ids.has(e.t.member)) t = this.typingBy.delete(k) || t;
+    for (const [k, e] of this.typingBy) if (ids.get(e.t.member) !== e.t.user) t = this.typingBy.delete(k) || t;
     let c = false;
     // Back in, whoever moved or left the surface meanwhile was not heard: every cursor goes, and is shown again once it is
-    // published (at once on another socket, as this member is new to the others; else when it moves).
-    for (const [k, e] of this.cursorBy) if (joinedNow || !ids.has(e.c.member)) c = this.cursorBy.delete(k) || c;
+    // published: soon, as this member is new to the others on another socket, and asks them to on the same one.
+    for (const [k, e] of this.cursorBy) if (joinedNow || ids.get(e.c.member) !== e.c.user) c = this.cursorBy.delete(k) || c;
     if (t) this.rebuildTyping();
     if (c) this.rebuildCursors();
     this.emit(this.memberListeners);
-    if (joinedNow) for (const key of this.gone.splice(0)) this.ch.publish({ k: "cursor", key, at: null });
     // Someone new (or this client, back in): what it would not know yet.
     const known = new Set(before.map((m) => m.id));
     if (joinedNow || members.some((m) => !known.has(m.id) && !m.self)) {
       if (this.typingOn) this.ch.publish({ k: "typing", key: this.key, on: true });
-      if (this.cursorAt !== null) this.ch.publish({ k: "cursor", key: this.key, at: this.cursorAt });
+      // (One that left the surface while the channel was not in: nobody was told.)
+      if (this.cursorAt !== null || (joinedNow && this.pointed)) this.sendCursor();
     }
+    if (!joinedNow) return;
+    // Last: at the shard's limit of the rate, the cursor is not the one refused for it.
+    const self = this.ch.self();
+    if (self !== null && self === this.lastSelf) this.ch.publish({ k: "typing", key: REPEAT, on: false });
+    this.lastSelf = self;
   }
 
   private onMessage(m: ChannelMessage<PresenceMessage<C>>): void {
     const d = m.data as PresenceMessage<C> | null;
     if (!d || typeof d !== "object" || typeof d.key !== "string" || d.key === this.key) return;
+    if (d.key === REPEAT) return this.answer();
     const id = `${m.from}\u0000${d.key}`;
     const now = Date.now();
     if (d.k === "typing") {
@@ -261,6 +268,16 @@ export class Presence<S = unknown, C = DefaultCursor> {
       this.rebuildCursors();
       if (this.opts.cursorTimeoutMs > 0) this.armSweep();
     }
+  }
+
+  /** One answer for all who ask within `ANSWER_MS`: it goes to everybody, and a room whose members all come back asks as often as it has members. */
+  private answer(): void {
+    this.askedAt = Date.now();
+    this.answerTimer ??= setTimeout(() => {
+      this.answerTimer = null;
+      // (Unless it moved after the last of them asked.)
+      if (this.cursorAt !== null && this.cursorSentAt <= this.askedAt) this.moveCursor(this.cursorAt);
+    }, ANSWER_MS);
   }
 
   private rebuildTyping(): void {
