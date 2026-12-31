@@ -42,6 +42,7 @@ const ITEM: ReadonlyArray<readonly [...Row, late: string]> = [
   ["it, by a name that had another", RUN, `const reads = ${READS}; let f: Work = ${OTHER}; f = reads; ${beside("run$(f)")}`, "plan.at"],
   ["it, in a list that is spread", RUN, `const all: [Work] = [${READS}]; ${beside("run$(...all)")}`, "plan.at"],
   ["it, as the second of two", TWO, beside(`run$(async () => "", ${READS})`), "plan.at"],
+  ["it, as the second of two after a spread of none", TWO, `const none: [] = []; ${beside(`run$(...none, async () => "", ${READS})`)}`, "plan.at"],
   ["it, which the helper calls by the name of the first", `const run$ = async (f: Work, g: Work) => { f = g; const x = await f(); return x; };`, beside(`run$(async () => "", ${READS})`), "plan.at"],
   ["another, which calls it", RUN, `const reads = ${READS}; ${beside("run$(async () => (await reads()) + 1)")}`, "plan.at"],
   ["it, where a parameter of the second helper has another name in the first", `const run$ = async (g: Work, f: Work) => { const x = await f(); return x + (await g()); }; const outer$ = async (f: Work, g: Work) => await run$(f, g);`, beside(`outer$(async () => "", ${READS})`), "plan.at"],

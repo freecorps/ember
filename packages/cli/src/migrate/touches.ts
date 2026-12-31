@@ -1109,7 +1109,7 @@ export class Database {
     // (`rows[Symbol.iterator]()` of a list.)
     if (ts.isElementAccessExpression(callee) && !x.arguments.length && this.isLibrary(d)) return { fs: [], by: [] };
     // (`f.call(box)`: what it is given goes by other places. `Object.prototype.hasOwnProperty.call(box, name)` is one of the language.)
-    if (isLanguage && (name === "call" || name === "apply") && !this.isLibrary(a.declOf(skipOuter(on)))) return { fs: [], by: [], isOpen: true };
+    if (isLanguage && (name === "call" || name === "apply") && !this.isLibrary(a.declOf(skipOuter(on)))) return this.runnerBy(x, on, name);
     if (isLanguage && FIRES.has(name!)) return this.handlersOf(on!, name!);
     // (`desk.mark(shelf)`, of a `Desk` that is not followed: one of those that the app writes. Where it writes none, it is a package's.)
     const isGlobal = isLanguage || this.isLibrary(a.declOf(callee));
@@ -1128,6 +1128,19 @@ export class Database {
     const isHanded = !isLanguage && (acts.length > 0 || by.length > 0);
     const isLate = isHanded || (!isLanguage && this.goesOnIn(a.checker.getTypeAtLocation(x), true));
     return { fs: [...new Set([...made, ...all.flatMap((y) => y.fs ?? []), ...acts])], by, isLate, isHanded };
+  }
+  /**
+   * `label.call(null, 1)`, `label.apply(null, [1])`: it runs `label`, which is known where that is over once it gave its result, has no `this`,
+   * and is given values that are no objects. (What an object goes by there is not followed: each parameter has the argument after its own.)
+   */
+  private runnerBy(x: ts.CallExpression, on: ts.Expression, how: "call" | "apply"): Runner {
+    const [self, ...rest] = x.arguments;
+    const list = how === "apply" && rest[0] ? skipOuter(rest[0]) : undefined;
+    const isPlain = (e: ts.Expression): boolean => isValue(this.a.checker.getTypeAtLocation(e));
+    const given = !list ? rest : ts.isArrayLiteralExpression(list) ? list.elements : undefined;
+    const fs = given?.every((e) => !ts.isSpreadElement(e) && isPlain(e)) ? this.runBy(on) : undefined;
+    const hasThis = (f: FnNode): boolean => !ts.isArrowFunction(f) && !(self && isPlain(self));
+    return fs?.length && fs.every((f) => !hasThis(f) && this.isOverWith(f)) ? { fs, by: [] } : { fs: [], by: [], isOpen: true };
   }
   /**
    * `controller.abort()`, `target.dispatchEvent(event)`: what the app has for an event of that object, `signal.onabort = f`,
