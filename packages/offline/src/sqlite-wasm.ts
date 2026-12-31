@@ -7,7 +7,7 @@
 //   const sqlite3 = await sqlite3InitModule();
 //   sqliteWasmStorage({ schema, queries, open: (name) => new sqlite3.oo1.DB(`/${name}.db`, "c") })
 
-import type { SqlDriver, SqlResult, SqlRow, SqlValue } from "@freecorps/ember-server";
+import { undoSavepoint, type SqlDriver, type SqlResult, type SqlRow, type SqlValue } from "@freecorps/ember-server";
 import { SqliteBackend } from "./sqlite.ts";
 import { createOfflineStorage, type OfflineOptions, type OfflineStore } from "./store.ts";
 
@@ -75,8 +75,7 @@ export function wasmSqliteDriver(db: WasmSqliteDatabase): SqlDriver & { close():
         db.exec(`RELEASE ${name}`);
         return out;
       } catch (e) {
-        db.exec(`ROLLBACK TO ${name}`);
-        db.exec(`RELEASE ${name}`);
+        undoSavepoint((sql) => db.exec(sql), name);
         throw e;
       }
     },

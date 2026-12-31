@@ -18,7 +18,10 @@ export interface SqlDriver {
    * values, rows read and written (BLOBs as Uint8Array, as `exec`).
    */
   execRaw?(sql: string, ...params: SqlValue[]): SqlRawResult;
-  /** Synchronous. Nested = savepoint. Throws if `fn` returns a Promise (and rolls back). */
+  /**
+   * Synchronous. Nested = savepoint. Throws if `fn` returns a Promise (and rolls back). A commit that fails (another connection reads
+   * the file) leaves no transaction open: all that is written after it would be lost with it.
+   */
   transaction<T>(fn: () => T): T;
   /**
    * Runs `undo` if the transaction (or savepoint) that is open now rolls back, or one around it; never once the outermost
@@ -53,6 +56,26 @@ export class Undos {
       if (rolledBack) u.undo();
       else this.add(depth, u.undo);
     }
+  }
+}
+
+/**
+ * For a driver's `transaction` whose savepoint `name` has failed: takes it back. Where the outermost one could not be committed
+ * (`database is locked`), its `RELEASE` cannot be either, and it would stay open: every later write would seem to work, and go with it.
+ * What fails here is thrown, so that whoever goes on after an error (migrate.ts) is told that the whole transaction is gone.
+ * @internal
+ */
+export function undoSavepoint(exec: (sql: string) => unknown, name: string): void {
+  try {
+    exec(`ROLLBACK TO ${name}`);
+    exec(`RELEASE ${name}`);
+  } catch (e) {
+    try {
+      exec("ROLLBACK");
+    } catch {
+      // None is open any more: SQLite has rolled back by itself (a full disk).
+    }
+    throw e;
   }
 }
 

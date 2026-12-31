@@ -79,7 +79,7 @@ const client = new EmberClient({
 | `@freecorps/ember-offline/opfs` | `opfsStorage({ worker })`: the page side of the OPFS storage |
 | `@freecorps/ember-offline/opfs-worker` | `serveOpfsStorage`, `openOpfsStore`: SQLite-Wasm on OPFS inside a module Worker |
 | `@freecorps/ember-offline/sqlite-wasm` | `sqliteWasmStorage`, `wasmSqliteDriver` (SQLite-Wasm without OPFS) |
-| `@freecorps/ember-offline/sqlite` | `sqliteStorage` over any `SqlDriver` |
+| `@freecorps/ember-offline/sqlite` | `sqliteStorage` over any `SqlDriver`. A driver of your own: its `transaction` must leave no transaction open when the commit fails (roll the whole one back when `RELEASE` or `COMMIT` throws), or what is stored after it is lost |
 | `@freecorps/ember-offline/expo-sqlite` | `expoSqliteStorage` (React Native / Expo; pass it as `storage` to `createEmberClient`) |
 | `@freecorps/ember-offline/tinybase` | `tinybaseStorage`, for apps already on TinyBase. **`clear()` empties the tables of your Ember schema in that store, with the rows that your app itself wrote there** (from 0.12.4 on; only while Ember has stored nothing yet does it leave them): keep rows of your own in tables that the schema does not name |
 
@@ -107,10 +107,14 @@ Common options: `schema`, `queries` (functions that run locally, by name), `sync
   shard that is damaged (expo-sqlite, OPFS, and `sqliteStorage` with `remove`); without `remove` it rejects each time. A `remove` of
   your own deletes the `-wal`, `-shm` and `-journal` files too, and is not for files that other connections have open. Where
   the file of a shard stays (a mutation waits for the shard, or nothing can delete the file), `clear()` also writes it
-  anew, so that the text of the deleted rows is not in its bytes. What somebody who has the files can still read: that
-  text when the disk was full or another connection had the file open (the next `clear()` tries again); rows of a table
-  that is no longer in your schema; in the main database, the mutations that wait, and what SQLite left of those already
-  sent; and what the file system or the flash keeps of a deleted file. Another tab that is open and does
+  anew, and the main database each time, so that the text of the deleted rows and of the mutations already sent is not in
+  their bytes. The rows of a table that is no longer in your schema go too; a table that Ember did not make in such a file
+  is left alone, and where it has no `INTEGER PRIMARY KEY` the file is not written anew, since that would give its rows other
+  rowids: keep tables of your own in a file of their own. What somebody who has the files can still read: the mutations that wait, and what one leaves that is sent
+  after the `clear()`; that text in a file with such a table of yours, or when the disk (or the OPFS pool) was full or another connection had the file open (the next `clear()` tries
+  again); rows of a table that left your schema before 0.12.0, which keeps note of it, where the file stays; the client's id and
+  the last user's; and what the file system or the flash keeps of a deleted file. TinyBase: `clear()` leaves the tables
+  that your schema no longer names, since those may be your own. Another tab that is open and does
   not share the storage (`coordinateTabs`) can store more after it.
 - An app that reads the TinyBase tables itself reads what is in them, whoever stored it: it must call `clear()` at
   sign-out. That also removes rows that the app itself wrote to those tables (see `tinybaseStorage` above).

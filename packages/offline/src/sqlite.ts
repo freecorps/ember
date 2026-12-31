@@ -17,12 +17,13 @@
 // `hello` waits for); a shard's records are read when the store first needs that shard (`openShard`). A shard left
 // with nothing (no records, rows, log or pending mutation) after a commit that removed some has its database deleted
 // (`remove`, when the factory can delete; the file of `opfs-sahpool` goes back to the pool). A file that stays after
-// `clear()` is written anew (`scrub`), so that no text of what was deleted is in it. New databases use
+// `clear()`, and the main one, are written anew (`writeAnew`), so that no text of what was deleted is in them. New databases use
 // `auto_vacuum = INCREMENTAL`, with an `incremental_vacuum` every `VACUUM_EVERY` commits that freed pages. A database
 // created before keeps the mode it has (SQLite changes it only with a `VACUUM`): see contracts.md "Offline".
 
 import { decodeJson, encodeJson, type PendingMutationRecord } from "@freecorps/ember-client";
 import {
+  emptyLocalDatabase,
   jsSearch,
   prepareLocalDatabase,
   sha256Hex,
@@ -82,6 +83,24 @@ const QUERIES_DDL = [
  * kept winning), as the drivers word them.
  */
 const LOCKED = /is locked|locking protocol|SQLITE_(BUSY|LOCKED|PROTOCOL)/i;
+
+/** The full-text indexes that are Ember's, by what only its DDL says (server search.ts). One of the app may leave rows out on purpose. */
+const OWN_SEARCH = `SELECT "name" FROM sqlite_master WHERE "type" = 'table' AND "sql" LIKE 'CREATE VIRTUAL TABLE%USING fts5(%' AND instr("sql", 'content_rowid=''_rowid''')`;
+/**
+ * A table of the app whose rowids `VACUUM` would give anew, as it has no INTEGER PRIMARY KEY: whatever points at them (an external-content
+ * index, a column with a rowid) would point at other rows.
+ */
+const RENUMBERED = `SELECT 1 FROM pragma_table_list AS t WHERE t."schema" = 'main' AND t."type" = 'table' AND t."wr" = 0 AND substr(t."name", 1, 7) NOT IN ('_ember_', 'sqlite_')
+  AND (SELECT count(*) || max(upper("type")) FROM pragma_table_info(t."name") WHERE "pk" > 0) IS NOT '1INTEGER' LIMIT 1`;
+
+/** (For a cleanup: what fails is left for the next one.) */
+const attempt = (f: () => unknown): void => {
+  try {
+    f();
+  } catch {
+    /* the rest may still work */
+  }
+};
 
 type ShardDb = { driver: SqlDriver & { close?(): void }; writer: ReturnType<typeof sqlReplicaWriter>; reader: BackendReader };
 
@@ -170,9 +189,18 @@ export class SqliteBackend implements OfflineBackend {
       return s;
     }
     let dbName = this.known.get(shard);
-    if (!dbName) {
+    const list = (db: string) => this.db.exec(`INSERT OR IGNORE INTO "_ember_local_shards" ("shard", "db") VALUES (?, ?)`, shard, db);
+    if (dbName) {
+      // Another connection may have taken it off the list, with its file. (A read goes on where the list cannot be asked.)
+      const db = dbName;
+      attempt(() => {
+        if (this.db.exec(`SELECT 1 FROM "_ember_local_shards" WHERE "shard" = ?`, shard).rows.length) return;
+        this.prepared.delete(shard);
+        list(db);
+      });
+    } else {
       dbName = `${this.name}-${sha256Hex(shard).slice(0, 24)}`;
-      this.db.exec(`INSERT OR IGNORE INTO "_ember_local_shards" ("shard", "db") VALUES (?, ?)`, shard, dbName);
+      list(dbName);
       this.known.set(shard, dbName);
     }
     // Room first: the new connection never makes one more than `maxOpenShards` open, even for a moment.
@@ -268,8 +296,7 @@ export class SqliteBackend implements OfflineBackend {
    * After a commit that removed something: a shard left with nothing (no records, log, rows, nor a pending mutation
    * for it) has its database closed, unregistered and deleted (with `remove`; a driver that cannot be closed stays).
    * Returns whether it went. Never throws: the commit before it is durable, and a cleanup that fails leaves the shard
-   * registered and on disk (reopened by its next use), never half gone. `"left"`: it is off the list, and its file
-   * could not be deleted.
+   * registered (reopened by its next use). `"left"`: its file could not be deleted.
    */
   private removeIfEmpty(shard: string, s: ShardDb): boolean | "left" {
     const d = s.driver;
@@ -294,19 +321,19 @@ export class SqliteBackend implements OfflineBackend {
     // Closed: whatever comes next, the next use opens it again.
     this.shards.delete(shard);
     this.prepared.delete(shard);
-    try {
-      this.db.exec(`DELETE FROM "_ember_local_shards" WHERE "shard" = ?`, shard);
-    } catch {
-      // Still registered (and on disk): it stays known, reopened under the same name.
-      return false;
-    }
-    this.known.delete(shard);
     this.freed.delete(dbName);
+    // The file first: while it may be there, the shard stays on the list, for the next `clear()` (#1169).
     try {
       this.removeDb(dbName);
     } catch {
-      // Left on disk: empty, and opened again under the same name if the shard comes back.
       return "left";
+    }
+    // (Not both in a transaction: a driver whose commit fails and leaves it open would lose the mutations stored after it.)
+    try {
+      this.db.exec(`DELETE FROM "_ember_local_shards" WHERE "shard" = ?`, shard);
+      this.known.delete(shard);
+    } catch {
+      // On the list without a file: its next use makes a new one under the same name.
     }
     return true;
   }
@@ -314,34 +341,46 @@ export class SqliteBackend implements OfflineBackend {
   /**
    * After `clear()`, where the file of a shard stays: SQLite overwrites nothing that it deletes, so the text of the rows is in the bytes of the
    * file still. The full-text indexes are made anew (a deleted row leaves its words in them), then `VACUUM` writes the database without its free
-   * pages, and the checkpoint cuts the WAL to nothing. It costs by what is left: 10 ms after 40,000 rows where that is
-   * nothing, but the rows of a table that left the schema, or of another storage in the same file, are written again by each `clear()`. (`secure_delete` instead makes the commit itself write more, so that `clear()` fails on a disk with less room, and leaves those words.)
+   * pages, and the checkpoint cuts the WAL to nothing. No `VACUUM` where the app has a table that it would harm (`RENUMBERED`). It costs by what is left: 10 ms after 40,000 rows where that is
+   * nothing, but the tables that the app itself has in the same file are written again by each `clear()`. (`secure_delete` instead makes the commit itself write more, so that `clear()` fails on a disk with less room, and leaves those words.)
    * A rollback journal gets the old pages, and `PERSIST`, or a connection with `locking_mode = EXCLUSIVE`, leaves them in it, as does a connection in
    * `MEMORY` mode with the journal of one before it: so all of it is done in `TRUNCATE` mode, and then the mode is as it was.
    * It deletes no file and takes no shard off the list. Never throws: the rows are gone from every query, and what fails now (a full disk, the file
    * open elsewhere) the next `clear()` does.
    */
   private scrub(shard: string): void {
-    const attempt = (f: () => unknown): void => {
+    attempt(() => this.writeAnew(this.shard(shard).driver));
+  }
+
+  /** The main database too: the text of the mutations that were sent, and of what else was in it, goes; those that wait stay as they are. */
+  cleared(): void {
+    attempt(() => this.writeAnew(this.db));
+  }
+
+  private writeAnew(driver: SqlDriver): void {
+    // (Another connection has the file: each statement more would wait for it as long as the driver does.)
+    let taken = false;
+    const run = (sql: string): void => {
+      if (taken) return;
       try {
-        f();
-      } catch {
-        /* the rest may still work */
+        driver.exec(sql);
+      } catch (e) {
+        taken = LOCKED.test(String((e as Error)?.message ?? e));
       }
     };
     attempt(() => {
-      // (Where the deletion failed, this puts the shard in the list again: the next `clear()` has to find it.)
-      const { driver } = this.shard(shard);
       const mode = String(driver.exec("PRAGMA journal_mode").rows[0]?.journal_mode ?? "wal");
       const rollback = /^\w+$/.test(mode) && mode !== "wal";
       try {
-        if (rollback) attempt(() => driver.exec("PRAGMA journal_mode = TRUNCATE"));
-        for (const { name } of driver.exec(`SELECT "name" FROM sqlite_master WHERE "type" = 'table' AND "sql" LIKE 'CREATE VIRTUAL TABLE%USING fts5(%'`).rows) {
+        if (rollback) run("PRAGMA journal_mode = TRUNCATE");
+        for (const { name } of driver.exec(OWN_SEARCH).rows) {
           const table = `"${String(name).replace(/"/g, '""')}"`;
-          attempt(() => driver.exec(`INSERT INTO ${table} (${table}) VALUES ('rebuild')`));
+          run(`INSERT INTO ${table} (${table}) VALUES ('rebuild')`);
         }
-        // (The second is for a `VACUUM` that failed: it frees what it can without a copy.)
-        for (const sql of ["VACUUM", "PRAGMA incremental_vacuum", "PRAGMA wal_checkpoint(TRUNCATE)"]) attempt(() => driver.exec(sql));
+        if (!driver.exec(RENUMBERED).rows.length) run("VACUUM");
+        // (For where there was no `VACUUM`, or it failed: it frees what it can without a copy.)
+        run("PRAGMA incremental_vacuum");
+        run("PRAGMA wal_checkpoint(TRUNCATE)");
       } finally {
         if (rollback) attempt(() => driver.exec(`PRAGMA journal_mode = ${mode}`));
       }
@@ -380,7 +419,7 @@ export class SqliteBackend implements OfflineBackend {
       if (!inStep(entry, c)) return false;
       if (c.all) {
         for (const t of ["_ember_local_queries", "_ember_local_log"]) s.driver.exec(`DELETE FROM "${t}"`);
-        this.deleteRows(s, new Set());
+        emptyLocalDatabase(s.driver, this.schema);
       }
       const put = (r: QueryRecord) => {
         s.driver.exec(
@@ -418,7 +457,8 @@ export class SqliteBackend implements OfflineBackend {
     if (c.all || c.prune || c.drop?.length || c.delete?.length) {
       const nothing = !c.put?.length && !c.upsert?.length;
       const went = nothing && this.removeIfEmpty(shard, s);
-      if (went === true || (went && !c.all)) return null;
+      if (went === true) return null;
+      if (went && !c.all) return after;
       if (nothing && c.all) this.scrub(shard);
       else this.vacuumSoon(this.known.get(shard) ?? shard, s.driver);
     }

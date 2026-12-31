@@ -1631,6 +1631,7 @@ export class OfflineStore implements StorageAdapter {
           errors.push(e);
         }
       }
+      await this.backend.cleared?.();
       if (errors.length) throw errors[0];
     });
   }
