@@ -131,8 +131,8 @@ describe.each(["refuse", "allow"] as const)("deleteInUse %s", (rule) => {
       const fresh = await leaveWith(shard, fn, args);
       await commit(shard);
       await evictDurableObject(shardStub(shard));
-      // (One with a URL in it is sent whole with "allow", however new it is.)
-      expect((await backWith(shard, fn, args, fresh)).unchanged).toBe(rule === "allow" && after === URL ? undefined : true);
+      // (One with a URL in it is sent whole, however new it is.)
+      expect((await backWith(shard, fn, args, fresh)).unchanged).toBe(after === URL ? undefined : true);
       expect((await backWith(shard, fn, args, held)).unchanged, "the older value, in a new instance").toBeUndefined();
     });
   });
@@ -159,6 +159,25 @@ describe.each(["refuse", "allow"] as const)("deleteInUse %s", (rule) => {
     d.close();
   });
 
+  it("a URL that may end before the subscription comes is signed again for it", async () => {
+    const shard = `org:changed-${rule}-brief`;
+    const id = await upload(shard);
+    const doc = await mutate(shard, "files:add", { title: "cat", file: id });
+    await ready(shard, id);
+    await commit(shard);
+    const args = { id: doc, expiresIn: 1 };
+    // A URL is good for what is left of its window too, so it is signed at the end of one.
+    const end = Math.ceil(Date.now() / 300_000) * 300_000;
+    vi.useFakeTimers({ toFake: ["Date"], now: end - 100 });
+    const { value: old } = await call("query", shard, "files:url", args, { warm: true });
+    vi.setSystemTime(end + 2_900);
+    expect((await SELF.fetch(`http://ember${old}`)).status).toBe(403);
+    // It holds a good one, and comes back: what it gets instead is good as well.
+    const again = await backWith(shard, "files:url", args, await leaveWith(shard, "files:url", args));
+    expect(again.value).toMatch(/^\/api\/storage\/get\?/);
+    expect((await SELF.fetch(`http://ember${again.value}`)).status).not.toBe(403);
+  });
+
   it("a client that was away for longer than a URL lives", async () => {
     const shard = `org:changed-${rule}-ended`;
     const id = await upload(shard);
@@ -174,8 +193,6 @@ describe.each(["refuse", "allow"] as const)("deleteInUse %s", (rule) => {
     expect((await SELF.fetch(`http://ember${old}`)).status).toBe(403);
     // What has no URL in it is as good as it was.
     expect(await backWith(shard, "files:meta", { id }, meta)).toMatchObject({ unchanged: true });
-    // With "refuse" the rest is answered `unchanged`, as it always was: not what anybody wants, so nothing here asks for it.
-    if (rule === "refuse") return;
     const again = await backWith(shard, "files:url", url, held);
     expect(again.unchanged).toBeUndefined();
     expect((await SELF.fetch(`http://ember${again.value}`)).status).not.toBe(403);
