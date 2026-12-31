@@ -27,8 +27,9 @@ async function page({ who = ANA as Who, on = 1, strict = false, leaveOnError = f
   const at = { who };
   const asked: string[] = [];
   const urls: string[] = [];
+  const pathOf = (input: RequestInfo | URL) => new URL(input instanceof Request ? input.url : String(input)).pathname.replace("/api/auth", "");
   const customFetchImpl = async (input: RequestInfo | URL) => {
-    const path = new URL(input instanceof Request ? input.url : String(input)).pathname.replace("/api/auth", "");
+    const path = pathOf(input);
     asked.push(path);
     urls.push(String(input instanceof Request ? input.url : input));
     if (answers[path]) return answers[path]();
@@ -36,7 +37,8 @@ async function page({ who = ANA as Who, on = 1, strict = false, leaveOnError = f
     if (path === "/token") return at.who ? Response.json({ token: jwt(at.who) }) : new Response(null, { status: 401 });
     return Response.json({ status: true, success: true });
   };
-  const authClient = createAuthClient({ baseURL: "https://app.test", fetchOptions: { customFetchImpl, retry: 0 } });
+  const newAuth = (customFetchImpl: (input: RequestInfo | URL) => Promise<Response>) => createAuthClient({ baseURL: "https://app.test", fetchOptions: { customFetchImpl, retry: 0 } });
+  const authClient = newAuth(customFetchImpl);
   const s = makeServer({ verify: (t) => ({ subject: subjectOf(t).sub }), mutations: { "notes:add": (db, _args, ctx) => db.insert("notes", { by: ctx.identity?.subject ?? null }) } });
   const newClient = () => {
     const client = new EmberClient({ url: "https://ember.test", WebSocket: s.WebSocket, fetch: s.fetch, connectivity: null, defaultShard: HOME, heartbeat: false, httpFirst: false, backoff: { initialMs: 5, maxMs: 20 }, onError: () => {} });
@@ -71,6 +73,12 @@ async function page({ who = ANA as Who, on = 1, strict = false, leaveOnError = f
     session: authClient.$store.atoms.session as unknown as { get(): { data: unknown; isRefetching: boolean; error?: { status?: number } | null; refetch(): Promise<void> }; listen(cb: () => void): () => void },
     /** The one provider, hidden and shown again: it is the same one, with the same source. */
     hide: (hidden: boolean) => act(async () => (rerender(<Activity mode={hidden ? "hidden" : "visible"}><EmberAuthProvider client={client} authClient={authClient} /></Activity>), tick(10))),
+    /** One provider of another auth client, with its page's token. */
+    showOther: async (token: string | null, session: () => Promise<Response>) => {
+      const another = newAuth(async (input) => (pathOf(input) === "/get-session" ? session() : down()));
+      await act(async () => (rerender(<EmberAuthProvider key="another" client={client} authClient={another} initialToken={token} />), tick(10)));
+      return another.$store.atoms.session as unknown as { get(): { error?: { status?: number } | null } };
+    },
     /** One provider, and `between` what is rendered and its effects. */
     showWith: (between: () => void) => {
       const Between = () => (useLayoutEffect(between, []), null);
@@ -337,6 +345,32 @@ test("a page's token whose subject is not the user's id, and the provider is ano
   await p.show(1);
   await until(() => said.length > 0);
   expect([said, p.seen]).toEqual([[{ samePerson: true }], []]);
+});
+
+test.each([
+  ["Bob's", "under way, then Bob"],
+  ["Bob's", "never"],
+  ["Bob's", "503"],
+  ["nobody's", "503"],
+])("after the provider has left, one of another auth client with a page's token (%s); what Better Auth says to it: %s", async (whose, says) => {
+  const p = await page();
+  await isAna(p);
+  await p.show(0);
+  await until(() => watchers(p.client) === 1);
+  let answer = (_: Response) => {};
+  const session = await p.showOther(whose === "Bob's" ? jwt(BOB) : null, () => (says === "503" ? Promise.resolve(down()) : new Promise((resolve) => (answer = resolve))));
+  // (With nobody's token too, the client stays as it is while the first question is under way.)
+  if (says === "503") await until(() => session.get().error?.status === 503);
+  await act(() => tick(10));
+  const is = whose === "Bob's" ? "bob" : null;
+  const seen = p.reads();
+  expect([await p.write(), p.writes()]).toEqual(["ran", [is]]);
+  await until(() => seen.at(-1) === is && p.seen.at(-1) === is);
+  if (says.endsWith("Bob")) await act(async () => (answer(Response.json({ session: { id: BOB.session, userId: BOB.user }, user: { id: BOB.user } })), tick(20)));
+  // Nor does a sign-out of the auth client before it touch the client any more.
+  await p.signOut();
+  await act(() => tick(30));
+  expect([seen.filter((x) => x !== "loading" && x !== is), p.seen.at(-1), watchers(p.client)]).toEqual([[], is, 0]);
 });
 
 test("Better Auth never answers the first question, and the provider has left: `/token` says who it is, and what comes after it is heard", async () => {

@@ -319,8 +319,8 @@ interface Given {
 const given = new WeakMap<object, Given>();
 /** The providers on the page, by client. */
 const mounted = new WeakMap<object, Set<object>>();
-/** Ends `watch`, by client. */
-const watched = new WeakMap<object, () => void>();
+/** What `watch` follows, and its end, by client. */
+const watched = new WeakMap<object, { of: BetterAuthReactClient; end(): void }>();
 
 const sessionOf = (authClient: BetterAuthReactClient) => authClient.$store?.atoms.session as { get(): Said; listen(cb: () => void): () => void } | undefined;
 /** `EmberClient`'s own fields, read as `watchAuth` does. `authWatchers` are told of each `setAuth` and of `close()`. */
@@ -402,7 +402,7 @@ function watch(client: TokenClient, authClient: BetterAuthReactClient, ask: Ask,
     if (hasSaid(said)) return act(said);
     ask({ of: is.sessionId, whoever: true }).then(
       (token) => {
-        if (mine !== turn || watched.get(client) !== end) return;
+        if (mine !== turn || watched.get(client)?.end !== end) return;
         if (token === null) nobody();
         else other(claimsOf(token).sid);
       },
@@ -413,7 +413,7 @@ function watch(client: TokenClient, authClient: BetterAuthReactClient, ask: Ask,
   const off = session.listen(look);
   const end = () => (off(), host.authWatchers!.delete(moved), void watched.delete(client));
   (host.authWatchers ??= new Set()).add(moved);
-  watched.set(client, end);
+  watched.set(client, { of: authClient, end });
   look();
 }
 
@@ -455,8 +455,10 @@ function Token({ client, authClient, said, source, wait, fetchToken, sessionId, 
   useEffect(() => {
     // There was none on the page, and this one does not know better (Better Auth has not said, has said something else since
     // this was rendered, or `/token` was asked after it): what the client has stays, and so does who follows it.
-    if (watched.has(client) && (!hasSaid(said) || sessionOf(authClient)?.get() !== said || given.get(client)?.past === said)) return;
-    watched.get(client)?.();
+    // (But for one of another auth client that has its page's token: what the client has is not of its session.)
+    const left = watched.get(client);
+    if (left && (source === undefined || left.of === authClient) && (!hasSaid(said) || sessionOf(authClient)?.get() !== said || given.get(client)?.past === said)) return;
+    left?.end();
     const before = given.get(client);
     if (source === undefined) {
       // What the client has stays: nobody, or the source of a provider that was here before this one.
