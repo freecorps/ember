@@ -99,7 +99,7 @@ describe("triggers that a loop registers", () => {
     ["by `forEach`, with something else", `${TABLES}${WATCH}TABLES.forEach((t) => watch(t), null);\n`],
     ["by `forEach`, where it may not be there", `${TABLES}${WATCH}TABLES?.forEach((t) => watch(t));\n`],
     ["by `forEach`, that gives something else", `${TABLES}${WATCH}TABLES.forEach((t) => watch("docs"));\n`],
-    ["by `forEach`, that gives its parameter another value", `${TABLES}${WATCH}TABLES.forEach((t) => { if ((t = "docs")) watch(t); });\n`],
+    ["by `forEach`, that gives its parameter another value", `${TABLES}TABLES.forEach((t) => triggers.register(t, async (ctx: any, change: any) => { t = "docs"; }));\n`],
     ["by `forEach`, `async`", `${TABLES}${WATCH}TABLES.forEach(async (t) => { watch(t); });\n`],
     ["by `forEach`, whose list may change", `const TABLES: Array<"docs" | "audit"> = ["docs", "audit"];\n${WATCH}TABLES.forEach(watch);\n`],
     ["by `forEach`, not at the top level", `${TABLES}${WATCH}const start = () => { TABLES.forEach(watch); };\nstart();\n`],
