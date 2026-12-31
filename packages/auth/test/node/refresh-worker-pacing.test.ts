@@ -548,6 +548,65 @@ describe("#331: the threshold refresh, the stale wait and the fills are paced ap
     expect((await traffic(idle, grant, 9_900, 20_000)).readAt).toEqual([9_900, 12_400, 17_400]);
   });
 
+  const turns = async () => {
+    for (let i = 0; i < 50; i++) await new Promise((r) => setImmediate(r));
+  };
+  /** `n` requests at the same time, `t` ms after P. */
+  const together = async (path: ReturnType<typeof makePath>, grant: string, n: number, t: number, wu?: ReturnType<typeof waitUntil>) => {
+    clock.t = T0 + t;
+    const before = reads();
+    await Promise.all(Array.from({ length: n }, () => refresh(path, tokenRequest({ grant }), wu)));
+    await wu?.settle();
+    return reads() - before;
+  };
+
+  it.each([true, false])("F1: requests at the same time share the read that fails: none starts another after it (`waitUntil`: %s)", async (background) => {
+    const path = makePath(fake, clock, LATEST);
+    const grant = await fake.grant(TOKEN);
+    expect((await refresh(path, tokenRequest({ grant }))).minted).toBe(true);
+    // (A read that is out long enough for the others to join it.)
+    fake.invalidations = async () => {
+      fake.calls.invalidations++;
+      await turns();
+      throw new Error("overloaded");
+    };
+    const wu = background ? waitUntil() : undefined;
+    const made: Array<[number, number]> = [];
+    for (const t of [7_600, 7_700, 10_000, 10_100, 10_200, 15_000, 15_100, 15_200]) {
+      const n = await together(path, grant, 3, t, wu);
+      if (n) made.push([t, n]);
+    }
+    expect(made).toEqual([[7_600, 1], [10_100, 1], [15_100, 1]]);
+    // Nor after one that succeeds.
+    fake = await new FakeAuth(clock).init();
+    clock.t = T0;
+    const well = makePath(fake, clock, LATEST);
+    const next = await fake.grant(TOKEN);
+    expect((await refresh(well, tokenRequest({ grant: next }))).minted).toBe(true);
+    const { invalidations } = fake;
+    fake.invalidations = async (q) => (await turns(), invalidations.call(fake, q));
+    expect(await together(well, next, 3, 7_600, wu)).toBe(1);
+  });
+
+  it("F1: past A, requests that find the background refresh still running, which then fails: no read of their own", async () => {
+    const path = makePath(fake, clock, LATEST);
+    const grant = await fake.grant(TOKEN);
+    expect((await refresh(path, tokenRequest({ grant }))).minted).toBe(true);
+    const held = gate<never>();
+    fake.invalidations = async () => (fake.calls.invalidations++, held.p);
+    const wu = waitUntil();
+    const before = reads();
+    clock.t = T0 + 9_900;
+    expect((await refresh(path, tokenRequest({ grant }), wu)).minted).toBe(true);
+    clock.t = T0 + 10_100;
+    const late = Promise.all([1, 2, 3].map(() => refresh(path, tokenRequest({ grant }), wu)));
+    await turns();
+    held.reject(new Error("overloaded"));
+    expect((await late).map((r) => r.reason)).toEqual(["feed-stale", "feed-stale", "feed-stale"]);
+    await wu.settle();
+    expect(reads() - before).toBe(1);
+  });
+
   /** A cold isolate on page 5 (its open page only), and a grant on each of the pages 0 to 4. */
   const onFivePages = async () => {
     const grants: string[] = [];

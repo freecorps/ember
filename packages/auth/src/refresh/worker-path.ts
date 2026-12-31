@@ -648,9 +648,13 @@ export class RefreshPath {
     // reading P and its coverage: the page copies are P's (a newer snapshot drops rows below its floor, b5-17).
     let P = this.P;
     if (!P || now - P.at > this.#A) {
-      if (now - this.#staleFailedAt >= this.#A / 2 && now - this.#thresholdFailedAt >= this.#A / 4) {
-        await this.#ensure(() => !!this.P && this.#now() - this.P.at <= this.#A, this.#feedFlight, () => this.#refreshFeed(env), deadline);
-        if (!this.P || this.#now() - this.P.at > this.#A) this.#staleFailedAt = this.#now();
+      const may = () => this.#now() - this.#staleFailedAt >= this.#A / 2 && this.#now() - this.#thresholdFailedAt >= this.#A / 4;
+      if (may()) {
+        const fresh = () => !!this.P && this.#now() - this.P.at <= this.#A;
+        const failed = () => void (this.#staleFailedAt = this.#now());
+        await this.#ensure(fresh, this.#feedFlight, () => this.#pacedRefresh(env, may, fresh, failed), deadline);
+        // (Nor did one that is still out when the wait ends.)
+        if (!fresh()) failed();
       }
       P = this.P;
     } else if (g.ep !== P.ep) {
@@ -661,19 +665,11 @@ export class RefreshPath {
         await this.#ensure(() => !!this.P && this.P.ep === g.ep, this.#keyFlight, () => this.#fetchKey(env), deadline);
         P = this.P;
       }
-    } else if (now - P.at > this.#threshold && now - Math.max(this.#staleFailedAt, this.#thresholdFailedAt) >= this.#A / 2) {
+    } else if (now - P.at > this.#threshold && this.#thresholdMay()) {
       // In the background with `ctx.waitUntil`, inline otherwise (§3.4). One that threw or adopted nothing starts none
       // for A/2, nor does one within A/2 of a failed stale wait (a failing DO is not asked once per request, N1).
-      const job = async () => {
-        const before = this.P;
-        let ok = false;
-        try {
-          await this.#refreshFeed(env);
-          ok = this.P !== before;
-        } finally {
-          if (!ok) this.#thresholdFailedAt = this.#now();
-        }
-      };
+      const before = P;
+      const job = () => this.#pacedRefresh(env, () => this.P === before && this.#thresholdMay(), () => this.P !== before, () => void (this.#thresholdFailedAt = this.#now()));
       if (ctx) this.#background(this.#feedFlight, job, ctx);
       else {
         await this.#ensure(() => false, this.#feedFlight, job, Date.now() + this.#tierMs);
@@ -860,6 +856,26 @@ export class RefreshPath {
     await this.#adoptFeed(env, a.page, page);
     await this.#putPage(a.page);
     return true;
+  }
+
+  /** No feed refresh failed less than A/2 ago, whichever asked for it: one past the threshold may start. */
+  #thresholdMay(): boolean {
+    return this.#now() - Math.max(this.#staleFailedAt, this.#thresholdFailedAt) >= this.#A / 2;
+  }
+
+  /**
+   * `#refreshFeed`, as a job that requests share. What it was is written before anyone who joined it goes on, and `may` is
+   * asked again here: who comes from one that has just ended starts another only if it still may (#331).
+   */
+  async #pacedRefresh(env: Record<string, unknown>, may: () => boolean, ok: () => boolean, failed: () => void): Promise<void> {
+    if (!may()) return;
+    let done = false;
+    try {
+      await this.#refreshFeed(env);
+      done = ok();
+    } finally {
+      if (!done) failed();
+    }
   }
 
   /**
