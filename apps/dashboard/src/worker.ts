@@ -472,6 +472,7 @@ export const ROUTES: Route[] = [
       return json({ ok: true, shards, expected, status });
     },
   },
+  adminGet("/api/shards/exists", "shards/exists", ["shard"], "whether the app declares the shard's kind, and whether the catalog has the shard (null: it could not say); makes nothing"),
   adminGet("/api/status", "status", ["shard"], "live shard status: schema version, migrations, staged indexes"),
   adminGet("/api/crons", "crons", [], "crons and their System state"),
   adminGet("/api/data", "data", ["shard", "table", "cursor", "limit", "jobs"], "tables of a shard, or a page of one (read-only; `jobs=open|done` filters `_jobs`)"),

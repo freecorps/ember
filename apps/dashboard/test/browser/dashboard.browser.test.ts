@@ -1782,6 +1782,52 @@ describe.skipIf(!hasBrowser)("dashboard in Chromium", () => {
     await close();
   });
 
+  it("a shard that does not exist is opened only on purpose, from the picker, a link or the runner (#1156)", async () => {
+    const before = prod.calls.length;
+    /** What the project was asked of `shard`, but for whether it exists. */
+    const of = (shard: string) => prod.calls.slice(before).filter((c) => c.endsWith(`?${shard}`) && !c.startsWith("GET shards/exists"));
+    const { page, problems, close } = await open("#/p/chat/prod/shards");
+    await page.getByRole("table", { name: "Shards" }).waitFor();
+    await page.keyboard.press("/");
+    await page.keyboard.type("org:zztypo");
+    await page.keyboard.press("Enter");
+    const ask = page.getByRole("alert");
+    await ask.getByText("org:zztypo does not exist yet").waitFor();
+    await shot(page, "shard-new");
+    // Another section of the same shard asks too.
+    await page.goto(`${origin}/#/p/chat/prod/data/org%3Azztypo`);
+    await ask.getByText("org:zztypo does not exist yet").waitFor();
+    expect(of("org:zztypo")).toEqual([]);
+    await ask.getByRole("button", { name: "Create and open it" }).click();
+    await expect.poll(() => of("org:zztypo").length).toBeGreaterThan(0);
+    // Asked once: it is open now, wherever it is looked at.
+    await page.goto(`${origin}/#/p/chat/prod/shards/org%3Azztypo`);
+    await page.getByRole("complementary", { name: "Shard org:zztypo" }).waitFor();
+
+    // A kind that the app does not declare has no way in; a catalog that cannot say keeps nobody out.
+    await page.goto(`${origin}/#/p/chat/prod/data/nokind%3Aa`);
+    await ask.getByText("There is no shard nokind:a").waitFor();
+    expect(await ask.getByRole("button").count()).toBe(0);
+    await page.goto(`${origin}/#/p/chat/prod/data/${encodeURIComponent("org:??")}`);
+    await ask.getByText("Could not check whether org:?? exists").waitFor();
+    expect([...of("nokind:a"), ...of("org:??")]).toEqual([]);
+    await ask.getByRole("button", { name: "Open it anyway" }).click();
+    await expect.poll(() => of("org:??").length).toBeGreaterThan(0);
+
+    // The runner: a query on a shard that it would create asks, though a query asks nothing elsewhere.
+    const posts = prod.posts.length;
+    await page.goto(`${origin}/#/p/chat/prod/functions/auth%3Awhoami`);
+    await page.getByLabel("Shard", { exact: true }).fill("org:zzrun");
+    await page.getByRole("button", { name: "Run query" }).click();
+    await page.getByRole("dialog").getByText("That shard does not exist yet:").waitFor();
+    expect(prod.posts.length).toBe(posts);
+    await page.getByRole("dialog").getByRole("button", { name: "Run query" }).click();
+    await page.locator(".result").waitFor();
+    expect(prod.posts.at(-1)).toEqual({ path: "run", body: { shard: "org:zzrun", fn: "auth:whoami", args: {} } });
+    expect(problems).toEqual([]);
+    await close();
+  });
+
   it("an older runtime shows 'update the runtime' and the rest keeps working; dark theme", async () => {
     const { page, problems, close } = await open("#/p/chat/dev/shards/global%3Amain", { scheme: "dark" });
     await page.getByText("Update the runtime").first().waitFor();
