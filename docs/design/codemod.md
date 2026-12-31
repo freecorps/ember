@@ -21,7 +21,10 @@ with a comment that says its rule in full: read that before you change it.
 5. **The work grows with the app, not with its square.** A rule asks `Analysis`'s index for the references of a name (`named`, `refsOf`), and never walks the
    project for each function. `test/migrate-scale.test.ts` counts walks and symbol lookups on two sizes of an app.
    A question that goes from a function to those it calls keeps its answers, or its work doubles with each step. In a circle an answer may hold only for the
-   way that led there: `Analysis.hashStays` says which it keeps, and why.
+   way that led there: `Analysis.hashStays` and `Analysis.handsOn` say which they keep, and why. What is kept has to say what asking again would:
+   `test/migrate-circles.test.ts` puts each question also to the rule that keeps nothing, on circles made at random and by hand. One that is asked with a
+   number of steps left (`StartedCalls.handsOne`, the walks of `module-state.ts`) keeps how many: fewer steps find no more.
+   After 1,000 repeats for one question `hashStays` gives up on a circle, and what is not known by then stays `async` with an item.
 6. **It fails on one file, not on the app.** `Analysis.at` says which file a throw is about, and `left-out.ts` starts again without it.
 
 ## Where to start

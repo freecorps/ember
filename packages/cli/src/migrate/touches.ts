@@ -4309,7 +4309,7 @@ export class Database {
       if (ts.isCallExpression(p) && p.expression === e) {
         // `xs.push(box)`, `xs.map((x) => ...)`: what it is given goes in it, and what is in it goes to the callback.
         const name = ts.isPropertyAccessExpression(e) ? e.name.text : "";
-        if (this.functionOf(e as ts.Expression)) return void (this.isStill(p) || (all.open = true));
+        if (this.functionOf(e as ts.Expression)) return void (all.open === true || this.isStill(p) || (all.open = true));
         if (this.a.mayBeOwn(e as ts.Expression)) return void (all.open = true);
         all.isMixed ||= !isPure(name) && !LEAVES_EACH.has(name) && !((ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) && isValue(this.a.checker.getTypeAtLocation(e.expression)));
         for (const y of p.arguments) {

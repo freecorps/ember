@@ -288,8 +288,25 @@ export class StartedCalls {
     if (a.promiseStatic(x) || isSettle(x) || a.subtleMethod(x)) return a.classify(x).k === "sync";
     // (`fn(x)`, of a function that is given it by all that call it. `RULES[kind](x)`: one of those that it has.)
     const own = a.functionOf(skipOuter(x.expression));
-    return (a.runsAt(x.expression) ?? a.handedTo(x.expression) ?? (own ? [own] : [])).some((f) => a.sync.has(f) && !(f as ts.FunctionDeclaration).asteriskToken && (isAsync(f) || promiseReturn(f) || (depth < 8 && a.returnsOf(f).some((r) => !!r && this.gives(r, depth + 1)))));
+    return (a.runsAt(x.expression) ?? a.handedTo(x.expression) ?? (own ? [own] : [])).some((f) => a.sync.has(f) && !(f as ts.FunctionDeclaration).asteriskToken && (isAsync(f) || promiseReturn(f) || (depth < 8 && this.handsOne(f, depth))));
   }
+  /**
+   * Whether a function that is not `async` gives back what one gave that is, some steps further. (Kept while the same functions are synchronous: each of
+   * several calls in each of them made eight steps millions. Fewer steps left find no more, so what was not found holds for those too.)
+   */
+  private handsOne(f: FnNode, depth: number): boolean {
+    const { a } = this;
+    if (this.handed.size !== a.sync.size) this.handed = { size: a.sync.size, found: new Map(), none: new Map() };
+    const { found, none } = this.handed;
+    if ((found.get(f) ?? -1) >= depth) return true;
+    if ((none.get(f) ?? Infinity) <= depth) return false;
+    const is = a.returnsOf(f).some((r) => !!r && this.gives(r, depth + 1));
+    // (Of a `let` that is given again and again, and of a circle, this one may be known by now, from further on.)
+    if (is) found.set(f, Math.max(found.get(f) ?? -1, depth));
+    else none.set(f, Math.min(none.get(f) ?? Infinity, depth));
+    return is;
+  }
+  private handed = { size: -1, found: new Map<FnNode, number>(), none: new Map<FnNode, number>() };
   /** The same of what a function returns: a call, a branch of a conditional, a const. */
   private gives(e: ts.Expression, depth: number): boolean {
     const x = skipOuter(e);
