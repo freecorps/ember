@@ -2,7 +2,7 @@
 // deleted when it holds nothing else and is nobody else's, and not one object deleted at any doubt. The files bucket of an environment
 // `<env>-replicas` has the same name. Against the fake Cloudflare account.
 import { replicaDeltaKey, replicaFailedKey, REPLICA_HEAD_KEY, replicaSnapKey, sha256Hex } from "@freecorps/ember-server";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { projectFrom, validateConfig, type Project } from "../src/config.ts";
 import { destroy } from "../src/destroy.ts";
 import { D1Registry } from "../src/registry.ts";
@@ -19,6 +19,10 @@ const at = { g: "a".repeat(64), tl: [1, "b".repeat(32)] as const, boot: "c".repe
 const copies = (n: number) => [REPLICA_HEAD_KEY, replicaFailedKey("org:a", sha256Hex("org:a")), replicaSnapKey({ ...at, seq: 1, n: 1, chunk: 0 }), ...Array.from({ length: n - 3 }, (_, i) => replicaDeltaKey({ ...at, from: i + 1, to: i + 2 }))];
 const project = (envs: string[] = ["prod"], files = false): Project =>
   projectFrom(TMP, validateConfig({ project: "chat", compatibilityDate: "2026-10-01", environments: Object.fromEntries(envs.map((e) => [e, {}])), ...(files ? { resources: { files: true } } : {}) }));
+
+// Only `Date`: a wait of the client's takes no time, and the clock is past it all the same.
+beforeEach(() => void vi.useFakeTimers({ toFake: ["Date"] }));
+afterEach(() => void vi.useRealTimers());
 
 type Answer = Response | undefined | void;
 function world(keys: string[] | null) {
@@ -39,6 +43,8 @@ function world(keys: string[] | null) {
     left: () => cf.r2.objects.get(BUCKET)?.size ?? 0,
     /** Before a request is answered: an answer in place of the account's, or none. `n`: which of this method and path it is. */
     on: null as ((what: string, n: number) => Answer) | null,
+    /** In a wait of the client (the clock is past it). */
+    waited: null as ((ms: number) => void) | null,
     sent: [] as string[],
     slept: [] as number[],
     log: [] as string[],
@@ -49,7 +55,7 @@ function world(keys: string[] | null) {
         w.sent.push(what);
         return w.on?.(what, w.sent.filter((x) => x === what).length) ?? cf.fetchImpl(input, init);
       }) as typeof fetch;
-      return destroy(p, { env, yes: true, token: "t", accountId: "acc", registryName: "ember-registry", fetch: fetchImpl, sleep: async (ms) => void w.slept.push(ms), log: (l) => w.log.push(l) });
+      return destroy(p, { env, yes: true, token: "t", accountId: "acc", registryName: "ember-registry", fetch: fetchImpl, sleep: async (ms) => (w.slept.push(ms), vi.setSystemTime(Date.now() + ms), w.waited?.(ms)), log: (l) => w.log.push(l) });
     },
   };
   return w;
@@ -62,7 +68,7 @@ async function kept(w: ReturnType<typeof world>, why: RegExp, o: { env?: string;
   const before = w.left();
   const r = await w.destroy(o.env, o.project);
   expect(r.warnings).toEqual([expect.stringMatching(why)]);
-  expect(r.warnings[0]).toMatch(/^bucket ember-chat-prod-replicas was kept \(.*; nothing in it was deleted\): .*empty it, then delete it$/);
+  expect(r.warnings[0]).toMatch(/^bucket ember-chat-prod-replicas was kept \(.*; nothing in it was deleted\): .*(empty it, then delete it|empty and delete it yourself, .*)$/);
   expect(w.sent.filter((x) => x.startsWith(`DELETE /r2/buckets/${BUCKET}`))).toEqual([]);
   expect([w.cf.r2.buckets.has(BUCKET), w.left()]).toEqual([true, before]);
   return r;
@@ -131,8 +137,9 @@ describe("a bucket with copies alone", () => {
 });
 
 describe("a bucket with anything else is kept whole", () => {
-  it("one foreign key on the last page: told by its count, not by its name", async () => {
-    const w = world([...copies(2_100), "zz/private-name.pdf"]);
+  // (The second is under the runtime's own prefix, where a user's file may be as well.)
+  it.each(["zz/private-name.pdf", "rep/v1/private-name.txt"])("one foreign key among 2,101 (%s): told by its count, not by its name", async (foreign) => {
+    const w = world([...copies(2_100), foreign]);
     const r = await kept(w, /1 of the first 2101 objects in it is not what the \.replicated\(\) tables write, and may be somebody's files/);
     expect(w.sent.filter((x) => x === LIST)).toHaveLength(3);
     expect(JSON.stringify([r, w.log])).not.toContain("private-name");
@@ -194,7 +201,8 @@ describe("a bucket that may be another environment's is kept whole, whatever is 
     // The environment `replicas` of the project `chat-prod`, whose Worker is gone.
     const byRegistry = world(copies(5));
     await (await D1Registry.open(byRegistry.cf.client, "ember-registry")).claim({ project: "chat-prod", env: "replicas", worker: OTHER, fingerprint: "f" });
-    await kept(byRegistry, /the account registry records the environment "replicas" of project "chat-prod"/);
+    // (That record has no end: what ends the warning is said.)
+    await kept(byRegistry, /the account registry records the environment "replicas" of project "chat-prod", .* another run changes nothing\. .* delete it yourself, in the Cloudflare dashboard, and this warning is over$/);
   });
 
   it.each<[string, string, RegExp]>([
@@ -218,13 +226,65 @@ describe("a bucket that may be another environment's is kept whole, whatever is 
     expect(w.left()).toBe(5);
   });
 
-  it("one that is deployed while the bucket is emptied, or the environment itself deployed again: no delete after that", async () => {
-    for (const [env, why] of [["prod-replicas", "a Worker ember-chat-prod-replicas exists, and the files bucket of its environment has the same name"], ["prod", "the Worker ember-chat-prod is there again"]] as const) {
-      const w = world(copies(2_500));
+  /** What may be deployed meanwhile, and what the warning says then: that a live environment be destroyed is never advised. */
+  const live = [
+    ["prod", `the Worker ember-chat-prod is there again; N known to be deleted): the environment was deployed again and uses it, so leave it as it is`],
+    ["prod-replicas", `a Worker ${OTHER} exists, and the files bucket of its environment has the same name; N known to be deleted): look at what it holds; if nobody needs that, empty it, then delete it`],
+  ] as const;
+
+  it.each(live)("%s is deployed while the bucket is emptied: no delete after that, not even of the bucket with nothing left in it", async (env, said) => {
+    for (const [n, left] of [[2_500, 1_500], [10, 0]] as const) {
+      const w = world(copies(n));
       w.on = (what) => void (what === EMPTY && w.deployed(env));
       const r = await w.destroy();
-      expect(r.warnings).toEqual([`bucket ${BUCKET} was kept (${why}; 1000 objects deleted before that): look at what it holds; if nobody needs that, empty it, then delete it`]);
-      expect([w.cf.r2.buckets.has(BUCKET), w.left()]).toEqual([true, 1500]);
+      expect(r.warnings).toEqual([`bucket ${BUCKET} was kept (${said.replace("N", `${n - left} objects`)}`]);
+      expect([w.cf.r2.buckets.has(BUCKET), w.left()]).toEqual([true, left]);
+      expect(w.sent).not.toContain(`DELETE /r2/buckets/${BUCKET}`);
     }
+  });
+
+  // R2 names the time to wait, and the owner was asked before it.
+  const LONG = 120;
+  it("a wait before every answer about the owner: kept, and told", async () => {
+    const w = world(copies(10));
+    w.on = (what) => {
+      if (what === "GET /queues" && w.sent.includes(LIST) && w.sent.at(-2) !== what) return refusal(429, "slow down", { "retry-after": String(LONG) });
+    };
+    const r = await w.destroy();
+    expect(r.warnings).toEqual([expect.stringMatching(/the questions about whose it is took too long, twice; nothing in it was deleted/)]);
+    expect(w.left()).toBe(10);
+  });
+
+  describe.each(live)("%s is deployed in a long wait", (env, said) => {
+    it.each<[string, string, number]>([
+      ["the first delete of objects", EMPTY, 10],
+      ["the delete of the bucket", `DELETE /r2/buckets/${BUCKET}`, 0],
+      ["the last question about the owner", "GET /queues", 10],
+    ])("that %s is told: nothing is deleted after it", async (_, path, left) => {
+      const w = world(copies(10));
+      let told = false;
+      w.on = (what) => {
+        // (`destroy` asks for its own queues before the Worker goes.)
+        if (told || what !== path || w.cf.workers.has("ember-chat-prod") || !w.sent.includes(LIST)) return;
+        told = true;
+        return refusal(429, "slow down", { "retry-after": String(LONG) });
+      };
+      w.waited = (ms) => void (ms >= LONG * 1000 && w.deployed(env));
+      const r = await w.destroy();
+      expect(told).toBe(true);
+      expect(r.deleted).not.toContain(`bucket ${BUCKET}`);
+      expect([w.cf.r2.buckets.has(BUCKET), w.left()]).toEqual([true, left]);
+      expect(r.warnings).toHaveLength(1);
+      // A question waits, and all are asked again. A delete does not: the run is over, and the environment still gone.
+      if (path === "GET /queues") expect(r.warnings).toEqual([`bucket ${BUCKET} was kept (${said.replace("N known to be deleted", "nothing in it was deleted")}`]);
+      else expect(r.warnings[0]).toMatch(/slow down; (0|10) objects known to be deleted\): run `ember destroy --env prod --yes` again to go on/);
+    });
+
+    it("and a delete is refused after it was deployed: the warning says that, not to destroy again", async () => {
+      const w = world(copies(10));
+      w.on = (what) => (what === EMPTY ? (w.deployed(env), refusal(403, "no longer allowed")) : undefined);
+      expect((await w.destroy()).warnings).toEqual([`bucket ${BUCKET} was kept (${said.replace("N", "0 objects")}`]);
+      expect(w.left()).toBe(10);
+    });
   });
 });
