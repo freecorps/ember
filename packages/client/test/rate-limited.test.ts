@@ -2,6 +2,7 @@
 // whatever wants a token meanwhile, and nobody is signed out.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EmberError, isRateLimited, rateLimited, unsafeRef, watchAuth, type ConnectivityEvent, type EmberClientOptions } from "../src/index.ts";
+import type { FakeServerOptions } from "../src/testing.ts";
 import { makeClient, messagesServer, SHARD } from "./helpers.ts";
 import { useRealTime, useSimulatedTime } from "./sim-time.ts";
 
@@ -47,8 +48,8 @@ describe("rateLimited", () => {
 });
 
 /** A client whose source answers what `answer` does now; `asked`: when it was called, in seconds from the start. */
-function start(answer: () => string | null | Promise<string | null>, opts: Partial<EmberClientOptions> = {}) {
-  const server = messagesServer({ verify: (t) => (claims(t).exp * S <= Date.now() ? null : { subject: claims(t).sub, exp: claims(t).exp }) });
+function start(answer: () => string | null | Promise<string | null>, opts: Partial<EmberClientOptions> = {}, on: FakeServerOptions = {}) {
+  const server = messagesServer({ ...on, verify: (t) => (claims(t).exp * S <= Date.now() ? null : { subject: claims(t).sub, exp: claims(t).exp }) });
   const s = {
     server,
     answer,
@@ -146,6 +147,105 @@ describe("a rate limited token source", () => {
     expect(s.value).toBe(null);
     expect(s.auth.getSnapshot().status).toBe("unauthenticated");
     expect(s.asked).toEqual([0]);
+    s.c.close();
+  });
+
+  describe("a source that keeps its token (#289): the revoked one is not taken from it again", () => {
+    /** `asks`: when the source was called, in seconds, and whether for a fresh token. It answers `reply` when there is one. */
+    function keeping() {
+      const revoked = new Set<string>();
+      const k = { asks: [] as [number, boolean][], kept: "", reply: undefined as (() => Promise<never>) | undefined, tell: undefined as unknown as (e: ConnectivityEvent) => void };
+      const auth: EmberClientOptions["auth"] = async (o) => {
+        k.asks.push([Math.round((Date.now() - START) / S), o?.fresh === true]);
+        if (k.reply) return k.reply();
+        if (o?.fresh || !k.kept) k.kept = mint("ana", 900);
+        return k.kept;
+      };
+      const s = start(() => null, { auth, connectivity: { subscribe: (emit) => ((k.tell = emit), () => {}) } }, { revoked: (t) => revoked.has(t) });
+      return Object.assign(k, { s, revoke: () => void revoked.add(k.kept) });
+    }
+
+    it("whoever asks first after the wait asks afresh, once", async () => {
+      const k = keeping();
+      k.s.open();
+      await pass(S);
+      k.asks.length = 0;
+      k.revoke();
+      k.reply = async () => limited(70)();
+      k.s.server.revokeSockets();
+      await pass(5 * S);
+      // Hidden, the client's own retry waits for the screen. A subscription in another shard asks before it.
+      k.tell("background");
+      k.reply = undefined;
+      await pass(70 * S);
+      expect(k.asks).toEqual([[1, true]]);
+      let there: unknown;
+      k.s.c.subscribe(me, {}, { shard: "org:other" }, (x) => (there = x.value));
+      await pass(S);
+      expect([k.asks.length, k.asks[1]![1], there, k.s.value]).toEqual([2, true, "ana", "ana"]);
+      // The renewal after it is a plain one again.
+      k.tell("foreground");
+      await pass(880 * S);
+      expect(k.asks.slice(2).map(([, fresh]) => fresh)).not.toContain(true);
+      k.s.c.close();
+    });
+
+    it("also when it was a plain question that got the 429, and the token was revoked in the wait", async () => {
+      const k = keeping();
+      k.s.open();
+      await pass(S);
+      k.asks.length = 0;
+      k.reply = async () => limited(70)();
+      k.s.server.dropAll();
+      await pass(S);
+      k.revoke();
+      k.s.server.revokeSockets();
+      await pass(66 * S);
+      k.reply = undefined;
+      await pass(5 * S);
+      expect(k.asks).toEqual([[1, false], [71, true]]);
+      expect(k.s.value).toBe("ana");
+      k.s.c.close();
+    });
+
+    it("also of two questions under way, whichever is refused first and for longer", async () => {
+      for (const order of [["fresh", "plain"], ["plain", "fresh"]] as const) {
+        const k = keeping();
+        await k.s.c.query(me, {});
+        k.asks.length = 0;
+        const refuse: Array<(e: Error) => void> = [];
+        k.reply = () => new Promise<never>((_, no) => refuse.push(no));
+        k.s.open(); // a plain one
+        await pass(S);
+        k.revoke();
+        void k.s.c.query(me, {}).catch(() => {}); // refused as revoked: a fresh one
+        await pass(S);
+        expect(k.asks.map(([, fresh]) => fresh)).toEqual([false, true]);
+        k.reply = undefined;
+        for (const kind of order) {
+          refuse[kind === "plain" ? 0 : 1]!(refusal({ "x-retry-after": kind === "plain" ? "60" : "20" }));
+          await pass(1);
+        }
+        await pass(65 * S);
+        expect([k.asks.length, k.asks[2]?.[1], k.s.value]).toEqual([3, true, "ana"]);
+        k.s.c.close();
+        vi.setSystemTime(START);
+      }
+    });
+  });
+
+  it("a source that always gives the refused token: asked afresh as often as a revoked socket tries, no more", async () => {
+    let fresh = 0;
+    const token = mint("ana", 120);
+    const s = start(() => null, { auth: async (o) => ((fresh += o?.fresh ? 1 : 0), token) }, { revoked: () => bad });
+    let bad = false;
+    s.open();
+    await pass(S);
+    expect(s.value).toBe("ana");
+    bad = true;
+    s.server.revokeSockets();
+    await pass(3600 * S);
+    expect(fresh).toBe(7);
     s.c.close();
   });
 

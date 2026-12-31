@@ -1030,8 +1030,11 @@ export class EmberClient {
   private authWatchers: Set<() => void> | undefined;
   /** Refreshes that were due and got the same token back: the next one backs off (`armRefresh`). */
   private refreshMisses = 0;
-  /** The token source was rate limited, and is not called before `until`: whoever asks meanwhile gets that `error`. */
-  private limited: { until: number; ms: number; error: unknown } | undefined;
+  /**
+   * The token source was rate limited, and is not called before `until`: whoever asks meanwhile gets that `error`. `fresh`:
+   * so was a question of that kind, or it was turned away since.
+   */
+  private limited: { until: number; ms: number; error: unknown; fresh: boolean } | undefined;
   /** The page is hidden (the app in the background), and a retry of the source waits for it to be back, or the network. */
   private hidden = false;
   private refreshOwed = false;
@@ -1648,7 +1651,13 @@ export class EmberClient {
     // Rate limited: it is not asked before the time it said. What it gave last holds meanwhile (null too: signed out).
     const waits = this.sourceWait() > 0;
     if (waits && !fresh && this.holds()) return Promise.resolve(this.token);
-    if (!waits) this.limited = undefined;
+    if (waits) this.limited!.fresh ||= fresh;
+    else {
+      // The question that had no answer is asked again as it was: a source that keeps its token gives the revoked one to a
+      // plain question. (Not for any refused token: one that only expired is no reason for a fresh one.)
+      fresh ||= this.limited?.fresh === true;
+      this.limited = undefined;
+    }
     const gen = this.authGen;
     const fetcher = waits ? () => Promise.reject(this.limited!.error) : this.authFetcher;
     // (The failure is the one that was told: `sourceFailed`.)
@@ -1707,7 +1716,7 @@ export class EmberClient {
         }
         return t;
       } catch (e) {
-        if (gen === this.authGen && !waits) this.limit(e);
+        if (gen === this.authGen && !waits) this.limit(e, fresh);
         if (gen === this.authGen && !this.tokenKnown) {
           this.tokenError = e instanceof Error ? e : new Error(String(e));
           queueMicrotask(() => this.emitClaims());
@@ -2081,9 +2090,12 @@ export class EmberClient {
   }
 
   /** What the source failed with may ask for a wait. (Of two questions that overlapped, the longest one stands.) */
-  private limit(error: unknown): void {
+  private limit(error: unknown, fresh: boolean): void {
     const ms = isRateLimited(error) ? Math.min(MAX_SOURCE_WAIT_MS, Number(error.data?.retryAfterMs)) : 0;
-    if (ms > this.sourceWait()) this.limited = { until: Date.now() + ms, ms, error };
+    const left = this.sourceWait();
+    fresh ||= left > 0 && this.limited!.fresh;
+    if (ms > left) this.limited = { until: Date.now() + ms, ms, error, fresh };
+    else if (left) this.limited!.fresh = fresh;
   }
 
   /** The sockets that waited with a source replaced since: by their own backoff again, or as soon as the new one answers. */
@@ -2126,8 +2138,7 @@ export class EmberClient {
 
   /** Fetch a token and send it on every open socket (`{t:"auth"}`; `token: null` when there is none: sign out). */
   private async reauthAll(): Promise<void> {
-    // A source that keeps its token (as most do) gives the refused one to a plain question again.
-    const asked = this.fetchToken(!!this.token && this.token === this.refused);
+    const asked = this.fetchToken();
     const seq = this.tokenSeq;
     try {
       await asked;

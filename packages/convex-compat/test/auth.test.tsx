@@ -284,6 +284,31 @@ describe("setAuth", () => {
     await client.close();
   });
 
+  // From 90 s on, `fetchToken` fails for `down` s; the token ends at 100 s, and the shard says so at 101 s.
+  test.each([20, 60, 300].flatMap((down) => [[down, "503"], [down, "429, then 503"]] as const))("an outage of the app's server of %i s (%s), as the token expires, signs nobody out (#289)", async (down, how) => {
+    vi.useFakeTimers({ now: 1e12 });
+    const s = server();
+    const { client } = makeClient(s);
+    const onChange = vi.fn();
+    const at = () => (Date.now() - 1e12) / 1000;
+    let failed = 0;
+    client.setAuth(async () => {
+      if (at() < 90) return jwt("ana", 1e9 + 100);
+      if (at() >= 90 + down) return jwt("ana", 1e9 + 3600, 1);
+      if (failed++ === 0 && how !== "503") throw rateLimited(new Response(null, { status: 429, headers: { "x-retry-after": "12" } }));
+      throw new Error("503");
+    }, onChange);
+    const watch = client.watchQuery(api.me);
+    watch.onUpdate(() => {});
+    await vi.advanceTimersByTimeAsync(101_000);
+    s.expireAuth(HOME);
+    await vi.advanceTimersByTimeAsync((down + 30) * 1_000);
+    expect(failed).toBeGreaterThan(0);
+    expect(seen(s).at(-1)).toBe(jwt("ana", 1e9 + 3600, 1));
+    expect([watch.localQueryResult(), calls(onChange)]).toEqual(["ana", [true]]);
+    await client.close();
+  });
+
   test.each<[string, string[]]>([["revoked", []], ["refused from the start", [jwt("ana")]]])("the same for a 429 that names no time, however often it comes (#289; a token %s)", async (_, bad) => {
     vi.useFakeTimers({ now: 1e12 });
     const s = server(bad);
