@@ -238,6 +238,8 @@ export class EmberAuthClient {
   private state: AuthState = { status: "loading", user: null };
   private readonly listeners = new Set<() => void>();
   private readonly identityListeners = new Set<() => void>();
+  /** @internal The session that began last took the place of another user's, or of one whose user was not known yet (`bindEmberAuth`). */
+  otherPerson = false;
   private readonly loaded: Promise<void>;
 
   constructor(private readonly opts: EmberAuthClientOptions) {
@@ -361,6 +363,8 @@ export class EmberAuthClient {
     } else await this.store.clear().catch(() => undefined);
     // Still this session (no sign-out or other sign-in while the store wrote) and no JWT fetched for it meanwhile.
     if (jwt && token && this.sessionToken === token && !this.jwt && !this.jwtInFlight) this.jwt = this.arrived(jwt);
+    const was = this.state;
+    if (changed) this.otherPerson = !!token && was.status === "signedIn" && (!was.user || was.user.id !== user?.id);
     this.setState(token ? { status: "signedIn", user } : { status: "signedOut", user: null });
     if (changed) for (const l of [...this.identityListeners]) l();
   }
@@ -675,7 +679,8 @@ const bindings = new WeakMap<object, Map<EmberAuthClient, { count: number; off: 
  * Keeps `client`'s token source in step with `auth`: on sign-in/sign-out the client re-authenticates its open
  * sockets in place (`{t:"auth"}`) and its queries re-run under the new identity. `initial: true` also installs the
  * fetcher now (for a client created without `auth: authClient.fetchToken`). Returns an unsubscribe function.
- * Signed out, it is `setAuth(undefined)`: the snapshot cache is emptied too.
+ * Signed out, it is `setAuth(undefined)`: the snapshot cache is emptied too. A sign-in over another user's session is
+ * given with `otherPerson`: nothing of that one is shown while the new token is asked for.
  * The same pair bound more than once (`createEmberClient({ auth })` and `useEmberAuthToken`) calls `setAuth` once
  * per change; the listener goes with the last unsubscribe.
  */
@@ -686,7 +691,7 @@ export function bindEmberAuth(client: Pick<EmberClient, "setAuth">, auth: EmberA
   const map = byAuth;
   let b = map.get(auth);
   if (b) b.count++;
-  else map.set(auth, (b = { count: 1, off: auth.onIdentityChange(() => client.setAuth(auth.getState().status === "signedOut" ? undefined : auth.fetchToken)) }));
+  else map.set(auth, (b = { count: 1, off: auth.onIdentityChange(() => (auth.otherPerson ? client.setAuth(auth.fetchToken, { otherPerson: true }) : client.setAuth(auth.getState().status === "signedOut" ? undefined : auth.fetchToken))) }));
   const mine = b;
   let done = false;
   return () => {
