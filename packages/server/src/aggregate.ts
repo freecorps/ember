@@ -171,7 +171,8 @@ const mayHaveTwin = (x: unknown): x is string => typeof x === "string" && x.incl
  * written with half a surrogate pair. A key has such a half as ED A0 80 .. ED BF BF, where that of `values` has U+FFFD (EF BF BD, once or three times).
  * So at each U+FFFD a twin goes one of two ways, and all else in it is as in `values`. Each statement takes the next key before; where that key leaves
  * the ways, the next one asks for the last key that may be a twin before it. So keys that share a half and then differ (another text after it, another
- * value of a later field) are passed over at once, however many they are: two statements or so for each half that is there.
+ * value of a later field) are passed over at once, however many they are: two statements or so for each half that is there. Texts with U+FFFD itself
+ * that begin as `values` do cost one each. A statement walks the key once and copies it a few times, never once per U+FFFD: a text may be all of them.
  */
 function twinsOf(exec: Exec, table: string, head: Uint8Array, fields: readonly string[], values: readonly unknown[], stored: StoredValue): Uint8Array[] {
   if (!values.some(mayHaveTwin)) return [];
@@ -195,32 +196,41 @@ function twinsOf(exec: Exec, table: string, head: Uint8Array, fields: readonly s
   });
   if (!halves.size) return [];
   const upTo = (key: Uint8Array, i: number, ...next: number[]) => concatBytes(key.slice(0, i), Uint8Array.from(next));
-  const lo = upTo(own, Math.min(...halves.keys()), 0xed, 0xa0);
+  // (The first one of the map. A text may have so many that they are no list of arguments, nor each worth a copy of the key.)
+  const lo = upTo(own, halves.keys().next().value!, 0xed, 0xa0);
   const out: Uint8Array[] = [];
   let hi: Uint8Array | null = own;
   while (hi) {
     const row: SqlRow | undefined = exec(`SELECT "key" FROM ${table} WHERE "key" >= ? AND "key" < ? ORDER BY "key" DESC LIMIT 1`, lo, hi)[0];
     if (!row) break;
     const near = asBytes(row.key);
-    // The last key before `near` that may be a twin is before this: at the last U+FFFD so far, the way (or the half) that comes before.
-    hi = null;
+    // The last key before `near` that may be a twin is before the first `back` bytes of it: at the last U+FFFD so far, the half that comes before
+    // the one in `near`, or (`every`) all halves, where `near` has the U+FFFD itself.
+    let back = -1;
+    let every = false;
     let i = 0;
     let j = 0;
     for (; j < own.length; i++, j++) {
       const after = halves.get(j);
       if (after !== undefined && near[i] === 0xed && near[i + 1]! >= 0xa0) {
-        hi = upTo(near, i + 3);
+        back = i + 3;
+        every = false;
         i += 2;
         j = after - 1;
         continue;
       }
-      if (after !== undefined && near[i]! > 0xed) hi = upTo(near, i, 0xee);
+      if (after !== undefined && near[i]! > 0xed) {
+        back = i;
+        every = true;
+      }
       if (near[i] !== own[j]) break;
     }
     // (A tag comes next or the end: with 0xFF the text goes on after a NUL.)
-    if (j === own.length && near[i] !== 0xff) out.push(near.slice(0, i));
+    const found = j === own.length && near[i] !== 0xff;
+    if (found) out.push(near.slice(0, i));
     // `near` is past every twin that begins as it does up to here: the last of them has the rest as in `values`.
-    else if (j === own.length || near[i]! > own[j]!) hi = concatBytes(near.slice(0, i), concatBytes(own.slice(j), Uint8Array.of(0xff)));
+    if (!found && (j === own.length || near[i]! > own[j]!)) hi = concatBytes(near.slice(0, i), concatBytes(own.slice(j), Uint8Array.of(0xff)));
+    else hi = back < 0 ? null : every ? upTo(near, back, 0xee) : upTo(near, back);
   }
   return out;
 }

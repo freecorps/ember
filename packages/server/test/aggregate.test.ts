@@ -1,7 +1,7 @@
 // Materialized aggregates: maintained in the write transaction, O(1) reads, exact under a fuzz of inserts,
 // group-moving updates and deletes, reactive per group, staged backfill on migration.
 
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { compareBytes, compareValues, encodeKey } from "@freecorps/ember-values";
 import { AggregateMaintainer, aggregateReader, aggregatesOf } from "../src/aggregate.ts";
 import { createNodeSqliteDriver } from "../src/testing.ts";
@@ -490,6 +490,46 @@ describe("aggregates: migration backfill", () => {
         });
         expect(lots).toEqual(few);
         expect(Math.max(...lots!)).toBeLessThan(8);
+      });
+
+      test("a text of 200,000 U+FFFD is counted, read, changed and deleted as any other", () => {
+        const s = older([]);
+        const x = "\ufffd".repeat(200_000);
+        const id = s.insert("t", { i: x, u: "" });
+        expect(s.get(x, "")).toBe(1);
+        s.patch(id, { u: "b" });
+        expect([s.get(x, ""), s.get(x, "b")]).toEqual([0, 1]);
+        s.del(id);
+        expect(s.get(x, "b")).toBe(0);
+      });
+
+      test.each([
+        ["two texts that differ only at the end", "\ufffd", "a", "b", 1],
+        ["an older group with nothing but halves", "\ud83d", "", "", 2],
+      ])("the key is copied a few times, not once for each U+FFFD: %s", (_, unit, before, end, want) => {
+        const N = 20_000;
+        const s = older([[unit.repeat(N) + before, ""]]);
+        const id = s.insert("t", { i: "\ufffd".repeat(N) + end, u: "" });
+        const spies = [vi.spyOn(Uint8Array.prototype, "slice"), vi.spyOn(Uint8Array.prototype, "set")];
+        /** How many bytes `f` copied, in keys of this length. */
+        const copied = (f: () => unknown) => {
+          spies.forEach((x) => x.mockClear());
+          f();
+          const [slice, set] = spies as unknown as { mock: { results: { value: Uint8Array }[]; calls: [ArrayLike<number>][] } }[];
+          const bytes = slice!.mock.results.reduce((n, x) => n + x.value.length, 0) + set!.mock.calls.reduce((n, x) => n + x[0].length, 0);
+          return bytes / (3 * N);
+        };
+        try {
+          const get = copied(() => expect(s.get("\ufffd".repeat(N) + end, "")).toBe(want));
+          const write = copied(() => {
+            const patch = () => s.patch(id, { u: "c" });
+            want === 1 ? patch() : expect(patch).toThrow(REBUILD);
+          });
+          expect(get).toBeGreaterThan(1);
+          expect(Math.max(get, write)).toBeLessThan(50);
+        } finally {
+          spies.forEach((x) => x.mockRestore());
+        }
       });
 
       test.each([1, 3])("random groups, where half a pair is read as %i U+FFFD: all that read as the group are found, and nothing else", (size) => {
