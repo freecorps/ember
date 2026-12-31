@@ -1751,7 +1751,8 @@ export class EmberClient {
         }
         return t;
       } catch (e) {
-        if (gen === this.authGen && !waits) this.limit(e, fresh && this.token === refused, again);
+        // (A fresh one is still owed also when another token came meanwhile, and was refused too.)
+        if (gen === this.authGen && !waits) this.limit(e, fresh && (this.token === refused || !this.holds()), again);
         if (gen === this.authGen && !this.tokenKnown) {
           this.tokenError = e instanceof Error ? e : new Error(String(e));
           queueMicrotask(() => this.emitClaims());
@@ -2716,7 +2717,11 @@ export class EmberClient {
     const last = conn.revoked;
     const tries = last && last.gen === this.authGen && now - last.at <= REVOKED_RESET_MS ? last.tries : 0;
     conn.revoked = { tries: tries + 1, at: now, gen: this.authGen, token: conn.lastToken };
-    if (tries > REVOKED_RETRIES) return null;
+    if (tries > REVOKED_RETRIES) {
+      // One that a renewal brought late in the source's wait: the question after it is a fresh one again.
+      if (this.limited && this.token === conn.lastToken) this.limited.fresh = true;
+      return null;
+    }
     return tries === 0 ? 0 : 1000 * 2 ** (tries - 1);
   }
 

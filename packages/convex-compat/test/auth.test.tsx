@@ -411,7 +411,51 @@ describe("setAuth", () => {
     });
   });
 
-  test("a forced token that is null ends the session, also when a renewal gave another one meanwhile", async () => {
+  // The session has ended. The renewal under way answers `late` s after that, with a token from before it: refused too, by a
+  // socket that has no try left. `waits`: what the 429s say, until 145 s. `takes`: how long the app takes to answer, in s.
+  test.each<[waits: (number | undefined)[], takes: number, late: number]>([
+    [[70], 0, 20],
+    [[70], 0, 40],
+    [[100], 0, 40],
+    [[undefined], 0, 40],
+    // It comes, and is refused, as a question by force is under way.
+    [[35, undefined], 3, 39],
+    [[20, 20, undefined], 3, 47],
+  ])("a session that ended, 429s that say %j s, answers that take %i s, and a renewal's token %i s late: signed out once the source says so (#1167)", async (waits, takes, late) => {
+    vi.useFakeTimers({ now: 1e12 });
+    const at = () => (Date.now() - 1e12) / 1000;
+    const pause = (seconds: number) => new Promise((r) => setTimeout(r, seconds * 1000));
+    let ended = false;
+    let forced = 0;
+    const s = makeServer({ query: true, revoked: () => ended, verify: (t) => ({ subject: "ana", exp: subjectOf(t).exp }) });
+    const { client } = makeClient(s, { authRefreshTokenLeewaySeconds: 20 });
+    const heard: [boolean, number][] = [];
+    client.setAuth(
+      async ({ forceRefreshToken }) => {
+        if (!forceRefreshToken) return renewed(1e9 + 100, 1);
+        if (forced++ === 0) {
+          await pause(late + 1);
+          return renewed(1e9 + 900, 2);
+        }
+        const [seconds, limited] = [waits[Math.min(forced - 2, waits.length - 1)], at() < 145];
+        await pause(takes);
+        if (limited) throw rateLimited(new Response(null, { status: 429, headers: seconds === undefined ? {} : { "x-retry-after": String(seconds) } }));
+        return null;
+      },
+      (is) => void heard.push([is, at()]),
+    );
+    client.watchQuery(api.me).onUpdate(() => {});
+    await vi.advanceTimersByTimeAsync(81_000);
+    ended = true;
+    s.revokeSockets(HOME);
+    await vi.advanceTimersByTimeAsync(400_000);
+    expect(heard.map(([is]) => is)).toEqual([true, false]);
+    // The last wait is over by then: 100 s after the revocation at most, or 30 s after the limit.
+    expect(heard[1]![1]).toBeLessThanOrEqual(185);
+    await client.close();
+  });
+
+  test.each([null, undefined])("a forced question that answers %s ends the session, also when a renewal gave another token meanwhile", async (none) => {
     vi.useFakeTimers({ now: 1e12 });
     const s = server();
     const { client } = makeClient(s, { authRefreshTokenLeewaySeconds: 20 });
@@ -419,7 +463,7 @@ describe("setAuth", () => {
     let forced = 0;
     client.setAuth(async ({ forceRefreshToken }) => {
       if (!forceRefreshToken) return renewed(1e9 + 100, 1);
-      const [ms, token] = ++forced === 1 ? [1_500, renewed(1e9 + 900, 2)] as const : [1_000, null] as const;
+      const [ms, token] = ++forced === 1 ? [1_500, renewed(1e9 + 900, 2)] as const : [1_000, none] as const;
       return new Promise((r) => setTimeout(() => r(token), ms));
     }, onChange);
     client.watchQuery(api.me).onUpdate(() => {});
