@@ -123,7 +123,7 @@ const admin = async (body: unknown) => {
   const url = new URL("http://ember/api/_ember/directory/buckets");
   const json = (b: unknown, s = 200) => Response.json(b, { status: s });
   const r = await handleIndexAdmin(new Request(url, { method: "POST", body: JSON.stringify(body) }), url, {
-    env: env as never, manifest: schema.manifest, projections: [current], json, validShard: () => true,
+    env: env as never, manifest: schema.manifest, projections: [current], json, refuseShard: async () => null,
     arm: (s) => shardStub(s).gidxArm(s), error: (st, code, message) => json({ ok: false, error: { code, message } }, st),
   });
   return (await r!.json()) as { buckets: Array<{ b: number; error?: string }>; projections: unknown[] };

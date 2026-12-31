@@ -188,15 +188,19 @@ export interface RestoreJournal {
 const reply = (body: unknown, status = 200) => new Response(stringify(body), { status, headers: { "content-type": "application/json" } });
 const fail = (status: number, code: string, message: string) => reply({ ok: false, error: { code, message } }, status);
 
+/** The answer to a name that the admin API does not open (admin-shard.ts), or null. */
+type RefuseShard = (shard: string, given?: unknown) => Promise<Response | null>;
+
 /**
  * `POST /api/_ember/partial-write/accept { shard, by }`: the data a half-saved transaction left stays as it is (accept.ts).
  * 409 on a shard that is not stopped by one, or that only a restore can bring back.
  */
-async function handleAccept(request: Request, stub: (shard: string) => RestoreRpc, validShard: (s: string) => boolean): Promise<Response> {
+async function handleAccept(request: Request, stub: (shard: string) => RestoreRpc, refuseShard: RefuseShard): Promise<Response> {
   if (request.method !== "POST") return fail(405, "method_not_allowed", "use POST");
   const body = (await request.json().catch(() => null)) as { shard?: unknown; by?: unknown } | null;
   const shard = typeof body?.shard === "string" ? body.shard : "";
-  if (!validShard(shard)) return fail(400, "bad_shard", `invalid shard ${JSON.stringify(body?.shard)}`);
+  const closed = await refuseShard(shard, body?.shard);
+  if (closed) return closed;
   if (!isAcceptedBy(body?.by)) return fail(400, "bad_request", "by must say who accepts the data: 1 to 200 characters on one line");
   let r: AcceptAnswer;
   try {
@@ -233,17 +237,18 @@ export async function handleRestoreRequest(
   request: Request,
   url: URL,
   stub: (shard: string) => RestoreRpc,
-  validShard: (s: string) => boolean,
+  refuseShard: RefuseShard,
   journal: RestoreJournal | null = null,
 ): Promise<Response | null> {
   const path = url.pathname;
   if (path === "/api/_ember/bookmarks") {
     if (request.method !== "GET") return fail(405, "method_not_allowed", "use GET");
     const shard = url.searchParams.get("shard") ?? "global:main";
-    if (!validShard(shard)) return fail(400, "bad_shard", `invalid shard ${JSON.stringify(shard)}`);
+    const closed = await refuseShard(shard);
+    if (closed) return closed;
     return reply({ ok: true, shard, now: Date.now(), retentionMs: PITR_RETENTION_MS, bookmarks: await stub(shard).bookmarks(shard) });
   }
-  if (path === "/api/_ember/partial-write/accept") return handleAccept(request, stub, validShard);
+  if (path === "/api/_ember/partial-write/accept") return handleAccept(request, stub, refuseShard);
   if (path !== "/api/_ember/bookmark" && path !== "/api/_ember/restore") return null;
   if (request.method !== "POST") return fail(405, "method_not_allowed", "use POST");
   let body: { shard?: unknown; bookmark?: unknown; label?: unknown; discardNewer?: unknown };
@@ -253,7 +258,8 @@ export async function handleRestoreRequest(
     return fail(400, "bad_request", "expected a JSON body");
   }
   const shard = typeof body.shard === "string" ? body.shard : "";
-  if (!validShard(shard)) return fail(400, "bad_shard", `invalid shard ${JSON.stringify(body.shard)}`);
+  const closed = await refuseShard(shard, body.shard);
+  if (closed) return closed;
   const label = typeof body.label === "string" && /^[\w.:@-]{1,80}$/.test(body.label) ? body.label : "";
   if (path === "/api/_ember/bookmark") {
     const row = await stub(shard).bookmarkNow(shard, label ? `manual:${label}` : "manual");

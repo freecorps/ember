@@ -578,7 +578,7 @@ describe("what the CLI asks (admin API)", () => {
     const url = new URL(`http://ember/api/_ember/directory/${path}`);
     const json = (b: unknown, status = 200) => Response.json(b, { status });
     const r = await handleIndexAdmin(new Request(url, { method: "POST", body: JSON.stringify(body) }), url, {
-      env: env as never, manifest: schema.manifest, projections: app.app!.projections, json, validShard: () => true,
+      env: env as never, manifest: schema.manifest, projections: app.app!.projections, json, refuseShard: async () => null,
       arm: (s) => shardStub(s).gidxArm(s), error: (status, code, message) => json({ ok: false, error: { code, message } }, status),
     });
     return (await r!.json()) as Answer;

@@ -3,6 +3,7 @@ import { SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { E2EE_PLANNER_VERSION } from "@freecorps/ember-server";
 import { ADMIN_API_LEVEL, ADMIN_FEATURES, advertisedFeatures, handleAdminApi, type AdminDeps } from "../src/admin-api.ts";
+import { refuseUnless } from "./helpers.ts";
 
 const call = (path: string, init: RequestInit & { token?: string | null } = {}) => {
   const { token = "admin-secret", ...rest } = init;
@@ -60,7 +61,7 @@ describe("GET /api/_ember/capabilities", () => {
     const deps = {
       config: { schema: { manifest: { version: "v", tables: {}, shards: { org: {}, team: {}, global: {} } } } },
       env: {},
-      validShard: (s: string) => /^[^:]+:.+$/.test(s),
+      validShard: (s: string) => /^[^:]+:.+$/.test(s), refuseShard: refuseUnless((s: string) => /^[^:]+:.+$/.test(s)),
       stub: () => ({
         shardDirectory: async (kind: string, o: { cursor?: string | null; limit?: number } = {}) => {
           calls.push({ kind, cursor: o.cursor, limit: o.limit });

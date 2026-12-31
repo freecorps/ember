@@ -42,6 +42,7 @@ const jobArgs = (job: ActionJobMessage): unknown => (typeof job.argsJson === "st
 // serves sync traffic never evaluates them (nor compiles them, under `new_module_registry`). Shared code (`r2BucketOf`,
 // the Shard's own imports) stays in the main module.
 const adminApi = () => import("./admin-api.ts");
+const adminShard = () => import("./admin-shard.ts");
 const restoreApi = () => import("./restore.ts");
 const filesApi = () => import("./files.ts");
 const rumApi = () => import("./rum.ts");
@@ -106,6 +107,8 @@ export interface StatusResponse {
   /** Id of the Worker version that answered (`EMBER_VERSION`); each shard says its own. Absent without the binding. */
   codeVersion?: string;
   shards: ShardStatus[];
+  /** The names asked for that were not opened: of a kind that the app does not declare, and not in the shard catalog. Absent when there is none. */
+  unknown?: string[];
   /**
    * Restores of these shards journaled in the System DO and not completed yet (restore.ts), with their undo bookmark
    * and last error: one the Worker is finishing, or one waiting for a runtime that understands the restored tables
@@ -978,15 +981,20 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
         const matched = admins.map((a) => !!token && sameSecret(token, a)).some(Boolean);
         if (!matched) return error(401, "unauthenticated", "invalid admin token");
         try {
-          const [{ handleRestoreRequest }, { authShardsMissing, handleAdminApi, noLocalAuth, REFUSED_CODES, wrongEnvironment }, { sweepOrphans, deleteOrphanKeys }] = await Promise.all([restoreApi(), adminApi(), filesApi()]);
+          const [{ handleRestoreRequest }, { authShardsMissing, handleAdminApi, noLocalAuth, REFUSED_CODES, wrongEnvironment }, { sweepOrphans, deleteOrphanKeys }, { inCatalog, shardCatalog, shardRefusal }] = await Promise.all([restoreApi(), adminApi(), filesApi(), adminShard()]);
           // A caller that names its environment (`x-ember-env`, `ember mcp`) is refused by a Worker of another one.
           const elsewhere = wrongEnvironment(request, env, error);
           if (elsewhere) return elsewhere;
+          const catalog = shardCatalog(env, () => stub(env, REPLICATED_SOURCE));
+          const refuseShard = async (s: string, given?: unknown) => {
+            const why = await shardRefusal(kinds, catalog, s, given);
+            return why === null ? null : error(400, "bad_shard", why);
+          };
           // Point-in-time recovery: list / record bookmarks, restore (restore.ts).
-          const pitr = await handleRestoreRequest(request, url, (s) => stub(env, s) as unknown as RestoreRpc, isValidShardName, singletonStub(env, "system"));
+          const pitr = await handleRestoreRequest(request, url, (s) => stub(env, s) as unknown as RestoreRpc, refuseShard, singletonStub(env, "system"));
           if (pitr) return pitr;
           // Endpoints added for the dashboard (admin-api.ts: capabilities, ...).
-          const extra = await handleAdminApi(request, url, { config, env, json, error, stub: (s) => stub(env, s) as unknown as AdminShardRpc, validShard: (s) => !!checkShard(s), runAction: (fn, args, s, identity) => runAdminAction(env, fn, args, s, identity), files: (s) => (r2BucketOf(env) ? actionStorage(env, s, () => stub(env, s) as unknown as FileRpc) : null), bucket: () => r2BucketOf(env), orphans: (o) => { const b = r2BucketOf(env); return b ? sweepOrphans(b, (s) => stub(env, s) as unknown as FileRpc, (s) => !!checkShard(s), o) : null; }, deleteOrphans: (keys, o) => { const b = r2BucketOf(env); return b ? deleteOrphanKeys(b, (s) => stub(env, s) as unknown as FileRpc, (s) => !!checkShard(s), keys, o) : null; }, revokeSockets: (s, match, o) => (stub(env, s) as unknown as { revokeSockets(shard: string, m: RevokeMatch, o: object): Promise<{ sockets: number }> }).revokeSockets(s, match, o ?? {}), embedRoute: async (path, scope) => {
+          const extra = await handleAdminApi(request, url, { config, env, json, error, stub: (s) => stub(env, s) as unknown as AdminShardRpc, validShard: (s) => !!checkShard(s), refuseShard, shardExists: async (s) => ({ declared: isKnownShard(kinds, s), exists: s === REPLICATED_SOURCE || (await inCatalog(catalog, s)) }), runAction: (fn, args, s, identity) => runAdminAction(env, fn, args, s, identity), files: (s) => (r2BucketOf(env) ? actionStorage(env, s, () => stub(env, s) as unknown as FileRpc) : null), bucket: () => r2BucketOf(env), orphans: (o) => { const b = r2BucketOf(env); return b ? sweepOrphans(b, (s) => stub(env, s) as unknown as FileRpc, (s) => !!checkShard(s), o) : null; }, deleteOrphans: (keys, o) => { const b = r2BucketOf(env); return b ? deleteOrphanKeys(b, (s) => stub(env, s) as unknown as FileRpc, (s) => !!checkShard(s), keys, o) : null; }, revokeSockets: (s, match, o) => (stub(env, s) as unknown as { revokeSockets(shard: string, m: RevokeMatch, o: object): Promise<{ sockets: number }> }).revokeSockets(s, match, o ?? {}), embedRoute: async (path, scope) => {
             // Only that install's routes compete (another scope's route at the same path never shadows it), and never
             // an auth path (as for ingress below). `path` is mount-relative, like `config.routes` and `url` here
             // (a `basePath` is already gone): the handler sees the request as ingress would hand it.
@@ -1077,7 +1085,8 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
           if (url.pathname === "/api/_ember/data") {
             // Read-only data browser: no `table` lists tables; `cursor` pages by row id (admin.ts).
             const shard = url.searchParams.get("shard") ?? "global:main";
-            if (!isValidShardName(shard)) return error(400, "bad_shard", `invalid shard ${JSON.stringify(shard)}`);
+            const closed = await refuseShard(shard);
+            if (closed) return closed;
             const limit = url.searchParams.has("limit") ? Number(url.searchParams.get("limit")) : undefined;
             const jobs = url.searchParams.get("jobs");
             const r = await stub(env, shard).browse(shard, url.searchParams.get("table"), url.searchParams.get("cursor"), limit, jobs === "open" || jobs === "done" ? { jobs } : {});
@@ -1094,7 +1103,8 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
           if (url.pathname === "/api/_ember/inspect") {
             // One shard's live counters (`Shard.inspect()`: batches, re-runs, SQL statements by kind, subscriptions).
             const shard = url.searchParams.get("shard") ?? "global:main";
-            if (!isValidShardName(shard)) return error(400, "bad_shard", `invalid shard ${JSON.stringify(shard)}`);
+            const closed = await refuseShard(shard);
+            if (closed) return closed;
             return json({ ok: true, shard: await stub(env, shard).inspect() });
           }
           if (url.pathname !== "/api/_ember/status") return error(404, "not_found", "not found");
@@ -1102,12 +1112,22 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
           if (!names.length) names.push("global:main");
           if (names.length > MAX_STATUS_SHARDS) return error(400, "bad_request", `at most ${MAX_STATUS_SHARDS} shards per call`);
           for (const n of names) if (!isValidShardName(n)) return error(400, "bad_shard", `invalid shard ${JSON.stringify(n)}`);
-          const shards = await Promise.all([...new Set(names)].map((n) => stub(env, n).status(n)));
+          // One that is not opened does not hold back the others: `ember deploy --wait` asks for a sample in one call, and polls until it is answered.
           const asked = new Set(names);
+          const unknown: string[] = [];
+          let closed: Response | null = null;
+          for (const [n, no] of await Promise.all([...asked].map(async (n) => [n, await refuseShard(n)] as const))) {
+            if (!no) continue;
+            closed = no;
+            unknown.push(n);
+            asked.delete(n);
+          }
+          if (closed && !asked.size) return closed;
+          const shards = await Promise.all([...asked].map((n) => stub(env, n).status(n)));
           const journal = singletonStub(env, "system");
           const restores = journal ? (await journal.restores()).filter((r) => asked.has(r.shard)) : [];
           const codeVersion = codeVersionOf(env);
-          const body: StatusResponse = { ok: true, expectedVersion: manifest.version, ...(codeVersion ? { codeVersion } : {}), shards, restores };
+          const body: StatusResponse = { ok: true, expectedVersion: manifest.version, ...(codeVersion ? { codeVersion } : {}), shards, ...(unknown.length ? { unknown } : {}), restores };
           return json(body);
         } catch (e) {
           // A shard that stopped at boot and only reads answers admin RPCs by throwing: the same 409 the data calls give.

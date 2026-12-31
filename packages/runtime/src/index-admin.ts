@@ -29,7 +29,8 @@ export interface IndexAdminDeps {
   manifest: SchemaManifest;
   /** The app's. */
   projections: readonly ProjectionDefinition[];
-  validShard(shard: string): boolean;
+  /** The answer to a name that the admin API does not open (admin-shard.ts), or null. */
+  refuseShard(shard: string, given?: unknown): Promise<Response | null>;
   arm(shard: string): Promise<GidxArmAnswer>;
   error(status: number, code: string, message: string): Response;
   json(body: unknown, status?: number): Response;
@@ -71,7 +72,8 @@ export async function handleIndexAdmin(request: Request, url: URL, deps: IndexAd
   }
   if (feature === "directory/arm") {
     const shard = typeof body.shard === "string" ? body.shard : "";
-    if (!deps.validShard(shard)) return deps.error(400, "bad_shard", `invalid shard ${JSON.stringify(body.shard)}`);
+    const closed = await deps.refuseShard(shard, body.shard);
+    if (closed) return closed;
     return deps.json({ ok: true, shard, ...(await deps.arm(shard)) });
   }
   return feature === "directory/lookup" ? lookup(body, deps) : buckets(body, deps);
