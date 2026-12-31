@@ -4,7 +4,7 @@ import { act, cleanup, render } from "@testing-library/react";
 import { createAuthClient } from "better-auth/react";
 import { createElement, Fragment, StrictMode, useEffect, useSyncExternalStore, type ReactNode } from "react";
 import { renderToString } from "react-dom/server";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { MAX_GRANT_COOKIE } from "../../src/refresh/cookie.ts";
 import { EmberAuthProvider, useBetterAuthToken, type BetterAuthReactClient, type BetterAuthToken } from "../../src/react.ts";
 
@@ -58,6 +58,21 @@ afterEach(() => {
   seen = [];
   vi.useRealTimers();
 });
+const authClients: Array<{ $store: { atoms: object } }> = [];
+const realClient: typeof createAuthClient = (options) => {
+  const client = createAuthClient(options);
+  authClients.push(client);
+  return client;
+};
+// Better Auth's own client takes its listeners off `window` a second after the last component that shows its session (a timer of
+// nanostores). After the end of this file there is no `window`: "removeEventListener is not a function". (`lc`: who listens. The
+// session of a client that a provider still follows has no such timer.)
+afterAll(() =>
+  vi.waitFor(() => {
+    const sessions = authClients.map((c) => (c.$store.atoms as { session: { lc: number; active?: boolean } }).session);
+    if (sessions.some((s) => s.active && !s.lc)) throw new Error("a session of Better Auth's client that nobody shows any more has not left `window` yet");
+  }, { timeout: 3_000, interval: 5 }),
+);
 
 describe("useBetterAuthToken", () => {
   it("starts signed in from the page's token, as the server rendered it, and asks for none while it lasts", async () => {
@@ -766,7 +781,7 @@ describe("EmberAuthProvider", () => {
       if (String(input instanceof Request ? input.url : input).includes("/token")) return Response.json({ token: jwt("s1") });
       return ++asks < 3 ? down() : Response.json({ session: { id: "s1", userId: "u" }, user: { id: "u" } });
     };
-    const authClient = createAuthClient({ baseURL: "https://app.test", fetchOptions: { customFetchImpl, retry: 0 } });
+    const authClient = realClient({ baseURL: "https://app.test", fetchOptions: { customFetchImpl, retry: 0 } });
     const client = target();
     render(createElement(EmberAuthProvider, { client, authClient }, createElement(Probe, { auth: authClient })));
     expect(await (client.setAuth.mock.calls[0]![0] as BetterAuthToken["fetchToken"])()).toMatch(/^h\./);
@@ -790,7 +805,7 @@ describe("EmberAuthProvider", () => {
         sent.push(url.searchParams.has("disableCookieCache") ? (header ? `query and ${header}` : "query") : header);
         return (answers.shift() ?? (() => Response.json({ token: jwt("s1", 20) })))(); // (so near its end that each call asks)
       };
-      const authClient = createAuthClient({ baseURL, fetchOptions: { customFetchImpl, retry: 0, onRequest: hook, ...more } });
+      const authClient = realClient({ baseURL, fetchOptions: { customFetchImpl, retry: 0, onRequest: hook, ...more } });
       render(createElement(Probe, { auth: authClient }));
       await vi.waitFor(() => expect(last().isAuthenticated).toBe(true));
       const session = authClient.$store.atoms.session as { get(): { isRefetching: boolean } };
@@ -945,7 +960,7 @@ describe("EmberAuthProvider", () => {
         asked.push(path);
         return answers[path]!();
       };
-      const authClient = createAuthClient({ baseURL: "https://app.test", fetchOptions: { customFetchImpl, retry: 0 } });
+      const authClient = realClient({ baseURL: "https://app.test", fetchOptions: { customFetchImpl, retry: 0 } });
       const client = target();
       render(createElement(EmberAuthProvider, { client, authClient }, createElement(Probe, { auth: authClient })));
       await vi.waitFor(() => expect(last().isAuthenticated).toBe(true));
