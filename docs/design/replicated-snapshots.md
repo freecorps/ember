@@ -117,6 +117,7 @@ Numbers below are at 3f71e7aa.
 - **Chunks:** ≤ 8 MiB decoded or 20,000 rows, gzipped with `CompressionStream`. One object per chunk keeps every PUT under the Worker's memory and the 5 GiB single-PUT limit, with a wide margin.
 - **Integrity:** the head carries each object's SHA-256. A target verifies before applying and treats a mismatch as a missing object (§6.5).
 - **Keys** contain `g`, the lineage, the publisher's boot id and seqs, never a kind name. Two incarnations of `global:main` never write the same key, even when a crash between the object PUTs and the head PUT is followed by a restore below `intent` (m7). The Cache API's long-lived entries for immutable objects (§6.3) therefore never serve other bytes under a key.
+- **The form of a key** is in one place, `packages/server/src/replica-keys.ts`: the runtime writes with its functions, and `ember destroy` empties the bucket only when `isReplicaKey` knows every key in it (#375, contracts.md). A new kind of object gets its line there, and a form that was released stays.
 
 ### 4.3 The publish turn, compaction and retention
 

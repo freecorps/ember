@@ -297,4 +297,5 @@ export {
   type VerifiedToken,
 } from "./tokens.ts";
 export * from "./replica.ts";
+export * from "./replica-keys.ts";
 export * from "./cron-expr.ts";

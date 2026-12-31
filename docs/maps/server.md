@@ -54,7 +54,7 @@ Cloudflare and no Node-only API. Each file starts with a comment that says more.
 
 ## Replicas, due indexes and Better Auth
 
-- **Replica tables and their applier** in `replica.ts`. The replication applier alone has no per-call counters (`isGroupApplier`); the app's code it runs has the app's limits per row, and transaction states flush every `REPLICA_FLUSH` rows (#809, `test/replica-limits.test.ts`).
+- **Replica tables and their applier** in `replica.ts`. The replication applier alone has no per-call counters (`isGroupApplier`); the app's code it runs has the app's limits per row, and transaction states flush every `REPLICA_FLUSH` rows (#809, `test/replica-limits.test.ts`). The keys of the replicas bucket in `replica-keys.ts`: the runtime writes no other, and `ember destroy` deletes no other (#375, `test/replica-keys.test.ts`).
 - **Due indexes** (#247, [due-indexes.md](../design/due-indexes.md)): `.index(...).due(...)` in `due.ts` (`DueSpec` in `TableManifest.due`, `dueArgs`; `test/due-schema.test.ts`, `test/due.typecheck.ts`; codegen's checks in cli `test/codegen-due.test.ts`), the delivery state's SQL in `due-state.ts` (`dueKeys`, `_ember_due`, `DueStore`; `test/due-state.test.ts`).
 - **Auth commands** (`auth-commands.ts`, `auth-admin.ts`): [auth.md](auth.md).
 
