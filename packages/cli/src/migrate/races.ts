@@ -985,7 +985,6 @@ export class Races {
     const out = { sees: new Set<ts.Node>(), changes: new Set<ts.Node>(), fs: new Set<FnNode>(), isOpen: false };
     const seen = new Set(calls);
     for (const d of seen) {
-      if (this.db.isSettler(d)) continue;
       const all = this.givenAll(d);
       const f = homeOf(d);
       if (!all.length || !f || this.lostAt(f)) out.isOpen = true;

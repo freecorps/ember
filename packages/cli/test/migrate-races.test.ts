@@ -276,6 +276,7 @@ const looks = async (p: Plan, to: string[]) => { for (let i = 0; i < 3; i++) awa
       ["a pattern takes out of it a number", `({ n }: Plan, st: Plan) => { await hash$("a"); st.n = n + 1; }`, "plan, plan", "`st.n = n + 1`", "`plan`"],
       ["a pattern takes out a number of what comes after a spread", `(_: number, { n }: Plan, st: Plan) => { await hash$("a"); st.n = n + 1; }`, "...([] as []), ...([1] as [number]), plan, plan", "`st.n = n + 1`", "`plan`"],
       ["a pattern takes a number out of all that it is given", `(...[{ n }, st]: [Plan, Plan]) => { await hash$("a"); st.n = n + 1; }`, "plan, plan", "`st.n = n + 1`", "`plan`"],
+      ["a pattern takes a number out of the last ones that it is given, after a spread", `(_: number, __: number, ___: number, ...[{ n }, st]: [Plan, Plan]) => { await hash$("a"); st.n = n + 1; }`, "...([1, 2, 3] as [number, number, number]), plan, plan", "`st.n = n + 1`", "`plan`"],
       ["a pattern takes out what is in it", `({ st: { n }, put }: { st: Plan; put: (n: number) => void }) => { await hash$("a"); put(n + 1); }`, "{ st: plan, put: (n) => { plan.n = n; } }", "`put(n + 1)`", "`plan`"],
       ["a pattern copies", `({ at, ...more }: Plan, st: Plan) => { await hash$("a"); st.n = more.n + at.length; }`, "plan, plan", "`st.n = more.n + at.length`", "`plan`"],
       ["a parameter reads where it is given none", `(st: Plan, was = st.n) => { await hash$("a"); st.n = was + 1; }`, "plan", "`st.n = was + 1`", "`st.n`"],

@@ -769,6 +769,8 @@ const NO_CALL_FINE: readonly Row[] = [
   ...KICK("an iterator that starts nothing", `${SELF_ITERABLE("")} const kick = () => [...ids].length;`),
   ...KICK("a class with an iterator that starts nothing", `class Ids { *[Symbol.iterator]() { yield 1; } } const ids = new Ids(); const kick = () => { let n = 0; for (const i of ids) n += i; return n; };`),
   ...KICK("a class of the app that is a `Map`, whose method starts nothing", `${LOANS("", ": Map<string, number>")} const kick = () => loans.get("a");`),
+  ...KICK("a `Map` of the language, beside a class of the app that is one", `${LOANS("void mark(shelf);")} loans.clear(); const plain = new Map([["a", 1]]); const kick = () => plain.get("a");`),
+  ...KICK("a `Map` of the language that is made there, beside a class of the app that is one", `${LOANS("void mark(shelf);")} loans.clear(); const kick = () => new Map([["a", 1]]).get("a");`),
   ["what is only read on `globalThis`", `${SHELF} const key = await hash("t"); return key + shelf.at + typeof (globalThis as any).nothing;`],
 ];
 const GO = `const go = ${LATE};`;
@@ -799,6 +801,8 @@ const HANDLERS_NONE: readonly Row[] = [
   ...KICK("of another controller", `const c = new AbortController(); const other = new AbortController(); ${GO} other.signal.onabort = go; const kick = () => { c.abort(); return 1; };`),
   ...KICK("of another event", `const c = new AbortController(); ${GO} const own = { onfine: go }; const kick = () => { c.abort(); return typeof own; };`),
   ["that rejects a Promise", `${SHELF} const c = new AbortController(); const over = new Promise<void>((_, reject) => { c.signal.addEventListener("abort", reject); c.signal.addEventListener("abort", () => { reject(new Error("over")); }); }); over.catch(() => {}); const stop = () => { c.abort(); return 1; }; stop(); ${READ}`],
+  ["that settles the Promise around the hash", `${SHELF} const c = new AbortController(); return await new Promise<string>((resolve) => { c.signal.onabort = () => { resolve("over"); }; const stop = () => { c.abort(); return 1; }; void (async () => { const key = await hash("t"); resolve(key + shelf.at); stop(); })(); });`],
+  ["that settles the Promise around the hash, before it", `${SHELF} const c = new AbortController(); return await new Promise<string>((resolve) => { c.signal.onabort = () => { resolve("over"); }; const stop = () => { c.abort(); return 1; }; stop(); void (async () => { const key = await hash("t"); resolve(key + shelf.at); })(); });`],
   ...KICK("that starts nothing", STOPS("c.signal.onabort = go;", "const go = () => { shelf.at.trim(); };")),
 ];
 /** An action that waits for a `fetch` with a timeout, and then for the hash: what other signals of the app have is nothing to it. */

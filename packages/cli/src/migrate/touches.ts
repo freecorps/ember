@@ -1228,7 +1228,7 @@ export class Database {
     return out;
   }
   /** `done`, of `new Promise((done) => ...)`: that is no code of the app. */
-  isSettler(d: ts.Node): boolean {
+  private isSettler(d: ts.Node): boolean {
     const by = ts.isParameter(d) ? outerOf(d.parent).parent : undefined;
     return !!by && ts.isNewExpression(by) && this.isLibrary(this.a.declOf(skipOuter(by.expression)));
   }
