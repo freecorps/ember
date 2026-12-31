@@ -351,7 +351,7 @@ export function encryptedChannels(client: ChannelSource, o: EncryptedChannelsOpt
                 if (!r || left || !acceptable(epochs, name, r.epoch, grace)) return o.onDropped?.(name, "msg");
                 listener({ data: r.value as T, from: m.from, user: m.user });
               })
-              .catch(() => undefined) // (the listener's own problem)
+              .catch((e: unknown) => void Promise.reject(e)) // (the listener's: unhandled, as it would be alone, and the next is told)
               .then(() => void (last.get(m.from) === told && last.delete(m.from)));
             last.set(m.from, told);
           });

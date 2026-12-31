@@ -4,7 +4,7 @@
 import { EmberClient } from "@freecorps/ember-client";
 import { FakeEmberServer } from "@freecorps/ember-client/testing";
 import { checkChannelValue, defineApp } from "@freecorps/ember-server";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { Presence } from "../src/index.ts";
 import { encryptedChannel, encryptedChannels } from "../src/e2ee.ts";
 
@@ -352,6 +352,14 @@ describe("encrypted presence across a rotation", () => {
     let asked = 0;
     const key = (): any => (asked++ === 0 ? slow.then(() => ({ epoch: 3, key: k3 })) : { epoch: 3, key: k3 });
     const got: string[] = [];
+    // (What a listener throws is not hidden: unhandled. Vitest's own handler would fail the run for it.)
+    const unhandled: string[] = [];
+    const before = process.listeners("unhandledRejection");
+    process.removeAllListeners("unhandledRejection").on("unhandledRejection", (e) => void unhandled.push((e as Error).message));
+    onTestFinished(() => {
+      process.removeAllListeners("unhandledRejection");
+      for (const l of before) process.on("unhandledRejection", l);
+    });
     encryptedChannels(r.src, { user: "bia", key }).channel<{ n: number }>("room:1").subscribe((m) => {
       got.push(`${m.from} ${m.data.n}`);
       if (m.data.n === 1) throw new Error("the listener's own");
@@ -364,6 +372,8 @@ describe("encrypted presence across a rotation", () => {
     answer();
     await until(() => got.length === 3);
     expect(got).toEqual(["m2 3", "m1 1", "m1 2"]);
+    await until(() => unhandled.length === 1);
+    expect(unhandled).toEqual(["the listener's own"]);
   });
 
   it("leave() sends what publish accepted before it (a cursor removal on close), then leaves", async () => {
