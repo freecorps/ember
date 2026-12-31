@@ -2,9 +2,9 @@
 // reloads for ember/, .dev.vars (new values, no rebuild) and ember.json (config loaded again, rebuilt). Only one test waits for the
 // system's own watchers, which may be seconds late: the others ask for the reload of what they wrote (`save`). What the session does with
 // the watchers' events is in test/dev-events.test.ts.
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { type FSWatcher, mkdirSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { buildWorker, createWorkerBuildContext } from "../src/build.ts";
 import { codegen } from "../src/codegen/index.ts";
 import { loadProject, type Project } from "../src/config.ts";
@@ -16,6 +16,12 @@ const dir = join(TMP, `dev-${process.pid}`);
 let project: Project;
 let session: DevSession;
 const lines: string[] = [];
+/**
+ * The files that plain watchers beside the session's hear of: in one process all of them get the same events. Open from the start: on
+ * macOS each `watch` begins the process's stream of events anew, and what is written right after it may never be told.
+ */
+const heard = new Set<string>();
+let plain: FSWatcher[] = [];
 
 /** Waits until a log line matches (the watchers debounce 150 ms, then rebuild). */
 async function logged(re: RegExp, from: number, timeoutMs = 20_000) {
@@ -55,11 +61,13 @@ beforeAll(async () => {
   init({ dir, project: "devloop" });
   writeFileSync(join(dir, "ember/hello.ts"), `import { v } from "@freecorps/ember-server";\nimport { action } from "./_generated/server";\nexport const env = action({ args: { name: v.string() }, handler: async (ctx, a) => String(ctx.env[a.name] ?? "") });\n`);
   writeFileSync(join(dir, ".dev.vars"), "GREETING=one\n");
+  plain = [watch(dir, (_event, f) => heard.add(String(f))), watch(join(dir, "ember"), { recursive: true }, (_event, f) => heard.add(`ember/${f}`))];
   project = loadProject(dir);
   session = await dev(project, { port: 0, persist: false, log: (l) => lines.push(l) });
 });
 afterAll(async () => {
   await session?.close();
+  for (const w of plain) w.close();
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -130,16 +138,24 @@ describe("ember dev", () => {
     await save("code", "ember/wrong.ts", null);
   });
 
-  it("the system's own watchers: a save of .dev.vars, of a file in ember/ and of ember.json is heard and reloaded", async () => {
-    for (const [file, said] of [[".dev.vars", /^\.dev\.vars: reloaded/], ["ember/deep/heard.ts", /^reloaded$/], ["ember.json", /^ember\.json: reloaded/]] as const) {
+  it("the system's own watchers: a save of .dev.vars, of a file in ember/ and of ember.json is reloaded once the system says so", async (ctx) => {
+    for (const [file, text, said] of [
+      [".dev.vars", "GREETING=heard\n", /^\.dev\.vars: reloaded/],
+      ["ember/heard.ts", "export const heard = 1;\n", /^reloaded$/],
+      ["ember.json", readFileSync(join(dir, "ember.json"), "utf8"), /^ember\.json: reloaded/],
+    ] as const) {
       const from = lines.length;
-      mkdirSync(join(dir, file, ".."), { recursive: true });
-      writeFileSync(join(dir, file), file === ".dev.vars" ? "GREETING=heard\n" : file === "ember.json" ? readFileSync(join(dir, file), "utf8") : "export const heard = 1;\n");
+      heard.clear();
+      writeFileSync(join(dir, file), text);
+      // A Mac whose fseventsd is behind (a `bun install` elsewhere is enough) gives nobody an event for minutes, or drops it: then
+      // there is nothing to see here. Not in CI, where that would hide a fault.
+      const told = await vi.waitFor(() => expect(heard).toContain(file), 20_000).then(() => true, () => false);
+      if (!told && !process.env.CI && process.platform === "darwin") return ctx.skip(`the system gave a plain fs.watch no event for ${file} in 20 s`);
       await logged(said, from);
       await session.idle();
     }
     expect(await env("GREETING")).toBe("v2:heard");
-  });
+  }, 150_000);
 });
 
 describe("buildWorker with a context", () => {
