@@ -1,7 +1,7 @@
 // The events of `ember dev`'s watchers, handed over by the test: late, twice, for a write from before the watcher began (what
 // macOS does now and then), or none at all. An event makes the session look, and only files that differ from those it read make it
 // reload. test/dev.test.ts has the system's own watchers.
-import { mkdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { Miniflare } from "miniflare";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -43,7 +43,7 @@ const log = (l: string) => {
 /** Hands over an event for each of `files` (relative to the project), to the watcher of its directory. */
 const events = (...files: string[]) => {
   for (const f of files) {
-    const base = f.startsWith("ember/") ? at("ember") : dir;
+    const base = f.includes("/") ? at(f.split("/")[0]!) : dir;
     watchers.get(base)!("rename", relative(base, at(f)));
   }
 };
@@ -166,6 +166,31 @@ describe("ember dev and its watchers' events", () => {
     expect(await answer("ember.json")).toEqual({ builds: 1, said: ["ember.json: reloaded"] });
     // (`code`: the build of ember.json has read ember/ too.)
     expect(await answer("ember.json", "ember/hello.ts", ".dev.vars")).toEqual(NOTHING);
+  });
+
+  it("a functionsDir that fails to build keeps the running config; its directory is watched and builds once fixed", async () => {
+    const cfg = readFileSync(at("ember.json"), "utf8");
+    cpSync(at("ember"), at("backend"), { recursive: true, filter: (src) => !src.includes("_generated") });
+    writeFileSync(at("backend/hello.ts"), "export const broken = ;\n");
+    writeFileSync(at("ember.json"), JSON.stringify({ ...JSON.parse(cfg), functionsDir: "backend" }));
+    expect((await answer("ember.json")).said).toEqual([expect.stringMatching(/^error: /)]);
+    // Still the last build and its config: a vars reload applies them.
+    writeFileSync(at(".dev.vars"), "GREETING=g4\n");
+    expect(await answer(".dev.vars")).toEqual({ builds: 0, said: [".dev.vars: reloaded (1 value(s))"] });
+    expect(await say()).toBe("h7 s2 g4");
+    // A save in the new directory (watched now) builds the pending config, and later saves there keep reloading.
+    writeFileSync(at("backend/hello.ts"), HELLO("b1"));
+    expect(await answer("backend/hello.ts")).toEqual(RELOADED);
+    expect(await say()).toBe("b1 s2 g4");
+    writeFileSync(at("backend/hello.ts"), HELLO("b2"));
+    expect(await answer("backend/hello.ts")).toEqual(RELOADED);
+    expect(await say()).toBe("b2 s2 g4");
+    // Back to ember/ for the tests below.
+    writeFileSync(at("ember.json"), cfg);
+    expect(await answer("ember.json")).toEqual({ builds: 1, said: ["ember.json: reloaded"] });
+    expect(await say()).toBe("h7 s2 g4");
+    writeFileSync(at(".dev.vars"), "GREETING=g3\n");
+    await answer(".dev.vars");
   });
 
   it("a version that did not start is tried again by the next event, without a new save", async () => {
