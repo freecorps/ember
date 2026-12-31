@@ -750,12 +750,15 @@ export default defineConfig({ test: { server: { deps: { inline: [/better-auth/, 
   - Ember sees a restore by a change of the object's bookmark, which changes without one too, at nearly every start after
     80 s or more without a call. Measured on one object in production over 60 h: 13.7 times an hour in 8 busy
     hours, 1.9 to 2.9 an hour in the others, and not once after less than a minute without a call. Then each organization's
-    shard is sent its rows once more. Where nothing was wrong **no row changes and no trigger runs**, but it is not free:
+    shard is sent its rows once more. Where nothing was wrong **no copied row changes and no trigger on one runs**, but it is not free:
     - One delivery for each organization (a few for a large one), which wakes its shard: 1 with one organization, 2,000
       with 2,000.
-    - In each shard, every live query that read a table copied from the `Auth` object runs again. Its subscribers get
-      nothing when the result is the same. One that returns `ctx.db.replicaStatus` has a new `updatedAt`, and is pushed.
+    - In each shard, a live query runs again when it calls `ctx.db.replicaStatus` or reads a whole table copied from the
+      `Auth` object. One that reads certain rows, by id or by an index with `eq`, does not. Subscribers get nothing when
+      the result is the same; a query that returns the `updatedAt` of `replicaStatus` is pushed.
     - An organization with more than 200 copied rows also writes, and then deletes, one small row for each of them.
+    - **With session events**, every app shard that ever got one is told too. It asks for the sessions of every user it
+      holds, and your subscriber runs once for each of them with `sessionsResync`, also when nothing changed.
 
     Each time logs `the bookmark generation went from … to …` with the number of organizations.
 - **The organization's shard is woken for the user.** When the Worker hands out a JWT (`/token`, `/get-session`), it
