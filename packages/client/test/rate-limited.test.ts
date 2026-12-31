@@ -18,7 +18,8 @@ const me = unsafeRef<"query">("users:me");
 const pass = (ms: number) => vi.advanceTimersByTimeAsync(ms);
 const claims = (t: string) => JSON.parse(atob(t.split(".")[1]!)) as { sub: string; exp: number };
 let minted = 0;
-const mint = (sub: string, seconds = 300) => `h.${btoa(JSON.stringify({ sub, n: ++minted, exp: Math.floor(Date.now() / S) + seconds })).replace(/=+$/, "")}.s`;
+// (`jti`: a renewal, as far as access goes. Any other claim that differs makes a token of other rights, which every socket gets at once.)
+const mint = (sub: string, seconds = 300) => `h.${btoa(JSON.stringify({ sub, jti: ++minted, exp: Math.floor(Date.now() / S) + seconds })).replace(/=+$/, "")}.s`;
 const refusal = (headers: Record<string, string>) => rateLimited(new Response("{}", { status: 429, headers }), "Too many requests. Please try again later.");
 
 describe("rateLimited", () => {
@@ -231,6 +232,156 @@ describe("a rate limited token source", () => {
         k.s.c.close();
         vi.setSystemTime(START);
       }
+    });
+  });
+
+  describe("a 429 without a time, for a revoked token (#1167)", () => {
+    /** Revoked at 1 s. The source answers `reply` to every question from then on. */
+    async function revoked(reply: () => string | null) {
+      let bad = "";
+      const asks: [number, boolean][] = [];
+      const first = mint("ana", 900);
+      let answer = (): string | null => first;
+      const s = start(() => null, { auth: async (o) => (asks.push([(Date.now() - START) / S, o?.fresh === true]), answer()) }, { revoked: (t) => t === bad });
+      s.open();
+      await pass(S);
+      asks.length = 0;
+      answer = reply;
+      bad = first;
+      s.server.revokeSockets();
+      return Object.assign(s, { asks, now: (f: () => string | null) => void (answer = f) });
+    }
+    const untimed = (): never => {
+      throw refusal({});
+    };
+
+    it.each<[string, () => string | null, unknown, string]>([
+      ["a new token", () => mint("ana", 900), "ana", "authenticated"],
+      ["no token", () => null, null, "unauthenticated"],
+    ])("lasting longer than a socket's seven tries: asked on, afresh, every 30 s, until it says %s", async (_, then, value, status) => {
+      const s = await revoked(untimed);
+      await pass(400 * S);
+      const at = s.asks.map(([t]) => t);
+      expect(s.asks.every(([, fresh]) => fresh)).toBe(true);
+      // No more in the first minute than the tries of the socket, and then at the pace of the last wait.
+      expect(at.filter((t) => t <= 64).length).toBeLessThanOrEqual(8);
+      const later = at.filter((t) => t > 64);
+      expect(later.length).toBeGreaterThanOrEqual(10);
+      expect(Math.min(...later.slice(1).map((t, i) => t - later[i]!))).toBeGreaterThanOrEqual(30);
+      s.now(then);
+      await pass(31 * S);
+      expect([s.value, s.auth.getSnapshot().status]).toEqual([value, status]);
+      const n = s.asks.length;
+      await pass(300 * S);
+      expect(s.asks.length).toBe(n);
+      s.c.close();
+    });
+
+    it("calls do not reach the source between two of its questions", async () => {
+      const s = await revoked(untimed);
+      await pass(100 * S);
+      const n = s.asks.length;
+      for (let i = 0; i < 60; i++) {
+        void s.c.query(me, {}).catch(() => undefined);
+        await pass(S);
+      }
+      expect(s.asks.length - n).toBeLessThanOrEqual(3);
+      s.c.close();
+    });
+
+    it("once, after a wait that had a time", async () => {
+      let n = 0;
+      const s = await revoked(() => (++n === 1 ? limited(70)() : n === 2 ? untimed() : mint("ana", 900)));
+      await pass(80 * S);
+      expect([s.asks.length, s.asks.at(-1)![1], s.value, s.auth.getSnapshot().status]).toEqual([3, true, "ana", "authenticated"]);
+      s.c.close();
+    });
+  });
+
+  describe("another token that comes during the wait ends the need for a fresh one (#1167)", () => {
+    /**
+     * A plain question is under way (a renewal, or a socket of another shard) as the token is revoked and a fresh one, asked
+     * by the open socket or by a call over HTTP, fails: a 429 of 60 s, one without a time, or an outage. `first`: which of
+     * the two is answered first.
+     */
+    // (A call over HTTP waits for a renewal under way: it asks for no fresh one beside it.)
+    const pairs = [{ plain: "renewal", asker: "socket" }, { plain: "socket", asker: "socket" }, { plain: "socket", asker: "http" }] as const;
+    const cases = pairs.flatMap((p) => (["429", "token"] as const).map((first) => ({ ...p, first })));
+    async function race(plain: "renewal" | "socket", asker: "socket" | "http", first: "429" | "token", failure: Error, slowCall = false) {
+      const asks: boolean[] = [];
+      const held: Array<{ give: (t: string) => void; refuse: (e: Error) => void }> = [];
+      const old = mint("ana", 300);
+      let bad = "";
+      let release!: () => void;
+      const released = new Promise<void>((r) => (release = r));
+      let after: (() => string) | undefined = () => old;
+      const s = start(
+        () => null,
+        {
+          auth: (o) => {
+            asks.push(o?.fresh === true);
+            return after ? after() : new Promise((give, refuse) => held.push({ give, refuse }));
+          },
+          fetch: async (url, init) => {
+            const res = await s.server.fetch(url, init);
+            if (slowCall) await released;
+            return res;
+          },
+        },
+        { revoked: (t) => t === bad },
+      );
+      s.open();
+      await pass(S);
+      asks.length = 0;
+      after = undefined;
+      if (plain === "renewal") await pass(270 * S);
+      else s.c.subscribe(me, {}, { shard: "org:other" }, () => {});
+      await pass(10);
+      bad = old;
+      if (asker === "socket") s.server.revokeSockets(SHARD);
+      const call = slowCall ? s.c.query(me, {}, { transport: "http" }).catch((e: EmberError) => e.code) : undefined;
+      if (asker === "http") void s.c.query(me, {}, { transport: "http" }).catch(() => undefined);
+      await pass(10);
+      expect(asks).toEqual([false, true]);
+      const good = mint("ana", 900);
+      const answers = [() => held[1]!.refuse(failure), () => held[0]!.give(good)];
+      for (const f of first === "429" ? answers : answers.reverse()) {
+        f();
+        await pass(10);
+      }
+      // From now on it is down.
+      after = () => {
+        throw new Error("503");
+      };
+      const token = () => s.server.open(SHARD)[0]!.sent.flatMap((m) => (m !== "ping" && (m.t === "hello" || m.t === "auth") ? [m.token] : [])).at(-1);
+      return Object.assign(s, { asks, good, token, call, release });
+    }
+
+    it.each(cases)("plain: $plain, fresh: $asker, first the $first", async ({ plain, asker, first }) => {
+      const s = await race(plain, asker, first, refusal({ "x-retry-after": "60" }));
+      await pass(65 * S);
+      // Who asked goes on with it, and what the source is asked after the wait is a plain question.
+      if (asker === "socket") expect(s.token()).toBe(s.good);
+      expect(s.asks.slice(2)).toEqual([false]);
+      expect([s.value, s.auth.getSnapshot()]).toEqual(["ana", { status: "authenticated", refreshing: false }]);
+      s.c.close();
+    });
+
+    it("a call over HTTP whose refusal arrives after it is sent again with it, and asks for none", async () => {
+      const s = await race("socket", "socket", "429", refusal({ "x-retry-after": "60" }), true);
+      s.release();
+      expect(await s.call).toBe("ana");
+      await pass(65 * S);
+      expect(s.asks.slice(2)).toEqual([false]);
+      s.c.close();
+    });
+
+    it.each([["a 429 without a time", () => refusal({})], ["an outage", () => new Error("503")]])("it came first, and the fresh question fails with %s: the socket takes it", async (_, failure) => {
+      const s = await race("socket", "socket", "token", failure());
+      await pass(200 * S);
+      expect([s.token() === s.good, s.auth.getSnapshot()]).toEqual([true, { status: "authenticated", refreshing: false }]);
+      expect(s.asks).toEqual([false, true]);
+      s.c.close();
     });
   });
 

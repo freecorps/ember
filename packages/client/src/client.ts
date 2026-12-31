@@ -1053,7 +1053,7 @@ export class EmberClient {
   private refreshMisses = 0;
   /**
    * The token source was rate limited, and is not called before `until`: whoever asks meanwhile gets that `error`. `fresh`:
-   * so was a question of that kind, or it was turned away since.
+   * so was a question of that kind, or it was turned away since, and no other token than the refused one has come.
    */
   private limited: { until: number; ms: number; error: unknown; fresh: boolean } | undefined;
   /** The page is hidden (the app in the background), and a retry of the source waits for it to be back, or the network. */
@@ -1664,18 +1664,20 @@ export class EmberClient {
 
   /**
    * The fetcher's token, one fetch in flight at a time. `fresh` (a refusal as revoked) never joins a plain fetch in
-   * flight (it may answer a token from before the revocation); a plain fetch joins either.
+   * flight (it may answer a token from before the revocation); a plain fetch joins either. `refused`: the token that a
+   * fresh one is asked in place of.
    */
-  private fetchToken(fresh = false): Promise<string | null> {
+  private fetchToken(fresh = false, refused = this.token): Promise<string | null> {
     if (!this.authFetcher) {
       // A request goes out anonymously: signing in later is an identity change.
       this.answeredAs ??= "anon";
       return Promise.resolve(null);
     }
     if (this.tokenInFlight && (!fresh || this.tokenInFlightFresh)) return this.tokenInFlight;
-    // Rate limited: it is not asked before the time it said. What it gave last holds meanwhile (null too: signed out).
+    // Rate limited: it is not asked before the time it said. What it gave last holds meanwhile (null too: signed out), also
+    // in place of an older one that was refused.
     const waits = this.sourceWait() > 0;
-    if (waits && !fresh && this.holds()) return Promise.resolve(this.token);
+    if (waits && (!fresh || this.token !== refused) && this.holds()) return Promise.resolve(this.token);
     if (waits) this.limited!.fresh ||= fresh;
     else {
       // The question that had no answer is asked again as it was: a source that keeps its token gives the revoked one to a
@@ -1707,8 +1709,12 @@ export class EmberClient {
           if (!this.tokenKnown) this.sourceAnswered(t);
           // (Another token that does not say who it is: taken for a renewal, as `sendAuth` does.)
           else if (this.token && ownerKey(this.token) !== ownerKey(t) && !(opaque(this.token) && opaque(t))) this.dropOthers(t);
+          if (changed) {
+            this.refreshMisses = 0;
+            // (Not the one that a fresh token was wanted in place of. Refused too, it is asked for afresh again.)
+            if (this.limited) this.limited.fresh = false;
+          }
           // A refresh was due (or overdue) and the fetcher had nothing newer: back off before asking again.
-          if (changed) this.refreshMisses = 0;
           else if (t && this.refreshDue(t)) this.refreshMisses++;
           this.renewing = false;
           this.token = t;
@@ -1741,7 +1747,7 @@ export class EmberClient {
         }
         return t;
       } catch (e) {
-        if (gen === this.authGen && !waits) this.limit(e, fresh);
+        if (gen === this.authGen && !waits) this.limit(e, fresh && this.token === refused);
         if (gen === this.authGen && !this.tokenKnown) {
           this.tokenError = e instanceof Error ? e : new Error(String(e));
           queueMicrotask(() => this.emitClaims());
@@ -2112,13 +2118,21 @@ export class EmberClient {
   }
 
   private refreshBackoff(): number {
-    return Math.max(this.sourceWait(), this.refreshMisses > 0 ? Math.min(REFRESH_BACKOFF_MAX_MS, 1_000 * 2 ** this.refreshMisses) : 0);
+    return Math.max(this.sourceWait(), this.refreshMisses > 0 ? this.missDelay() : 0);
   }
 
-  /** What the source failed with may ask for a wait. (Of two questions that overlapped, the longest one stands.) */
+  private missDelay(): number {
+    return Math.min(REFRESH_BACKOFF_MAX_MS, 1_000 * 2 ** this.refreshMisses);
+  }
+
+  /**
+   * What the source failed with may ask for a wait. (Of two questions that overlapped, the longest one stands.) One that
+   * names no time, for a revoked token: the backoff's, since nothing else would ask again before that token is to be
+   * renewed once the sockets have given up (`revokedDelay`).
+   */
   private limit(error: unknown, fresh: boolean): void {
     // (Whole ms, as timers and the clock are: "10.0005" seconds would end after a timer for them.)
-    const ms = isRateLimited(error) ? Math.min(MAX_SOURCE_WAIT_MS, Math.ceil(Number(error.data?.retryAfterMs))) : 0;
+    const ms = isRateLimited(error) ? Math.min(MAX_SOURCE_WAIT_MS, Math.ceil(Number(error.data?.retryAfterMs ?? (fresh ? this.missDelay() : 0)))) : 0;
     const left = this.sourceWait();
     fresh ||= left > 0 && this.limited!.fresh;
     if (ms > left) this.limited = { until: Date.now() + ms, ms, error, fresh };
@@ -2545,13 +2559,16 @@ export class EmberClient {
     const { authGen } = this;
     const ask = async (): Promise<ReauthOutcome> => {
       try {
-        await this.fetchToken(fresh);
+        await this.fetchToken(fresh, conn.lastToken);
       } catch (e) {
         if (authGen !== this.authGen) return "sent";
-        this.report(new EmberError("auth_failed", `auth refresh failed: ${(e as Error).message}`), { shard: conn.shard });
-        if (gen !== conn.gen) return "gone";
-        if (!quiet) this.refusedOn(conn);
-        return "failed";
+        // (Another question brought one since: this socket has not got it yet.)
+        if (!this.token || this.token === conn.lastToken || !this.holds()) {
+          this.report(new EmberError("auth_failed", `auth refresh failed: ${(e as Error).message}`), { shard: conn.shard });
+          if (gen !== conn.gen) return "gone";
+          if (!quiet) this.refusedOn(conn);
+          return "failed";
+        }
       }
       if (gen !== conn.gen || !conn.ready) return "gone";
       // The answer of a source replaced since is nobody's here (and says nothing of the token in use).
@@ -3746,17 +3763,17 @@ export class EmberClient {
         if (revoked && tries === 1) {
           // Refused as revoked again: the Auth DO's clock may not have passed the revocation by a second yet.
           await this.revokedWait();
-          fresh = this.closed ? null : await this.fetchToken(true).catch(() => null);
+          fresh = this.closed ? null : await this.fetchToken(true, token).catch(() => null);
         } else if (revoked) {
           // Fresh every time: a token another call renewed meanwhile may be a plain one, from before the revocation
           // (fresh fetches in flight are shared all the same). One exception: the current token is the answer of a
           // fresh fetch started after this call was sent (calls refused after it settled share it, not one fetch each).
           const sharedFresh = this.tokenKnown && this.freshApplied > sentAt && this.tokenApplied === this.freshApplied && this.token && this.token !== token ? this.token : null;
-          fresh = sharedFresh ?? (await this.fetchToken(true).catch(() => null));
+          fresh = sharedFresh ?? (await this.fetchToken(true, token).catch(() => null));
           if (fresh === token && gen === this.authGen) {
             // The fetcher had nothing newer yet: the delayed fresh fetch still comes (the last try).
             await this.revokedWait();
-            fresh = this.closed ? null : await this.fetchToken(true).catch(() => null);
+            fresh = this.closed ? null : await this.fetchToken(true, token).catch(() => null);
             tries++;
           }
         } else {

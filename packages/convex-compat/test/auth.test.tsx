@@ -330,6 +330,84 @@ describe("setAuth", () => {
     await client.close();
   });
 
+  test.each(["good", "gone"])("a 429 that names no time and lasts for minutes: the session that is %s is known to be soon after it (#1167)", async (session) => {
+    vi.useFakeTimers({ now: 1e12 });
+    const s = server();
+    const { client } = makeClient(s);
+    const heard: boolean[] = [];
+    const at = () => (Date.now() - 1e12) / 1000;
+    client.setAuth(
+      async ({ forceRefreshToken }) => {
+        if (!forceRefreshToken) return jwt("ana", 1e9 + 900);
+        if (at() < 200) throw rateLimited(new Response(null, { status: 429 }));
+        return session === "good" ? jwt("ana", 1e9 + 1000, 1) : null;
+      },
+      (is) => void heard.push(is),
+    );
+    const watch = client.watchQuery(api.me);
+    watch.onUpdate(() => {});
+    await vi.advanceTimersByTimeAsync(1_000);
+    s.revokeSockets(HOME);
+    await vi.advanceTimersByTimeAsync(198_000);
+    expect(heard).toEqual([true]);
+    await vi.advanceTimersByTimeAsync(32_000);
+    expect(seen(s).at(-1)).toBe(session === "good" ? jwt("ana", 1e9 + 1000, 1) : null);
+    expect([watch.localQueryResult(), heard]).toEqual(session === "good" ? ["ana", [true]] : [null, [true, false]]);
+    await client.close();
+  });
+
+  test("a renewal under way brings a good token during the wait: a 503 after it signs nobody out (#1167)", async () => {
+    vi.useFakeTimers({ now: 1e12 });
+    const s = server();
+    const { client } = makeClient(s, { authRefreshTokenLeewaySeconds: 20 });
+    const onChange = vi.fn();
+    const at = () => (Date.now() - 1e12) / 1000;
+    let renew!: (t: string) => void;
+    let forced = 0;
+    client.setAuth(async ({ forceRefreshToken }) => {
+      if (!forceRefreshToken) return jwt("ana", 1e9 + 100);
+      if (++forced === 1) return new Promise<string>((r) => (renew = r));
+      if (forced === 2) throw rateLimited(new Response(null, { status: 429, headers: { "x-retry-after": "60" } }));
+      throw new Error("503");
+    }, onChange);
+    const watch = client.watchQuery(api.me);
+    watch.onUpdate(() => {});
+    await vi.advanceTimersByTimeAsync(81_000);
+    expect(forced).toBe(1);
+    s.revokeSockets(HOME);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(forced).toBe(2);
+    renew(jwt("ana", 1e9 + 900, 1));
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(at()).toBeLessThan(900);
+    expect(seen(s).at(-1)).toBe(jwt("ana", 1e9 + 900, 1));
+    expect([watch.localQueryResult(), calls(onChange)]).toEqual(["ana", [true]]);
+    await client.close();
+  });
+
+  test("the device's clock set back during the wait: the revoked token is not given again (#1167)", async () => {
+    vi.useFakeTimers({ now: 1e12 });
+    const s = server();
+    const { client } = makeClient(s);
+    const onChange = vi.fn();
+    let forced = 0;
+    client.setAuth(async ({ forceRefreshToken }) => {
+      if (!forceRefreshToken) return jwt("ana", 1e9 + 900);
+      if (++forced === 1) throw rateLimited(new Response(null, { status: 429, headers: { "x-retry-after": "20" } }));
+      return jwt("ana", 1e9 + 900, 1);
+    }, onChange);
+    const watch = client.watchQuery(api.me);
+    watch.onUpdate(() => {});
+    await vi.advanceTimersByTimeAsync(1_000);
+    s.revokeSockets(HOME);
+    await vi.advanceTimersByTimeAsync(5_000);
+    vi.setSystemTime(Date.now() - 1_800_000);
+    await vi.advanceTimersByTimeAsync(70_000);
+    expect([forced, seen(s).at(-1)]).toEqual([2, jwt("ana", 1e9 + 900, 1)]);
+    expect([watch.localQueryResult(), calls(onChange)]).toEqual(["ana", [true]]);
+    await client.close();
+  });
+
   test("no token at all: told false once", async () => {
     const s = server();
     const { client } = makeClient(s);

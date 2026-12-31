@@ -259,7 +259,8 @@ export class ConvexReactClient {
       const before = held;
       if (opts?.fresh) {
         const now = Date.now();
-        if (before && now - forcedAt < JUST_FORCED_MS) return before;
+        // (The device's clock may have been set back since.)
+        if (before && now >= forcedAt && now - forcedAt < JUST_FORCED_MS) return before;
         // Refused, but not before it was accepted: it was good, and has been revoked or has expired since.
         forced = before && before === this.calls.lastAccepted ? 1 : forced + 1;
         forcedAt = now;
