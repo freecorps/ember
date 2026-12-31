@@ -109,8 +109,9 @@ Common options: `schema`, `queries` (functions that run locally, by name), `sync
   the file of a shard stays (a mutation waits for the shard, or nothing can delete the file), `clear()` also writes it
   anew, and the main database each time, so that the text of the deleted rows and of the mutations already sent is not in
   their bytes. The rows of a table that is no longer in your schema go too; a table that Ember did not make in such a file
-  is left alone. What somebody who has the files can still read: the mutations that wait, and what one leaves that is sent
-  after the `clear()`; that text when the disk was full or another connection had the file open (the next `clear()` tries
+  is left alone, and where it has no `INTEGER PRIMARY KEY` the file is not written anew, since that would give its rows other
+  rowids: keep tables of your own in a file of their own. What somebody who has the files can still read: the mutations that wait, and what one leaves that is sent
+  after the `clear()`; that text in a file with such a table of yours, or when the disk (or the OPFS pool) was full or another connection had the file open (the next `clear()` tries
   again); rows of a table that left your schema before 0.12.0, which keeps note of it, where the file stays; the client's id and
   the last user's; and what the file system or the flash keeps of a deleted file. TinyBase: `clear()` leaves the tables
   that your schema no longer names, since those may be your own. Another tab that is open and does

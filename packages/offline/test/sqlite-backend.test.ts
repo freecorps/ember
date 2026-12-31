@@ -282,13 +282,14 @@ describe("empty shard databases go; new ones vacuum incrementally", () => {
     await s.load();
     const be = (s as unknown as { backend: SqliteBackend }).backend;
     const known = (be as unknown as { known: Map<string, string> }).known;
-    for (const step of [/DELETE FROM "_ember_local_shards"/, /SELECT 1 FROM "_ember_local_log"/]) {
+    // (Its file goes first. Where the list keeps the shard then, its next use makes a new file.)
+    for (const [step, gone] of [[/SELECT 1 FROM "_ember_local_log"/, 0], [/DELETE FROM "_ember_local_shards"/, 1]] as const) {
       await s.applyPatch(upd("org:1", list));
       breakAt = step;
       // The drop commits; the cleanup after it fails: the commit still succeeds.
       await expect(s.clear()).resolves.toBeUndefined();
       breakAt = null;
-      expect(removed).toEqual([]);
+      expect(removed).toHaveLength(gone);
       expect(known.has("org:1")).toBe(true);
       expect((await s.runQueryLocally(req("org:1")))!.value).toEqual([]);
     }
@@ -296,8 +297,45 @@ describe("empty shard databases go; new ones vacuum incrementally", () => {
     await s.applyPatch(upd("org:1", list, 2));
     expect((await s.runQueryLocally(req("org:1")))!.value).toEqual(list);
     await s.clear();
-    expect(removed).toHaveLength(1);
+    expect(removed).toHaveLength(2);
     expect(known.has("org:1")).toBe(false);
+    await s.close();
+  });
+
+  it.each(["WAL", "DELETE"])("a file that cannot be deleted while another connection writes to the main database: the next clear() finds it (#1169, %s)", async (journal) => {
+    const dir = tmp();
+    const srv = engineServer();
+    srv.m("messages:send", { channel: "a", body: "firstsecret" });
+    let stuck = true;
+    const remove = (n: string) => {
+      if (stuck) throw new Error("EPERM");
+      for (const x of ["", ...SQLITE_COMPANIONS]) rmSync(join(dir, `${n}.db${x}`), { force: true });
+    };
+    const open = (n: string) => {
+      const d = createNodeSqliteDriver(join(dir, `${n}.db`));
+      d.exec(`PRAGMA journal_mode = ${journal}`);
+      return d;
+    };
+    const s = sqliteStorage({ schema, queries: offlineQueries, name: "m", open, remove, maxQueries: 1 });
+    await s.load();
+    const told = () => readdirSync(dir).filter((f) => readFileSync(join(dir, f)).includes("firstsecret"));
+    const other = createNodeSqliteDriver(join(dir, "m.db"));
+    await s.applyPatch(upd("org:1", srv.q("messages:list", { channel: "a" })));
+    other.exec("BEGIN IMMEDIATE");
+    await s.clear();
+    other.exec("ROLLBACK");
+    await s.clear();
+    expect(told()).toEqual([]);
+    // An eviction does not write the file anew, but the shard stays on the list as well.
+    await s.applyPatch(upd("org:1", srv.q("messages:list", { channel: "a" }), 2));
+    await s.applyPatch(upd("org:2", [], 1));
+    expect(told()).not.toEqual([]);
+    expect((await s.runQueryLocally(req("org:1")))?.value ?? []).toEqual([]);
+    stuck = false;
+    await s.clear();
+    expect(told()).toEqual([]);
+    expect(files(dir)).toEqual(["m.db"]);
+    other.close?.();
     await s.close();
   });
 
@@ -772,8 +810,8 @@ describe("empty shard databases go; new ones vacuum incrementally", () => {
         const old = await make(before);
         await old.applyPatch(values());
         const file = shard();
-        file.exec(`CREATE TABLE "mine" ("text" TEXT)`);
-        file.exec(`INSERT INTO "mine" VALUES ('kept')`);
+        file.exec(`CREATE TABLE "mine" ("n" INTEGER PRIMARY KEY, "text" TEXT)`);
+        file.exec(`INSERT INTO "mine" ("text") VALUES ('kept')`);
         file.close?.();
         const after = defineSchema({ tables: { messages: messages(), later: defineTable({ note: v.string() }) } });
         const s = await make(after);
@@ -802,13 +840,104 @@ describe("empty shard databases go; new ones vacuum incrementally", () => {
         const old = await make(before);
         await old.applyPatch(values());
         await old.close();
-        const s = await make(defineSchema({ tables: { messages: messages().aggregate("per_channel", { by: ["channel"], max: ["_creationTime"] }), drafts: drafts() } }));
+        const later = defineSchema({ tables: { messages: messages().aggregate("per_channel", { by: ["channel"], max: ["body"] }), drafts: drafts() } });
+        const s = await make(later);
         // (Its first use migrates the shard, and fills the aggregate.)
         await s.runQueryLocally(req("org:1"));
         await s.clear();
         expect(told()).toEqual([]);
         await s.close();
       });
+
+      it("of the groups that a newer version stored, where an older one that is open still clears", async () => {
+        const { make, told } = folder(journal);
+        const old = await make(before);
+        await old.applyPatch(values());
+        const s = await make(defineSchema({ tables: { messages: messages().aggregate("per_channel", { by: ["channel"], max: ["body"] }), drafts: drafts() } }));
+        await s.runQueryLocally(req("org:1"));
+        await old.clear();
+        expect(told()).toEqual([]);
+        await old.close();
+        await s.close();
+      });
+    });
+
+    it("a table that the app made under the name of one that left the schema keeps its rows", async () => {
+      const { make, shard } = folder("WAL");
+      const old = await make(before);
+      await old.applyPatch(values());
+      await old.close();
+      const after = defineSchema({ tables: { messages: messages() } });
+      const s = await make(after);
+      await s.runQueryLocally(req("org:1"));
+      const file = shard();
+      file.exec(`DROP TABLE "drafts__search_note"`);
+      file.exec(`DROP TABLE "drafts"`);
+      file.exec(`CREATE TABLE "drafts" ("mine" TEXT)`);
+      file.exec(`INSERT INTO "drafts" VALUES ('kept')`);
+      await s.clear();
+      expect(file.exec(`SELECT "mine" FROM "drafts"`).rows).toEqual([{ mine: "kept" }]);
+      file.close?.();
+      await s.close();
+    });
+
+    // `VACUUM` gives the rows of a table without an INTEGER PRIMARY KEY other rowids, and an index of the app points at those.
+    it.each([
+      ["the main database", (dir: string) => join(dir, "m.db")],
+      ["a shard's", (dir: string) => join(dir, files(dir).find((f) => f !== "m.db")!)],
+    ] as const)("the app's own full-text index in the file of %s finds what it found, and has no row that it left out", async (_, path) => {
+      const { make, told, dir } = folder("WAL");
+      const s = await make(before);
+      await s.applyPatch(values());
+      const app = createNodeSqliteDriver(path(dir));
+      app.exec(`CREATE TABLE "notes" ("t" TEXT)`);
+      app.exec(`CREATE VIRTUAL TABLE "notes_fts" USING fts5("t", content='notes', content_rowid='rowid')`);
+      for (const [i, t] of ["one", "two", "three", "hidden"].entries()) {
+        app.exec(`INSERT INTO "notes" ("rowid", "t") VALUES (?, ?)`, i + 1, t);
+        if (t !== "hidden") app.exec(`INSERT INTO "notes_fts" ("rowid", "t") VALUES (?, ?)`, i + 1, t);
+      }
+      app.exec(`INSERT INTO "notes_fts" ("notes_fts", "rowid", "t") VALUES ('delete', 1, 'one')`);
+      app.exec(`DELETE FROM "notes" WHERE "rowid" = 1`);
+      await s.clear();
+      await s.clear();
+      const find = (word: string) => app.exec(`SELECT "t" FROM "notes_fts" WHERE "notes_fts" MATCH ?`, word).rows.map((r) => r.t);
+      expect(["one", "two", "three", "hidden"].map(find)).toEqual([[], ["two"], ["three"], []]);
+      expect((await s.runQueryLocally(req("org:1")))?.value ?? []).toEqual([]);
+      if (path(dir).endsWith("m.db")) expect(told()).toEqual([]);
+      app.close?.();
+      await s.close();
+    });
+
+    it("another connection that has the main database is waited for once, not at each statement", async () => {
+      const dir = tmp();
+      const tried: string[] = [];
+      let held = false;
+      const s = sqliteStorage({
+        schema,
+        queries: offlineQueries,
+        name: "m",
+        open: (n) => {
+          const d = createNodeSqliteDriver(join(dir, `${n}.db`));
+          return {
+            exec: (sql, ...p) => {
+              if (held && !/^(SELECT|PRAGMA journal_mode$)/.test(sql)) {
+                tried.push(sql);
+                throw new Error("database is locked");
+              }
+              return d.exec(sql, ...p);
+            },
+            transaction: (f) => d.transaction(f),
+            close: () => d.close?.(),
+          };
+        },
+      });
+      await s.load();
+      held = true;
+      await s.clear();
+      // (The second gives the journal its own mode back.)
+      expect(tried).toEqual(["PRAGMA journal_mode = TRUNCATE", "PRAGMA journal_mode = delete"]);
+      held = false;
+      await s.close();
     });
 
     it("a main database that another connection writes to: clear() works, and the next one takes the rest", async () => {

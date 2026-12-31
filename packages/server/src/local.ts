@@ -416,13 +416,22 @@ export function wipeLocalDatabase(driver: SqlDriver): void {
 /**
  * Deletes every row that Ember stored in a database of `prepareLocalDatabase`, in the caller's transaction: also of the tables that left
  * the schema, of those that only a newer version of the app has (another tab), and the groups that a backfill put in an aggregate's
- * tables. The tables stay: another connection may use them. One that no schema of this database named is not Ember's, and is left alone.
+ * tables. The tables stay: another connection may use them. One that no schema of this database named is not Ember's, and is left alone,
+ * as is one with such a name and other columns: the app may have put its own where Ember's was.
  */
 export function emptyLocalDatabase(driver: SqlDriver, schema: LocalSchema): void {
-  const there = new Set(driver.exec(`SELECT name FROM sqlite_master WHERE type = 'table'`).rows.map((r) => String(r.name)));
-  for (const [table, t] of Object.entries({ ...tablesEverIn(driver), ...schema.manifest.tables })) {
-    const groups = aggregatesOf(t).flatMap((a) => [aggregateTable(table, a.name), `${aggregateTable(table, a.name)}__mm`]);
-    for (const n of [table, ...groups]) if (there.has(n)) driver.exec(`DELETE FROM ${q(n)}`);
+  const empty = (name: string, ...columns: string[]) => {
+    const has = new Set(driver.exec(`SELECT name FROM pragma_table_info(?)`, name).rows.map((r) => String(r.name)));
+    if (columns.every((c) => has.has(c))) driver.exec(`DELETE FROM ${q(name)}`);
+  };
+  // (Both lists, and not one over the other: each version of a table may have aggregates that the other one does not name.)
+  for (const [table, t] of [...Object.entries(tablesEverIn(driver)), ...Object.entries(schema.manifest.tables)]) {
+    empty(table, "_rowid", "_id", "_creationTime");
+    for (const a of aggregatesOf(t)) {
+      const groups = aggregateTable(table, a.name);
+      empty(groups, "key", "count", "v");
+      empty(`${groups}__mm`, "key", "n");
+    }
   }
 }
 
