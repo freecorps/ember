@@ -127,6 +127,15 @@ describe("Better Auth rate limiting, deployed defaults (#285)", () => {
     expect(await fourSignIns("rl", email, () => ({ "cf-connecting-ip": one }))).toEqual([200, 200, 200, 429]);
   });
 
+  it("a route with a path parameter has one bucket: distinct values from one IP write one row, and are refused past the route's max (#291)", async () => {
+    const one = ip();
+    const statuses: number[] = [];
+    // Better Auth's default on such a route: 100 per 10 s. A run of requests with no such gap never starts over.
+    for (let n = 0; n < 105; n++) statuses.push((await new Client().req(`/api/auth/callback/p${n}`, { headers: { "x-auth": "rl", "cf-connecting-ip": one } })).status);
+    expect(statuses.map((s) => s === 429)).toEqual(Array.from({ length: 105 }, (_, n) => n >= 100));
+    expect((await rows("rl")).filter((r) => r.key.startsWith(`${one}|`))).toEqual([{ key: `${one}|/callback/:id 100/10s`, count: 100 }]);
+  });
+
   it("the generated Worker's form (emberAuthLazy) gets the same default", async () => {
     expect((await options("rl-lazy")).rateLimit).toMatchObject({ enabled: true, storage: "database" });
     const email = `rl-lazy-${rnd()}@x.test`;
@@ -255,6 +264,12 @@ describe("rate-limit check before password hashing (#288)", () => {
     expect(rlAuth.workerStats().workerHashes - w0.workerHashes).toBe(0);
     expect((await rlAuth.stub().stats()).localHashes - d0.localHashes).toBe(0);
     expect((await rows("rl")).find((x) => x.key === `${attacker}|/sign-up/email`)).toEqual({ key: `${attacker}|/sign-up/email`, count: 3 });
+  });
+
+  it("the object says whether its limiter is on: the Worker's build cannot know (#454)", async () => {
+    const asked = { url: `https://app.test/api/auth/sign-up/email`, method: "POST", headers: [["cf-connecting-ip", ip()]] as [string, string][] };
+    const says = async (which: Which) => (stub(which) as unknown as ReturnType<typeof rlAuth.stub>).rateLimitCheck(asked);
+    expect([await says("rl"), await says("rl-local")]).toEqual([null, false]);
   });
 
   it("refused change-password (429) skips BOTH newPassword hash and currentPassword verify with 1 DO RPC", async () => {

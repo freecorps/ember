@@ -580,8 +580,13 @@ export function queryShard(q: { sessionId: string } | { token: string } | { head
   return routeShard({ route: "/get-session", headers: new Headers(q.headers), project: o.project, n: o.n, apiKeyHeader: o.apiKeyHeader ?? null });
 }
 
-/** The request header the Worker names the shard it routed to (§2.1): the shard refuses another index. */
+/**
+ * The request headers that carried `AuthRouteOptions`' `shard`, `activeOrg` and `routeKey` until #436. Nothing sends or
+ * reads them now: one that is there is a client's, and both entry points and the Auth DO strip it (`withoutRoutingHeaders`).
+ */
 export const ROUTED_SHARD_HEADER = "x-ember-auth-shard";
+export const ACTIVE_ORG_HEADER = "x-ember-auth-active-org";
+export const ROUTE_KEY_HEADER = "x-ember-auth-route-key";
 
 /** The error code of a request that reached a shard other than the one its route names (§2.1, §15 row 24). */
 export const AUTH_MISROUTED = "AuthMisrouted";
@@ -610,12 +615,6 @@ export function listTooDeep(message: string): Error {
 export const failureStatus = (f: Error): number => (f.name === AUTH_LIST_TOO_DEEP ? 400 : 500);
 
 /**
- * #217 c5b3 (§3.1 step 4.3): the Worker routed an organization request by the session's active organization (the
- * `auth_org` cookie, else the session), so the shard reached checks it and may answer the one redirect to its shard.
- * Set or removed by the Worker on every routed request, never a client's; absent on the redirect's re-send.
- */
-export const ACTIVE_ORG_HEADER = "x-ember-auth-active-org";
-/**
  * #217 c5b3: the shard of the session's active organization, as the DO knows it after a request (empty: none), which
  * the Worker turns into the `auth_org` cookie and never forwards. Internal.
  */
@@ -623,15 +622,10 @@ export const ORG_SHARD_HEADER = "x-ember-auth-org";
 
 /** The DO's answer naming the shard a keyed request belongs to (§3): the Worker re-sends there, once. Internal. */
 export const ROUTE_REDIRECT_HEADER = "x-ember-auth-route";
-/**
- * The directory key the Worker routed a keyed request by (`kind:key`, the key URI-encoded), for that shard's redirect
- * check (§3). Set or removed by the Worker on every routed request, never a client's.
- */
-export const ROUTE_KEY_HEADER = "x-ember-auth-route-key";
 
 /**
- * A client's request without the internal routing headers (§2.1, §3): both entry points strip them first, before any
- * branch, so no path forwards a client's (review A-1). The request itself when it carries neither.
+ * A request without the routing headers (§2.1, §3): both entry points strip a client's first, before any branch, so no
+ * path forwards one (review A-1), and an Auth shard strips what still reaches it. The request itself when it has none.
  */
 export function withoutRoutingHeaders(request: Request): Request {
   if (!request.headers.has(ROUTED_SHARD_HEADER) && !request.headers.has(ROUTE_KEY_HEADER) && !request.headers.has(ACTIVE_ORG_HEADER)) return request;
@@ -659,33 +653,19 @@ export function noRouteRedirect(res: Response): Response {
   return Response.json({ code: AUTH_ROUTE_LOOP, message: `${AUTH_ROUTE_LOOP}: an internal redirect is never forwarded` }, { status: 500 });
 }
 
-/** The directory kinds the Worker names in `x-ember-auth-route-key` (`shards/route.ts` `routeRequest`). */
+/** The directory kinds the Worker names in `AuthRouteOptions.routeKey` (`shards/route.ts` `routeRequest`). */
 const ROUTE_KEY_KINDS = new Set(["email", "username", "phone", "slug", "ssoProvider", "stripeCustomer"]);
 
-/** `x-ember-auth-route-key`'s `kind:key`, or null when it is malformed (no kind the Worker names, an empty key, a bad escape). */
-export function parseRouteKey(header: string): { kind: string; key: string } | null {
-  const sep = header.indexOf(":");
-  if (sep <= 0 || !ROUTE_KEY_KINDS.has(header.slice(0, sep))) return null;
+/** A `routeKey`'s `kind:key`, or null when it is malformed (no kind the Worker names, an empty key, a bad escape). */
+export function parseRouteKey(routeKey: string): { kind: string; key: string } | null {
+  const sep = routeKey.indexOf(":");
+  if (sep <= 0 || !ROUTE_KEY_KINDS.has(routeKey.slice(0, sep))) return null;
   try {
-    const key = decodeURIComponent(header.slice(sep + 1));
-    return key ? { kind: header.slice(0, sep), key } : null;
+    const key = decodeURIComponent(routeKey.slice(sep + 1));
+    return key ? { kind: routeKey.slice(0, sep), key } : null;
   } catch {
     return null;
   }
-}
-
-/**
- * `request` naming the Auth shard it is routed to (§2.1) and the directory key it was routed by, or none: the routing
- * headers a client sent are replaced or removed, never kept (gotcha 23). Every send to a shard at N > 1 goes through it.
- */
-export function withRoutedShard(request: Request, shard: number, dirKey?: string, activeOrg?: true): Request {
-  const headers = new Headers(request.headers);
-  headers.set(ROUTED_SHARD_HEADER, String(shard));
-  if (dirKey === undefined) headers.delete(ROUTE_KEY_HEADER);
-  else headers.set(ROUTE_KEY_HEADER, dirKey);
-  if (activeOrg) headers.set(ACTIVE_ORG_HEADER, "1");
-  else headers.delete(ACTIVE_ORG_HEADER);
-  return new Request(request, { headers });
 }
 
 /** The routes whose JSON bodies carry pre-reservation keys (`shards/reservations.ts` `bodyKeys`). */
@@ -703,17 +683,21 @@ export interface AuthRouteBodyFields {
  * Auth DO never has to rebuild the `Headers` and `Request` to strip them.
  */
 export interface AuthRouteOptions {
-  /** The shard index the Worker routed this request to (replaces `x-ember-auth-shard`). */
+  /** The shard index the Worker routed this request to: the shard refuses another index. */
   shard: number;
-  /** The directory key (`kind:key`, URI-encoded) the Worker routed by (replaces `x-ember-auth-route-key`). */
+  /** The directory key the Worker routed a keyed request by (`kind:key`, the key URI-encoded), for that shard's redirect check. */
   routeKey?: string;
-  /** Whether the Worker routed by active organization (replaces `x-ember-auth-active-org`). */
+  /**
+   * #217 c5b3 (§3.1 step 4.3): the Worker routed an organization request by the session's active organization (the
+   * `auth_org` cookie, else the session), so the shard reached checks it and may answer the one redirect to its shard.
+   * Absent on the redirect's re-send.
+   */
   activeOrg?: true;
   /** Raw pre-reservation fields already parsed from the buffered JSON body (replaces `request.clone().json()` on the DO). */
   bodyFields?: AuthRouteBodyFields;
 }
 
-/** The error code of a malformed `x-ember-auth-route-key` (400): refused before anything runs. */
+/** The error code of a malformed `routeKey` (400): refused before anything runs. */
 export const AUTH_BAD_ROUTE_KEY = "AuthBadRouteKey";
 
 /** The error code of a routed body over Better Auth's 1 MiB limit (413): refused before the Worker buffers more. */

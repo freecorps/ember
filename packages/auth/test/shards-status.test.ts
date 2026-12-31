@@ -24,7 +24,7 @@ const count = (k: number, table: string) =>
 async function signUpOn(k: number) {
   const request = new Request(`${ORIGIN}/api/auth/sign-up/email`, {
     method: "POST",
-    headers: { "content-type": "application/json", origin: ORIGIN, "x-ember-auth-shard": String(k) },
+    headers: { "content-type": "application/json", origin: ORIGIN },
     body: JSON.stringify({ email: `${rnd()}@status.test`, password: "password-123456", name: "S" }),
   });
   const res = await shardStub(k).handle(request);

@@ -114,7 +114,7 @@ describe("EmberAuth.status at N = 4 writes nothing (§9)", () => {
     // One user per shard first (a sign-up writes): the window then reads rows, not empty tables.
     for (let k = 0; k < 4; k++) {
       const res = await stub(k).handle(
-        new Request(`${ORIGIN}/api/auth/sign-up/email`, { method: "POST", headers: { "content-type": "application/json", origin: ORIGIN, "x-ember-auth-shard": String(k) }, body: JSON.stringify({ email: `${rnd()}@list.test`, password: "password-123456", name: "L" }) }),
+        new Request(`${ORIGIN}/api/auth/sign-up/email`, { method: "POST", headers: { "content-type": "application/json", origin: ORIGIN }, body: JSON.stringify({ email: `${rnd()}@list.test`, password: "password-123456", name: "L" }) }),
       );
       expect(res.status).toBe(200);
     }

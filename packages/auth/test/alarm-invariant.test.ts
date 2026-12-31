@@ -93,7 +93,7 @@ const onShard = (k: number, path: string, body: unknown, token?: string) =>
     .handle(
       new Request(`${ORIGIN}/api/auth${path}`, {
         method: "POST",
-        headers: { "content-type": "application/json", origin: ORIGIN, "x-ember-auth-shard": String(k), ...(token ? { authorization: `Bearer ${token}` } : {}) },
+        headers: { "content-type": "application/json", origin: ORIGIN, ...(token ? { authorization: `Bearer ${token}` } : {}) },
         body: JSON.stringify(body),
       }),
     )

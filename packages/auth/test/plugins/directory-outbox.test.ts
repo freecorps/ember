@@ -122,7 +122,7 @@ it("a user change while the directory's alarm awaits keeps its re-arm, when the 
     const res = await stub(0).handle(
       new Request("http://localhost/api/auth/sign-up/email", {
         method: "POST",
-        headers: { "content-type": "application/json", origin: "http://localhost", "x-ember-auth-shard": "0" },
+        headers: { "content-type": "application/json", origin: "http://localhost" },
         body: JSON.stringify({ email, password: "password-123456", name: "Hook" }),
       }),
     );
