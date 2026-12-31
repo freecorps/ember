@@ -8,7 +8,7 @@ import { getEmberConfig } from "../src/config.ts";
 import type { AcceptAnswer } from "../src/accept.ts";
 import type { ColdHost } from "../src/cold.ts";
 import { cutTest } from "../src/cut-test.ts";
-import { createEmberWorker, REPLICA_APPLY_FN, type EmberConfig, type Shard } from "../src/index.ts";
+import { createEmberWorker, drainBroadcast, REPLICA_APPLY_FN, type EmberConfig, type Shard } from "../src/index.ts";
 import { forgetVerifiedInIsolate } from "../src/shard.ts";
 import { shardStub, sleep, SOON, soon } from "./helpers.ts";
 import { withoutNewer } from "./older-app.ts";
@@ -1026,6 +1026,19 @@ export const turns: Record<string, Turn> = {
   "a registration in global:main": {
     as: "global:main",
     run: (i) => i.registerShard(fresh("registered")),
+  },
+  "a delivery whose answer shows that global:main was restored": {
+    as: "global:main",
+    setup: async (i, s) => {
+      await i.registerShard(fresh("a-target"));
+      s.storage.sql.exec("UPDATE _ember_bcast_targets SET snapshot = 0");
+      await mutate(i, "global:main", "t:put", { table: "shared", doc: { v: 1 } });
+    },
+    run: (i) => drainBroadcast((i as unknown as { driver: Parameters<typeof drainBroadcast>[0] }).driver, i.cfg.schema.manifest, { deliver: async () => ({ seq: 9, applied: 0, skipped: 0 }) }),
+    pair: (d) => {
+      const seq = rowsOf(d, "sqlite_sequence").find((r) => r[0] === "_ember_bcast_log")?.[1] as number;
+      return rowsOf(d, "_ember_bcast_targets").some((r) => r[4] === 1) === seq > 9;
+    },
   },
   "a registration's ack and the announcement it owes": {
     setup: (i) => inBuckets(i, { dirRegister: async () => ({ ok: true, registeredAt: 1, gen: 0, layout: LAYOUT }) }),
