@@ -100,13 +100,16 @@ Common options: `schema`, `queries` (functions that run locally, by name), `sync
   `capacity` files open (two per database: the main one plus one per shard). An OPFS storage is refused when
   it opens if its `name` would put all its databases in one file: a name with `#` or `?`, or with a `/` (or `\`) at its
   start and none after it (`/chat`; `/team/chat` works).
+- In SQLite the file of a shard is named `<name>-<24 hex digits>`. A storage whose own `name` is that of such a file is
+  refused when it opens, since the other storage deletes the file with its shard; choose another name. One that shares a
+  file already, from a version up to 0.13.5, opens, and the file is not deleted.
 - A shard keeps the offline values of one signed-in user. Signing out keeps them on the device for the same user, and no
   local query shows them to anybody else. When another user signs in, the first one's go from each shard that the second
   one uses; the rest stays on the disk. `clear()` on the storage removes all of them at once, also what another tab
   stored, and keeps the mutations that wait: call it at sign-out on a shared device. In SQLite it deletes the file of each
   shard (expo-sqlite, OPFS, and `sqliteStorage` with `remove`). A file that stays, because there is no `remove` or it
-  failed, is emptied and rewritten, so that the text of its rows is not in it either; a damaged one cannot be, and
-  `clear()` rejects each time. What can still be read by somebody who has the files: a shard's old text when the disk was
+  failed, is emptied and rewritten, so that the text of its rows is not in it either. One that can be neither emptied nor
+  deleted (it is damaged and there is no `remove`, or there is no access to it for now) has `clear()` reject. What can still be read by somebody who has the files: a shard's old text when the disk was
   full or another connection had the file open (the next `clear()` tries again); in the main database, the mutations
   that wait, and what SQLite left of those already sent; and what the file system or the flash keeps of a deleted file. A `remove` of
   your own deletes the `-wal`, `-shm` and `-journal` files too, and is not for files that other connections have open. Another tab that is open and does

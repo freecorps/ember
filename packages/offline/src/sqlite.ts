@@ -82,6 +82,13 @@ const QUERIES_DDL = [
  */
 const LOCKED = /is locked|locking protocol|SQLITE_(BUSY|LOCKED|PROTOCOL)/i;
 
+/** `SQLITE_CORRUPT` and `SQLITE_NOTADB`, with their extended codes, as the drivers word or number them: nothing in the file can be read any more. */
+const isDamaged = (e: unknown): boolean => {
+  const { errcode, resultCode, message } = (e ?? {}) as { errcode?: unknown; resultCode?: unknown; message?: unknown };
+  const code = Number(errcode ?? resultCode) & 0xff;
+  return code === 11 || code === 26 || /file is not a database|database disk image is malformed|malformed database schema|SQLITE_(CORRUPT|NOTADB)/i.test(String(message ?? e));
+};
+
 /**
  * Whether the file is the main database of a storage too: one whose name is that of a shard's file of another (`m-<hash>`). It holds
  * mutations that no server has, so no shard takes it along.
@@ -121,10 +128,31 @@ export class SqliteBackend implements OfflineBackend {
   async open() {
     const main = (this.main = this.openDb(this.name));
     incrementalVacuum(main);
-    for (const s of MAIN_DDL) main.exec(s);
+    try {
+      this.ownFile(main);
+    } catch (e) {
+      // (Another storage may be about to delete the file.)
+      this.main = null;
+      main.close?.();
+      throw e;
+    }
     const meta: Record<string, string> = {};
     for (const r of main.exec(`SELECT "k", "v" FROM "_ember_local_meta"`).rows) meta[String(r.k)] = String(r.v);
     return { meta, queries: [], log: [], lazy: this.storedShards() };
+  }
+
+  /** The tables of a main database, in a file that is not the one of another storage's shard. */
+  private ownFile(main: SqlDriver): void {
+    main.transaction(() => {
+      // (A write first: it takes the lock, so that nobody makes or deletes a shard in the file between the look and the rest.)
+      main.exec(MAIN_DDL[0]!);
+      // The file of a shard of another storage: that one may be about to delete it, with every mutation that this one had put there. One that
+      // already has a queue is spared (`holdsQueue`), and opens.
+      if (!holdsQueue(main) && main.exec(`SELECT 1 FROM sqlite_master WHERE "type" = 'table' AND "name" IN ('_ember_local_queries', '_ember_meta')`).rows.length) {
+        throw new Error(`offline store: ${JSON.stringify(this.name)} is the name of the file in which another storage keeps a shard: give this storage another name`);
+      }
+      for (const s of MAIN_DDL.slice(1)) main.exec(s);
+    });
   }
 
   /** (Read again: another connection may have added one.) */
@@ -333,11 +361,7 @@ export class SqliteBackend implements OfflineBackend {
         /* the rest may still work */
       }
     };
-    attempt(() => {
-      const { driver } = this.shard(shard);
-      const mode = String(driver.exec("PRAGMA journal_mode").rows[0]?.journal_mode ?? "wal");
-      const rollback = /^\w+$/.test(mode) && mode !== "wal";
-      if (rollback) attempt(() => driver.exec("PRAGMA journal_mode = TRUNCATE"));
+    const rewrite = (driver: SqlDriver): void => {
       const tables = driver.exec(`SELECT "name", "sql" FROM sqlite_master WHERE "type" = 'table' AND "sql" IS NOT NULL ORDER BY "name"`).rows.map((r) => ({ name: String(r.name), sql: String(r.sql) }));
       const quoted = (name: string) => `"${name.replace(/"/g, '""')}"`;
       // A table that left the schema with rows in it is kept by the migration.
@@ -345,7 +369,17 @@ export class SqliteBackend implements OfflineBackend {
       for (const { name, sql } of tables) if (/^CREATE VIRTUAL TABLE[^(]* USING fts5\(/i.test(sql)) attempt(() => driver.exec(`INSERT INTO ${quoted(name)} (${quoted(name)}) VALUES ('rebuild')`));
       // (The second is for a `VACUUM` that failed: it frees what it can without a copy.)
       for (const sql of ["VACUUM", "PRAGMA incremental_vacuum", "PRAGMA wal_checkpoint(TRUNCATE)"]) attempt(() => driver.exec(sql));
-      if (rollback) attempt(() => driver.exec(`PRAGMA journal_mode = ${mode}`));
+    };
+    attempt(() => {
+      const { driver } = this.shard(shard);
+      const mode = String(driver.exec("PRAGMA journal_mode").rows[0]?.journal_mode ?? "wal");
+      if (!/^\w+$/.test(mode) || mode === "wal") return rewrite(driver);
+      try {
+        attempt(() => driver.exec("PRAGMA journal_mode = TRUNCATE"));
+        rewrite(driver);
+      } finally {
+        attempt(() => driver.exec(`PRAGMA journal_mode = ${mode}`));
+      }
     });
   }
 
@@ -353,7 +387,7 @@ export class SqliteBackend implements OfflineBackend {
    * Deletes the database of a shard that cannot be opened or emptied, whatever is in it (with `remove`; #1012). Only for
    * `clear()`: a read that fails may do so in passing, and must not cost the stored values. For the same reason not when
    * `why` says that another connection has it: that one would go on with a file that is no longer there. Nor when the file holds
-   * the queue of another storage (`holdsQueue`), as far as it can still be read.
+   * the queue of another storage (`holdsQueue`), or cannot be asked, unless that is because it is damaged: a file with no access now may have it.
    */
   discard(shard: string, why: unknown): boolean {
     const dbName = this.known.get(shard);
@@ -365,8 +399,7 @@ export class SqliteBackend implements OfflineBackend {
     try {
       keep = holdsQueue((driver ??= this.openDb(dbName)));
     } catch (e) {
-      // Nothing in it can be read, by that other storage either. Unless it is only busy.
-      keep = LOCKED.test(String((e as Error)?.message ?? e));
+      keep = !isDamaged(e);
     }
     if (s) {
       if (keep) return false;
