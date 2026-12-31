@@ -403,7 +403,8 @@ by `EMBER_DIR_GEN`, which wakes no idle shard.
      | none, but a commit every 50 ms without a pause | 20 of 40 | 5.3 s | 12.1 s |
 
      In the last row the run goes on for its whole 20 s, so a call lost from its second 8 on waits for the next run: 12 s there, less with each second after it. The wait ends sooner when the
-     commits pause: 7.1 s for a call lost at second 8 of commits that stop at second 15. With a commit every 100 ms or more it is 3.0 s, as in the first row.
+     commits pause: 7.1 s for a call lost at second 8 of commits that stop at second 15. With a commit every 100 ms or more it is 3.0 s, as in the first row. 50 ms is one rhythm and not a threshold: with a commit every 10 ms
+     each of the 40 took longer than 3 s (mean 10.9 s), and none longer than the 12.1 s.
 
      **This is accepted.** The other way was tried: such a lane may start in the last 10 s, with a time limit that ends with the run, 2 s at least. The shard cannot tell a
      lost call from a bucket that hangs, so each bucket that hangs gets one more call, too, which holds a connection. With 3 for 10 s, 13 of 90 took over 3 s and not 44; but the longest with 4 for 16 s went
