@@ -3,7 +3,7 @@
 
 import { describe, expect, test } from "vitest";
 import { compareBytes, compareValues, encodeKey } from "@freecorps/ember-values";
-import { AggregateMaintainer, aggregatesOf } from "../src/aggregate.ts";
+import { AggregateMaintainer, aggregateReader, aggregatesOf } from "../src/aggregate.ts";
 import { createNodeSqliteDriver } from "../src/testing.ts";
 import {
   createEngine,
@@ -368,7 +368,7 @@ describe("aggregates: migration backfill", () => {
       expect(s.rows()).toEqual([0, 0, 0]);
     });
 
-    const REBUILD = /version up to 0\.13\.5 .* Build the aggregate anew from the documents: deploy the schema with another name for it, or without it and then with it again$/;
+    const REBUILD = /version up to 0\.13\.5 .* Build the aggregate anew from the documents: deploy the schema with another name for it$/;
 
     test("groups that 0.13.5 made: every read has them, and a document of one is not taken out of a group that does not count it", () => {
       const s = start();
@@ -408,29 +408,118 @@ describe("aggregates: migration backfill", () => {
       expect(s.run((db: any) => db.query("t").collect()).value).toHaveLength(3);
     });
 
-    test.each(["another name", "without it, and then with it"])("the rebuild that the error names repairs the table: %s", (how) => {
+    test("the rebuild that the error names repairs the table: another name for the aggregate", () => {
       const s = start();
       const docs = [{ s: "a\ud800", n: 1, tag: "\udc00" }, { s: "a\ud800", n: 2 }, { s: "a\ufffd", n: 3, tag: "x" }, { s: "b", n: 4 }];
       const ids = docs.map((d) => s.insert("t", d));
       asBefore(s, docs);
       expect(() => s.del(ids[0]!)).toThrow(REBUILD);
-      const [count, all] = how === "another name" ? ["count2", "all2"] : ["count", "all"];
-      const table = () => defineTable({ s: v.string(), n: v.number(), tag: v.optional(v.string()), o: v.optional(v.object({ s: v.string() })) }).index("by_s", ["s"]);
-      const deploy = (t: ReturnType<typeof table>) => {
-        const engine = createEngine({ schema: defineSchema({ tables: { t } }), driver: s.driver });
-        engine.migrate();
-        while (!engine.backfillStep(2).done);
-        return engine;
-      };
-      if (how !== "another name") deploy(table());
-      const e = deploy(table().aggregate(count!, { by: ["s"] }).aggregate(all!, { by: ["s", "o.s"], sum: ["n"], min: ["tag"], max: ["n", "tag"] }) as never);
+      // (Not "without it and then with it": a shard that slept in between finds the schema that it has.)
+      const same = createEngine({ schema: texts, driver: s.driver });
+      expect(same.migrate().changed).toBe(false);
+      expect(() => same.runMutation(M((db: any) => db.delete(ids[0])), {})).toThrow(REBUILD);
+      const table = defineTable({ s: v.string(), n: v.number(), tag: v.optional(v.string()), o: v.optional(v.object({ s: v.string() })) }).index("by_s", ["s"]);
+      const e = createEngine({ schema: defineSchema({ tables: { t: table.aggregate("count2", { by: ["s"] }).aggregate("all2", { by: ["s", "o.s"], sum: ["n"], min: ["tag"], max: ["n", "tag"] }) } }), driver: s.driver });
+      e.migrate();
+      while (!e.backfillStep(2).done);
       const agg = (name: string, group: unknown[]) => e.runQuery(Q((db: any) => db.aggregate("t", name).get(group)), {}).value as any;
-      expect(agg(count!, ["a\ud800"]).count).toBe(3);
-      expect(agg(all!, ["a\ud800", undefined])).toMatchObject({ count: 3, sum: { n: 6 }, max: { n: 3 } });
+      expect(agg("count2", ["a\ud800"]).count).toBe(3);
+      expect(agg("all2", ["a\ud800", undefined])).toMatchObject({ count: 3, sum: { n: 6 }, max: { n: 3 } });
       e.runMutation(M((db: any) => db.patch(ids[0], { s: "b" })), {});
-      expect([agg(count!, ["a\ud800"]).count, agg(count!, ["b"]).count]).toEqual([2, 2]);
+      expect([agg("count2", ["a\ud800"]).count, agg("count2", ["b"]).count]).toEqual([2, 2]);
       for (const id of ids) e.runMutation(M((db: any) => db.delete(id)), {});
-      expect([count, all, `${all}__mm`].map((x) => Number(s.sql(`SELECT count(*) AS n FROM "t__${x}"`)[0]!.n))).toEqual([0, 0, 0]);
+      expect(["count2", "all2", "all2__mm"].map((x) => Number(s.sql(`SELECT count(*) AS n FROM "t__${x}"`)[0]!.n))).toEqual([0, 0, 0]);
+    });
+
+    test.each([["mail$items", "mail"], ["mail$pool$jobs", "mail/pool"]])("in a component the error says who can rename the aggregate: %s", (table, component) => {
+      const s = start();
+      const { document } = s.engine.manifest.tables.t!;
+      const spec = aggregatesOf(s.engine.manifest.tables.t!)[0]!;
+      const m = (stored?: (f: string, x: unknown) => unknown) => new AggregateMaintainer((sql, ...p) => s.driver.exec(sql, ...p).rows, table, document, undefined, stored);
+      s.driver.exec(`CREATE TABLE "${table}__count" ("key" BLOB PRIMARY KEY, "count" INTEGER NOT NULL, "v" TEXT NOT NULL) STRICT, WITHOUT ROWID`);
+      const doc = (x: string) => ({ _id: "x", _creationTime: 1, s: x }) as any;
+      const way = `Build the aggregate anew from the documents: it is part of the component "${component}", which needs a new version with another name for it`;
+      expect(() => m().apply(spec, doc("a"), null)).toThrow(way);
+      m().apply(spec, null, doc("\ud83d"));
+      expect(() => m((_, x) => (x === "\ud800" ? "\ufffd" : x)).apply(spec, doc("\ufffd"), null)).toThrow(way);
+    });
+
+    describe("what the search for older groups costs", () => {
+      /** The aggregate `two` by `i` and `u` as 0.13.5 filled it with these groups, and how many statements `f` ran on it. */
+      const older = (groups: [string, string][]) => {
+        const s = fresh({ schema: defineSchema({ tables: { t: defineTable({ i: v.string(), u: v.string() }).aggregate("two", { by: ["i", "u"] }) } }) });
+        const t = s.engine.manifest.tables.t!;
+        const ids = [["\ufffd", "u7"], ["\ufffd", "none"]].map(([i, u]) => s.insert("t", { i, u }));
+        s.driver.exec(`DELETE FROM "t__two"`);
+        new AggregateMaintainer((sql, ...p) => s.driver.exec(sql, ...p).rows, "t", t.document).addAll(aggregatesOf(t)[0]!, groups.map(([i, u]) => ({ _id: "x", _creationTime: 1, i, u })) as any);
+        let n = 0;
+        const { exec } = s.driver;
+        s.driver.exec = (sql, ...p) => (/t__two"/.test(sql) && n++, exec(sql, ...p));
+        const cost = <T,>(f: () => T): [T, number] => ((n = 0), [f(), n]);
+        return { ...s, ids, cost, get: (...g: string[]) => (s.run((db: any) => db.aggregate("t", "two").get(g)).value as any).count as number };
+      };
+      const many = (n: number, of: (x: number) => [string, string]) => Array.from({ length: n }, (_, x) => of(x));
+
+      test.each([
+        ["another value of the second field", (x: number) => ["\ud83d", `u${x}`], ["\ufffd", "u7"], 1],
+        ["more text after the half", (x: number) => ["\ud83d" + (x ? `u${x}` : ""), "u7"], ["\ufffd", "u7"], 1],
+        ["another half in the second field", (x: number) => ["\ud83d", `u${x}\ud83d`], ["\ufffd", "u7\ufffd"], 1],
+        ["a greater value of the second field, in each of three halves", (x: number) => [["\ud83c", "\ud83d", "\ud83e"][x % 3]!, `u${Math.floor(x / 3)}`], ["\ufffd", "u7"], 3],
+        ["no older group for the second field", (x: number) => ["\ud83d", `u${x}`], ["\ufffd", "none"], 0],
+      ] as const)("the same statements for 30 groups that share the broken text as for 6000: %s", (_, of, group, want) => {
+        const costs = [30, 6000].map((n) => {
+          const s = older(many(n, (x) => [...of(x)] as [string, string]));
+          const [got, statements] = s.cost(() => s.get(...group));
+          expect(got).toBe(want);
+          return statements;
+        });
+        expect(costs[1]).toBe(costs[0]);
+        // The group's own row; for each half the key that leads to it, the group in it and its row; and one that finds no other.
+        expect(costs[0]).toBeLessThanOrEqual(3 + 3 * Math.max(want, 1));
+      });
+
+      test("a write that is refused, one that is not, and a list cost no more", () => {
+        const [few, lots] = [30, 6000].map((n) => {
+          const s = older(many(n, (x) => ["\ud83d", `u${x}`]));
+          const refused = s.cost(() => expect(() => s.del(s.ids[0]!)).toThrow(REBUILD))[1];
+          // (It is in no group: the search finds that, and the row that is not there is another error.)
+          const missing = s.cost(() => expect(() => s.del(s.ids[1]!)).toThrow("the aggregate does not count it"))[1];
+          const [rows, listed] = s.cost(() => s.run((db: any) => db.aggregate("t", "two").range((q: any) => q.eq("i", "\ufffd"), { limit: 3 })).value as any[]);
+          expect(rows).toHaveLength(3);
+          return [refused, missing, listed];
+        });
+        expect(lots).toEqual(few);
+        expect(Math.max(...lots!)).toBeLessThan(8);
+      });
+
+      test.each([1, 3])("random groups, where half a pair is read as %i U+FFFD: all that read as the group are found, and nothing else", (size) => {
+        const UNITS = ["a", "\ud7ff", "\ud800", "\ud801", "\udbff", "\udfff", "\ue000", "\ufffc", "\ufffd", "\ufffd", "\uffff", "\ud83d\ude00", "\0"];
+        const { document } = older([]).engine.manifest.tables.t!;
+        const spec = aggregatesOf(older([]).engine.manifest.tables.t!)[0]!;
+        // (`u` stands for a field that comes back as it was written, in a third of the runs.)
+        let found = 0;
+        for (let seed = 1; seed <= 60; seed++) {
+          const r = prng(seed);
+          const stored = (f: string, x: unknown) => (f === "u" && seed % 3 === 0 ? x : String(x).replace(/[\ud800-\udbff][\udc00-\udfff]|[\ud800-\udfff]/g, (c) => (c.length === 2 ? c : "\ufffd".repeat(size))));
+          const text = () => Array.from({ length: Math.floor(r() * 4) }, () => (r() < 0.2 ? "\ufffd".repeat(3) : UNITS[Math.floor(r() * UNITS.length)]!)).join("");
+          const groups = many(120, () => [text(), r() < 0.5 ? "" : text()]);
+          const driver = createNodeSqliteDriver();
+          driver.exec(`CREATE TABLE "t__two" ("key" BLOB PRIMARY KEY, "count" INTEGER NOT NULL, "v" TEXT NOT NULL) STRICT, WITHOUT ROWID`);
+          const exec = (sql: string, ...p: any[]) => driver.exec(sql, ...p).rows;
+          new AggregateMaintainer(exec, "t", document).addAll(spec, groups.map(([i, u]) => ({ _id: "x", _creationTime: 1, i, u })) as any);
+          const reader = aggregateReader({ exec, readSet: null, table: "t", spec, document, stored });
+          const asRead = (g: readonly string[]) => JSON.stringify([stored("i", g[0]), stored("u", g[1])]);
+          for (const g of [...groups, ...many(20, () => [text(), text()])]) {
+            const own = groups.filter((x) => asRead(x) === asRead(g)).length;
+            if (own && asRead(g) !== JSON.stringify(g)) found++;
+            expect(reader.get([...g]).count, `seed ${seed}, ${JSON.stringify(g)}`).toBe(own);
+            const listed = reader.range((q) => q.eq("i", g[0]));
+            expect(listed.reduce((n, x) => n + x.count, 0), `seed ${seed}, ${JSON.stringify(g[0])}`).toBe(groups.filter((x) => stored("i", x[0]) === stored("i", g[0])).length);
+          }
+          driver.close?.();
+        }
+        expect(found).toBeGreaterThan(500);
+      });
     });
 
     test("a sum of a nested field, however many U+FFFD are before the half pair, and a group with more values than a mutation may write", () => {

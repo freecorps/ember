@@ -31,6 +31,7 @@ import {
 } from "@freecorps/ember-values";
 import { q, type SqlRow, type SqlValue } from "./driver.ts";
 import { EmberError } from "./errors.ts";
+import { TABLE_SEP } from "./ids.ts";
 import type { IndexKind } from "./indexKinds.ts";
 import { fieldOf } from "./layout.ts";
 import type { SchemaManifest } from "./schema.ts";
@@ -167,51 +168,82 @@ const mayHaveTwin = (x: unknown): x is string => typeof x === "string" && x.incl
 
 /**
  * What keys of `table` begin with (the last one first): `head` and then values that read as `values` (of `fields`, the first ones of the key), but were
- * written with half a surrogate pair. A key has such a half as ED A0 80 .. ED BF BF, where that of `values` has a U+FFFD (EF BF BD): so all of
- * them are before it. A seek goes to the next key before, and what the two have in common says at which U+FFFD to look, however many there are.
+ * written with half a surrogate pair. A key has such a half as ED A0 80 .. ED BF BF, where that of `values` has U+FFFD (EF BF BD, once or three times).
+ * So at each U+FFFD a twin goes one of two ways, and all else in it is as in `values`. Each statement takes the next key before; where that key leaves
+ * the ways, the next one asks for the last key that may be a twin before it. So keys that share a half and then differ (another text after it, another
+ * value of a later field) are passed over at once, however many they are: two statements or so for each half that is there.
  */
 function twinsOf(exec: Exec, table: string, head: Uint8Array, fields: readonly string[], values: readonly unknown[], stored: StoredValue): Uint8Array[] {
   if (!values.some(mayHaveTwin)) return [];
-  const own = encodeKey([...values]);
-  const key = concatBytes(head, own);
-  const at: number[] = [];
-  for (let i = head.length; i < key.length - 2; i++) if (key[i] === 0xef && key[i + 1] === 0xbf && key[i + 2] === 0xbd) at.push(i);
-  const until = (p: number, ...next: number[]) => concatBytes(key.slice(0, p), Uint8Array.from(next));
+  const own = concatBytes(head, encodeKey([...values]));
+  /** Where `own` has a U+FFFD that may have been a half, and where it goes on after that. */
+  const halves = new Map<number, number>();
+  let from = head.length;
+  values.forEach((x, n) => {
+    const end = from + encodeKey([x]).length;
+    const asRead = mayHaveTwin(x) ? stored(fields[n]!, "\ud800") : "";
+    if (mayHaveTwin(asRead)) {
+      const size = 3 * (asRead as string).length;
+      const isMark = (i: number) => own[i] === 0xef && own[i + 1] === 0xbf && own[i + 2] === 0xbd;
+      for (let i = from; i + size <= end; i++) {
+        let k = 0;
+        while (k < size && isMark(i + k)) k += 3;
+        if (k === size) halves.set(i, i + size);
+      }
+    }
+    from = end;
+  });
+  if (!halves.size) return [];
+  const upTo = (key: Uint8Array, i: number, ...next: number[]) => concatBytes(key.slice(0, i), Uint8Array.from(next));
+  const lo = upTo(own, Math.min(...halves.keys()), 0xed, 0xa0);
   const out: Uint8Array[] = [];
-  let hi = key;
-  while (at.length) {
-    const row = exec(`SELECT "key" FROM ${table} WHERE "key" >= ? AND "key" < ? ORDER BY "key" DESC LIMIT 1`, until(at[0]!, 0xed, 0xa0), hi)[0];
+  let hi: Uint8Array | null = own;
+  while (hi) {
+    const row: SqlRow | undefined = exec(`SELECT "key" FROM ${table} WHERE "key" >= ? AND "key" < ? ORDER BY "key" DESC LIMIT 1`, lo, hi)[0];
     if (!row) break;
     const near = asBytes(row.key);
-    let same = 0;
-    while (same < near.length && near[same] === key[same]) same++;
-    while (at[at.length - 1]! > same) at.pop();
-    const p = at[at.length - 1]!;
-    if (compareBytes(near, until(p, 0xee)) >= 0) {
-      hi = until(p, 0xee);
-      continue;
+    // The last key before `near` that may be a twin is before this: at the last U+FFFD so far, the way (or the half) that comes before.
+    hi = null;
+    let i = 0;
+    let j = 0;
+    for (; j < own.length; i++, j++) {
+      const after = halves.get(j);
+      if (after !== undefined && near[i] === 0xed && near[i + 1]! >= 0xa0) {
+        hi = upTo(near, i + 3);
+        i += 2;
+        j = after - 1;
+        continue;
+      }
+      if (after !== undefined && near[i]! > 0xed) hi = upTo(near, i, 0xee);
+      if (near[i] !== own[j]) break;
     }
-    hi = near;
-    if (compareBytes(near, until(p, 0xed, 0xa0)) < 0) {
-      at.pop();
-      continue;
-    }
-    const parts = decodeKey(near.slice(head.length)).slice(0, values.length);
-    if (parts.length === values.length && compareBytes(encodeKey(parts.map((x, n) => stored(fields[n]!, x))), own) === 0) out.push((hi = concatBytes(head, encodeKey(parts))));
+    // (A tag comes next or the end: with 0xFF the text goes on after a NUL.)
+    if (j === own.length && near[i] !== 0xff) out.push(near.slice(0, i));
+    // `near` is past every twin that begins as it does up to here: the last of them has the rest as in `values`.
+    else if (j === own.length || near[i]! > own[j]!) hi = concatBytes(near.slice(0, i), concatBytes(own.slice(j), Uint8Array.of(0xff)));
   }
   return out;
 }
 
 const NO_BYTES = new Uint8Array(0);
+/**
+ * The repair that always works. (Without the aggregate and then with it does not: a shard that nothing woke in between finds the schema that it has, and
+ * `ember deploy` refuses to go back to a schema of before.) A component's table is `mail$items`, and only the component's author names its aggregates.
+ */
+function rebuild(table: string): string {
+  const component = table.split(TABLE_SEP).slice(0, -1).join("/");
+  return `Nothing was changed. Build the aggregate anew from the documents: ${component ? `it is part of the component "${component}", which needs a new version with another name for it` : "deploy the schema with another name for it"}`;
+}
+
 /** A document leaves a group that has no row. */
 const notCounted = (table: string, spec: AggregateSpec): EmberError =>
-  new EmberError("SchemaError", `aggregate ${table}.${spec.name}: this document cannot be changed or deleted, because the aggregate does not count it. Nothing was changed. Build the aggregate anew from the documents: deploy the schema with another name for it, or without it and then with it again`);
+  new EmberError("SchemaError", `aggregate ${table}.${spec.name}: this document cannot be changed or deleted, because the aggregate does not count it. ${rebuild(table)}`);
 
 /** What is refused where a group is counted under a text that no document is read with. */
 const leftByOlder = (table: string, spec: AggregateSpec, what: string): EmberError =>
   new EmberError(
     "SchemaError",
-    `aggregate ${table}.${spec.name}: ${what}: a version up to 0.13.5 counted a document with broken text (half a surrogate pair, as of an emoji cut in two) in ${spec.fields.join(" or ")} in a group of its own. Nothing was changed. Build the aggregate anew from the documents: deploy the schema with another name for it, or without it and then with it again`,
+    `aggregate ${table}.${spec.name}: ${what}: a version up to 0.13.5 counted a document with broken text (half a surrogate pair, as of an emoji cut in two) in ${spec.fields.join(" or ")} in a group of its own. ${rebuild(table)}`,
   );
 
 /** `from`, another group's value, into `into`. */
