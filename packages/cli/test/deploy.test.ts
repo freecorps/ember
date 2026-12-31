@@ -661,6 +661,16 @@ describe("ember deploy (mocked Cloudflare API)", () => {
       expect(await timed(() => status(true), 50)).toMatchObject({ end: "ready", polls: 1 });
     });
 
+    it("a time longer than a timer takes does not end each request at once", async () => {
+      const timers = vi.spyOn(AbortSignal, "timeout");
+      try {
+        await waitForShards({ url: "https://x.workers.dev", adminToken: "t", expectedVersion: "v", timeoutMs: 30 * 86_400_000, fetch: (async () => status(true)) as unknown as typeof fetch, log: () => {} });
+        expect(timers.mock.calls).toEqual([[2 ** 31 - 1]]);
+      } finally {
+        timers.mockRestore();
+      }
+    });
+
     it("a request without an answer is given up with it", async () => {
       const hangs = ((_: unknown, init?: RequestInit) => new Promise((_ok, no) => init?.signal?.addEventListener("abort", () => no(init.signal!.reason)))) as unknown as typeof fetch;
       await expect(waitForShards({ url: "https://x.workers.dev", adminToken: "t", expectedVersion: "v", timeoutMs: 30, fetch: hangs, log: () => {} })).rejects.toThrow(/^Timed out waiting for shards/);

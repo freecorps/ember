@@ -151,6 +151,9 @@ it("an environment's token: its variable, and an empty one is an error, never an
   vi.stubEnv("EMBER_ADMIN_TOKEN__PROD", "");
   expect(() => adminTokenOf("prod")).toThrow('EMBER_ADMIN_TOKEN__PROD is set and empty: give it the admin token of "prod"');
   expect([adminTokenOf("prod", "given"), adminTokenOf("staging")]).toEqual(["given", "admin"]);
+  // `fetch` would print a token with a line break inside; one around it is cut off there.
+  for (const token of ["SECRET\nTOKEN", "SECRET\r\nTOKEN"]) expect(() => adminTokenOf("staging", token)).toThrow(/^(?!.*SECRET).*has a line break inside/);
+  expect(adminTokenOf("staging", "given\n")).toBe("given\n");
 });
 
 it("nothing else in the CLI reads EMBER_ADMIN_TOKEN from the shell, but what has no environment", () => {
