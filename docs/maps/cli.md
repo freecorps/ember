@@ -20,6 +20,7 @@ For the files of the codemod and codegen Node loads the sources that a test impo
 - The table of a projection with a named target is in the project's manifest (`withProjectionTables`) and typed in `dataModel.d.ts` (`test/codegen-projections.test.ts`).
 - What `ember dev` and `ember deploy` refuse of `defineApp({ origins })` is in `src/origins.ts`.
 - `src/dev.ts` is the session of `ember dev`: it says that it is ready only after the last restart that its own start needs (`DevIndexes.begin`, #1047, `test/dev-indexes.test.ts`), and holds the local state alone (`src/dev-lock.ts`, #1038, `test/dev-lock.test.ts`).
+- What `ember dev` has taken up already is in `src/dev-changes.ts`: an event of a watcher only makes the session look. `test/dev-events.test.ts` hands the events over by itself (early, doubled, late, none); `test/dev.test.ts` has the system's own watchers.
 
 ## Deploy
 

@@ -27,7 +27,7 @@ export interface SourcesStamp {
 }
 
 /** Every file under ember/ but `_generated`, dot files and node_modules (sorted as every system does). */
-function functionFiles(dir: string): string[] {
+export function functionFiles(dir: string): string[] {
   const out: string[] = [];
   const walk = (d: string) => {
     for (const name of readdirSync(d)) {
