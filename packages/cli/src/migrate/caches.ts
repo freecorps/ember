@@ -1421,6 +1421,60 @@ export class Caches {
       const k = this.a.runs(f);
       if (k) return { ...k, why: `${this.what(c)}, also used at ${this.a.where(at)} by ${k.why}` };
     }
+    const at = this.asPromise(c);
+    if (at) return { k: "promise", why: `${this.what(c)}, which stays one of Promises: \`${norm(at, 60)}\` (${this.a.where(at)}) may need an entry of it to be a Promise, and once synchronous it is the value. \`await\` the entry there, and use what it gives`, root: { kind: "promise-cache", at: c.at } };
+    return undefined;
+  }
+  /**
+   * What a function that is none of a query's does with an entry of `c` that it takes out (`kept.then(...)`, `kept instanceof Promise`), and
+   * that a value would not do for. All that a value does for: to wait for it, to ask whether it is there, to put it in the cache again, and to
+   * give it to a function of the app or to return it, for one of these. (What a function that converts does is asked by started.ts.)
+   */
+  private asPromise(c: Cache): ts.Node | undefined {
+    const { a } = this;
+    const seen = new Set<ts.Node>();
+    const first = (all: Iterable<ts.Expression>): ts.Node | undefined => {
+      for (const e of all) {
+        const at = needs(e);
+        if (at) return at;
+      }
+      return undefined;
+    };
+    const named = (d: ts.VariableDeclaration | ts.ParameterDeclaration): ts.Node | undefined =>
+      ts.isIdentifier(d.name) ? first(a.references.of(d).filter((r) => r !== d.name && !inType(r) && writeOf(outer(r)) === undefined)) : d.name;
+    const needs = (e: ts.Expression): ts.Node | undefined => {
+      const x = outer(e);
+      const p = x.parent;
+      if (seen.has(x) || testOf(x)) return undefined;
+      seen.add(x);
+      if (ts.isAwaitExpression(p) || ts.isVoidExpression(p) || ts.isExpressionStatement(p) || this.storedBy(p, x)) return undefined;
+      if (ts.isReturnStatement(p) || (ts.isArrowFunction(p) && p.body === x)) {
+        const f = fnOf(x)!;
+        return a.candidates.has(f) ? undefined : ((calls) => (calls ? first(calls) : x))(a.callsOf(f));
+      }
+      if (ts.isConditionalExpression(p)) return needs(p); // (the condition is a test)
+      if (ts.isBinaryExpression(p)) {
+        if (LOGICAL.has(p.operatorToken.kind) || p.operatorToken.kind === ts.SyntaxKind.CommaToken) return needs(p);
+        const to = p.right === x && GIVES.has(p.operatorToken.kind) && ts.isIdentifier(skipOuter(p.left)) ? a.declOf(skipOuter(p.left)) : undefined;
+        return to && ts.isVariableDeclaration(to) ? (named(to) ?? needs(p)) : p;
+      }
+      if (ts.isVariableDeclaration(p) && p.initializer === x) return named(p);
+      // (`await Promise.all([a, b])` takes what is no Promise too, and is one itself.)
+      const list = ts.isSpreadElement(p) ? p.parent : p;
+      const call = ts.isArrayLiteralExpression(list) ? outer(list).parent : list;
+      if (ts.isCallExpression(call) && call.arguments.length === 1 && a.promiseStatic(call)) return undefined;
+      if (ts.isCallExpression(p) && p.expression !== x) {
+        const f = a.functionOf(p.expression);
+        const to = f?.body && !p.arguments.some(ts.isSpreadElement) ? paramsOf(f)[p.arguments.indexOf(x)] : undefined;
+        return to && !to.dotDotDotToken && !usesArguments(f!) ? named(to) : p;
+      }
+      return ts.isExpression(p) ? p : x;
+    };
+    for (const [e, of] of this.reads) {
+      const f = of === c ? fnOf(e) : undefined;
+      const at = of === c && !(f && a.candidates.has(f)) ? needs(e) : undefined;
+      if (at) return at;
+    }
     return undefined;
   }
   /** What keeps a function that uses a cache of Promises, or that touches what a module-level variable keeps, as it was. */
