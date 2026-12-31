@@ -58,6 +58,14 @@ describe("mergeStatus (§7.2, §7.3)", () => {
     expect(s.missingShards).toBeUndefined();
   });
 
+  it("what is encrypted under older generations (#299): summed, as far as the shard furthest behind; nothing while a shard does not say", () => {
+    const [done, waiting, counting] = [{ newest: 3, under: { 1: 2 }, state: "done" }, { newest: 3, under: { 1: 5, 2: 1 }, state: "waiting", movesAt: 70 }, { newest: 2, under: {}, state: "counting" }] as const;
+    expect(mergeStatus([ok(line(0, { encrypted: done })), ok(line(1, { encrypted: waiting }))]).encrypted).toEqual({ newest: 3, under: { 1: 7, 2: 1 }, state: "waiting", movesAt: 70 });
+    expect(mergeStatus([ok(line(0, { encrypted: done })), ok(line(1, { encrypted: counting }))]).encrypted).toEqual({ newest: 2, under: { 1: 2 }, state: "counting" });
+    expect(mergeStatus([ok(line(0, { encrypted: done })), ok(line(1))]).encrypted).toBeUndefined();
+    expect(mergeStatus([ok(line(0, { encrypted: done })), { shard: 1, ok: false, error: "late" }]).encrypted).toBeUndefined();
+  });
+
   it("a missing shard: listed, wrappedUnder null (the CLI deletes no generation on a partial answer), and no partial sum presented as the tier's (Gitar 4904306740)", () => {
     const refresh = { sessions: 5, reconfirmRate: 1, beyondSupportedScale: true, getSession: { on: true }, claimsVersion: cv({ open: false, previousOpen: true }) };
     const s = mergeStatus([ok(line(0, { wrappedUnder: 5, ...refresh })), { shard: 1, ok: false, error: "late" }]);

@@ -83,6 +83,7 @@ import {
   type SecretConfig,
   type SigningKeyMemo,
 } from "./refresh/keys.ts";
+import { Reencryption } from "./reencrypt.ts";
 import { checkRotateOptions, confirmEmergency, type RotatedKeys } from "./refresh/emergency.ts";
 import { refreshOnOf, refreshSettingsOf, rotationDelayForTests } from "./refresh/test-flag.ts";
 import { outputSchemaOf, resolvedGetSessionOffReason, visibleNamesOf } from "./refresh/body-version.ts";
@@ -1224,11 +1225,12 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     }
 
     /**
-     * Whether `alarm` has work of its own (the directory, on an Auth shard): the runtime's outbox wrap then tells it the
-     * running alarm's time. Symbol-keyed, so not an RPC method; false at N = 1, where the wrap reads nothing more.
+     * Whether `alarm` has work of its own (the directory, on an Auth shard; values to encrypt again): the runtime's outbox
+     * wrap then tells it the running alarm's time. Symbol-keyed, so not an RPC method; false otherwise, and the wrap reads
+     * nothing more.
      */
     [OWN_ALARM](): boolean {
-      return this.#directory !== null;
+      return this.#directory !== null || (this.#reencryption?.next(0) ?? null) !== null;
     }
 
     /** Why this shard serves nothing (§11.1, #217 c6d), or null: the runtime's outbox wrap refuses its own calls too. */
@@ -1257,15 +1259,16 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     }
 
     /**
-     * The directory's alarm (§5.2, §5.3) on an Auth shard; nothing at N = 1. The runtime's outbox calls it from its own,
-     * after its drain, with `running`: the alarm's time as the handler began, or `null` when the drain set the alarm
-     * since (then nothing stored is stale, even at the same millisecond).
+     * The directory's alarm (§5.2, §5.3) on an Auth shard, then a turn of the re-encryption (`reencrypt.ts`). The runtime's
+     * outbox calls it from its own, after its drain, with `running`: the alarm's time as the handler began, or `null` when
+     * the drain set the alarm since (then nothing stored is stale, even at the same millisecond).
      */
     override async alarm(_info?: AlarmInvocationInfo, running?: number | null): Promise<void> {
-      if (!this.#directory) return;
+      if (!this[OWN_ALARM]()) return;
       this.#runningAlarm = running !== undefined ? running : await this.ctx.storage.getAlarm();
       try {
-        await this.#directory.alarm();
+        await this.#directory?.alarm();
+        await this.#reencrypt();
       } finally {
         this.#runningAlarm = undefined;
       }
@@ -1388,6 +1391,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       // The boot does not initialize Better Auth: the secret config is recomputed with Better Auth's rules, inside the
       // re-wrap's try (a malformed `BETTER_AUTH_SECRETS` is logged and the re-wrap skipped, never a failed boot).
       await this.#rewrapKeys("boot", () => secretConfigOf(this.options));
+      await this.#startReencryption();
       await this.#bootFeed(ddl, gap);
       // Profile sync: journal user writes atomically (triggers), so a change whose after-hook never ran (the DO died
       // in between) is recovered by the outbox alarm. A table rebuild drops triggers and an added column or a kind
@@ -1706,6 +1710,40 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       if (r.grantUnreadable) this.#noteGrantUnreadable();
     }
 
+    /** What Better Auth encrypted under older generations (#299, `reencrypt.ts`); null while only one secret is bound. */
+    #reencryption: Reencryption | null = null;
+
+    /** At boot: the first turn of the count, and the alarm for the rest. Never a reason for the object not to start. */
+    async #startReencryption(): Promise<void> {
+      try {
+        const c = secretConfigOf(this.options);
+        if (typeof c === "string") return;
+        const { sql, transaction } = this.#db;
+        const r = new Reencryption({ sql, transaction, options: this.options, c, now: Date.now() });
+        r.count();
+        this.#reencryption = r;
+        const next = r.next(Date.now());
+        if (next !== null) await this.#armAt(next);
+      } catch (e) {
+        console.error(`ember: auth re-encryption (boot) failed: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+
+    /** The alarm's turn of it. One that fails is tried again, and holds up nothing else that the alarm does. */
+    async #reencrypt(): Promise<void> {
+      const r = this.#reencryption;
+      if (!r) return;
+      let next: number | null;
+      try {
+        if (r.next(Date.now()) !== null) await r.turn(Date.now());
+        next = r.next(Date.now());
+      } catch (e) {
+        console.error(`ember: auth re-encryption failed, tried again in 10 minutes: ${e instanceof Error ? e.message : String(e)}`);
+        next = Date.now() + 600_000;
+      }
+      if (next !== null) await this.#armAt(next);
+    }
+
     async signingKey(): Promise<AuthSigningKey> {
       await this.#tokenServed();
       return bounded(() => this.#signingKey());
@@ -1798,7 +1836,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       // what `ember deploy` compares against. A read that fails reports what the boot knew.
       if (this.#refresh?.getSession) await this.#tokenServed().catch(() => undefined);
       const { sql, n, c } = await this.#keyContext();
-      const status = await keyStatus(sql, n, c);
+      const encrypted = this.#reencryption?.status();
+      const status = { ...(await keyStatus(sql, n, c)), ...(encrypted ? { encrypted } : {}) };
       const r = this.#refresh;
       if (!r || !this.#serving) return status;
       // §11 row 10 (b5): the claims version and its rollouts, the bounded live count `"auto"` reads, the rate of D-b22.

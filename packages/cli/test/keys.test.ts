@@ -254,6 +254,8 @@ describe("key rotation by secret generation", () => {
      * on #419); `noLines`, `GET keys/rotate-emergency` answers without each shard's line (an auth package before c6c).
      */
     shards?: { missing?: number[]; after?: boolean; lagging?: number; inconsistent?: boolean; noFeature?: boolean; clearsAfter?: number; noLines?: boolean };
+    /** What the Auth DO says is encrypted under older generations (#299; default: nothing); null: an older auth package. */
+    encrypted?: Record<string, unknown> | null;
     /** auth/status never answers (a network failure from the first read). */
     statusDown?: boolean;
     /**
@@ -382,14 +384,15 @@ describe("key rotation by secret generation", () => {
         }
         const wrappedUnder = stale > 0 && rotated ? (stale--, newest() - 1) : newest();
         log.push(`status → ${wrappedUnder}${grantKey() === "unreadable" ? " unreadable" : ""}`);
+        const encrypted = o.encrypted === null || !newest() ? {} : { encrypted: { newest: newest(), under: {}, state: "done", ...o.encrypted } };
         if (o.shards) {
           const cleared = o.shards.clearsAfter !== undefined && rotated && postReads++ >= o.shards.clearsAfter;
           const missing = (o.shards.after && !rotated) || cleared ? [] : (o.shards.missing ?? []);
           const lines = [0, 1].filter((k) => !missing.includes(k)).map((shard) => ({ shard, wrappedUnder: shard === o.shards!.lagging && rotated ? newest() - 1 : wrappedUnder }));
           const top = missing.length && !o.shards.inconsistent ? null : Math.min(...lines.map((l) => l.wrappedUnder));
-          return Response.json({ ok: true, grantKey: grantKey(), wrappedUnder: top, shards: lines, ...(missing.length ? { missingShards: missing.map((shard) => ({ shard, error: "did not answer in time" })) } : {}), ...served() });
+          return Response.json({ ok: true, grantKey: grantKey(), wrappedUnder: top, ...encrypted, shards: lines, ...(missing.length ? { missingShards: missing.map((shard) => ({ shard, error: "did not answer in time" })) } : {}), ...served() });
         }
-        return Response.json({ ok: true, grantKey: grantKey(), wrappedUnder, ...(o.sharded ? { shards: [{ shard: 0 }, { shard: 1 }] } : {}) });
+        return Response.json({ ok: true, grantKey: grantKey(), wrappedUnder, ...encrypted, ...(o.sharded ? { shards: [{ shard: 0 }, { shard: 1 }] } : {}) });
       }
       if (p === "/api/_ember/capabilities") {
         log.push("capabilities");
@@ -474,6 +477,51 @@ describe("key rotation by secret generation", () => {
     expect(err4?.message).toMatch(/\(.*403.*\): EMBER_AUTH_SECRET_R1 may or may not have been deleted \(`ember keys status` lists the generations bound\); still bound: EMBER_AUTH_SECRET_R2\. That is safe/);
     expect(d.names()).toEqual(expect.arrayContaining(["EMBER_AUTH_SECRET", "EMBER_AUTH_SECRET_R2", "EMBER_AUTH_SECRET_R3", "EMBER_AUTH_SECRET_R4"]));
     expect(d.names()).not.toContain("EMBER_AUTH_SECRET_R1");
+  });
+
+  it("#299: --prune-old-generations is refused before any change while something needs a generation it would delete, or that is not known", async () => {
+    const at = Date.parse("2027-01-07T10:00:00Z");
+    const cases: Array<[Record<string, unknown> | null, RegExp]> = [
+      [{ under: { 1: 12, 2: 3 }, state: "waiting", movesAt: at }, /something still needs them: 12 values under EMBER_AUTH_SECRET_R1\. The Auth object moves them to generation 2 from 2027-01-07T10:00Z on.*`ember keys status` shows none/],
+      [{ under: { 1: 1 }, state: "moving" }, /1 value under EMBER_AUTH_SECRET_R1\. The Auth object moves them to generation 2 now/],
+      [{ under: {}, state: "counting" }, /still counting/],
+      [{ newest: 1 }, /runs with generation 1 as its newest, not 2/],
+      [null, /does not say what is still encrypted under them \(an older/],
+    ];
+    for (const [encrypted, why] of cases) {
+      const d = deployment({ names: [...R123, "EMBER_STORAGE_SECRET"], encrypted });
+      const err = await rotateKeys({ client: d.client, worker: "w", url: "https://w.example", adminToken: "a", kinds: ["files", "auth-secret"], yes: true, pruneOldGenerations: true, fetch: d.fetchImpl, log: () => {}, sleep: async () => {} }).then(() => null, (e: Error) => e);
+      expect(err?.message).toMatch(why);
+      expect(err?.message).toMatch(/^--prune-old-generations would delete EMBER_AUTH_SECRET_R1, and .*nothing was changed/);
+      expect(d.log).toEqual(["status → 2"]);
+      // The rotation that deletes nothing goes on.
+      const kept = deployment({ names: R123, encrypted, prune: false });
+      expect((await kept.rotate()).authSecret).toEqual({ added: "EMBER_AUTH_SECRET_R3", removed: [] });
+    }
+    // What is under a generation that stays (the previous one, generation 0) is no reason to refuse.
+    const stays = deployment({ names: R123, encrypted: { under: { 0: 4, 2: 9 }, state: "waiting", movesAt: at } });
+    expect((await stays.rotate()).authSecret?.removed).toEqual(["EMBER_AUTH_SECRET_R1"]);
+    // Nothing decrypts these any more: said, and no reason to keep it.
+    const lost = deployment({ names: R123, encrypted: { under: { 1: 2 } } });
+    expect((await lost.rotate()).authSecret?.removed).toEqual(["EMBER_AUTH_SECRET_R1"]);
+    expect(lost.logs[0]).toMatch(/warning: 2 values under EMBER_AUTH_SECRET_R1 .*no bound secret decrypts them/);
+  });
+
+  it("#299: keys status says how much is under which generation, and what happens to it", async () => {
+    const said = async (encrypted: Record<string, unknown> | null) => {
+      const d = deployment({ names: R123, encrypted });
+      const lines: string[] = [];
+      const st = await keysStatus({ client: d.client, worker: "w", url: "https://w.example", adminToken: "a", fetch: d.fetchImpl, log: (l) => void lines.push(l) });
+      return [lines.filter((l) => /OAuth tokens|moving|decrypts them/.test(l)).map((l) => l.trim()), st.encrypted, keysStatusExitCode(st)] as const;
+    };
+    const what = "2FA secrets, OAuth tokens and other encrypted values";
+    const waiting = { newest: 2, under: { 0: 1, 1: 12 }, state: "waiting", movesAt: Date.parse("2027-01-07T10:00:00Z") };
+    expect(await said(waiting)).toEqual([[`${what}: 1 under generation 0, 12 under generation 1`, "moving to generation 2 from 2027-01-07T10:00Z on: do not delete older generations before"], waiting, 0]);
+    expect((await said({ under: { 1: 12 }, state: "moving" }))[0]).toEqual([`${what}: 12 under generation 1`, "moving to generation 2 now: do not delete older generations yet"]);
+    expect((await said({ under: { 1: 12 }, state: "counting" }))[0]).toEqual([`${what}: still being counted (so far 12 under generation 1)`]);
+    expect((await said({}))[0]).toEqual([`${what}: none under another generation than 2`]);
+    expect((await said({ under: { 1: 2 } }))[0]).toEqual([`${what}: 2 under generation 1`, "no bound secret decrypts them (a generation was deleted or overwritten): they are left as they are"]);
+    expect((await said(null))[0]).toEqual([expect.stringMatching(/^2FA secrets and OAuth tokens: not known under which generation/)]);
   });
 
   /** The real `CfClient` over the deployment's secrets: `failing` answers these statuses (0: no answer), in order, whether or not the call was applied by the first. */
@@ -1104,7 +1152,7 @@ describe("key rotation by secret generation", () => {
     const client = { call: async () => [{ name: "EMBER_AUTH_SECRET" }, { name: "EMBER_AUTH_SECRET_R2" }, { name: "EMBER_AUTH_SECRET_R3" }] } as any;
     const base = { client, worker: "w", url: "https://w.example", adminToken: "a", log: (l: string) => void lines.push(l) };
     expect(await keysStatus({ ...base, fetch: answer({ ok: true, grantKey: "ok", wrappedUnder: 3 }) })).toEqual({ grantKey: "ok", wrappedUnder: 3, newestGeneration: 3, boundGenerations: [0, 2, 3] });
-    expect(lines.join("\n")).toMatch(/grant key: ok\n.*generation 3 \(newest bound: 3\)\n  auth secret generations bound: 0, 2, 3 \(the newest signs; every older one decrypts what was encrypted under it\)$/);
+    expect(lines.join("\n")).toMatch(/grant key: ok\n.*generation 3 \(newest bound: 3\)\n  auth secret generations bound: 0, 2, 3 \(the newest signs; every older one decrypts what was encrypted under it\)\n  2FA secrets and OAuth tokens: not known .*$/);
     lines.length = 0;
     await keysStatus({ ...base, fetch: answer({ ok: true, grantKey: "unreadable", wrappedUnder: 1 }) });
     expect(lines.join("\n")).toMatch(/grant key: unreadable/);

@@ -4,6 +4,7 @@
  * never read as "nothing there" (gotcha 23). Light: no Better Auth import (`lazy.ts` reads it).
  */
 import type { AdminUser, ShardUsersPage, UserListQuery, UserPosition } from "../admin.ts";
+import type { EncryptedStatus } from "../reencrypt.ts";
 import type { AuthKeyStatus } from "../refresh/keys.ts";
 import type { AuthDeadline } from "./flag.ts";
 
@@ -135,9 +136,11 @@ export function mergeStatus(answers: ShardAnswer<AuthShardStatus>[]): ShardedAut
   const off = gs.find((g) => !g.on);
   const rate = (s: AuthShardStatus) => s.reconfirmRate ?? 0;
   const whole = missing.length === 0;
+  const encrypted = whole ? mergeEncrypted(shards) : null;
   return {
     grantKey: shards.length ? shards.reduce<AuthKeyStatus["grantKey"]>((w, s) => (GRANT_RANK[s.grantKey] > GRANT_RANK[w] ? s.grantKey : w), "ok") : "unreadable",
     wrappedUnder: !whole || gens.some((g) => g === null) ? null : Math.min(...(gens as number[])),
+    ...(encrypted ? { encrypted } : {}),
     ...(cvs.length ? { claimsVersion: { ...cvs[0]!, open: cvs.some((c) => c.open), previousOpen: cvs.some((c) => c.previousOpen) } } : {}),
     ...(whole && has("sessions").length ? { sessions: shards.reduce((t, s) => t + (s.sessions ?? 0), 0) } : {}),
     ...(whole && has("reconfirmRate").length ? { reconfirmRate: shards.reduce((t, s) => t + rate(s), 0), beyondSupportedScale: shards.some((s) => s.beyondSupportedScale === true) } : {}),
@@ -145,6 +148,17 @@ export function mergeStatus(answers: ShardAnswer<AuthShardStatus>[]): ShardedAut
     shards: [...shards].sort((a, b) => rate(b) - rate(a) || a.shard - b.shard),
     ...(missing.length ? { missingShards: missing } : {}),
   };
+}
+
+/** Every shard's `encrypted` as one (#299): summed, as far as the shard furthest behind; null when a shard has none. */
+function mergeEncrypted(shards: AuthShardStatus[]): EncryptedStatus | null {
+  const all = shards.map((s) => s.encrypted);
+  if (!all.length || !all.every((e) => e !== undefined)) return null;
+  const under: Record<string, number> = {};
+  for (const e of all) for (const [g, n] of Object.entries(e.under)) under[g] = (under[g] ?? 0) + n;
+  const state = (["counting", "waiting", "moving", "done"] as const).find((s) => all.some((e) => e.state === s))!;
+  const movesAt = Math.max(...all.map((e) => e.movesAt ?? 0));
+  return { newest: Math.min(...all.map((e) => e.newest)), under, state, ...(movesAt ? { movesAt } : {}) };
 }
 
 /** `EmberAuthHook.status` at N > 1 (both entry points): every shard's `authStatus()` (`deadline`: a test's gate), merged. */

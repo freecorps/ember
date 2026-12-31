@@ -1,7 +1,8 @@
 /**
  * #299: Better Auth encrypts a 2FA TOTP secret, its backup codes and (under `account.encryptOAuthTokens`) OAuth tokens
  * with the auth secret generation current when they are written, and decrypts them with that generation only; nothing
- * re-encrypts them. So `ember keys rotate --auth-secret` keeps every older `EMBER_AUTH_SECRET_R<n>` bound by default.
+ * re-encrypts them. So `ember keys rotate --auth-secret` keeps every older `EMBER_AUTH_SECRET_R<n>` bound by default, and
+ * the Auth object moves them to the newest generation itself (`src/reencrypt.ts`; its alarm: `test/reencrypt.test.ts`).
  *
  * A real `betterAuth` with the two-factor plugin over Ember's DO SQLite adapter (`node:sqlite`), resolved as the Auth
  * DO resolves its secrets (`resolveAuthOptions`: the newest generation first, then generation 0 as the legacy secret):
@@ -20,6 +21,8 @@ import { doSqliteAdapter, type SqlExecutor, type SqlValue } from "../../src/adap
 import { migrate, type SqlLike } from "../../src/ddl.ts";
 import { defineAuth } from "../../src/define.ts";
 import { resolveAuthOptions } from "../../src/options.ts";
+import { encryptedFields, GENERATION_META, LOOK, MOVE, Reencryption, SETTLE_MS } from "../../src/reencrypt.ts";
+import { generationOf, secretConfigOf, unwrap, wrap, type SecretConfig } from "../../src/refresh/keys.ts";
 
 const ORIGIN = "https://app.example";
 const BASE = "base-secret-base-secret-base-secret-0123456789";
@@ -50,7 +53,17 @@ function sqlite() {
     },
     reportsChanges: true,
   };
-  return { sql, executor };
+  const transaction = (fn: () => void) => {
+    db.exec("BEGIN");
+    try {
+      fn();
+      db.exec("COMMIT");
+    } catch (e) {
+      db.exec("ROLLBACK");
+      throw e;
+    }
+  };
+  return { sql, executor, transaction };
 }
 
 /** One version of the Auth DO over the same database: Better Auth with the generations that version has bound. */
@@ -134,5 +147,168 @@ describe("#299: data Better Auth encrypted under an older auth secret generation
     const after = store.sql.exec(`SELECT "secret", "backupCodes" FROM "twoFactor"`).toArray()[0] as typeof stored;
     expect(after.secret).toBe(stored.secret);
     expect(after.backupCodes.startsWith("$ba$3$")).toBe(true);
+  });
+});
+
+describe("#299: the pass that moves them to the newest generation", () => {
+  type Store = ReturnType<typeof sqlite>;
+  const T0 = 1_800_000_000_000;
+  const optionsOf = (store: Store, secrets: ReturnType<typeof bound>, config: Parameters<typeof defineAuth>[0] = { account: { encryptOAuthTokens: true }, plugins: [twoFactor()] }) =>
+    resolveAuthOptions(defineAuth(config), { project: "acme", ...secrets, baseURL: ORIGIN, local: true, database: doSqliteAdapter(store.executor) });
+  const configOf = (...gens: number[]) => secretConfigOf(bound(...gens)) as Exclude<SecretConfig, string>;
+  /** What a boot of the Auth object with these generations starts. */
+  const boot = (store: Store, gens: number[], now: number, transaction = store.transaction) => {
+    const r = new Reencryption({ sql: store.sql, transaction, options: optionsOf(store, bound(...gens)), c: configOf(...gens), now });
+    r.count();
+    return r;
+  };
+  /** Its turns, as the alarm runs them, until none is due at `now`. */
+  const finish = async (r: Reencryption, now: number) => {
+    let turns = 0;
+    for (let next = r.next(now); next !== null && next <= now; next = r.next(now)) {
+      if (++turns > 100) throw new Error("a pass without an end");
+      await r.turn(now);
+    }
+    return turns;
+  };
+  const withMeta = () => {
+    const store = sqlite();
+    store.sql.exec(`CREATE TABLE "_ember_auth_meta" ("key" TEXT PRIMARY KEY, "value" TEXT NOT NULL)`);
+    return store;
+  };
+  const values = (store: Store, table = "twoFactor", column = "secret") => store.sql.exec(`SELECT "${column}" AS v FROM "${table}" ORDER BY rowid`).toArray().map((r) => r.v as string | null);
+  /** A database with one user, and `n` rows of `twoFactor` whose secrets are `s0`, `s1`, … under `gen`. */
+  const seeded = async (n: number, gen: number, gens = [1]) => {
+    const store = withMeta();
+    migrate(store.sql, optionsOf(store, bound(...gens)));
+    store.sql.exec(`INSERT INTO "user" ("id", "name", "email", "emailVerified", "createdAt", "updatedAt") VALUES ('u', 'U', 'u@x.test', 1, '2026-01-01', '2026-01-01')`);
+    await enroll(store, n, gen);
+    return store;
+  };
+  const enroll = async (store: Store, n: number, gen: number, from = 0) => {
+    for (let i = from; i < from + n; i++) {
+      const c = gen ? configOf(gen) : BASE;
+      store.sql.exec(`INSERT INTO "twoFactor" ("id", "secret", "backupCodes", "userId") VALUES (?, ?, ?, 'u')`, `t${i}`, await wrap(c, `s${i}`), await wrap(c, `["c${i}"]`));
+    }
+  };
+
+  it("after it, two-factor and the OAuth token work with the older generations deleted", async () => {
+    const store = withMeta();
+    const g1 = authAt(store, bound(1), true);
+    const c = g1.client();
+    await c("/sign-up/email", { email: "tf@x.test", password: PASSWORD, name: "Two Factor" });
+    const en = await c("/two-factor/enable", { password: PASSWORD });
+    const otp = createOTP(base32.decode(new URL(String(en.json!.totpURI)).searchParams.get("secret")!));
+    expect((await c("/two-factor/verify-totp", { code: await otp.totp() })).status).toBe(200);
+    store.sql.exec(`UPDATE "account" SET "accessToken" = ?, "refreshToken" = 'stored-before-the-option-was-on'`, await setTokenUtil("an-access-token", await g1.auth.$context));
+
+    const r = boot(store, [1, 2, 3], T0);
+    expect(r.status()).toEqual({ newest: 3, under: { 1: 3 }, state: "waiting", movesAt: T0 + SETTLE_MS });
+    await finish(r, T0 + SETTLE_MS);
+    expect(r.status()).toEqual({ newest: 3, under: {}, state: "done" });
+
+    const only3 = authAt(store, bound(3));
+    for (const [path, code] of [["/two-factor/verify-totp", await otp.totp()], ["/two-factor/verify-backup-code", (en.json!.backupCodes as string[])[0]]]) {
+      const b = only3.client();
+      expect((await b("/sign-in/email", { email: "tf@x.test", password: PASSWORD })).json!.twoFactorRedirect).toBe(true);
+      expect((await b(path!, { code })).status).toBe(200);
+    }
+    expect(await decryptOAuthToken(values(store, "account", "accessToken")[0]!, await only3.auth.$context)).toBe("an-access-token");
+    expect(values(store, "account", "refreshToken")).toEqual(["stored-before-the-option-was-on"]);
+  });
+
+  it("nothing moves until the generation has been bound for a week, whatever restarts meanwhile; a rollback starts the week again", async () => {
+    const store = await seeded(1, 1);
+    const [before] = values(store);
+    for (const at of [0, 1000, SETTLE_MS - 1]) {
+      const r = boot(store, [1, 2], T0 + at);
+      expect(r.next(T0 + at)).toBe(T0 + SETTLE_MS);
+      expect(await finish(r, T0 + at)).toBe(0);
+    }
+    // The version before the rotation, for a while: it reads everything, and the one after it waits again.
+    expect(boot(store, [1], T0 + SETTLE_MS - 1).status()).toEqual({ newest: 1, under: {}, state: "done" });
+    const again = T0 + SETTLE_MS + 5;
+    expect(boot(store, [1, 2], again).next(again)).toBe(again + SETTLE_MS);
+    expect(values(store)).toEqual([before]);
+    const r = boot(store, [1, 2], again + SETTLE_MS);
+    await finish(r, again + SETTLE_MS);
+    expect(await unwrap(configOf(2), values(store)[0]!)).toBe("s0");
+  });
+
+  it("a turn is bounded, and one stopped at its write leaves whole values: the next boot goes on with what is left", async () => {
+    const n = 2 * MOVE + 10;
+    const store = await seeded(n, 1);
+    // Rows without anything to do, more than a turn reads.
+    const done = await wrap(configOf(2), "new");
+    store.transaction(() => {
+      for (let i = 0; i < LOOK + 5; i++) store.sql.exec(`INSERT INTO "twoFactor" ("id", "secret", "backupCodes", "userId") VALUES (?, ?, ?, 'u')`, `n${i}`, done, done);
+    });
+    store.sql.exec(`INSERT INTO "_ember_auth_meta" ("key", "value") VALUES (?, ?)`, GENERATION_META, JSON.stringify({ gen: 2, at: 0 }));
+    const first = boot(store, [1, 2], T0);
+    expect(first.status()).toEqual({ newest: 2, under: { 1: n }, state: "counting" }); // a whole turn, in the first column
+    const left = () => values(store).filter((v) => generationOf(v!) === 1).length;
+    for (let turn = 0; turn < 10 && left() === n; turn++) await first.turn(T0);
+    expect(left()).toBe(n - MOVE);
+    expect(first.status()).toMatchObject({ under: { 1: 2 * n - MOVE }, state: "moving" });
+
+    // Killed in the middle of the next write, then started again.
+    let writes = 0;
+    const sql: SqlLike = { exec: (q, ...p) => { if (q.startsWith("UPDATE") && ++writes === 7) throw new Error("killed"); return store.sql.exec(q, ...p); } };
+    const cut = new Reencryption({ sql, transaction: store.transaction, options: optionsOf(store, bound(1, 2)), c: configOf(1, 2), now: T0 });
+    await expect(finish(cut, T0)).rejects.toThrow("killed");
+    expect(left()).toBe(n - MOVE);
+    const second = boot(store, [1, 2], T0);
+    await finish(second, T0);
+    expect(second.status()).toEqual({ newest: 2, under: {}, state: "done" });
+    const plain = await Promise.all(values(store).slice(0, n).map((v) => unwrap(configOf(2), v!)));
+    expect(plain).toEqual(Array.from({ length: n }, (_, i) => `s${i}`));
+  });
+
+  it("what the app writes while a value is encrypted again stays", async () => {
+    const store = await seeded(2, 1);
+    const r = boot(store, [1, 2], T0);
+    const app = await wrap(configOf(2), "written meanwhile");
+    const turn = r.turn(T0 + SETTLE_MS); // it has read the first row, and waits for its key
+    store.sql.exec(`UPDATE "twoFactor" SET "secret" = ? WHERE "id" = 't0'`, app);
+    await turn;
+    await finish(r, T0 + SETTLE_MS);
+    expect(values(store)[0]).toBe(app);
+    expect(await unwrap(configOf(2), values(store)[1]!)).toBe("s1");
+    expect(r.status()).toEqual({ newest: 2, under: {}, state: "done" });
+  });
+
+  it("what no bound secret decrypts stays as it is and is counted; what a rolled-back version wrote is found at the next boot", async () => {
+    const store = await seeded(1, 1);
+    await enroll(store, 1, 0, 1); // before the first rotation: bare hex
+    await enroll(store, 1, 2, 2); // its generation is deleted
+    await enroll(store, 1, 9, 3); // newer than this version of the Worker has
+    const before = values(store);
+    const gens = [1, 3];
+    const r = boot(store, gens, T0);
+    expect(r.status().under).toEqual({ 0: 2, 1: 2, 2: 2, 9: 2 });
+    await finish(r, T0 + SETTLE_MS);
+    expect(r.status()).toEqual({ newest: 3, under: { 2: 2, 9: 2 }, state: "done" });
+    const after = values(store);
+    expect(after.slice(2)).toEqual(before.slice(2));
+    expect([await unwrap(configOf(3), after[0]!), await unwrap(configOf(3), after[1]!)]).toEqual(["s0", "s1"]);
+
+    await enroll(store, 1, 1, 4);
+    const next = boot(store, gens, T0 + SETTLE_MS);
+    expect(next.status()).toMatchObject({ under: { 1: 2, 2: 2, 9: 2 }, state: "waiting" });
+    await finish(next, T0 + SETTLE_MS);
+    expect(next.status()).toEqual({ newest: 3, under: { 2: 2, 9: 2 }, state: "done" });
+  });
+
+  it("the columns are those that the app's options encrypt", () => {
+    const fields = (config: Parameters<typeof defineAuth>[0]) => encryptedFields(optionsOf(sqlite(), bound(1), config)).map((f) => `${f.table}.${f.column}`);
+    const provider = (options: Record<string, unknown>) => ({ id: "oauth-provider", options, schema: { oauthClient: { modelName: "clients", fields: { clientSecret: { type: "string", required: false, fieldName: "client_secret" } } } } }) as never;
+    expect(fields({})).toEqual([]);
+    expect(fields({ account: { encryptOAuthTokens: true, fields: { accessToken: "access_token" } } })).toEqual(["account.access_token", "account.refreshToken"]);
+    expect(fields({ plugins: [twoFactor({ twoFactorTable: "second" })] })).toEqual(["second.secret", "second.backupCodes"]);
+    expect(fields({ plugins: [twoFactor({ backupCodeOptions: { storeBackupCodes: "plain" } })] })).toEqual(["twoFactor.secret"]);
+    expect(fields({ plugins: [provider({ disableJwtPlugin: true })] })).toEqual(["clients.client_secret"]);
+    expect(fields({ plugins: [provider({ storeClientSecret: "encrypted" })] })).toEqual(["clients.client_secret"]);
+    expect(fields({ plugins: [provider({})] })).toEqual([]);
+    expect(fields({ plugins: [provider({ disableJwtPlugin: true, storeClientSecret: { encrypt: String, decrypt: String } })] })).toEqual([]);
   });
 });

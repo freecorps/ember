@@ -13,6 +13,7 @@ import type { BetterAuthOptions } from "better-auth";
 import type { JSONWebKeySet } from "jose";
 import type { SavedHalfway } from "@freecorps/ember-server/turn-guard";
 import { tableSpecs, type SqlLike } from "../ddl.ts";
+import type { EncryptedStatus } from "../reencrypt.ts";
 import { jwtTtlSeconds } from "../settings.ts";
 import type { AuthFeedPage, ClaimsVersionRecord } from "./feed.ts";
 
@@ -47,6 +48,8 @@ export interface AuthKeyStatus {
    * when there is no such material.
    */
   wrappedUnder: number | null;
+  /** What else Better Auth encrypted, by generation (#299, `reencrypt.ts`). Absent while only `EMBER_AUTH_SECRET` is bound. */
+  encrypted?: EncryptedStatus;
   /** Transactions of the Auth object found saved halfway (docs/design/partial-writes.md §4): its data may be inconsistent. Absent: none. */
   savedHalfway?: SavedHalfway;
   /**

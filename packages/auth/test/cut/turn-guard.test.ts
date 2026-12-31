@@ -9,12 +9,15 @@ import { cutObject, freshOf, rowsWrittenBy, sweepObject, type OwnTurn } from "..
 import type { DeferredAuthClass } from "../../src/worker.ts";
 import { importPlaceKey, place } from "../../src/routing.ts";
 import { mergeStatus, type AuthShardStatus } from "../../src/shards/admin.ts";
-import { auth, refreshAuth, shardsAuth, shardsOffAuth, SHARDS_PLACE_KEY } from "../worker.ts";
+import { GENERATION_META } from "../../src/reencrypt.ts";
+import { wrap } from "../../src/refresh/keys.ts";
+import { auth, refreshAuth, ROTATED_SECRET, shardsAuth, shardsOffAuth, SHARDS_PLACE_KEY } from "../worker.ts";
 
 const box = () => freshOf(env.SQLBOX as never);
 const bindings = env as unknown as Record<string, unknown>;
 /** An Auth object over another object's storage, which arms no alarm of its own. */
 const authOn = (a: { Auth: unknown }, s: DurableObjectState, e: Record<string, unknown> = bindings) => new (a.Auth as DeferredAuthClass)(s, e as never, { deferBoot: true });
+const ROTATED = { ...bindings, EMBER_AUTH_SECRET_R1: ROTATED_SECRET };
 /** Auth shard `k` of 4: the namespace says that this object is. */
 const shardOn = (s: DurableObjectState, k = 1) => {
   const ns = env.AUTH_SHARDS;
@@ -47,6 +50,22 @@ const turns: Record<string, OwnTurn> = {
     stub: box,
     setup: async (_i, s) => void (await (await booted(authOn(refreshAuth, s))).rotateJwks()),
     run: async (_i, s) => void (await (await booted(authOn(refreshAuth, s))).rotateJwks({ emergency: true })),
+  },
+  "values encrypted again under the newest secret (#299)": {
+    units: ["alarm", "twoFactor", "alarm", "twoFactor", "alarm"], // each column, and the alarm for the next turn
+    stub: box,
+    setup: async (_i, s) => {
+      await booted(authOn(auth, s, ROTATED));
+      const { sql } = s.storage;
+      sql.exec(`INSERT INTO "user" ("id", "name", "email", "emailVerified", "createdAt", "updatedAt") VALUES ('u', 'U', 'u@cut.test', 1, '2026-01-01', '2026-01-01')`);
+      for (const id of ["a", "b"]) sql.exec(`INSERT INTO "twoFactor" ("id", "secret", "backupCodes", "userId") VALUES (?, ?, ?, 'u')`, id, await wrap(String(bindings.EMBER_AUTH_SECRET), id), await wrap(String(bindings.EMBER_AUTH_SECRET), "[]"));
+      sql.exec(`UPDATE "_ember_auth_meta" SET "value" = json_set("value", '$.at', 0) WHERE "key" = ?`, GENERATION_META);
+    },
+    run: async (_i, s) => {
+      const a = await booted(authOn(auth, s, ROTATED));
+      for (let turn = 0; turn < 5; turn++) await a.alarm!();
+      expect((await a.authStatus()).encrypted!.state).toBe("done");
+    },
   },
   "a directory reservation": {
     units: ["_ember_auth_dir _ember_auth_dir_seen"],

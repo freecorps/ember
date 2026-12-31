@@ -476,8 +476,9 @@ Commands:
                                           generations keep verifying.
                                           --auth-secret keeps every older generation: they decrypt 2FA TOTP secrets
                                           and backup codes, and OAuth tokens under encryptOAuthTokens (#299).
+                                          That data moves to the newest one a week after a rotation (keys status).
                                           --prune-old-generations deletes the ones older than the previous once the
-                                          rotation is confirmed: that data becomes unreadable (2FA users locked out).
+                                          rotation is confirmed; refused while any of that data still needs one.
                                           Never run two rotations at once (--auth-secret refuses a generation that
                                           appeared meanwhile, and checks auth/status before any change).
                                           --emergency (an incident): delete the old JWT keys at once, replace the
@@ -488,8 +489,8 @@ Commands:
                                           --tokens --prune-old-generations deletes the ones older than the current;
                                           --tokens --emergency (a leaked key) deletes every one: all links sent stop.
   keys status [--env name]                The Auth DO's key material: grant key state, secret generation it is
-                                          wrapped under, the generations bound (exits 1 when the grant key is
-                                          unreadable)
+                                          wrapped under, the generations bound, and how much is still encrypted
+                                          under older ones (exits 1 when the grant key is unreadable)
   dashboard deploy [--name ember-dashboard] [--access --access-email you@x.com [--access-domain x.com]
                    [--access-team T.cloudflareaccess.com] [--host H]] | [--access-team T --access-aud A]
                    [--admin you@x.com|@x.com ...]

@@ -39,6 +39,8 @@ const refreshStatus = (grantKey: "ok" | "unreadable", wrappedUnder: number | nul
   // #217 Q12 off in these objects (`feedSwitch.getSession` false): no grant body, and no boot reason.
   getSession: { on: false },
 });
+/** With a second secret bound, what else is encrypted under the first (#299): nothing in these objects. */
+const NOTHING_ELSE = { encrypted: { newest: 1, under: {}, state: "done" } };
 const grantRow = async (stub: DurableObjectStub) =>
   runInDurableObject(stub, (_i, state) => {
     const row = state.storage.sql.exec(`SELECT "value" FROM "_ember_auth_meta" WHERE "key" = 'grant_keys'`).toArray()[0];
@@ -144,7 +146,7 @@ describe("D-b12 in the Auth DO: re-wrap at boot and in rotateJwks", () => {
     await runInDurableObject(stub, (_i, state) => {
       state.storage.sql.exec(`INSERT OR REPLACE INTO "_ember_auth_meta" ("key", "value") VALUES ('grant_keys', ?)`, JSON.stringify({ kid: "0badc0de", key: legacy }));
     });
-    expect(await stub.authStatus()).toEqual(refreshStatus("ok", 0));
+    expect(await stub.authStatus()).toEqual({ ...refreshStatus("ok", 0), ...NOTHING_ELSE });
     return { stub, key };
   }
 
