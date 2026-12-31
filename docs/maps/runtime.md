@@ -30,7 +30,7 @@ a comment that says more.
 
 ## Calls from another version of the app
 
-- **A shard that a deploy has not reached yet** (#1142) in `behind.ts`: its answer for a function that it does not have (`behindError`, from `checkCallable`), and who tries again (`BehindWait`: the Worker's `ask`, `ActionRunner`, `runInShard` of the admin API); a socket's frame waits in the shard (`holdBehind`). **A new RPC that runs a function of the app sends the caller's version**; one that only stores its name, as `enqueueJob`, does not. contracts.md "A shard on another version of the app"; `test/behind.test.ts`.
+- **A shard that a deploy has not reached yet** (#1142) in `behind.ts`: its answer for a function that it does not have (`behindError`, from `checkCallable`), and who tries again (`BehindWait`: the Worker's `ask`, `ActionRunner`, `runInShard` of the admin API); a socket's frame waits in the shard (`denyFrame`). **A new RPC that runs a function of the app sends the caller's version**; one that only stores its name, as `enqueueJob`, does not. contracts.md "A shard on another version of the app"; `test/behind.test.ts`.
 
 ## Singletons and queues
 

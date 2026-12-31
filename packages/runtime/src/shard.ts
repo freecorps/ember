@@ -1103,8 +1103,15 @@ interface Pending {
 }
 
 const qidKey = (qid: Id) => JSON.stringify(qid);
-/** Frames held at once by `holdBehind`; one more is answered at once. */
+/** Answers held at once by `denyFrame`; one more goes at once. */
 const MAX_HELD_BEHIND = 1_000;
+/** A refusal that a socket waits for (`Shard.denyFrame`). */
+interface HeldAnswer {
+  ws: WebSocket;
+  sid: string;
+  frame: WireError & { t: "err"; qid: Id } | { t: "mres"; mid: Id; ok: false; error: WireError } | { t: "qres"; qid: Id; ok: false; error: WireError };
+  timer: ReturnType<typeof setTimeout>;
+}
 /** Of `checkCallable`'s refusals, `behindError`'s. */
 const isBehind = (denied: WireError) => (denied.data as Partial<UnavailableData> | undefined)?.reason === "deploying";
 /** The answer to an RPC that `checkCallable` or a revocation refused. */
@@ -5472,6 +5479,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // `tableSubs` mirrors the socket's `_ember_subs` rows (rebuilt from them at boot): none, no DELETE.
     const hadRows = this.tableSubs.has(sid);
     for (const sub of [...(this.subs.get(sid)?.values() ?? [])]) this.detach(sid, sub.qid);
+    this.dropDenied(sid);
     this.sockets.delete(sid);
     this.attachments.delete(sid);
     this.ackedSockets.delete(sid);
@@ -9170,6 +9178,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       // As it is now: a revocation in this turn took `renew` out of it, whether or not it is remembered (`revokeSockets`).
       att = this.attachments.get(att.sid) ?? att;
     }
+    // The answer that a `sub` still waits for is not its successor's.
+    if (msg.t === "sub" || msg.t === "unsub") this.dropDenied(att.sid, msg.qid);
     // An expired (or revoked) token never runs anything anonymously: the frame is refused until the client sends `auth`.
     if ((msg.t === "sub" || msg.t === "mut" || msg.t === "q") && this.frameRefused(att)) {
       const error = { code: "auth_expired", message: "the token expired; send {t:\"auth\"} with a fresh one" };
@@ -9281,13 +9291,15 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           // (Sent before, it may have run while the shard had it: then its outcome is here.)
           const saved = this.dedupLookup(dedup.identity, dedup.clientId, dedup.mid);
           if (saved !== null) return answer(parse(saved) as MutationOutcome);
-          return this.holdBehind(ws, att.sid, () => answer({ ok: false, error: denied }));
+          return this.denyFrame(ws, att.sid, { t: "mres", mid, ok: false, error: denied });
         }
         const live = denied ?? (await this.checkSensitive(msg.fn, att));
         if ("code" in live) return answer("revoked" in live ? this.refusal(dedup) : { ok: false, error: live });
         // A cut socket (catalog §5, BB1): its held mutations were removed, so nothing it sent after them may commit
         // before the client resends them, whatever the gate state now. No `mres`, nothing queued.
         if (this.cut.has(ws)) return;
+        // Those that wait for a deploy came before it, and their client would send them again after it: refused now, in order.
+        for (const h of this.heldBehind) if (h.sid === att.sid && h.frame.t === "mres") this.answerHeld(h);
         this.enqueue({
           fn: msg.fn,
           args: msg.args,
@@ -9324,10 +9336,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /** A one-shot query over the socket. It throws `ColdMiss` alone. */
   private answerQuery(ws: WebSocket, att: Attachment, msg: Extract<ClientMessage, { t: "q" }>): void {
     const denied = this.checkCallable(msg.fn, "query", false, att.code);
-    if (denied) {
-      const answer = () => this.send(ws, { t: "qres", qid: msg.qid, ok: false, error: denied });
-      return isBehind(denied) ? this.holdBehind(ws, att.sid, answer) : answer();
-    }
+    if (denied) return this.denyFrame(ws, att.sid, { t: "qres", qid: msg.qid, ok: false, error: denied });
     const p = this.probe();
     try {
       const ctx: AuthCtx = { identity: att.identity };
@@ -9694,19 +9703,33 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return null;
   }
 
-  private heldBehind = 0;
+  /** The refusals that wait (`denyFrame`), in the order of their frames. */
+  private readonly heldBehind = new Set<HeldAnswer>();
 
   /**
-   * A socket's frame for a function that only its Worker's version of the app may have (`isBehind`): the answer waits for `BEHIND_MS`.
-   * The deploy that brings the function resets this object, mostly sooner, and the client sends again on its next socket what had none.
+   * Refuses a socket's frame. One for a function that only its Worker's version of the app may have (`isBehind`) is not answered for
+   * `BEHIND_MS`: the deploy that brings the function resets this object, mostly sooner, and the client sends again on its next socket
+   * what had no answer. Of the frame only what the answer needs is kept.
    */
-  private holdBehind(ws: WebSocket, sid: string, answer: () => void): void {
-    if (this.heldBehind >= MAX_HELD_BEHIND) return answer();
-    this.heldBehind++;
-    setTimeout(() => {
-      this.heldBehind--;
-      if (this.sockets.get(sid) === ws && !this.cut.has(ws)) answer();
-    }, BEHIND_MS);
+  private denyFrame(ws: WebSocket, sid: string, frame: HeldAnswer["frame"]): void {
+    if (!isBehind(frame.t === "err" ? frame : frame.error) || this.heldBehind.size >= MAX_HELD_BEHIND) return this.send(ws, frame);
+    const held: HeldAnswer = { ws, sid, frame, timer: setTimeout(() => this.answerHeld(held), BEHIND_MS) };
+    this.heldBehind.add(held);
+  }
+
+  private answerHeld(h: HeldAnswer): void {
+    clearTimeout(h.timer);
+    this.heldBehind.delete(h);
+    if (this.sockets.get(h.sid) === h.ws && !this.cut.has(h.ws)) this.send(h.ws, h.frame);
+  }
+
+  /** Forgets a socket's answers that wait: that of the subscription `qid`, or all. */
+  private dropDenied(sid: string, qid?: Id): void {
+    for (const h of this.heldBehind) {
+      if (h.sid !== sid || (qid !== undefined && !(h.frame.t === "err" && h.frame.qid === qid))) continue;
+      clearTimeout(h.timer);
+      this.heldBehind.delete(h);
+    }
   }
 
   /** Full snapshot (or error) of one subscription; remembers the identity it was computed under for `resume`. */
@@ -9824,10 +9847,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.detach(att.sid, msg.qid);
     }
     const denied = this.checkCallable(msg.fn, "query", false, att.code);
-    if (denied) {
-      const answer = () => this.send(ws, { t: "err", ...denied, qid: msg.qid });
-      return isBehind(denied) ? this.holdBehind(ws, att.sid, answer) : answer();
-    }
+    if (denied) return this.denyFrame(ws, att.sid, { t: "err", ...denied, qid: msg.qid });
     // A failing query stays subscribed (errored) and is re-run after matching commits or on re-sub.
     let bound: ReturnType<Shard["bind"]>;
     try {

@@ -11,7 +11,7 @@ import { BEHIND_MS, BehindWait } from "../src/behind.ts";
 import { getEmberConfig, setEmberConfig, type CronDef, type EmberConfig, type EmberEnv } from "../src/config.ts";
 import { createEmberWorker, type EmberWorker } from "../src/worker.ts";
 import { alwaysByHand, runAlarm } from "./alarms.ts";
-import { catalogued, connect, evicted, hello, is, shardStub } from "./helpers.ts";
+import { catalogued, connect, evicted, hello, is, shardStub, SOON } from "./helpers.ts";
 import { input } from "./worker.ts";
 
 const original = getEmberConfig();
@@ -101,6 +101,23 @@ describe("the deploy reaches the shard while its caller tries again", () => {
   it("ctx.runMutation and ctx.runQuery of an action", async () => {
     const shard = await old("org:behind-action");
     expect(await post("action", { fn: "next:call", args: { body: "a" }, shard }, { reach: true })).toMatchObject({ status: 200, body: { ok: true, value: 1 } });
+  });
+
+  it("a caller whose token ends meanwhile: 401, and nothing ran", async () => {
+    const shard = await old("org:behind-expired");
+    const seen: Seen = [];
+    const now = Date.now.bind(Date);
+    const e = envOf({ seen, reach: true });
+    // The minute goes by as the shard gives its first answer.
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now() + (seen.length ? 60_000 : 0));
+    try {
+      const res = await next.fetch(new Request("http://ember/api/mutation", { method: "POST", headers: { authorization: "Bearer soon:ann:30000" }, body: JSON.stringify({ fn: "next:add", args: { body: "a" }, shard }) }), e, createExecutionContext());
+      expect([res.status, await res.json()]).toMatchObject([401, { ok: false, error: { code: "unauthenticated" } }]);
+      expect(seen).toHaveLength(1);
+    } finally {
+      clock.mockRestore();
+    }
+    expect(await rows(shard)).toBe(0);
   });
 
   it("an operator's run", async () => {
@@ -193,6 +210,55 @@ describe("a socket", () => {
     expect(c.frames).toMatchObject([{ t: "err", qid: 1, code: "FunctionNotFound" }]);
   });
 
+  // Else the deploy resets the shard, the client sends the first one again, and it lands on top of what came after it.
+  it("a mutation that waits is refused before a later one of its socket runs: their order stays, also over the deploy", async () => {
+    const shard = await old("org:behind-order");
+    const clientId = "order";
+    const c = await socket(shard);
+    await hello(c, clientId);
+    const sent = [
+      { t: "mut", mid: 1, fn: "next:add", args: { body: "first" } },
+      { t: "mut", mid: 2, fn: "messages:send", args: { channel: "x", body: "second" } },
+      { t: "mut", mid: 3, fn: "next:add", args: { body: "third" } },
+    ] as const;
+    for (const m of sent) c.send(m);
+    expect(await c.waitFor((m) => m.t === "mres" && m.mid === 2)).toMatchObject({ ok: true });
+    const answered = c.frames.filter(is("mres"));
+    c.close();
+    await evicted(shardStub(shard));
+    // As the client does: what had no answer, on the next socket.
+    const again = await socket(shard);
+    await hello(again, clientId);
+    for (const m of sent) if (m.mid !== 2 && !answered.some((a: any) => a.mid === m.mid)) again.send(m);
+    expect(await again.waitFor((m) => m.t === "mres" && m.mid === 3)).toMatchObject({ ok: true });
+    expect(await runInDurableObject(shardStub(shard), (_i, s) => s.storage.sql.exec("SELECT * FROM messages ORDER BY rowid").toArray().map((r) => /first|second|third/.exec(JSON.stringify(r))?.[0]))).toEqual(["second", "third"]);
+    expect(answered).toMatchObject([{ mid: 1, ok: false, error: deploying }]);
+  });
+
+  it("a subscription's error that waits goes with it: `unsub`, another `sub` of its qid, a socket that closed", async () => {
+    const shard = await old("org:behind-replaced");
+    const held = () => runInDurableObject(shardStub(shard), (i) => (i as unknown as { heldBehind: Set<object> }).heldBehind.size);
+    const c = await socket(shard);
+    await hello(c, undefined, undefined, ["query"]);
+    const flushed = async (qid: number) => {
+      c.send({ t: "q", qid, fn: "messages:list", args: { channel: "x" } });
+      await c.waitFor((m) => m.t === "qres" && m.qid === qid);
+    };
+    c.send({ t: "sub", qid: 1, fn: "next:count", args: {} });
+    c.send({ t: "sub", qid: 2, fn: "next:count", args: {} });
+    c.send({ t: "sub", qid: 3, fn: "next:count", args: {} });
+    await flushed(10);
+    expect(await held()).toBe(3);
+    c.send({ t: "unsub", qid: 1 });
+    c.send({ t: "auth", token: "good:bob" });
+    c.send({ t: "sub", qid: 1, fn: "messages:list", args: { channel: "x" } });
+    c.send({ t: "sub", qid: 2, fn: "messages:list", args: { channel: "x" } });
+    await flushed(11);
+    expect(await held()).toBe(1);
+    c.close();
+    await vi.waitFor(async () => expect(await held()).toBe(0), SOON);
+  });
+
   it("opened by a Worker of the shard's version: at once, as ever", async () => {
     const c = await socket(await old("org:behind-socket-same"), "test-version-1");
     await hello(c);
@@ -234,26 +300,33 @@ describe.concurrent("two versions side by side for longer than that: a clear err
     expect(await rows(shards[1]!)).toBe(0);
   });
 
-  it("over a socket: the frame is held, the ones after it are not, and then it is refused", async () => {
+  it("over a socket: a query's frame is held, the ones after it are not, and then it is refused", async () => {
     const c = await connect(shards[2]!, { worker: (r) => next.fetch(r, envOf(), createExecutionContext()) });
     await hello(c, undefined, undefined, ["query"]);
     c.send({ t: "sub", qid: 1, fn: "next:count", args: {} });
-    c.send({ t: "mut", mid: 2, fn: "next:add", args: { body: "a" } });
     c.send({ t: "q", qid: 3, fn: "next:count", args: {} });
+    // Given up, and its qid goes to another one (as another user's subscription may): no error follows its value.
+    c.send({ t: "sub", qid: 7, fn: "next:count", args: {} });
+    c.send({ t: "unsub", qid: 7 });
+    c.send({ t: "auth", token: "good:bob" });
+    c.send({ t: "sub", qid: 7, fn: "messages:list", args: { channel: "y" } });
+    expect(await c.waitFor((m) => m.t === "snap" && m.qid === 7)).toMatchObject({ value: [] });
     // A name that nobody has: the shard cannot know that.
     c.send({ t: "sub", qid: 5, fn: "next:nothing", args: {} });
     c.send({ t: "mut", mid: 6, fn: "messages:send", args: { channel: "x", body: "after" } });
     // The mutation after them runs at once.
     expect(await c.waitFor(is("mres"))).toMatchObject({ mid: 6, ok: true });
+    c.send({ t: "mut", mid: 2, fn: "next:add", args: { body: "a" } });
     c.send({ t: "q", qid: 4, fn: "messages:list", args: { channel: "x" } });
     // The last one's answer: the others had their turn, and none was answered.
     expect(await c.waitFor(is("qres"))).toMatchObject({ qid: 4, ok: true });
     expect(c.frames).toEqual([]);
     const long = BEHIND_MS + 8_000;
     expect(await c.waitFor(is("err"), long)).toMatchObject({ qid: 1, ...deploying });
-    expect(await c.waitFor(is("mres"), long)).toMatchObject({ mid: 2, ok: false, error: deploying });
     expect(await c.waitFor(is("qres"), long)).toMatchObject({ qid: 3, ok: false, error: deploying });
     expect(await c.waitFor(is("err"), long)).toMatchObject({ qid: 5, ...deploying });
+    expect(await c.waitFor(is("mres"), long)).toMatchObject({ mid: 2, ok: false, error: deploying });
+    expect(c.frames).toEqual([]);
     expect(await rows(shards[2]!)).toBe(1);
   });
 });

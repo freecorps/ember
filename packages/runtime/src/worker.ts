@@ -1209,14 +1209,20 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
         // Wall time around the RPC (the DO's own clock does not advance during synchronous SQLite work): metrics.ts.
         const kind = kindPath === "/api/query" ? "query" : "mutation";
         const t0 = performance.now();
+        let [asked, ended] = [false, false];
         const out = await rpc<MutationOutcome>(call, () =>
-          ask(fnName, kind, () => {
+          ask(fnName, kind, async () => {
+            // Never tried again for a token that ended while a deploy was waited for.
+            ended = asked && identity?.exp !== undefined && identity.exp * 1000 <= Date.now();
+            asked = true;
+            if (ended) return { ok: false, error: { code: "unauthenticated", message: "invalid token" } };
             const s = stub(env, shard);
             return kind === "query"
               ? s.query(shard, fnName, args, identity ?? null, false, { caller: true, ...callerVersion(env), ...(resumeOf(body.resume) ?? {}), ...(body.warm === true ? { warm: true } : {}) })
               : s.mutation(shard, fnName, args, identity ?? null, false, { caller: true, gate: true, ...callerVersion(env) });
           }),
         );
+        if (ended) return error(401, "unauthenticated", "invalid token");
         recordCall(env, kind, fnName, shard, out, performance.now() - t0);
         // `gate` (catalog §5 step 4, BB4): the `buckets` layout's registration gate refused it; asked for only here, and
         // stripped here like `metrics`. 503 + `Retry-After` (the remaining period, whole seconds, at least 1).
