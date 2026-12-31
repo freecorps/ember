@@ -2349,7 +2349,7 @@ export class DirRoot extends DirectoryObject {
         ? this.rows("SELECT ns, grp, bucket FROM _ember_dir_occupancy WHERE ns = ? ORDER BY grp, bucket", a.ns)
         : this.rows("SELECT ns, grp, bucket FROM _ember_dir_occupancy WHERE ns = ? AND grp = ? ORDER BY bucket", a.ns, a.grp);
     // The admin reader's loss facts (§6.1, §4.4): asked only by `GET /shards`; `ctx.shards` never reads them.
-    return { ok: true, p: DIR_PROTOCOL, record: rec, dirDoId: this.dirDoId, buckets: rows.map((r) => [String(r.ns), String(r.grp), Number(r.bucket)]), ...(a.losses === true && this.lossy() ? { lossy: true as const } : {}) };
+    return { ok: true, p: DIR_PROTOCOL, record: rec, dirDoId: this.dirDoId, buckets: rows.map((r) => [String(r.ns), String(r.grp), Number(r.bucket)]), ...(a.losses === true && this.lossy() ? { lossy: true as const } : {}), ...(a.losses === true && this.meta("loss_since") !== null ? { lost: true as const } : {}) };
   }
 
   /**
@@ -2380,8 +2380,8 @@ export class DirRoot extends DirectoryObject {
   }
 }
 
-/** `dirOccupancy`'s answer (§6.1): the occupied `[ns, grp, bucket]` triples; `lossy` when asked and an unacknowledged loss exists. */
-export type DirOccupancyAnswer = DirAnswer<{ p: number; record: DirLayoutRecord; dirDoId: string; buckets: Array<[string, string, number]>; lossy?: true }>;
+/** `dirOccupancy`'s answer (§6.1): the occupied `[ns, grp, bucket]` triples; `lossy` when asked and an unacknowledged loss exists; `lost` when asked and any was ever recorded (an acknowledged one may still hide a shard that has not booted since). */
+export type DirOccupancyAnswer = DirAnswer<{ p: number; record: DirLayoutRecord; dirDoId: string; buckets: Array<[string, string, number]>; lossy?: true; lost?: true }>;
 
 /** The directory object for `role` (a bucket runs its first transaction now, a root on its first deciding call). */
 export function openDirectory(storage: DurableObjectStorage, role: Exclude<DirRole, { kind: "gidx" }>, persisted: boolean, callRoot: OccupyCall, host: RootHost): DirBucket | DirRoot {

@@ -4,12 +4,12 @@ import { createExecutionContext, env, listDurableObjectIds, runInDurableObject, 
 import { bucketOf } from "@freecorps/ember-server";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { ADMIN_FEATURES } from "../src/admin-api.ts";
-import { inCatalog, shardRefusal } from "../src/admin-shard.ts";
+import { inCatalog, shardRefusals, type ShardCatalog } from "../src/admin-shard.ts";
 import { getEmberConfig, setEmberConfig, type EmberAuthHook } from "../src/config.ts";
 import { dirTest } from "../src/directory.ts";
-import type { RevokeCatalog } from "../src/revoke-targets.ts";
 import type { Shard } from "../src/shard.ts";
 import { createEmberWorker } from "../src/worker.ts";
+import { dirStub } from "../src/stubs.ts";
 import { shardStub, SOON } from "./helpers.ts";
 import { input } from "./worker.ts";
 
@@ -19,40 +19,59 @@ describe("the rule (a fake catalog)", () => {
   const never = () => new Promise<never>(() => undefined);
   const layout = { layout: "buckets" as const, n: 16, incarnation: "i", born: false };
   const b = bucketOf("old:a", 16);
-  const none: RevokeCatalog = { layout: null, legacy: async () => [], bucket: down, occupancy: down };
-  const has: RevokeCatalog = { ...none, legacy: async (s) => s };
-  const empty: RevokeCatalog = { layout, legacy: async () => "moved", bucket: down, occupancy: async () => ({ lossy: false, buckets: new Set() }) };
-  const occupied = async (lossy = false) => ({ lossy, buckets: new Set([b]) });
+  const none: ShardCatalog = { layout: null, held: async () => ({ shards: [] }), bucket: down, occupancy: down };
+  const has: ShardCatalog = { ...none, held: async (shards) => ({ shards }) };
+  const moved = async () => ({ moved: true as const });
+  const empty: ShardCatalog = { layout, held: moved, bucket: down, occupancy: async () => ({ lossy: false, buckets: new Set() }) };
+  const occupied = async (o: { lossy?: boolean; lost?: boolean } = {}) => ({ lossy: false, ...o, buckets: new Set([b]) });
+  const restored = async () => ({ shards: [], restored: true as const });
 
-  it.each<[string, RevokeCatalog, boolean | null]>([
+  it.each<[string, ShardCatalog, boolean | null]>([
     ["global: a row", has, true],
     ["global: no row", none, false],
-    ["global: global:main does not answer", { ...none, legacy: down }, null],
-    ["global: it never answers", { ...none, legacy: never }, null],
-    ["global: the table moved, and this Worker knows no buckets", { ...none, legacy: async () => "moved" }, null],
+    ["global: no row, and global:main was restored to an earlier time", { ...none, held: restored }, null],
+    ["global: a row, and global:main was restored to an earlier time", { ...none, held: async (shards) => ({ shards, restored: true }) }, true],
+    ["global: global:main does not answer", { ...none, held: down }, null],
+    ["global: it never answers", { ...none, held: never }, null],
+    ["global: the table moved, and this Worker knows no buckets", { ...none, held: moved }, null],
     // (Its `bucket` throws: the root has already said that none holds the kind, and asking one would make it.)
     ["buckets: no row of the kind", empty, false],
     ["buckets: a row", { ...empty, occupancy: () => occupied(), bucket: async () => true }, true],
     ["buckets: others of its kind", { ...empty, occupancy: () => occupied(), bucket: async () => false }, false],
     ["buckets: the bucket does not answer", { ...empty, occupancy: () => occupied(), bucket: down }, null],
     ["buckets: the root does not answer", { ...empty, occupancy: down }, null],
-    ["buckets: a loss may have taken the row", { ...empty, occupancy: () => occupied(true), bucket: async () => false }, null],
-    ["buckets: a loss elsewhere", { ...empty, occupancy: () => occupied(true), bucket: async () => true }, true],
-    ["buckets, while the older table is copied: the row is still there", { ...empty, legacy: async (s) => s }, true],
-    ["buckets, while the older table is copied: it does not answer", { ...empty, legacy: down }, null],
+    ["buckets: a loss may have taken the row", { ...empty, occupancy: () => occupied({ lossy: true }), bucket: async () => false }, null],
+    ["buckets: a loss elsewhere", { ...empty, occupancy: () => occupied({ lossy: true }), bucket: async () => true }, true],
+    ["buckets: a loss that was acknowledged may have taken it too", { ...empty, occupancy: async () => ({ lossy: false, lost: true, buckets: new Set() }) }, null],
+    ["buckets, while the older table is copied: the row is still there", { ...empty, held: has.held }, true],
+    ["buckets, while the older table is copied: it does not answer", { ...empty, held: down }, null],
+    ["buckets, while the older table is copied: global:main was restored to an earlier time", { ...empty, held: restored }, null],
+    ["buckets from the start: a restore of global:main took nothing of the catalog", { ...empty, layout: { ...layout, born: true }, held: restored }, false],
   ])("%s", async (_, catalog, want) => {
-    expect(await inCatalog(catalog, "old:a", 20)).toBe(want);
+    expect((await inCatalog(catalog, ["old:a"], 20)).get("old:a")).toBe(want);
     // Only a certain no refuses: a catalog that cannot answer keeps no operator out of a shard that may exist.
-    expect((await shardRefusal(kinds, catalog, "old:a", "old:a", 20)) === null).toBe(want !== false);
+    expect((await shardRefusals(kinds, catalog, ["old:a"], 20)).size === 0).toBe(want !== false);
   });
 
-  it("asks nothing for a declared kind, `global` or an app without kinds, and says why it refuses", async () => {
-    const asked = vi.fn(async () => []);
-    const catalog = { ...none, legacy: asked };
-    for (const [k, s] of [[kinds, "org:a"], [kinds, "global:main"], [null, "old:a"]] as const) expect(await shardRefusal(k, catalog, s)).toBeNull();
-    expect(await shardRefusal(kinds, catalog, "", 7)).toBe("invalid shard 7");
-    expect(asked).not.toHaveBeenCalled();
-    expect(await shardRefusal(kinds, catalog, "messages:send")).toBe('no shard "messages:send": the app declares no shard kind "messages", and the shard catalog has no shard of that name');
+  it("asks nothing for a declared kind, `global` or an app without kinds, and says why it refuses and the way out", async () => {
+    const held = vi.fn(async () => ({ shards: [] }));
+    const catalog = { ...none, held };
+    for (const [k, s] of [[kinds, "org:a"], [kinds, "global:main"], [null, "old:a"], [kinds, "nope"]] as const) await shardRefusals(k, catalog, [s]);
+    expect(held).not.toHaveBeenCalled();
+    expect([...(await shardRefusals(kinds, catalog, ["org:a", "nope", "messages:send"]))]).toEqual([
+      ["nope", 'invalid shard "nope"'],
+      ["messages:send", 'no shard "messages:send": the app declares no shard kind "messages", and the shard catalog does not list it. If it does exist, unlisted=1 in the query opens it (CLI: --unlisted; dashboard: "Open it anyway")'],
+    ]);
+  });
+
+  it("many names are one question to global:main, and one per kind to the root", async () => {
+    const names = [...Array(50)].map((_, i) => `${i % 2 ? "old" : "gone"}:${i}`);
+    const held = vi.fn(async (shards: string[]) => ({ shards: shards.slice(0, 1) }));
+    const said = await inCatalog({ ...none, held }, names);
+    expect([held.mock.calls.length, said.get(names[0]!), said.get(names[1]!)]).toEqual([1, true, false]);
+    const occupancy = vi.fn(empty.occupancy);
+    await inCatalog({ ...empty, occupancy }, names);
+    expect(occupancy.mock.calls.map(([k]) => k).sort()).toEqual(["gone", "old"]);
   });
 });
 
@@ -69,9 +88,11 @@ setEmberConfig(original);
 const ns = (env as unknown as { SHARD: DurableObjectNamespace }).SHARD;
 const exists = async (shard: string) => (await listDurableObjectIds(ns)).some((x) => x.equals(ns.idFromName(shard)));
 type Body = { ok: boolean; error?: { code: string; message: string } } & Record<string, unknown>;
+/** Added to every request. */
+let query = "";
 async function call(path: string, init: RequestInit = {}, vars: object = env): Promise<{ status: number; body: Body | null }> {
   const ctx = createExecutionContext();
-  const res = await worker.fetch(new Request(`https://ember.test/api/_ember/${path}`, { ...init, headers: { authorization: "Bearer admin-secret" } }), vars as never, ctx);
+  const res = await worker.fetch(new Request(`https://ember.test/api/_ember/${path}${query && `${path.includes("?") ? "&" : "?"}${query}`}`, { ...init, headers: { authorization: "Bearer admin-secret" } }), vars as never, ctx);
   const text = await res.text();
   await waitOnExecutionContext(ctx);
   return { status: res.status, body: text.startsWith("{") ? (JSON.parse(text) as Body) : null };
@@ -187,6 +208,29 @@ describe.each([
     }
   });
 
+  it("a shard that the catalog does not list, though it exists: refused with the way out, and `unlisted=1` reaches it by each", async () => {
+    const shard = await removed();
+    // Its registration never arrived. (Asked before each route: opened, it may register itself again.)
+    const forget = async () => {
+      if (layout) await runInDurableObject(dirStub(env as never, bucketOf(shard, 16)) as never, (_: unknown, st: DurableObjectState) => void st.storage.sql.exec("DELETE FROM _ember_dir_shards WHERE kind = 'old' AND key = ?", shard.slice(4)));
+      else await runInDurableObject(shardStub("global:main"), (_, st) => void st.storage.sql.exec("DELETE FROM _ember_shard_directory WHERE shard = ?", shard));
+    };
+    await forget();
+    expect((await call(`import/export?table=messages&unlisted=1&shard=${shard}`)).body).toMatchObject({ value: { docs: [{ body: "kept" }] } });
+    for (const [route, ask] of Object.entries(ROUTES)) {
+      await forget();
+      const no = await ask(shard);
+      expect([route, no.status, no.body?.error?.code]).toEqual([route, 400, "bad_shard"]);
+      expect(no.body!.error!.message, route).toContain("unlisted=1");
+      query = "unlisted=1";
+      const yes = await ask(shard).finally(() => (query = ""));
+      expect([route, yes.body?.error?.code === "bad_shard"]).toEqual([route, false]);
+    }
+    // It opens names, not what is no name.
+    expect((await call("inspect?unlisted=1&shard=nope")).body?.error?.code).toBe("bad_shard");
+    expect((await call(`status?unlisted=1&shard=${shard}&shard=nope`)).body?.error?.code).toBe("bad_shard");
+  });
+
   it("a declared kind: `shards/exists` says whether it was ever used, and makes nothing", async () => {
     vars();
     const shard = `org:${crypto.randomUUID()}`;
@@ -215,6 +259,23 @@ it("a catalog that cannot be read keeps nobody out", async () => {
   expect((await call(`shards/exists?shard=${shard}`)).body).toMatchObject({ declared: false, exists: null });
   expect((await get("inspect")(shard)).status).toBe(200);
   vi.restoreAllMocks();
+});
+
+it("a restore of global:main to before a shard registered keeps nobody out of it (registry)", async () => {
+  const shard = `old:${crypto.randomUUID()}`;
+  expect(await shardStub(shard).mutation(shard, "messages:send", { channel: "c", body: "kept" }, null)).toMatchObject({ ok: true });
+  await vi.waitFor(async () => expect((await call(`shards/exists?shard=${shard}`)).body).toMatchObject({ exists: true }), SOON);
+  // What a restore leaves: the row is gone, and global:main has the outcome of its own restore.
+  const main = (sql: string, ...v: string[]) => runInDurableObject(shardStub("global:main"), (_, st) => void st.storage.sql.exec(sql, ...v));
+  await main("DELETE FROM _ember_shard_directory WHERE shard = ?", shard);
+  expect((await get("bookmarks")(shard)).status).toBe(400);
+  await main("INSERT INTO _ember_rt_meta (k, v) VALUES ('restore:test', '{}')");
+  try {
+    expect((await call(`shards/exists?shard=${shard}`)).body).toMatchObject({ exists: null });
+    for (const route of ["status", "inspect", "data", "bookmarks"]) expect([route, (await get(route)(shard)).status]).toEqual([route, 200]);
+  } finally {
+    await main("DELETE FROM _ember_rt_meta WHERE k = 'restore:test'");
+  }
 });
 
 it("every admin feature is in one of the two lists: a new one that opens a shard has to pass `refuseShard`", () => {

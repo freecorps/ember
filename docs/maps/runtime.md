@@ -79,4 +79,4 @@ a comment that says more.
 ## Admin
 
 - New endpoints go in `admin-api.ts` and its `ADMIN_FEATURES`; what the Data Browser edits is `admin-data.ts`. The levels and what each added: contracts.md "Admin / status".
-- **A route that names a shard** opens it only through `deps.refuseShard` (`admin-shard.ts`, #1156: a declared kind, or a shard that the catalog has), and has its line in the table of `test/admin-shard.test.ts`, or in its `NO_SHARD`.
+- **A route that names a shard** opens it only through `deps.refuseShard` (`admin-shard.ts`, #1156: a declared kind, or any that the catalog is not sure to lack; `?unlisted=1` opens it all the same, so that an operator always gets at a shard that exists), and has its line in the table of `test/admin-shard.test.ts`, or in its `NO_SHARD`.

@@ -3975,15 +3975,16 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * RPC (to `global:main`) `legacyHas` (catalog §7.2, W22; slice 7a′2): which of `shards` (at most
    * {@link LEGACY_HAS_MAX}) the legacy catalog holds, the point lookup that lets `POST auth/revoke` cut a derived shard
    * only once it exists. Once the catalog moved (W5) it answers `{ moved: true }` as data (the caller's "holds none"),
-   * not an error a caller would have to recognize by its text.
+   * not an error a caller would have to recognize by its text. `restored`: this object went back to an earlier time once, so a name that is
+   * not in the answer may be a shard whose row that took (it registers again only when it boots).
    */
-  async legacyHas(shards: string[]): Promise<{ shards: string[] } | { moved: true }> {
+  async legacyHas(shards: string[]): Promise<{ shards: string[]; restored?: true } | { moved: true }> {
     if (!Array.isArray(shards) || shards.length > LEGACY_HAS_MAX || !shards.every((s) => typeof s === "string")) throw new EmberError("InvalidArgument", `legacyHas takes at most ${LEGACY_HAS_MAX} shard names`);
     this.setShardName(REPLICATED_SOURCE);
     this.assertNotAhead();
     if (this.catalogMoved) return { moved: true };
     ensureBroadcastTables(this.driver);
-    return { shards: this.driver.exec(`SELECT shard FROM ${DIRECTORY_TABLE} WHERE shard IN (SELECT value FROM json_each(?)) ORDER BY shard`, JSON.stringify(shards)).rows.map((r) => String(r.shard)) };
+    return { shards: this.driver.exec(`SELECT shard FROM ${DIRECTORY_TABLE} WHERE shard IN (SELECT value FROM json_each(?)) ORDER BY shard`, JSON.stringify(shards)).rows.map((r) => String(r.shard)), ...(this.restoreTraces() ? { restored: true as const } : {}) };
   }
 
   /**
