@@ -212,6 +212,8 @@ interface Written {
   derived: ts.ClassLikeDeclaration[];
   /** What goes by the type of a text or a number, and is an object by a cast (`isObject`): the variables, and what is given for a parameter. */
   texts: Set<ts.Node>;
+  /** Whether some regular expression has a `y` with no `g`, or flags that nothing says. */
+  sticky: boolean;
   /** What an object of a class is cast to. */
   cast: Map<ts.Node, ts.Type[]>;
   /** What is thrown, and what a Promise fails with: `throw x`, `Promise.reject(x)`. */
@@ -2266,7 +2268,7 @@ export class Database {
   private index: Written | undefined;
   private get written(): Written {
     if (this.index) return this.index;
-    const all: Written = { members: new Map(), accessors: new Map(), iterators: [], iterated: [], generates: false, traps: false, handlers: [], everywhere: false, trapped: [], proxied: new Map(), defined: new Map(), patched: new Set(), mixed: [], derived: [], texts: new Set(), cast: new Map(), thrown: [], promises: [] };
+    const all: Written = { members: new Map(), accessors: new Map(), iterators: [], iterated: [], generates: false, traps: false, handlers: [], everywhere: false, trapped: [], proxied: new Map(), defined: new Map(), patched: new Set(), mixed: [], derived: [], texts: new Set(), sticky: false, cast: new Map(), thrown: [], promises: [] };
     this.index = all;
     /** The `Proxy` that `n` is in the handler of. */
     const proxyOf = (n: ts.Node): ts.NewExpression | undefined => {
@@ -2305,6 +2307,7 @@ export class Database {
         const d = ts.isIdentifier(x) && !all.texts.has(x) && isValue(this.a.checker.getTypeAtLocation(x)) && this.isNoText(x) ? this.a.declOf(x) : undefined;
         if (d) all.texts.add(d);
       }
+      if (!all.sticky && this.isSticky(n)) all.sticky = true;
       if (ts.isNewExpression(n) && this.isProxy(n.expression)) this.trap(all, this.goesBy(n, n.arguments?.[0]), undefined, new Set(), true, this.handlerOf(n));
       if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "revocable" && this.isProxy(n.expression.expression)) this.trap(all, this.goesBy(n, n.arguments[0]), undefined, new Set(), true);
       if (ts.isCallExpression(n) && n.arguments[1] && memberName(n.expression) === "create" && ofLibrary(n.expression)[0]?.text === "Object") this.trap(all, this.goesBy(n, undefined), undefined, undefined, true);
@@ -4202,17 +4205,23 @@ export class Database {
   /** Whether `match` and `replace` leave no place in `e`: they start again from 0 with a `g`, and without one go on from there with a `y`. */
   private isRestarted(e: ts.Expression): boolean {
     const x = skipOuter(e);
-    if (!partsOf(this.a.checker.getTypeAtLocation(x)).some((t) => t.symbol?.name === "RegExp")) return true;
+    if (!this.written.sticky || !partsOf(this.a.checker.getTypeAtLocation(x)).some((t) => t.symbol?.name === "RegExp")) return true;
     // (One that is written in the call is a new one each time.)
     if (ts.isRegularExpressionLiteral(x)) return true;
     const y = this.constAs(x);
-    const isOk = (flags: string): boolean => !flags.includes("y") || flags.includes("g");
-    if (ts.isRegularExpressionLiteral(y)) return isOk(y.text.slice(y.text.lastIndexOf("/")));
-    if (!(ts.isNewExpression(y) || ts.isCallExpression(y)) || !ts.isIdentifier(y.expression) || y.expression.text !== "RegExp" || !this.isLibrary(this.a.declOf(y.expression))) return false;
-    if (y === x) return true;
+    if (ts.isRegularExpressionLiteral(y)) return !this.isSticky(y);
+    if (!isRegExpCall(y)) return false;
     const [of, flags] = y.arguments ?? [];
-    if (flags) return ts.isStringLiteralLike(skipOuter(flags)) && isOk((skipOuter(flags) as ts.StringLiteralLike).text);
-    return !!of && !ts.isSpreadElement(of) && isValue(this.a.checker.getTypeAtLocation(of));
+    return y === x || (!this.isSticky(y) && (!!flags || (!!of && isValue(this.a.checker.getTypeAtLocation(of)))));
+  }
+  /** Whether `n` makes a regular expression with a `y` and no `g`, or with flags that nothing says. */
+  private isSticky(n: ts.Node): boolean {
+    const isOne = (flags: string): boolean => flags.includes("y") && !flags.includes("g");
+    if (ts.isRegularExpressionLiteral(n)) return isOne(n.text.slice(n.text.lastIndexOf("/")));
+    if (!isRegExpCall(n)) return false;
+    const [of, flags] = n.arguments ?? [];
+    if (!flags) return !!of && ts.isSpreadElement(of);
+    return partsOf(this.a.checker.getTypeAtLocation(flags)).some((t) => (t.isStringLiteral() ? isOne(t.value) : !(t.flags & ts.TypeFlags.Undefined)));
   }
   /** What a `const` that `x` names is written as, or `x`. */
   private constAs(x: ts.Expression): ts.Expression {
@@ -5960,6 +5969,8 @@ const isNotQuiet = (traps: readonly Trap[], quiet: Set<Handler> | undefined): bo
 const memberName = (e: ts.Expression): string | undefined => (ts.isPropertyAccessExpression(e) ? e.name.text : undefined);
 /** `desk.put`, `desk["put"]`. */
 const isMember = (e: ts.Node): boolean => ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e);
+/** `new RegExp(text, flags)`, `RegExp(text)`, `new globalThis.RegExp(text)`. */
+const isRegExpCall = (e: ts.Node): e is ts.NewExpression | ts.CallExpression => (ts.isNewExpression(e) || ts.isCallExpression(e)) && ((ts.isIdentifier(e.expression) && e.expression.text === "RegExp") || memberName(e.expression) === "RegExp");
 /** The parameter that `e` is the name of. */
 function paramOf(a: Analysis, e: ts.Expression): ts.ParameterDeclaration | undefined {
   const x = skipOuter(e);

@@ -42,7 +42,7 @@ const SAME: Array<[what: string, list: string, how?: Parameters<typeof run>[1]]>
   ["an `async` function", "Promise.all([hive(ctx, one), sure(ctx, two)])"],
   ["an `async` function, for each of a list", "Promise.all(ids.map((id) => sure(ctx, id)))"],
   ["one that catches it itself", "Promise.all([hive(ctx, one), tried(ctx, two)])"],
-  ["an argument by the language, which does not throw", "Promise.all(ids.map((id) => hive(ctx, id.trim() as HiveId)))"],
+  ["an argument by the language, which does not throw", "Promise.all([hive(ctx, one), hive(ctx, two.trim() as HiveId)])"],
   ["one with nothing before it", "Promise.all([known(ctx, one), hive(ctx, two)])"],
   ["an argument of an `async` callback", "Promise.all(ids.map(async (id) => await hive(ctx, need(id))))"],
   ["an `async` function in a list that is filled by steps", "Promise.all(jobs)", PUSHED("hive(ctx, one)", "sure(ctx, two)")],

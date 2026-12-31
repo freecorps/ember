@@ -172,7 +172,7 @@ const CLI_WEIGHTS: Record<string, number> = {
   "test/migrate-caches-of-actions.test.ts": 3,
   "test/migrate-cache-entries.test.ts": 3,
   "test/migrate-early-throw.test.ts": 3,
-  "test/migrate-later-elements.test.ts": 4,
+  "test/migrate-ordinary.test.ts": 4,
   "test/migrate-shared-values.test.ts": 4,
   "test/migrate-helper-modules.test.ts": 3,
   "test/migrate-imported-names.test.ts": 3,

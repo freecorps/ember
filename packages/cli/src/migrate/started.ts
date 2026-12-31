@@ -536,11 +536,11 @@ export class StartedCalls {
   private throwsAfter(at: ts.Node, list: ts.Expression, each: readonly FnNode[] | undefined): ts.Node | undefined {
     const { held } = this.a;
     const first = <T>(xs: readonly T[], f: (x: T) => ts.Node | undefined): ts.Node | undefined => xs.reduce<ts.Node | undefined>((e, x) => e ?? f(x), undefined);
-    const own = each && first(each, (f) => (isAsync(f) ? undefined : held.early(f, true)));
+    const own = each && first(each, (f) => (isAsync(f) || !f.body ? undefined : held.throwsAtOnce(f.body)));
     if (own) return own;
     const filled = held.filledOf(list)?.items;
     const items = filled ?? (ts.isArrayLiteralExpression(list) ? list.elements : []);
-    return first(items.slice(items.findIndex((x) => isIn(at, x)) + 1), (x) => held.early(x, true));
+    return first(items.slice(items.findIndex((x) => isIn(at, x)) + 1), (x) => (filled ? held.early(x) : held.throwsAtOnce(x)));
   }
   /** The function that is called for each of a list, or each of those that it may be: of `list.map(f)`, of `asyncMap(list, f)`. */
   private eachIn(n: ts.CallExpression): FnNode[] | undefined {

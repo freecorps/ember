@@ -18,7 +18,6 @@ const FORMS = set("NFC NFD NFKC NFKD");
 /** `8` of `padStart(8, "0")`: the text that `padStart(1e10, "x")` would make is too long, and it fails. */
 const isWidth = (e: ts.Expression): boolean => ((x) => ts.isNumericLiteral(x) && +x.text <= 10_000)(skipOuter(e));
 const OF_LIST = set("at concat every filter flat flatMap forEach includes indexOf join map reverse slice some sort subarray toString");
-const OF_MATH = set("abs ceil floor max min round sign trunc");
 const OPERATORS = new Set([K.PlusToken, K.MinusToken, K.AsteriskToken, K.SlashToken, K.PercentToken, K.LessThanToken, K.LessThanEqualsToken, K.GreaterThanToken, K.GreaterThanEqualsToken, K.AmpersandToken, K.BarToken, K.CaretToken, K.LessThanLessThanToken, K.GreaterThanGreaterThanToken, K.GreaterThanGreaterThanGreaterThanToken]);
 const ANY_VALUE = new Set([K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken, K.AmpersandAmpersandToken, K.BarBarToken, K.QuestionQuestionToken]);
 const TEXT = ts.TypeFlags.StringLike;
@@ -64,30 +63,20 @@ export class Total {
     const hit = this.said.get(f);
     if (hit !== undefined) return hit;
     this.said.set(f, false); // (one that calls itself)
-    const look = (n: ts.Node): boolean => this.claimsNothing(n, (x) => x === f.name || this.isOwnOrSaid(x, f));
+    const look = (n: ts.Node): boolean => {
+      if (ts.isTypeNode(n)) return true;
+      if (ts.isNonNullExpression(n) || (ts.isVariableDeclaration(n) && n.exclamationToken) || ts.isTypeAssertionExpression(n) || (ts.isAsExpression(n) && !ts.isConstTypeReference(n.type))) return false;
+      if (ts.isExpression(n) && this.a.checker.getTypeAtLocation(n).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return false;
+      if (ts.isPropertyAccessExpression(n)) return look(n.expression);
+      if (ts.isIdentifier(n) && n !== f.name) return this.isOwnOrSaid(n, f);
+      return !ts.forEachChild(n, (x) => !look(x));
+    };
     const out = this.is(f) && f.parameters.every(look) && look(f.body!);
     this.said.set(f, out);
     return out;
   }
-  /** `ids.map((id) => ({ id }))`, `title.trim()`: the same of a call that stands in a function. `isSaid` tells it of a name from outside of `e`. */
-  isPlainCall(e: ts.CallExpression, isSaid: (x: ts.Identifier) => boolean): boolean {
-    const [outer, kept] = [this.failed, this.keeping];
-    this.keeping = false;
-    const out = this.value(e) && this.claimsNothing(e, (x) => this.isOwnOrSaid(x, e) || isSaid(x));
-    this.failed = outer;
-    this.keeping = kept;
-    return out;
-  }
-  private claimsNothing(n: ts.Node, isSaid: (x: ts.Identifier) => boolean): boolean {
-    if (ts.isTypeNode(n)) return true;
-    if (ts.isNonNullExpression(n) || (ts.isVariableDeclaration(n) && n.exclamationToken) || ts.isTypeAssertionExpression(n) || (ts.isAsExpression(n) && !ts.isConstTypeReference(n.type))) return false;
-    if (ts.isExpression(n) && this.a.checker.getTypeAtLocation(n).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return false;
-    if (ts.isPropertyAccessExpression(n)) return this.claimsNothing(n.expression, isSaid);
-    if (ts.isIdentifier(n)) return isSaid(n);
-    return !ts.forEachChild(n, (x) => !this.claimsNothing(x, isSaid));
-  }
   /** Whether what `x`, in `f`, names is of `f`, of the language, a function such as it, or a `const` of a literal. */
-  private isOwnOrSaid(x: ts.Identifier, f: ts.Node): boolean {
+  private isOwnOrSaid(x: ts.Identifier, f: FnNode): boolean {
     const d = this.a.declOf(x);
     if (!d || !this.a.inProject(d) || isIn(d, f)) return true;
     const g = this.a.functionOf(x);
@@ -273,11 +262,10 @@ export class Total {
     if (ts.isNewExpression(x)) return this.made(x);
     return ts.isCallExpression(x) && this.call(x);
   }
-  /** A name that has its value by then: a parameter, or a `const` that is written above, or in the module, or a part of one of these. */
+  /** A name that has its value by then: a parameter, or a `const` that is written above, or in the module. */
   private name(x: ts.Identifier): boolean {
     if (x.text === "undefined") return true;
-    let d: ts.Node | undefined = this.a.declOf(x);
-    while (d && ts.isBindingElement(d)) d = d.parent.parent;
+    const d = this.a.declOf(x);
     if (!d) return false;
     if (ts.isParameter(d) || ts.isImportSpecifier(d)) return true;
     return ts.isVariableDeclaration(d) && (!d.initializer || d.getSourceFile() !== x.getSourceFile() || d.end <= x.pos || ts.isSourceFile(d.parent.parent.parent));
@@ -312,13 +300,12 @@ export class Total {
       return all && isOk;
     }
     const callee = skipOuter(x.expression);
-    if (ts.isIdentifier(callee)) return !this.isMine(callee) && all && args.length === 1 && ((/^(String|Number|Boolean)$/.test(callee.text) && this.isOf(args[0]!, PLAIN)) || (callee.text === "btoa" && this.isBinary(args[0]!)));
+    if (ts.isIdentifier(callee)) return !this.isMine(callee) && all && args.length === 1 && ((callee.text === "String" && this.isOf(args[0]!, PLAIN)) || (callee.text === "btoa" && this.isBinary(args[0]!)));
     if (!ts.isPropertyAccessExpression(callee) || callee.questionDotToken) return false;
     const on = skipOuter(callee.expression);
     if (this.keeping && this.isOfSets(x)) return all && this.value(on);
     const method = callee.name.text;
     if (ts.isIdentifier(on) && !this.isMine(on)) {
-      if (on.text === "Math" && OF_MATH.has(method)) return all && args.every((y) => this.isOf(y, PLAIN));
       if (on.text === "Array" && method === "from") return all && !!args[0] && this.isList(args[0]) && this.runs(args[1]) && args.length <= 2;
       if (on.text === "Buffer" && method === "from") return all && args.length === 1 && ["ArrayBuffer", "Uint8Array", "Buffer"].some((n) => this.isNamed(args[0]!, n));
       if (on.text === "JSON" && method === "stringify") return all && args.length === 1 && this.isData(this.a.checker.getTypeAtLocation(args[0]!));

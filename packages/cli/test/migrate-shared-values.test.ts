@@ -139,5 +139,9 @@ describe("a regular expression that both use", () => {
     ["another flag, made by `new RegExp`", 'const re = new RegExp("a", "i");', '!!"aa".match(re)', true],
     ["a `y`, written in the call", "", '!!"aa".match(/a/y)', true],
     ["a `y`, asked by `search`", "const re = /a/y;", '"aa".search(re)', 0],
+    ["one of a list, in an app with no `y`", "const all = [/x/, /a/g];", '[...all].reduce((s, re) => s.replace(re, "b"), "aa")', "bb"],
+    ["one of an object, in an app with no `y`", "const by = { a: /a/g } as const;", '"aa".replace(by.a, "b")', "bb"],
+    ["a parameter, in an app with no `y`", 'const re = new RegExp("a", "gi"); const mark = (s: string, by: RegExp) => s.replace(by, "b");', 'mark("aa", re)', "bb"],
+    ["flags that a condition gives, with no `y`", 'const re = new RegExp("a", ids.length > 1 ? "gi" : "g"); const mark = (s: string, by: RegExp) => s.replace(by, "b");', 'mark("aa", re)', "bb"],
   ])("starts again each time: %s", (_, pre, body, value) => converts(twice(pre, body), [["l", value, value], ["r", value, value]]));
 });

@@ -74,7 +74,6 @@ const READS: Array<[what: string, helper: string, buffer: boolean]> = [
   ["by who calls it", `async function digest(text: string) { return crypto.subtle.digest("SHA-256", encoder.encode(text)); }\nasync function hash(text: string) { return hex(new Uint8Array(await digest(text))); }`, true],
   ["as bytes, with the algorithm in a `const`", `const NAME = "SHA-256";\nasync function hash(text: string) { const d = await crypto.subtle.digest(NAME, encoder.encode(text)); return hex(new Uint8Array(d)); }`, false],
   ["a signature, by Node's Buffer", `async function hash(text: string) { const key = await crypto.subtle.importKey("raw", encoder.encode("k"), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]); const d = await crypto.subtle.sign("HMAC", key, encoder.encode(text)); return Buffer.from(d).toString("hex"); }`, true],
-  ["with numbers that are worked out", `async function hash(text: string) { const n = Math.max(Math.floor(text.length / 2), Number(text), 1); return n + String(Boolean(n)) + hex(new Uint8Array(${DIGEST})); }`, false],
 ];
 /** Functions that are not `async`, and give back the Promise of the hash. */
 const GIVES: Array<[what: string, code: string, converted: string]> = [
