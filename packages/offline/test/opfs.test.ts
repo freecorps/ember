@@ -319,7 +319,7 @@ describe("opfs storage (Node wiring over SQLite-Wasm)", () => {
   it("a name with which all databases would be one file of the pool is refused when the storage opens, before there is a file", async () => {
     const opfs = fakeOpfs();
     const o = { schema, queries: offlineQueries, sqlite3: async () => opfs.module() };
-    for (const name of ["a#b", "a?b", "#", "/a", "\\a", "\t/a", "/a b/c"]) {
+    for (const name of ["a#b", "a?b", "#", "/a", "\\a", "\t/a", "/a<b/c"]) {
       await expect(openOpfsStore({ ...o, name })).rejects.toThrow(`offline store: ${JSON.stringify(name)} cannot be the name of an OPFS storage, as its databases would not get a file each: do not use "#" or "?" in it, nor start it with "/" or "\\"`);
       // The Worker of the page: it fails as it loads, and with it the page's `load()`.
       expect(() => serveOpfsStorage({ ...o, name, locks: null, scope: new MessageChannel().port1 as any })).toThrow('do not use "#" or "?"');

@@ -98,7 +98,7 @@ function storageName(options: OpfsWorkerOptions): string {
   try {
     same = pooled(`/${name}.db`) === pooled(`/${name}-0.db`);
   } catch {
-    /* no URL at all (`/a b/c`: no host is called so), so that the pool opens nothing either */
+    /* no URL at all (`/a<b/c`: no host is called so), so that the pool opens nothing either */
   }
   if (same) throw new Error(`offline store: ${JSON.stringify(name)} cannot be the name of an OPFS storage, as its databases would not get a file each: do not use "#" or "?" in it, nor start it with "/" or "\\"`);
   return name;
