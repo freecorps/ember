@@ -272,7 +272,8 @@ const turns: Record<string, OwnTurn> = {
   },
   // It minted a lineage, which every app shard is owed, and has no row of its own to send.
   "a new lineage and its announcement, minted by an audit that sends nothing": {
-    units: ["schema", "_ember_replication_meta alarm"],
+    // (The table is there: the end of the calls in `setup` read the lineage, for the alarm of #1011.)
+    units: ["_ember_replication_meta alarm"],
     stub: () => freshOf(env.SYNC_AUTH as never),
     setup: async (i: SyncAuthBoxInstance, s) => (await syncUsers(i), await s.storage.deleteAlarm()),
     run: async (i: SyncAuthBoxInstance) => expect(await i.appSyncAudit("org:none", 0, undefined, "0".repeat(32))).toMatchObject({ sent: 0 }),

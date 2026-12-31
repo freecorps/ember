@@ -12,7 +12,7 @@
  *   with the one it kept, and skips ids when it is another. **This rests on an assumption:** that a restore moves that field
  *   up, by one or more. Cloudflare documents only that bookmarks compare in the order of time.
  *
- * **How many.** The field also moves by one at nearly every start after 80 s without a call (#1011), which nothing tells from
+ * **How many.** The field also moves by one at nearly every start after 80 s without activity (#1011), which nothing tells from
  * a restore. Every floor goes above all the ids ever given, those of erased times too, in one of two ways (#1145):
  *
  * - **The line**: the count of steps so far times `GAP`. No floor is ever above it, so its next step is above whatever was

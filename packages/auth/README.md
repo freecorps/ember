@@ -748,7 +748,7 @@ export default defineConfig({ test: { server: { deps: { inline: [/better-auth/, 
   row was deleted then and that nothing in the object names any more; and a row that your own SQL replaces (`REPLACE`).
   After a restore of the object to an earlier time the ids go on after a gap. Ember sees a restore by a change of the
   object's bookmark, which Cloudflare does not document as a mark of one, and which also changes without one, at nearly
-  every start after 80 s or more without a call. So there are two gaps:
+  every start after 80 s or more without activity. So there are two gaps:
   - **By the time**, at such a start: 1,000 ids for each second since the last change (4,000 for sessions and
     verifications), at least a minute's and at most a whole gap. One object creates fewer than that. However many the
     starts are, that is up to 86 million ids a day, and 2^31 after some 25 days (6 for sessions and verifications).
@@ -780,10 +780,15 @@ export default defineConfig({ test: { server: { deps: { inline: [/better-auth/, 
     `POST /api/_ember/replicas/resync` with `{ "all": true, "source": "auth" }` and the admin token. Until then a member who
     is removed can keep their access in the organization's shard.
   - An organization that was created after that time is gone from the `Auth` object, and its shard keeps its rows.
-  - Ember sees a restore by a change of the object's bookmark, which changes without one too, at nearly every start after
-    80 s or more without a call. Measured on one object in production over 60 h: 13.7 times an hour in 8 busy
-    hours, 1.9 to 2.9 an hour in the others, and not once after less than a minute without a call. Then each organization's
-    shard is sent its rows once more. Where nothing was wrong **no copied row changes and no trigger on one runs**, but it is not free:
+  - Ember sees a restore by a change of the object's bookmark, which changes without one too, at nearly every start
+    after 80 s or more in which nothing ran in the object. Measured on Cloudflare: an object called every two minutes
+    changed at each of 67 calls, and one that also had an alarm every 30 s at none of 332. So while an `Auth` object
+    with organizations to keep up to date is in use, Ember sets it an alarm every 30 s, until 10 to 15 minutes after the
+    last call. That costs $0.2 to $0.35 a month for an object in use all the time by Cloudflare's prices, however many
+    organizations there are ($0.5 to $0.65 for each of several Auth shards), nothing for one that nobody uses, and there
+    is none in `ember dev`. **What is left is the first call after a longer pause**: then each organization's shard is
+    sent its rows once more. Where nothing was wrong **no copied row changes and no trigger on one runs**, but it is not
+    free:
     - One delivery for each organization (a few for a large one), which wakes its shard: 1 with one organization, 2,000
       with 2,000.
     - In each shard, a live query runs again when it calls `ctx.db.replicaStatus` or reads a whole table copied from the

@@ -2,7 +2,7 @@
  * #602: an Auth object that is back at an earlier point (Cloudflare's point-in-time restore), and the organization shards that
  * hold what it sent before; and an organization's shard that is back itself (`ember restore`). On the real Auth and Shard objects, at one Auth object and at four.
  */
-import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
+import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { importPlaceKey, shardOf } from "../../src/routing.ts";
 import type { Shard as EmberShard } from "@freecorps/ember-runtime";
@@ -233,6 +233,174 @@ describe.each([1, SUBS_SHARDS])("N = %i", (N) => {
     bookmark.silent = false;
     await w.leave(w.cid);
     expect((await until(() => kept(w.home), (k) => k.generation !== before, 15_000)).generation).not.toBe(before);
+  }, 60_000);
+
+  /** #1011: the alarm of an object in use (`stay-awake.ts` of the runtime). */
+  const alarmIn = async (home: Home) => {
+    const at = await runInDurableObject(home, (_i, s) => s.storage.getAlarm());
+    return at === null ? null : at - Date.now();
+  };
+  const awake = (home: Home, ms?: number) =>
+    runInDurableObject(home, (_i, s) => {
+      if (ms !== undefined) s.storage.sql.exec("UPDATE _ember_replication_meta SET value = ? WHERE key = 'awake_until'", String(Date.now() + ms));
+      return Number(s.storage.sql.exec("SELECT value FROM _ember_replication_meta WHERE key = 'awake_until'").toArray()[0]?.value ?? 0);
+    });
+  /** A call that changes nothing. */
+  const use = (w: { home: Home; token: string }) => w.home.lookupSession({ token: w.token });
+  /** An object in use whose generation moved before, with nothing left to send: its next alarm is the one that keeps it awake. */
+  async function inUse() {
+    const w = await world();
+    const bea = await w.join();
+    await until(() => members(w.org), (m) => m.includes(bea), 15_000);
+    bookmark.by++;
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    await evictDurableObject(w.home);
+    await use(w);
+    await sent(w.home, w.org);
+    await until(() => kept(w.home), (k) => parseInt(k.generation!, 16) > 0, 15_000);
+    await evictDurableObject(w.home);
+    await use(w);
+    const alarm = await until(() => alarmIn(w.home), (a) => a !== null && a > 5_000, 15_000);
+    expect(alarm).toBeLessThanOrEqual(30_000);
+    return { ...w, bea };
+  }
+
+  it("in use, it has an alarm in 30 s that writes nothing but the next one and calls nobody, until some minutes after the last call", async () => {
+    const w = await inUse();
+    const before = await kept(w.home);
+    const idle = () => runInDurableObject(w.home, async (i, s) => {
+      const seen = { rows: 0, read: 0, alarms: 0 };
+      const { sql } = s.storage;
+      const [exec, setAlarm] = [sql.exec.bind(sql), s.storage.setAlarm.bind(s.storage)];
+      const cursors: Array<SqlStorageCursor<Record<string, SqlStorageValue>>> = [];
+      const spies = [
+        vi.spyOn(sql, "exec").mockImplementation(((q: string, ...p: SqlStorageValue[]) => { const c = exec(q, ...p); cursors.push(c); return c; }) as never),
+        vi.spyOn(s.storage, "setAlarm").mockImplementation((at, o) => (seen.alarms++, setAlarm(at, o))),
+      ];
+      const shard = vi.spyOn((i as unknown as { env: typeof env }).env.SHARD, "get");
+      await s.storage.deleteAlarm();
+      // A new instance, as most of these alarms start one in production. (The class without this file's bookmark, which is on the storage already.)
+      const x = new (Object.getPrototypeOf(i.constructor) as new (...a: unknown[]) => { alarm(): Promise<void> })(s, env);
+      await s.blockConcurrencyWhile(async () => {});
+      await x.alarm();
+      const calls = shard.mock.calls.length;
+      for (const x of [...spies, shard]) x.mockRestore();
+      for (const c of cursors) ((seen.rows += c.rowsWritten), (seen.read += c.rowsRead));
+      return { ...seen, calls };
+    });
+    const turn = await idle();
+    // (`setAlarm` is one row. An Auth shard sets two more: as it starts, and for the directory's daily audit.)
+    expect(turn).toMatchObject({ rows: 0, alarms: N === 1 ? 1 : 3, calls: 0 });
+    expect(turn.read).toBeLessThan(5_000);
+    // The one that its start set is replaced: no second turn follows.
+    expect(await alarmIn(w.home)).toBeGreaterThan(5_000);
+    // It reads as much with 2,000 organizations that were ever sent something.
+    const extra = (q: string) => runInDurableObject(w.home, (_i, s) => void s.storage.sql.exec(q));
+    await extra("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000) INSERT INTO _ember_replication_targets (target, last_seq, next_at) SELECT 'org:extra-' || i, 1, 1 FROM n");
+    try {
+      const many = await idle();
+      expect(many).toMatchObject({ rows: 0, calls: 0 });
+      expect(many.read - turn.read).toBeLessThan(50);
+    } finally {
+      await extra("DELETE FROM _ember_replication_targets WHERE target LIKE 'org:extra-%'");
+    }
+    // It stops, and the next call begins again.
+    await awake(w.home, -1);
+    await evictDurableObject(w.home);
+    await runInDurableObject(w.home, (_i, s) => s.storage.setAlarm(Date.now() + 60_000));
+    await runDurableObjectAlarm(w.home);
+    const left = await alarmIn(w.home);
+    if (N === 1) expect(left).toBeNull();
+    else expect(left === null || left > 30_000).toBe(true);
+    expect(await kept(w.home)).toEqual(before);
+    await use(w);
+    expect(await alarmIn(w.home)).toBeLessThanOrEqual(30_000);
+    expect(await awake(w.home)).toBeGreaterThan(Date.now() + 14 * 60_000);
+  }, 60_000);
+
+  it("a restore while that alarm is active, and one just after it stopped, are noticed as before", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    for (const stopped of [false, true]) {
+      const w = await inUse();
+      // The object that comes back had stopped too, by what it holds.
+      if (stopped) await awake(w.home, -1);
+      const p = await point(w.home);
+      const dan = await w.join();
+      await until(() => members(w.org), (m) => m.includes(dan), 15_000);
+      await sent(w.home, w.org);
+      if (stopped) {
+        await awake(w.home, -1);
+        await runInDurableObject(w.home, (_i, s) => s.storage.deleteAlarm());
+      } else expect(await awake(w.home)).toBeGreaterThan(Date.now());
+      await restore(w.home, p, true);
+      // Nobody calls the wrap's own methods for it: the call of a person is the start.
+      await use(w);
+      expect(await until(() => members(w.org), (m) => !m.includes(dan), 15_000), `stopped: ${stopped}`).toEqual([w.owner, w.bea].sort());
+      expect(await inAuth(w.home, w.org)).toEqual([w.owner, w.bea].sort());
+    }
+  }, 60_000);
+
+  it("another part of the alarm that fails is the platform's to try again: this one sets nothing over it, and its own failure stops no part", async () => {
+    const w = await inUse();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const turn = (fail: string, call = false) =>
+      runInDurableObject(w.home, async (i, s) => {
+        const { sql } = s.storage;
+        const exec = sql.exec.bind(sql);
+        await s.storage.deleteAlarm();
+        const spy = vi.spyOn(sql, "exec").mockImplementation(((q: string, ...p: SqlStorageValue[]) => {
+          if (q.includes(fail) || p.includes(fail)) throw new Error("injected");
+          return exec(q, ...p);
+        }) as never);
+        const [failed] = await Promise.all([(i as unknown as { alarm(): Promise<void> }).alarm().then(() => false, () => true), call && (i as unknown as AuthRpc).lookupSession({ token: w.token })]);
+        spy.mockRestore();
+        return { failed, alarm: await s.storage.getAlarm() };
+      });
+    expect(await turn("FROM _ember_replication ")).toEqual({ failed: true, alarm: null });
+    // Nor does a call that comes meanwhile, on an instance that has not looked yet.
+    await evictDurableObject(w.home);
+    expect(await turn("FROM _ember_replication ", true)).toEqual({ failed: true, alarm: null });
+    const own = await turn("awake_until");
+    expect(own.failed).toBe(false);
+    expect(own.alarm === null || own.alarm > Date.now() + 30_000).toBe(true);
+  }, 60_000);
+
+  it("the check of another Auth shard's daily audit is no use of the object", async () => {
+    const w = await inUse();
+    const asked = async (call: (a: AuthRpc) => Promise<unknown>) => {
+      await runInDurableObject(w.home, (_i, s) => void s.storage.sql.exec("DELETE FROM _ember_replication_meta WHERE key = 'awake_until'"));
+      await evictDurableObject(w.home);
+      await call(w.home).catch(() => undefined);
+      return (await awake(w.home)) > 0;
+    };
+    expect(await asked((a) => a.queryKey({ kind: "email", key: "nobody@example.test", r: "r" }))).toBe(false);
+    expect(await asked((a) => a.lookupSession({ token: w.token }))).toBe(true);
+  }, 60_000);
+
+  it("no such alarm where nothing may be sent, where the generation never moved, or where no organization is", async () => {
+    const w = await inUse();
+    const armed = (change: (i: Record<symbol, unknown>, sql: SqlStorage) => void) =>
+      evictDurableObject(w.home).then(() =>
+        runInDurableObject(w.home, async (i, s) => {
+          await s.blockConcurrencyWhile(async () => {});
+          s.storage.sql.exec("DELETE FROM _ember_replication_meta WHERE key = 'awake_until'");
+          change(i as never, s.storage.sql);
+          await (i as unknown as AuthRpc).lookupSession({ token: w.token }).catch(() => undefined);
+          return s.storage.sql.exec("SELECT 1 FROM _ember_replication_meta WHERE key = 'awake_until'").toArray().length > 0;
+        }),
+      );
+    expect(await armed(() => {})).toBe(true);
+    expect(await armed((i) => void (i[Symbol.for("ember.auth.fields")] = () => new Promise(() => {})))).toBe(false);
+    expect(await armed((i) => void (i[Symbol.for("ember.auth.stopped")] = () => "stopped"))).toBe(false);
+    const was = await kept(w.home);
+    expect(await armed((_i, sql) => void sql.exec("UPDATE _ember_replication_meta SET value = '00000000' WHERE key = 'replica_generation'"))).toBe(false);
+    await runInDurableObject(w.home, (_i, s) => void s.storage.sql.exec("UPDATE _ember_replication_meta SET value = ? WHERE key = 'replica_generation'", was.generation!));
+    // Each Auth object by itself: without an organization's shard to tell, one that is in use too has none.
+    const targets = await runInDurableObject(w.home, (_i, s) => s.storage.sql.exec("SELECT * FROM _ember_replication_targets").toArray());
+    expect(await armed((_i, sql) => void sql.exec("DELETE FROM _ember_replication_targets"))).toBe(false);
+    await runInDurableObject(w.home, (_i, s) => {
+      for (const r of targets) s.storage.sql.exec(`INSERT INTO _ember_replication_targets (${Object.keys(r).join()}) VALUES (${Object.keys(r).map(() => "?").join()})`, ...(Object.values(r) as SqlStorageValue[]));
+    });
   }, 60_000);
 
   it("with no restore, no start asks for a resync", async () => {
