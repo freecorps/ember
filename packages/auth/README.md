@@ -767,8 +767,9 @@ export default defineConfig({ test: { server: { deps: { inline: [/better-auth/, 
   ids go on above it, also once you delete it. If somebody signed up before that and has an imported person's id, the
   import skips that person, as any row whose id is there, and **their accounts and memberships go to the one who has the
   id now**, who can then be signed in to with the old password. The answer names such ids in `maybeTaken`, by table, and
-  so does a warning in the log. An id there can also be the same person, with an email changed since. Read it before you
-  let anybody in.
+  so does a warning in the log (users, accounts, sessions, organizations and members; a team, an invitation or a
+  verification has no key to tell it by). An id there can also be the same person, with an email changed since. Read it
+  before you let anybody in.
   **Before the upgrade of an app with integer ids** from a version without this rule, check the columns and the code that
   keep one in 32 bits: at the first start after it, the ids can go up by a large number at once (a bookmark's field above
   100 is some 2 billion).

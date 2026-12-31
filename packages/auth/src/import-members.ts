@@ -56,21 +56,21 @@ const KEYS: Record<string, readonly string[]> = {
   organization: ["slug"],
   member: ["organizationId", "userId"],
 };
-const instant = (v: unknown) => (v === null || v === undefined ? NaN : new Date(v as string | number | Date).getTime());
+const instant = (v: unknown) => (typeof v === "string" || typeof v === "number" || v instanceof Date ? new Date(v).getTime() : NaN);
 
 /**
- * Whether the row `there` looks like another than the imported `row` of the same id (#1145): made at another time, and with
- * other keys. After a restore an integer id can have gone to somebody who signed up since. Only a hint, never a reason to
+ * Whether the row `there` looks like another than the imported `row` of the same id (#1145): not known to
+ * be made at the same time, and with other keys. After a restore an integer id can have gone to somebody who signed up since. Only a hint, never a reason to
  * stop: a script that writes the present time on each run, for a person who changed their email since, looks the same.
  */
 export function maybeAnother(model: string, row: Row, there: Row): boolean {
   const times = [instant(row.createdAt), instant(there.createdAt)] as const;
-  if (times.some(Number.isNaN) || times[0] === times[1]) return false;
+  if (times[0] === times[1]) return false;
   return (KEYS[model] ?? []).some((k) => row[k] != null && there[k] != null && String(row[k]).toLowerCase() !== String(there[k]).toLowerCase());
 }
 
 /** What the log says of them. */
 export const maybeTakenLine = (taken: Record<string, string[]>) =>
-  `ember: auth: an import skipped rows whose id is there already, on a row that was made at another time and with other keys: ${Object.entries(taken)
+  `ember: auth: an import skipped rows whose id is there already, on a row with other keys that is not known to be made at the same time: ${Object.entries(taken)
     .map(([model, ids]) => `${model} ${list(ids.slice(0, NAMED))}${ids.length > NAMED ? ` and ${ids.length - NAMED} more` : ""}`)
     .join("; ")}. Each may be the same one with, say, a changed email, or somebody else who got the id after a restore: then the imported rows that name it are theirs now`;

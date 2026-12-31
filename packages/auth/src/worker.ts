@@ -383,8 +383,8 @@ export type AuthApiResult = { ok: true; value: unknown } | { ok: false; error: {
 /** Rows for `importUsers`: the `user` and `account` columns Better Auth stores; dates as `Date`, ISO text or ms. */
 export type AuthImport = { users: Record<string, unknown>[]; accounts?: Record<string, unknown>[] };
 /**
- * With integer ids (#1145): of the rows skipped, the ids by model whose row here was made at another time and has another
- * email, slug or other key. Maybe the same one, changed since. Maybe somebody else, who got the id after a restore: then the
+ * With integer ids (#1145): of the rows skipped, the ids by model whose row here is not known to be made at the same time
+ * and has another email, slug or other key. Maybe the same one, changed since. Maybe somebody else, who got the id after a restore: then the
  * accounts and memberships that the import has for it are theirs now.
  */
 export type MaybeTaken = Record<string, string[]>;
