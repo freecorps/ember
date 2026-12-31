@@ -57,6 +57,10 @@ export class Count { constructor(n) { this.size = n; } }
 export const line = (texts, ...xs) => texts.join("-") + xs.join();
 export const loaded = async (by) => { await turns(); return by; };
 export const retried = async (f) => await f();
+export const startJob = (x) => { const p = turns().then(() => { x.at = "b"; }); return { wait: () => p }; };
+export const makeJob = () => { const job = { onDone: null, run() { void turns().then(() => job.onDone?.()); return 1; } }; return job; };
+export const jobs = [];
+export const drain = () => (void turns().then(() => jobs.splice(0).forEach((f) => f())), 1);
 export const ring = (_texts, f) => (void turns().then(f), 1);
 `,
   "../node_modules/bells/index.d.ts": `export declare function later(x: object, f: () => unknown): number;
@@ -66,10 +70,21 @@ export declare class Count { constructor(n: number); size: number }
 export declare function line(texts: TemplateStringsArray, ...xs: string[]): string;
 export declare function loaded(by: string): Promise<string>;
 export declare function retried<T>(f: () => Promise<T>): Promise<T>;
+export declare function startJob(x: { at: string }): { wait(): Promise<void> };
+export interface Job { onDone: (() => void) | null; run(): number }
+export declare function makeJob(): Job;
+export declare const jobs: Array<() => void>;
+export declare function drain(): number;
 export declare function ring(texts: TemplateStringsArray, f: () => unknown): number;
 export interface Desk { name: string; go(): void }
 `,
   // (Read by its path, and no file of the app: its body is there.)
+  "../lib/kinds.ts": `const go = async (x: { at: string }) => { for (let i = 0; i < 4; i++) await null; x.at = "b"; };
+const BY_KIND: Record<string, (x: { at: string }) => unknown> = { a: go, b: (x) => x.at };
+export function kickBy(x: { at: string }, kind: string): number { void BY_KIND[kind]!(x); return 1; }
+const note = (_t: TemplateStringsArray, x: { at: string }): string => { void go(x); return "n"; };
+export function kickTag(x: { at: string }): number { return note\`a\${x}\`.length; }
+`,
   "../lib/print.ts": `async function go(x: { at: string }) { for (let i = 0; i < 4; i++) await null; x.at = "b"; }
 export function kick(x: { at: string }): number { void go(x); return 1; }
 export function wait(x: { at: string }): number { queueMicrotask(() => { x.at = "b"; }); return 1; }
@@ -691,6 +706,99 @@ const MADE_THERE_NONE: readonly Row[] = [
   KICK("a helper that calls it, and drops what it made", STOPS(`on(${MAKER});`, "const on = (g: () => () => void) => { g(); };"))[1]!,
   ...KICK("what is made starts nothing", STOPS(`on(() => () => { shelf.at.trim(); });`, "const on = (g: () => () => void) => { c.signal.onabort = g(); };")),
 ];
+/** What one call puts where another call, that runs beside it, gets it from: `[start(), close()]`. */
+const TWO = (start: string, close: string, pre = ""): string => `${pre} const start = async () => { ${start} }; const close = async () => { ${TURNS} ${close} return ""; }; return (await Promise.all([start(), close()]))[0];`;
+const LOAN = (put: string, read = "loan.at", loan = `const loan = { at: "a" };`): string => `${loan} ${put} const key = await hash("t"); return key + ${read};`;
+const ALL = "const all: any[] = [];";
+const CLOSE = `all.forEach((l) => { l.at = "b"; });`;
+const OF_ROWS = `const s = { rows: [{ at: "a" }] };`;
+const KEPT_BESIDE: readonly Row[] = [
+  ["in a list", TWO(LOAN("all.push(loan);"), CLOSE, ALL)],
+  ["in a map", TWO(LOAN(`by.set("a", loan);`), `for (const l of by.values()) l.at = "b";`, "const by = new Map<string, { at: string }>();")],
+  ["in a field", TWO(LOAN("box.loan = loan;"), `box.loan!.at = "b";`, "const box: { loan?: { at: string } } = {};")],
+  ["each of a list, in another", TWO(LOAN("s.rows.forEach((r) => all.push(r));", "s.rows[0]!.at", OF_ROWS), CLOSE, ALL)],
+  ["each of a list, by a function that has a name", TWO(LOAN("const keep = (r: any) => { all.push(r); }; s.rows.forEach(keep);", "s.rows[0]!.at", OF_ROWS), CLOSE, ALL)],
+  ["by its constructor", TWO(LOAN("", "loan.at", "const loan = new Loan();"), CLOSE, `${ALL} class Loan { at = "a"; constructor() { all.push(this); } }`)],
+  ["by its method", TWO(LOAN("loan.keep();", "loan.at", "const loan = new Loan();"), CLOSE, `${ALL} class Loan { at = "a"; keep() { all.push(this); } }`)],
+];
+const KEPT_BESIDE_NONE: readonly Row[] = [
+  ["and it is only read there", TWO(LOAN("all.push(loan);"), `all.map((l) => l.at);`, ALL)],
+  ["and they are counted there", `const rows: any[] = []; const one = async (x: string) => { const row = { x, h: "" }; rows.push(row); const h = await hash(x); return h + row.x; }; const n = async () => { await null; return rows.length; }; return await Promise.all([one("a"), n()]);`],
+  ["and each call changes its own", `const rows: any[] = []; await Promise.all(["a", "b"].map(async (x) => { const row = { x, h: "" }; rows.push(row); row.h = await hash(x); row.x += "!"; })); return rows;`],
+  ["by a helper, and it is not changed there", TWO(LOAN("add(loan);"), `add({ at: "z" });`, `${ALL} const add = (r: any) => { all.push(r); };`)],
+];
+const SELF_ITERABLE = (more: string): string => `const ids: Iterable<any> = { [Symbol.iterator]() { ${more} return [1][Symbol.iterator](); } };`;
+const LOANS = (more: string, type = ""): string => `class Loans extends Map<string, number> { get(k: string) { ${more} return super.get(k); } } const loans${type} = new Loans([["a", 1]]);`;
+const NO_CALL: readonly Row[] = [
+  ...KICK("a static block", `const kick = () => { class Own { static { void mark(shelf); } } return typeof Own; };`),
+  ...KICK("the iterator of the app, by a loop", `${SELF_ITERABLE("void mark(shelf);")} const kick = () => { let n = 0; for (const id of ids) n += id; return n; };`),
+  ...KICK("the iterator of the app, by a loop that makes functions", `${SELF_ITERABLE("void mark(shelf);")} const kick = () => { const names: Array<() => number> = []; for (const id of ids) names.push(() => id); return names.length; };`),
+  ...KICK("the iterator of the app, by a spread", `${SELF_ITERABLE("void mark(shelf);")} const kick = () => [...ids].length;`),
+  ...KICK("the iterator of the app, by `Array.from`", `${SELF_ITERABLE("void mark(shelf);")} const kick = () => Array.from(ids, (x) => x + 1).length;`),
+  ...KICK("the iterator of the app, by `new Set`", `${SELF_ITERABLE("void mark(shelf);")} const kick = () => new Set(ids).size;`),
+  ...KICK("the iterator of a class", `class Ids { *[Symbol.iterator]() { void mark(shelf); yield 1; } } const ids = new Ids(); const kick = () => { let n = 0; for (const i of ids) n += i; return n; };`),
+  ...KICK("a method of a class of the app that is a `Map`", `${LOANS("void mark(shelf);", ": Map<string, number>")} const kick = () => loans.get("a");`),
+  ...KICK("a method of a class of the app that is a `Set`", `class Names extends Set<string> { add(k: string) { void mark(shelf); return super.add(k); } } const names: Set<string> = new Names(); const kick = () => names.add("a").size;`),
+  ["on `globalThis`", `(globalThis as any).shelf_I = { at: "a" }; const go = async () => { ${TURNS} (globalThis as any).shelf_I.at = "b"; }; void go(); const key = await hash("t"); return key + (globalThis as any).shelf_I.at;`],
+  ["on `globalThis`, by two types", `(globalThis as any).shelf_I = { at: "a" }; const go = async () => { ${TURNS} (globalThis as any)["shelf_I"].at = "b"; }; void go(); const key = await hash("t"); return key + (globalThis as { shelf_I?: any }).shelf_I.at;`],
+];
+/** Which the module has, or that are found by the body of what is called. */
+const BUS = `const bus_I = (() => { const on = new Map<string, Array<() => void>>(); return { on(k: string, f: () => void) { on.set(k, [...(on.get(k) ?? []), f]); }, emit(k: string) { for (const f of on.get(k) ?? []) f(); } }; })();`;
+const FOUND_BY_BODY: readonly Row[] = [
+  ["started by the helper that calls the one with the hash", `const at = { n: 0 }; const tag = async () => { const h = await hash("t"); return h + at.n; }; const outer = async () => { later({}, () => { at.n = 1; }); return await tag(); }; return await outer();`],
+  ["the same, in the module", `return await outer_I({ n: 0 });`, `const tag_I = async (at: { n: number }) => { const h = await hash("t"); return h + at.n; }; const outer_I = async (at: { n: number }) => { later({}, () => { at.n = 1; }); return await tag_I(at); };`],
+  ...KICK("a bus of the module", `bus_I.on("lend", () => { void mark(shelf); }); const kick = () => { bus_I.emit("lend"); return 1; };`).map(([a, b]) => [a, b, BUS] as const),
+  ...KICK("a static field", `const kick = () => { class Own { static done = mark(shelf); } return typeof Own; };`),
+  ...KICK("a getter behind a `Proxy`", `const base = { get go() { void mark(shelf); return 1; } }; const px = new Proxy(base, {}); const kick = () => px.go;`),
+  ...KICK("a member under a cast", `interface Options { done: () => void } interface Go { go: () => void } const o: unknown = { done: () => { void mark(shelf); } }; const by = new Map<string, Go>([["a", { go: (o as Options).done }], ["b", { go: () => {} }]]); const kick = () => { by.get("a")!.go(); return 1; };`),
+  ...KICK("a record of a package of the workspace", `const kick = () => kickBy(shelf, "a");`),
+  ...KICK("a tag of a package of the workspace", `const kick = () => kickTag(shelf);`),
+  ...KICK("what a function made, that calls what that was given", `const maker = (set: (x: string) => void) => () => { void (async () => { ${TURNS} set("b"); })(); return 1; }; const kick = maker((x) => { shelf.at = x; });`),
+  ["an object that is made of it", `const part = { at: "a" }; const loan = Object.create(part) as { at: string }; const go = async () => { ${TURNS} part.at = "b"; }; void go(); const key = await hash("t"); return key + loan.at;`],
+];
+const NO_CALL_NONE: readonly Row[] = [
+  ...KICK("a static text", `const kick = () => { class Own { static label = "x"; static { void Own.label; } } return Own.label; };`),
+];
+const NO_CALL_FINE: readonly Row[] = [
+  ...KICK("an iterator that starts nothing", `${SELF_ITERABLE("")} const kick = () => [...ids].length;`),
+  ...KICK("a class with an iterator that starts nothing", `class Ids { *[Symbol.iterator]() { yield 1; } } const ids = new Ids(); const kick = () => { let n = 0; for (const i of ids) n += i; return n; };`),
+  ...KICK("a class of the app that is a `Map`, whose method starts nothing", `${LOANS("", ": Map<string, number>")} const kick = () => loans.get("a");`),
+  ["what is only read on `globalThis`", `${SHELF} const key = await hash("t"); return key + shelf.at + typeof (globalThis as any).nothing;`],
+];
+const GO = `const go = ${LATE};`;
+const HANDLERS: readonly Row[] = [
+  ...KICK("set where it is not raised", `const c = new AbortController(); c.signal.onabort = () => { void mark(shelf); }; const kick = () => { c.abort(); return 1; };`),
+  ...KICK("by its name", STOPS("c.signal.onabort = go;", GO)),
+  ...KICK("by its name, of an `any`", STOPS("(c.signal as any).onabort = go;", GO)),
+  ...KICK("by its name, of an interface of the app", STOPS("const s: Stop_I = c.signal; s.onabort = go;", `interface Stop_I { onabort: (() => void) | null } ${GO}`)),
+  ...KICK("by its name, in a pattern", STOPS("[c.signal.onabort] = [go];", GO)),
+  ...KICK("by `Object.assign`", STOPS("Object.assign(c.signal, { onabort: go });", GO)),
+  ...KICK("by `handleEvent`", STOPS(`c.signal.addEventListener("abort", { handleEvent: go });`, GO)),
+  ...KICK("by a helper that is given it", `const c = new AbortController(); ${GO} const on = (f: () => void) => { c.signal.onabort = f; }; on(go); const kick = () => { c.abort(); return 1; };`),
+  ...KICK("that a function makes, which a helper is given", `const c = new AbortController(); const on = (g: () => () => void) => { c.signal.onabort = g(); }; on(() => () => { void mark(shelf); }); const kick = () => { c.abort(); return 1; };`),
+  ...KICK("by `dispatchEvent`", `const c = new EventTarget(); ${GO} c.addEventListener("fine", go); const kick = () => { c.dispatchEvent(new Event("fine")); return 1; };`),
+];
+const HANDLERS_NONE: readonly Row[] = [
+  ...KICK("of another event", `const c = new AbortController(); ${GO} const own = { onfine: go }; const kick = () => { c.abort(); return typeof own; };`),
+  ["that rejects a Promise", `${SHELF} const c = new AbortController(); const over = new Promise<void>((_, reject) => { c.signal.addEventListener("abort", reject); c.signal.addEventListener("abort", () => { reject(new Error("over")); }); }); over.catch(() => {}); const stop = () => { c.abort(); return 1; }; stop(); ${READ}`],
+  ...KICK("that starts nothing", STOPS("c.signal.onabort = go;", "const go = () => { shelf.at.trim(); };")),
+];
+const SETS = `() => { shelf.at = "b"; }`;
+const PUT_AWAY: readonly Row[] = [
+  ["in a member", `${SHELF} const job = makeJob(); job.onDone = ${SETS}; job.run(); ${READ}`],
+  ["in a member, by its name", `${SHELF} const go = ${SETS}; const job = makeJob(); job.onDone = go; job.run(); ${READ}`],
+  ["in a list", `${SHELF} jobs.push(${SETS}); drain(); ${READ}`],
+  ...KICK("in a member, in a helper", `const kick = () => { const job = makeJob(); job.onDone = ${SETS}; job.run(); return 1; };`),
+  ...KICK("in a list, in a helper", `const kick = () => { jobs.push(${SETS}); drain(); return 1; };`),
+  ...KICK("and what it gave is there to wait for", `const kick = () => { const job = startJob(shelf); return typeof job; };`),
+  ["and what it gave is waited for after the hash", `${SHELF} const job = startJob(shelf); const key = await hash("t"); const { at } = shelf; await job.wait(); return key + at;`],
+];
+const PUT_AWAY_NONE: readonly Row[] = [
+  ["one that does nothing", `${SHELF} const job = makeJob(); job.onDone = () => {}; job.run(); ${READ}`],
+  ["one that changes something else", `const names: string[] = []; jobs.push(() => { names.push("x"); }); drain(); return await hash("t");`],
+  ["in an object of the app", `${SHELF} const job: { onDone: (() => void) | null } = { onDone: null }; job.onDone = ${SETS}; ${READ}`],
+  ["and what is there to wait for has something else", `${SHELF} const job = startJob({ at: "q" }); void job; ${READ}`],
+];
 const PRE = (i: number) => `async function hash${i}(text: string) { return [...new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(text)))].slice(0, 2).join("."); }
 export const add${i} = mutation({ args: { id: v.id("docs") }, handler: async (_ctx: MutationCtx) => await hash${i}("a") });\n`;
 
@@ -703,8 +811,11 @@ describe.each([
   ["looked up", all("a cache of any type", LOOKUPS, LOOKUPS_NONE)],
   ["written", all("a function that another gave", WRITES, WRITES_NONE)],
   ["named", all("another name, a member, a function of the language", NAMES_OF, NAMES_OF_NONE)],
-  ["unnamed", [...all("what no call names", UNNAMED, UNNAMED_NONE), ...all("a function that is handed over", HANDED, HANDED_NONE)]],
-  ["made there", all("a function that makes another", MADE_THERE, MADE_THERE_NONE)],
+  ["unnamed", [...all("what no call names", UNNAMED, UNNAMED_NONE), ...all("a function that is handed over", HANDED, [])]],
+  // (A handler that is not found may be that of any object of the app: these have none.)
+  ["unnamed, fine", all("a function that is handed over", [], HANDED_NONE)],
+  ["made there", all("a function that makes another", MADE_THERE, [])],
+  ["made there, fine", all("a function that makes another", [], MADE_THERE_NONE)],
   ["got", [...all("what a call gives of an object", GOT, GOT_NONE), ...all("a member that may be a function", OPTIONAL, OPTIONAL_NONE)]],
   ["defined", all("a getter by `defineProperty`", DEFINES, DEFINES_NONE)],
   ["loose", all("a function that may be called", LOOSE, LOOSE_NONE)],
@@ -712,13 +823,20 @@ describe.each([
   ["found", all("a member whose function is not found", FOUND, FOUND_NONE)],
   ["seen", all("where it comes from", SEEN, [])],
   ["not known", all("an object that comes from anywhere", NOT_KNOWN, [])],
+  ["kept beside", all("an object that another call gets to", KEPT_BESIDE, KEPT_BESIDE_NONE)],
+  ["no call", all("what runs, or is had, with no call that names it", NO_CALL, NO_CALL_NONE)],
+  ["by its body", all("what is found by the code of what runs", FOUND_BY_BODY, [])],
+  ["no call, fine", all("what runs with no call that names it", [], NO_CALL_FINE)],
+  ["handlers", all("what the app has for an event", HANDLERS, [])],
+  ["handlers, fine", all("what the app has for an event", [], HANDLERS_NONE)],
+  ["put away", all("a function that is put in what a package has", PUT_AWAY, PUT_AWAY_NONE)],
   ["left running", all("a call that is waited for, or gives no Promise", LEAVES, LEAVES_NONE)],
 ] as const)("what goes on beside a hash (%s)", (which, cases) => {
   let a: Awaited<ReturnType<typeof app>>;
   let out: Awaited<ReturnType<typeof compare>>;
   beforeAll(async () => {
-    const using = `import { Bell, Count, later, laterWith, line, loaded, retried, ring, type Desk } from "bells"; import { kick, sizeOf, wait } from "../lib/print"; import { shelfLines, summary } from "../lib/line"; import { beginAt, cardsOf, mine, titleOf } from "../lib/cards"; ${HEAD}`;
-    a = await app(`races-left-${which.replace(" ", "-")}`, `${using}const encoder = new TextEncoder();\n${cases.map(([, [, body, top = ""]], i) => `${PRE(i)}${top}\nexport const ask${i} = action({ args: { id: v.id("docs") }, handler: async (_ctx: ActionCtx): Promise<any> => { ${body} } });\n`.replace(/\bhash\(/g, `hash${i}(`).replaceAll("_I", `${i}`)).join("")}`, FILES);
+    const using = `import { Bell, Count, drain, jobs, later, laterWith, makeJob, startJob, line, loaded, retried, ring, type Desk } from "bells"; import { kickBy, kickTag } from "../lib/kinds"; import { kick, sizeOf, wait } from "../lib/print"; import { shelfLines, summary } from "../lib/line"; import { beginAt, cardsOf, mine, titleOf } from "../lib/cards"; ${HEAD}`;
+    a = await app(`races-left-${which.replace(/\W+/g, "-")}`, `${using}const encoder = new TextEncoder();\n${cases.map(([, [, body, top = ""]], i) => `${PRE(i)}${top}\nexport const ask${i} = action({ args: { id: v.id("docs") }, handler: async (_ctx: ActionCtx): Promise<any> => { ${body} } });\n`.replace(/\bhash\(/g, `hash${i}(`).replaceAll("_I", `${i}`)).join("")}`, FILES);
     out = await compare(a, cases.map((_, i) => ({ fn: `ask${i}`, kind: "action" as const })), ["ana"]);
   });
   // (`Uses` asks the index for every use of a name.)

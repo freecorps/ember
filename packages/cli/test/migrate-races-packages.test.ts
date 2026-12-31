@@ -193,6 +193,8 @@ describe.each<readonly [what: string, cases: ReadonlyArray<readonly [what: strin
 const CARDS = `const FIELDS = { book: { at: d.string() }, loan: { at: d.string() } }; type Name = keyof typeof FIELDS; type Cards = { [K in Name]: Type<{ at: string }> }; const CARD = d.object(FIELDS.book);
 export const CARDS = Object.fromEntries((Object.keys(FIELDS) as Name[]).map((k) => [k, d.object(FIELDS[k])])) as Cards;
 function parsed<K extends Name>(k: K, x: unknown) { const r = CARDS[k].safeParse(x); return r.success ? r.data.at : null; }\n`;
+const START = `const go = async (x: any) => { for (let i = 0; i < 4; i++) await null; x.at = "b"; }; const start = (x: any) => { void go(x); };`;
+const CAST = (more = "start(x);"): string => `${START} const mine = { safeParse: (x: any) => { ${more} return { success: true as const, data: x }; } };`;
 const ONE = `export const one = () => CARDS.book;`;
 it.each([
   ["nothing writes under any name", "", false],
@@ -220,6 +222,13 @@ it.each([
   ["by `Object.setPrototypeOf`", `export const put = (v: any) => { Object.setPrototypeOf(CARDS.book, v); };`, true],
   ["by `Reflect.setPrototypeOf`", `export const put = (v: any) => { Reflect.setPrototypeOf(CARDS.book, v); };`, true],
   ["by `Object.assign`, on an object of the app", `export const put = (v: any) => { const o = { n: 1 }; Object.assign(o, v); return o; };`, false],
+  ["on none, and one of the app's is cast to one", CAST(), true, "mine as unknown as Type<any>"],
+  ["on none, and one of the app's may be cast to one", CAST(), true, `(k === "book" ? mine : d.object(FIELDS[k])) as Type<any>`],
+  ["on none, and an instance of the app is cast to one", `${START} class Mine { safeParse(x: any) { start(x); return { success: true as const, data: x }; } } const mine = new Mine();`, true, "mine as unknown as Type<any>"],
+  ["on the object that has them, one of the app's by an `any`", `${CAST()} const all: any = CARDS; all.book = mine;`, true],
+  ["on the object that has them, one of the app's by a function", `${CAST()} const put = (o: any, v: any) => { o.book = v; }; put(CARDS, mine);`, true],
+  ["on the object that has them, one of the app's by `Object.assign`", `${CAST()} Object.assign(CARDS, { book: mine });`, true],
+  ["on none, and one of the app's that starts nothing is cast to one", CAST("void x;"), false, "mine as unknown as Type<any>"],
   ["by `Object.assign`, of texts", `export const put = (v: { at: string }) => { Object.assign(CARDS.book, v); };`, false],
 ] as Array<[what: string, more: string, isItem: boolean, made?: string]>)("a package's object out of one of the app's, beside a hash: %s", (_, more, isItem, made) => {
   const { findings } = migrateFiles({

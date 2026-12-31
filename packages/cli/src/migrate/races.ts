@@ -327,7 +327,10 @@ export class Races {
       if (hit) return at(f, false).set(d, hit), hit;
       const isLeft = known === this.clashes && (was || homeOf(e) === g); // (`meets` does not ask)
       for (const x of this.around(g)) {
-        const ys = this.givenAs(e, g, x, isRead);
+        const given = this.givenAs(e, g, x, isRead);
+        // (`loans.push(loan)`: who has the list has the object, though nothing else in `g` names the variable.)
+        const more = known === this.clashes && !given.has(e) ? this.alsoNamed(e) : [];
+        const ys = more.length ? new Set([...given, ...more]) : given;
         const found = ys.size ? look(x, g, e, ys, (y) => isLeft && y === e) : undefined;
         if (found) return at(f, false).set(d, found), found;
         for (const y of ys) go(x.home, y, isLeft && y === e);
@@ -781,13 +784,13 @@ export class Races {
   private readonly atOnce = new Set<ts.Node>();
   /** The calls of `home` that give a Promise, come before `at`, and are not waited for until then; and each `await` before it that leaves something running. */
   private startedBefore(at: ts.Node, home: FnNode): ts.Expression[] {
-    return this.started(home).filter(({ n, waits }) => n.end <= at.pos && waits.every((w) => w.end > at.pos) && (ts.isAwaitExpression(n) || this.mayGoOn(n, this.leftOf(n)))).map(({ n }) => n);
+    return this.started(home).filter(({ n, waits }) => n.end <= at.pos && waits.every((w) => w.end > at.pos) && (ts.isAwaitExpression(n) || this.db.putsAway(n) || this.mayGoOn(n, this.leftOf(n)))).map(({ n }) => n);
   }
   private readonly started = kept((home: FnNode): ReadonlyArray<{ n: ts.Expression; waits: ts.Node[] }> => {
     const out: Array<{ n: ts.Expression; waits: ts.Node[] }> = [];
     forEachDirect(home, (n) => {
       if (this.isAlone(n) && this.starts(n)) out.push({ n, waits: this.waitsOf(n) });
-      else if (ts.isAwaitExpression(n) && this.leaves(n).length) out.push({ n, waits: [] });
+      else if (ts.isAwaitExpression(n) ? this.leaves(n).length : this.db.putsAway(n)) out.push({ n: n as ts.Expression, waits: [] });
     });
     return out;
   });
@@ -818,7 +821,7 @@ export class Races {
     };
     for (const b of seen) {
       // (`(row) => mark(row)`: what it gives back is not waited for either.)
-      const visit = (x: ts.Node): boolean => (!isFnNode(x) && !ts.isClassLike(x) && (((this.isAlone(x) || (ts.isCallExpression(x) && ts.isReturnStatement(outerOf(x).parent))) && look(x)) || ts.forEachChild(x, visit))) || false;
+      const visit = (x: ts.Node): boolean => (!isFnNode(x) && !ts.isClassLike(x) && (this.db.putsAway(x) || ((this.isAlone(x) || (ts.isCallExpression(x) && ts.isReturnStatement(outerOf(x).parent))) && look(x)) || ts.forEachChild(x, visit))) || false;
       if (b === n ? look(n) : visit(b)) return true;
       // (`${desk}`, whose `toString` starts one; `signal.onabort = () => { ... }`)
       for (const c of this.db.looseIn(b, b === n ? this.leftOf(n).over : undefined)) {
@@ -980,6 +983,7 @@ export class Races {
     const out = { sees: new Set<ts.Node>(), changes: new Set<ts.Node>(), fs: new Set<FnNode>(), isOpen: false };
     const seen = new Set(calls);
     for (const d of seen) {
+      if (this.db.isSettler(d)) continue;
       const all = this.givenAll(d);
       const f = homeOf(d);
       if (!all.length || !f || this.lostAt(f)) out.isOpen = true;
@@ -1096,6 +1100,27 @@ export class Races {
       while ((ts.isPropertyAccessExpression(x.parent) || ts.isElementAccessExpression(x.parent) || ts.isCallExpression(x.parent)) && x.parent.expression === x) x = outerOf(x.parent) as ts.Expression;
       return writeOf(x) === undefined && !ts.isExpressionStatement(x.parent) && !this.db.isPlainValue(x);
     });
+  });
+  /**
+   * What the object that `d`, a variable, holds, or one that is in it, goes by where it has another name: `d`, that is put in a list;
+   * `row`, of `desk.rows.forEach((row) => kept.push(row))`; and the function whose `this` it is, `constructor() { all.push(this); }`.
+   */
+  private readonly alsoNamed = kept((d: ts.Node): readonly ts.Node[] => {
+    if (!(ts.isVariableDeclaration(d) || ts.isParameter(d) || ts.isBindingElement(d)) || this.db.isPlainValue(d)) return [];
+    const out = new Set<ts.Node>(this.isKept(d) ? [d] : []);
+    const isThisKept = (n: ts.Node): boolean => (n.kind === ts.SyntaxKind.ThisKeyword && !(ts.isPropertyAccessExpression(n.parent) || ts.isElementAccessExpression(n.parent))) || (!ts.isClassLike(n) && !!ts.forEachChild(n, isThisKept));
+    const run = (x: ts.Expression): void => this.db.runsOf(x).bodies.forEach((b) => void (ts.isFunctionLike(b.parent) && isThisKept(b) && out.add(b.parent)));
+    if (ts.isVariableDeclaration(d) && d.initializer && ts.isNewExpression(skipOuter(d.initializer))) run(skipOuter(d.initializer));
+    for (const r of this.a.refsOf(d)) {
+      if (r === d.name) continue;
+      for (let x = outerOf(r) as ts.Expression, p = x.parent; ; x = outerOf(p) as ts.Expression, p = x.parent) {
+        if ((ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) && p.expression === x) continue;
+        if (!ts.isCallExpression(p)) break;
+        if (p.expression === x) run(p);
+        for (const e of p.arguments) for (const f of e === x ? [] : (this.db.functionsOf(e) ?? [])) for (const y of this.names(f).keys()) if (this.isKept(y)) out.add(y);
+      }
+    }
+    return [...out];
   });
   private readonly without = new Map<FnNode, Map<ts.Node, readonly ts.Node[] | undefined>>();
   /** What `n` runs that is in `f`, or has it in it, but for what `f` gives. Undefined: not all of it is found. */
