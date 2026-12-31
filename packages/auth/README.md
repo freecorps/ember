@@ -735,7 +735,7 @@ export default defineConfig({ test: { server: { deps: { inline: [/better-auth/, 
   After a restore of the object to an earlier time the ids go on after a gap: 16.7 million (2^24), and 4.3 billion (2^32)
   for sessions and verifications, or a multiple of it. Ember sees a restore by a change of the object's bookmark, which
   Cloudflare does not document as a mark of one. It also changes without one, with the same gap, at nearly every start
-  after 80 s or more without a call: 3 to 14 times an hour on one object in production. After 128 such starts the ids are
+  after 80 s or more without a call: 2 to 14 times an hour on one object in production. After 128 such starts the ids are
   above 2^31, those of sessions and verifications after one: do not keep these ids in a 32-bit column. A bookmark that cannot be read, or does not come within 2 s,
   counts as a restore too, once until it can be read again. Text ids, the default, are not affected.
   **Before the upgrade of an app with integer ids**, check the columns and the code that keep one in 32 bits: at the first
@@ -748,11 +748,16 @@ export default defineConfig({ test: { server: { deps: { inline: [/better-auth/, 
     is removed can keep their access in the organization's shard.
   - An organization that was created after that time is gone from the `Auth` object, and its shard keeps its rows.
   - Ember sees a restore by a change of the object's bookmark, which changes without one too, at nearly every start after
-    80 s or more without a call. Measured on one object in production over 60 h: 13.7 times an hour in the 8 h with the
-    most, 2.9 an hour in the others, and never after less than a minute without a call. Then each organization's shard is
-    sent its rows once more. **That is harmless**: a shard writes no row that is unchanged. It costs one delivery for each
-    organization (a few for a large one), which wakes its shard: 1 with one organization, 2,000 with 2,000. Each time logs
-    `the bookmark generation went from … to …` with the number of organizations.
+    80 s or more without a call. Measured on one object in production over 60 h: 13.7 times an hour in 8 busy
+    hours, 1.9 to 2.9 an hour in the others, and not once after less than a minute without a call. Then each organization's
+    shard is sent its rows once more. Where nothing was wrong **no row changes and no trigger runs**, but it is not free:
+    - One delivery for each organization (a few for a large one), which wakes its shard: 1 with one organization, 2,000
+      with 2,000.
+    - In each shard, every live query that read a table copied from the `Auth` object runs again. Its subscribers get
+      nothing when the result is the same. One that returns `ctx.db.replicaStatus` has a new `updatedAt`, and is pushed.
+    - An organization with more than 200 copied rows also writes, and then deletes, one small row for each of them.
+
+    Each time logs `the bookmark generation went from … to …` with the number of organizations.
 - **The organization's shard is woken for the user.** When the Worker hands out a JWT (`/token`, `/get-session`), it
   wakes the shard of the active organization, so the first query after a sign-in or a change of organization finds it
   awake. It costs one request to that shard, at most once per 30 s in each Worker isolate, and never delays the answer.
