@@ -2227,14 +2227,15 @@ export class EmberClient {
     if (!kept) conn.as = null;
     if (renewal) conn.as = token;
     conn.next = renewal || token === null ? undefined : { token, seq: conn.authSeq };
+    const unsure = conn.unsure;
     conn.unsure ||= token !== null;
     conn.doubt = token === null ? undefined : {};
     // The shard may refuse what went out under the token before: later mutations wait for what it says of those.
     const first = renewal ? this.pending.filter((p) => p.record.shard === conn.shard && (p.out || conn.first?.has(p))) : [];
     conn.first = new Set(first);
     const { gen } = conn;
-    const claims = renewal && (other || conn.claims) ? (conn.claims ?? { asks: [] }) : undefined;
-    // (So that a refusal is told apart from one of the next.)
+    const claims = renewal && (other || conn.claims) ? (conn.claims ?? { asks: unsure && this.chans.has(conn.shard) ? [{ mark: this.marker(conn) }] : [] }) : undefined;
+    // (So that a refusal is told apart from one of the next. The first marker is of the renewals before.)
     if (claims) this.markClaims(conn);
     if (out) this.send(conn, { t: "auth", token: null });
     this.send(conn, { t: "auth", token });

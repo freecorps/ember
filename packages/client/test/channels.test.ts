@@ -517,6 +517,24 @@ describe("client.channel()", () => {
         expect(ws.sent.slice(from).filter((m) => typeof m === "object" && m.t === "sub")).toHaveLength(1);
       });
 
+      it("a plain renewal refused on the way says nothing of the new claims: in, as the shard took them", async () => {
+        const takes = new Set(["a"]);
+        const { a, ch, ws, from } = await inOrg(takes);
+        const auths = () => out(ws, from).filter((x) => x.startsWith("auth")).length;
+        ws.hold();
+        takes.delete("a");
+        a.setAuth(() => jwt({ org: "a", iat: 1 }));
+        await until(() => auths() === 1);
+        takes.add("b");
+        a.setAuth(() => sub("b"));
+        await until(() => auths() === 2);
+        const seen: string[] = [];
+        ch.onChange(() => seen.push(ch.status()));
+        ws.release();
+        await until(() => ch.status() === "joined");
+        expect(seen).not.toContain("refused");
+      });
+
       it("two in a row: the refusal of the first says nothing of the second, and the other way round", async () => {
         for (const [takes, end, open] of [["c", "joined", true], ["b", "refused", true], ["c", "joined", false], ["b", "refused", false]] as const) {
           const { a, ch: first, ws, from } = await inOrg(new Set(["a", takes]));
