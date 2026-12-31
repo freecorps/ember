@@ -93,7 +93,8 @@ has confirmed it. What an app can see of that:
 - A token that the server refuses gives `true`, then `false`. In between `isRefreshing` is `true`: the client asks for
   three more tokens by force, over 7 seconds at most, and the calls wait. Then it is signed out until the next
   `setAuth`. A forced token that is the same as the refused one signs out at once.
-  A 429 (`isRateLimited` of `@freecorps/ember-client`) does not: the token is asked for again when the answer said.
+  A 429 (`isRateLimited` of `@freecorps/ember-client`) does not: the token is asked for again when the answer said, and
+  until then `isAuthenticated` stays `true`, also for a session that has ended.
 - When one shard refuses every token and another shard accepts them, the session goes on. The client asks for seven
   tokens by force in a minute, then leaves that shard alone until its next connection: its queries show their signed-out
   value, its mutations wait, and `isAuthenticated` stays `true`.

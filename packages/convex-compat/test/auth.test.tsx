@@ -257,6 +257,33 @@ describe("setAuth", () => {
     await client.close();
   });
 
+  // (The client gives a revoked token seven tries in 63 s: a wait may be shorter or longer.)
+  test.each([50, 70, 120].flatMap((wait) => [[wait, "good"], [wait, "gone"]] as const))("revoked, with a wait of %i s: the session that is %s is known to be when it is over (#289)", async (wait, session) => {
+    vi.useFakeTimers({ now: 1e12 });
+    const s = server();
+    const { client } = makeClient(s);
+    const heard: [boolean, number][] = [];
+    const at = () => Math.round((Date.now() - 1e12) / 1000);
+    let forced = 0;
+    client.setAuth(
+      async ({ forceRefreshToken }) => {
+        if (!forceRefreshToken) return jwt("ana", 1e9 + 900);
+        if (++forced === 1) throw rateLimited(new Response(null, { status: 429, headers: { "x-retry-after": String(wait) } }));
+        return session === "good" ? jwt("ana", 1e9 + 1000, 1) : null;
+      },
+      (is) => void heard.push([is, at()]),
+    );
+    const watch = client.watchQuery(api.me);
+    watch.onUpdate(() => {});
+    await vi.advanceTimersByTimeAsync(1_000);
+    s.revokeSockets(HOME);
+    await vi.advanceTimersByTimeAsync((wait + 2) * 1_000);
+    expect(forced).toBe(2);
+    expect(seen(s).at(-1)).toBe(session === "good" ? jwt("ana", 1e9 + 1000, 1) : null);
+    expect([watch.localQueryResult(), heard.at(-1)]).toEqual(session === "good" ? ["ana", [true, 0]] : [null, [false, wait + 1]]);
+    await client.close();
+  });
+
   test.each<[string, string[]]>([["revoked", []], ["refused from the start", [jwt("ana")]]])("the same for a 429 that names no time, however often it comes (#289; a token %s)", async (_, bad) => {
     vi.useFakeTimers({ now: 1e12 });
     const s = server(bad);

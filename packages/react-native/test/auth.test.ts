@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { AuthError, bindEmberAuth, createEmberAuthClient, createEmberClient, isRateLimited, secureTokenStore } from "../src/index.ts";
+import { FakeEmberServer } from "@freecorps/ember-client/testing";
+import { AuthError, bindEmberAuth, createEmberAuthClient, createEmberClient, isRateLimited, secureTokenStore, unsafeRef } from "../src/index.ts";
 import { jwtPayload } from "../src/auth.ts";
 import { fakeSecureStore } from "./fakes.ts";
 
@@ -176,6 +177,34 @@ describe("EmberAuthClient", () => {
     expect(store.map.get("ember.session")).toBe(kept);
     delete server.limited.wait;
     expect(await auth.fetchToken()).toEqual(expect.any(String));
+  });
+
+  it("a revoked JWT that this client keeps, and a 429 longer than EmberClient's tries: another one is asked for when the wait is over (#289)", async () => {
+    vi.useFakeTimers({ now: 1_800_000_000_000 });
+    try {
+      const revoked = new Set<string>();
+      const ember = new FakeEmberServer({ verify: (t) => ({ subject: jwtPayload(t)!.sub as string }), revoked: (t) => revoked.has(t), queries: { "users:me": (_db, _args, ctx) => ctx.identity?.subject ?? null } });
+      const server = fakeAuthServer({ now: Date.now });
+      const auth = createEmberAuthClient({ url: "https://app.example.com/", fetch: server.fetch, tokenStore: secureTokenStore({ secureStore: fakeSecureStore() }) });
+      await auth.signUpEmail({ email: "flo@x.dev", password: "pw-123456", name: "Flo" });
+      const client = createEmberClient({ url: "https://app.example.com", auth, WebSocket: ember.WebSocket, connectivity: null, storage: "memory", heartbeat: false, defaultShard: "global:main", onError: () => {} });
+      let value: unknown;
+      client.subscribe(unsafeRef<"query">("users:me"), {}, {}, (s) => (value = s.value));
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(value).toBe("u1");
+      const first = (await auth.fetchToken())!;
+      revoked.add(first);
+      server.limited.wait = 70;
+      ember.revokeSockets();
+      await vi.advanceTimersByTimeAsync(69_000);
+      delete server.limited.wait;
+      await vi.advanceTimersByTimeAsync(3_000);
+      const last = ember.history.at(-1)!.sent.flatMap((m) => (typeof m === "object" && (m.t === "auth" || m.t === "hello") ? [m.token] : [])).at(-1);
+      expect([value, typeof last, last === first]).toEqual(["u1", "string", false]);
+      await client.close();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("sign-out revokes on the server and clears the store; bindEmberAuth re-auths the client", async () => {

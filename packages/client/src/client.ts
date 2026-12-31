@@ -1031,7 +1031,7 @@ export class EmberClient {
   /** Refreshes that were due and got the same token back: the next one backs off (`armRefresh`). */
   private refreshMisses = 0;
   /** The token source was rate limited, and is not called before `until`: whoever asks meanwhile gets that `error`. */
-  private limited: { until: number; error: unknown } | undefined;
+  private limited: { until: number; ms: number; error: unknown } | undefined;
   /** The page is hidden (the app in the background), and a retry of the source waits for it to be back, or the network. */
   private hidden = false;
   private refreshOwed = false;
@@ -1648,6 +1648,7 @@ export class EmberClient {
     // Rate limited: it is not asked before the time it said. What it gave last holds meanwhile (null too: signed out).
     const waits = this.sourceWait() > 0;
     if (waits && !fresh && this.holds()) return Promise.resolve(this.token);
+    if (!waits) this.limited = undefined;
     const gen = this.authGen;
     const fetcher = waits ? () => Promise.reject(this.limited!.error) : this.authFetcher;
     // (The failure is the one that was told: `sourceFailed`.)
@@ -2082,7 +2083,7 @@ export class EmberClient {
   /** What the source failed with may ask for a wait. (Of two questions that overlapped, the longest one stands.) */
   private limit(error: unknown): void {
     const ms = isRateLimited(error) ? Math.min(MAX_SOURCE_WAIT_MS, Number(error.data?.retryAfterMs)) : 0;
-    if (ms > this.sourceWait()) this.limited = { until: Date.now() + ms, error };
+    if (ms > this.sourceWait()) this.limited = { until: Date.now() + ms, ms, error };
   }
 
   /** The sockets that waited with a source replaced since: by their own backoff again, or as soon as the new one answers. */
@@ -2096,9 +2097,10 @@ export class EmberClient {
 
   /** How long the source is not to be asked yet. */
   private sourceWait(): number {
-    const left = this.limited ? this.limited.until - Date.now() : 0;
-    // (More than the longest wait: the device's clock was set back.)
-    return left > 0 && left <= MAX_SOURCE_WAIT_MS ? left : 0;
+    if (!this.limited) return 0;
+    const left = this.limited.until - Date.now();
+    // (More than was asked for: the device's clock was set back.)
+    return left > 0 && left <= this.limited.ms ? left : 0;
   }
 
   /** What the source said last still goes: it has not ended, and the server did not refuse it. */
@@ -2124,7 +2126,8 @@ export class EmberClient {
 
   /** Fetch a token and send it on every open socket (`{t:"auth"}`; `token: null` when there is none: sign out). */
   private async reauthAll(): Promise<void> {
-    const asked = this.fetchToken();
+    // A source that keeps its token (as most do) gives the refused one to a plain question again.
+    const asked = this.fetchToken(!!this.token && this.token === this.refused);
     const seq = this.tokenSeq;
     try {
       await asked;

@@ -149,6 +149,16 @@ describe("a rate limited token source", () => {
     s.c.close();
   });
 
+  it("a socket that waited with the source opens as soon as another one answers, not after its own backoff", async () => {
+    const s = start(limited(600), { backoff: { initialMs: 20 * S, maxMs: 20 * S }, random: () => 1 });
+    s.open();
+    await pass(5 * S);
+    s.c.setAuth(async () => mint("bob"));
+    await pass(S);
+    expect(s.value).toBe("bob");
+    s.c.close();
+  });
+
   it("another source of the same person is asked at once", async () => {
     const s = start(() => mint("ana"));
     s.open();
@@ -264,7 +274,8 @@ describe("a rate limited token source", () => {
 
   it("a long wait: the sockets wait with the source, and a source that replaces it and fails at first does not leave them there", async () => {
     let sockets = 0;
-    const s = start(limited(3600));
+    let tell!: (e: ConnectivityEvent) => void;
+    const s = start(limited(3600), { connectivity: { subscribe: (emit) => ((tell = emit), () => {}) } });
     const Base = s.server.WebSocket;
     (s.c as unknown as { WS: unknown }).WS = class {
       constructor(url: string) {
@@ -273,7 +284,10 @@ describe("a rate limited token source", () => {
       }
     };
     s.open();
-    await pass(1800 * S);
+    await pass(900 * S);
+    // Back on the screen, or online: the wait goes on.
+    for (const e of ["background", "foreground", "offline", "online"] as const) tell(e);
+    await pass(900 * S);
     expect([s.asked.length, sockets <= 2, s.errors.length <= 2]).toEqual([1, true, true]);
     let up = false;
     s.c.setAuth(async () => {
@@ -296,5 +310,25 @@ describe("a rate limited token source", () => {
     await pass(90 * S);
     expect(s.value).toBe("ana");
     s.c.close();
+  });
+
+  it("a wait that is over stays so when the clock is set back, whether the source was asked since or not", async () => {
+    for (const back of [2000 * S, 12 * S]) {
+      const s = start(limited(10));
+      const asks = back === 12 * S;
+      if (asks) s.open();
+      await pass(5 * S);
+      s.answer = () => mint("ana", 9000);
+      await pass(10 * S);
+      vi.setSystemTime(Date.now() - back);
+      s.server.dropAll();
+      const n = s.asked.length;
+      if (!asks) s.open();
+      await pass(S);
+      // (Asked for real, not refused with the error of then.)
+      expect([s.asked.length > n, s.value]).toEqual([true, "ana"]);
+      s.c.close();
+      vi.setSystemTime(START);
+    }
   });
 });
