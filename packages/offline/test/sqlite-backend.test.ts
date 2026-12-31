@@ -282,14 +282,13 @@ describe("empty shard databases go; new ones vacuum incrementally", () => {
     await s.load();
     const be = (s as unknown as { backend: SqliteBackend }).backend;
     const known = (be as unknown as { known: Map<string, string> }).known;
-    // (Its file goes first. Where the list keeps the shard then, its next use makes a new file.)
-    for (const [step, gone] of [[/SELECT 1 FROM "_ember_local_log"/, 0], [/DELETE FROM "_ember_local_shards"/, 1]] as const) {
+    for (const step of [/DELETE FROM "_ember_local_shards"/, /SELECT 1 FROM "_ember_local_log"/]) {
       await s.applyPatch(upd("org:1", list));
       breakAt = step;
       // The drop commits; the cleanup after it fails: the commit still succeeds.
       await expect(s.clear()).resolves.toBeUndefined();
       breakAt = null;
-      expect(removed).toHaveLength(gone);
+      expect(removed).toEqual([]);
       expect(known.has("org:1")).toBe(true);
       expect((await s.runQueryLocally(req("org:1")))!.value).toEqual([]);
     }
@@ -297,9 +296,59 @@ describe("empty shard databases go; new ones vacuum incrementally", () => {
     await s.applyPatch(upd("org:1", list, 2));
     expect((await s.runQueryLocally(req("org:1")))!.value).toEqual(list);
     await s.clear();
-    expect(removed).toHaveLength(2);
+    expect(removed).toHaveLength(1);
     expect(known.has("org:1")).toBe(false);
     await s.close();
+  });
+
+  it.each(["WAL", "DELETE"])("what a tab stores in a shard that another one cleared since is in a file on the list (%s)", async (journal) => {
+    const dir = tmp();
+    const tried: string[] = [];
+    let meanwhile: (() => void) | undefined;
+    const make = async () => {
+      const open = (n: string) => {
+        const d = createNodeSqliteDriver(join(dir, `${n}.db`));
+        d.exec(`PRAGMA journal_mode = ${journal}`);
+        return d;
+      };
+      const remove = (n: string) => {
+        for (const x of ["", ...SQLITE_COMPANIONS]) rmSync(join(dir, `${n}.db${x}`), { force: true });
+        meanwhile?.();
+      };
+      const s = sqliteStorage({ schema, queries: offlineQueries, name: "m", open, remove });
+      await s.load();
+      return s;
+    };
+    const rows = [{ _id: "messages_01HZY3Q8W5ABCDEFGHJKMNPQ01", _creationTime: 1, channel: "a", body: "latersecret" }];
+    const told = () => readdirSync(dir).filter((f) => readFileSync(join(dir, f)).includes("latersecret"));
+    const a = await make();
+    await a.applyPatch(upd("org:1", rows));
+    // It reads the list as it starts, and first uses the shard after the other one has cleared it.
+    const b = await make();
+    // While the file goes, nobody else can put the shard on the list.
+    const other = createNodeSqliteDriver(join(dir, "m.db"));
+    meanwhile = () => {
+      try {
+        other.exec(`INSERT OR IGNORE INTO "_ember_local_shards" ("shard", "db") VALUES ('org:1', 'x')`);
+        tried.push("listed");
+      } catch (e) {
+        tried.push((e as Error).message);
+      }
+    };
+    await a.clear();
+    meanwhile = undefined;
+    other.close?.();
+    expect(tried).toEqual(["database is locked"]);
+    expect(files(dir)).toEqual(["m.db"]);
+    await b.applyPatch(upd("org:1", rows, 2));
+    expect(told()).not.toEqual([]);
+    await b.close();
+    await a.close();
+    const c = await make();
+    await c.clear();
+    expect(told()).toEqual([]);
+    expect(files(dir)).toEqual(["m.db"]);
+    await c.close();
   });
 
   it.each(["WAL", "DELETE"])("a file that cannot be deleted while another connection writes to the main database: the next clear() finds it (#1169, %s)", async (journal) => {

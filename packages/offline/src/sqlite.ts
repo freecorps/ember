@@ -189,8 +189,9 @@ export class SqliteBackend implements OfflineBackend {
       return s;
     }
     let dbName = this.known.get(shard);
-    if (!dbName) {
-      dbName = `${this.name}-${sha256Hex(shard).slice(0, 24)}`;
+    // (Asked each time that it is opened: another connection may have taken it off the list, with its file.)
+    if (!dbName || !this.db.exec(`SELECT 1 FROM "_ember_local_shards" WHERE "shard" = ?`, shard).rows.length) {
+      dbName ??= `${this.name}-${sha256Hex(shard).slice(0, 24)}`;
       this.db.exec(`INSERT OR IGNORE INTO "_ember_local_shards" ("shard", "db") VALUES (?, ?)`, shard, dbName);
       this.known.set(shard, dbName);
     }
@@ -313,18 +314,17 @@ export class SqliteBackend implements OfflineBackend {
     this.shards.delete(shard);
     this.prepared.delete(shard);
     this.freed.delete(dbName);
-    // The file first: while it may be there, the shard stays on the list, for the next `clear()` (#1169).
+    // Both or none: while the file may be there the shard stays on the list, for the next `clear()` (#1169), and no other connection
+    // lists the shard, for a new file of its own, between the two.
     try {
-      this.removeDb(dbName);
+      this.db.transaction(() => {
+        this.db.exec(`DELETE FROM "_ember_local_shards" WHERE "shard" = ?`, shard);
+        this.removeDb!(dbName);
+      });
     } catch {
       return "left";
     }
-    try {
-      this.db.exec(`DELETE FROM "_ember_local_shards" WHERE "shard" = ?`, shard);
-      this.known.delete(shard);
-    } catch {
-      // On the list without a file: its next use makes a new one under the same name.
-    }
+    this.known.delete(shard);
     return true;
   }
 
