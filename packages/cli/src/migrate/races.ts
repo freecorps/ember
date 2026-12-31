@@ -327,7 +327,10 @@ export class Races {
       if (hit) return at(f, false).set(d, hit), hit;
       const isLeft = known === this.clashes && (was || homeOf(e) === g); // (`meets` does not ask)
       for (const x of this.around(g)) {
-        const ys = this.givenAs(e, g, x, isRead);
+        const given = this.givenAs(e, g, x, isRead);
+        // (`loans.push(loan)`: who has the list has the object, though nothing else in `g` names the variable.)
+        const more = known === this.clashes && !given.has(e) ? this.alsoNamed(e) : [];
+        const ys = more.length ? new Set([...given, ...more]) : given;
         const found = ys.size ? look(x, g, e, ys, (y) => isLeft && y === e) : undefined;
         if (found) return at(f, false).set(d, found), found;
         for (const y of ys) go(x.home, y, isLeft && y === e);
@@ -614,10 +617,12 @@ export class Races {
   /** The same of a call of `f`, but for what only names an object: `out`, of `hashInto(chunk, i, out)`, is read and changed in there. */
   private argsAtOnce(c: ts.CallExpression, f: FnNode): Does {
     const out = does();
-    const params = paramsOf(f);
+    const spread = c.arguments.findIndex(ts.isSpreadElement);
     for (const [i, x] of c.arguments.entries()) {
-      const p = c.arguments.slice(0, i + 1).some(ts.isSpreadElement) ? undefined : params[i];
-      if (!this.isNaming(x) || (p && !p.dotDotDotToken && this.takesOut(p.name, x))) this.put(x, out);
+      // (After a spread, any parameter from there on may have it. `...[{ n }, st]` is not followed: it counts as read.)
+      const isAfter = spread >= 0 && spread <= i;
+      const isTaken = paramsOf(f).some((p, k) => (p.dotDotDotToken ? !ts.isIdentifier(p.name) && (isAfter || k <= i) : (isAfter ? k >= spread : k === i) && this.takesOut(p.name, x)));
+      if (isTaken || !this.isNaming(x)) this.put(x, out);
     }
     return out;
   }
@@ -1096,6 +1101,27 @@ export class Races {
       while ((ts.isPropertyAccessExpression(x.parent) || ts.isElementAccessExpression(x.parent) || ts.isCallExpression(x.parent)) && x.parent.expression === x) x = outerOf(x.parent) as ts.Expression;
       return writeOf(x) === undefined && !ts.isExpressionStatement(x.parent) && !this.db.isPlainValue(x);
     });
+  });
+  /**
+   * What the object that `d`, a variable, holds, or one that is in it, goes by where it has another name: `d`, that is put in a list;
+   * `row`, of `desk.rows.forEach((row) => kept.push(row))`; and the function whose `this` it is, `constructor() { all.push(this); }`.
+   */
+  private readonly alsoNamed = kept((d: ts.Node): readonly ts.Node[] => {
+    if (!(ts.isVariableDeclaration(d) || ts.isParameter(d) || ts.isBindingElement(d)) || this.db.isPlainValue(d)) return [];
+    const out = new Set<ts.Node>(this.isKept(d) ? [d] : []);
+    const isThisKept = (n: ts.Node): boolean => (n.kind === ts.SyntaxKind.ThisKeyword && !(ts.isPropertyAccessExpression(n.parent) || ts.isElementAccessExpression(n.parent))) || (!ts.isClassLike(n) && !!ts.forEachChild(n, isThisKept));
+    const run = (x: ts.Expression): void => this.db.runsOf(x).bodies.forEach((b) => void (ts.isFunctionLike(b.parent) && isThisKept(b) && out.add(b.parent)));
+    if (ts.isVariableDeclaration(d) && d.initializer && ts.isNewExpression(skipOuter(d.initializer))) run(skipOuter(d.initializer));
+    for (const r of this.a.refsOf(d)) {
+      if (r === d.name) continue;
+      for (let x = outerOf(r) as ts.Expression, p = x.parent; ; x = outerOf(p) as ts.Expression, p = x.parent) {
+        if ((ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) && p.expression === x) continue;
+        if (!ts.isCallExpression(p)) break;
+        if (p.expression === x) run(p);
+        for (const e of p.arguments) for (const f of e === x ? [] : (this.db.functionsOf(e) ?? [])) for (const y of this.names(f).keys()) if (this.isKept(y)) out.add(y);
+      }
+    }
+    return [...out];
   });
   private readonly without = new Map<FnNode, Map<ts.Node, readonly ts.Node[] | undefined>>();
   /** What `n` runs that is in `f`, or has it in it, but for what `f` gives. Undefined: not all of it is found. */

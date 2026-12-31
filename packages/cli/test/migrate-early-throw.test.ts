@@ -22,6 +22,7 @@ class Plain { id: HiveId; constructor(id: HiveId) { this.id = id; } get own(): H
 function* gen(id: HiveId): Generator<HiveId> { yield need(id); }
 class AppErr extends Error { code: string; constructor(o: { code: string; message: string }) { super(o.message); this.code = o.code; } }
 const idOf = (h: Hive): HiveId => h._id;
+const idAt = (_: number, h: Hive): HiveId => h._id;
 const idIf = (h: Hive): HiveId => (h ? h._id : ("hives:a" as HiveId));
 const rowOf = async (ctx: QueryCtx, id: HiveId) => (await ctx.db.get(id)) as Hive | null;
 function tried(ctx: QueryCtx, id: HiveId): Promise<string> { let by = id; try { by = need(id); } catch { by = "hives:a" as HiveId; } return hive(ctx, by); }
@@ -67,6 +68,7 @@ const SAME: Array<[what: string, list: string, how?: Parameters<typeof run>[1]]>
   ["a copy by `JSON`", "Promise.all([hive(ctx, one), hive(ctx, (JSON.parse(JSON.stringify({ two })) as { two: HiveId }).two)])"],
   ["`new RegExp` of a text that is written there", 'Promise.all([hive(ctx, one), hive(ctx, new RegExp("a").test(two) ? two : one)])'],
   ["a helper that is given a `!`, and asks", "Promise.all([hive(ctx, one), hive(ctx, idIf(row!))])", { before: "const row = await rowOf(ctx, two); " }],
+  ["a helper that asks whether the row is there, after a spread", "Promise.all([hive(ctx, one), hive(ctx, idIf(...none, row!))])", { before: "const none: [] = []; const row = await rowOf(ctx, two); " }],
   ["a helper that is given a row that is there", "Promise.all([hive(ctx, one), hive(ctx, idOf(row))])", { before: 'const row = await rowOf(ctx, two); if (!row) return "none"; ' }],
 ];
 const OTHER: Array<[what: string, list: string, how?: Parameters<typeof run>[1]]> = [
@@ -90,6 +92,7 @@ const OTHER: Array<[what: string, list: string, how?: Parameters<typeof run>[1]]
   ["the first of a list, by a name", "Promise.all([hive(ctx, one), hive(ctx, first._id)])", { before: "const rows = [await rowOf(ctx, two)].filter((r) => r !== null) as Hive[]; const [first] = rows as Hive[]; " }],
   ["`JSON.parse`", 'Promise.all([hive(ctx, one), hive(ctx, JSON.parse("{" + two) as HiveId)])'],
   ["`new URL`", "Promise.all([hive(ctx, one), hive(ctx, new URL(two.slice(0, 1)).href as HiveId)])"],
+  ["a helper that is given a row that is not there, after a spread", "Promise.all([hive(ctx, one), hive(ctx, idAt(...none, 1, row!))])", { before: "const none: [] = []; const row = await rowOf(ctx, two); " }],
   ["a helper that is given a row that a cast says is there", "Promise.all([hive(ctx, one), hive(ctx, idOf(row as Hive))])", { before: "const row = await rowOf(ctx, two); " }],
   ["a row that a `!` says is there, by a name that is set later", "Promise.all([hive(ctx, one), hive(ctx, it._id)])", { before: "const row = await rowOf(ctx, two); let it: Hive; it = row!; " }],
   ["the names of what a `!` says is there", "Promise.all([hive(ctx, one), hive(ctx, Object.keys(row!)[0] ? two : one)])", { before: "const row = await rowOf(ctx, two); " }],
