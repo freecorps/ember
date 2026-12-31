@@ -1067,8 +1067,9 @@ export function applyMigration(driver: SqlDriver, plan: MigrationPlan, next: Sch
       }
     }
     // Before the new manifest is written: were only a part of this transaction ever saved (#493), the next boot would still
-    // find the old one, drop these indexes and make them again.
-    if (build) for (const x of build.indexes) buildIndex(driver, next, build.kinds, x);
+    // find the old one, drop these indexes and make them again. The version before this one would take them for its own, though their keys
+    // are of other fields (#1029): so they stay staged until the manifest is there, and it fills them again.
+    const built = build ? build.indexes.filter((x) => buildIndex(driver, next, build.kinds, x)) : [];
     const put = (key: string, value: string) =>
       driver.exec(`INSERT INTO "_ember_meta" ("key", "value") VALUES (?, ?) ON CONFLICT ("key") DO UPDATE SET "value" = excluded."value"`, key, value);
     // Written only when it changes: most schemas never drop a table.
@@ -1082,6 +1083,7 @@ export function applyMigration(driver: SqlDriver, plan: MigrationPlan, next: Sch
     const needs = rows(driver, `SELECT name, sql FROM sqlite_master WHERE type = 'table'`).flatMap((r) => (Object.hasOwn(next.tables, String(r.name)) && typeof r.sql === "string" ? (markerOfSql(r.sql) ?? []) : []));
     const marker = Math.max(0, ...needs.map(Number));
     if (marker > Number(readStorageMarker(driver) ?? 0)) put("storage", String(marker));
+    for (const { table, index } of built) driver.exec(`DELETE FROM "_ember_indexes" WHERE "tbl" = ? AND "name" = ?`, table, index);
   });
   return { changed: true, fromVersion: plan.fromVersion, toVersion: next.version, steps: plan.steps, staged: stagedIndexes(driver) };
 }
@@ -1154,8 +1156,11 @@ export function backfillStep(driver: SqlDriver, m: SchemaManifest, kinds: Readon
 
 const anyStaged = (driver: SqlDriver): boolean => rows(driver, `SELECT 1 AS x FROM "_ember_indexes" LIMIT 1`).length > 0;
 
-/** The index's work for the next `limit` rows of a staged index (`job`, its `_ember_indexes` row), and the cursor's move. In a transaction. */
-function fillIndex(driver: SqlDriver, t: TableManifest, kinds: ReadonlyMap<string, IndexKind>, job: SqlRow, limit: number, storageOf = (name: string) => readStorage((sql, ...p) => rows(driver, sql, ...p), name)) {
+/**
+ * The index's work for the next `limit` rows of a staged index (`job`, its `_ember_indexes` row), and the cursor's move. In a transaction.
+ * `stays`: the row of an index that is full is the caller's to delete.
+ */
+function fillIndex(driver: SqlDriver, t: TableManifest, kinds: ReadonlyMap<string, IndexKind>, job: SqlRow, limit: number, storageOf = (name: string) => readStorage((sql, ...p) => rows(driver, sql, ...p), name), stays = false) {
   const table = String(job.tbl);
   const index = String(job.name);
   const cursor = Number(job.cursor);
@@ -1179,7 +1184,7 @@ function fillIndex(driver: SqlDriver, t: TableManifest, kinds: ReadonlyMap<strin
     const { layout, select } = projectLayout(tableLayout(table, t), clearOnly ? [...fields, "_e2ee"] : fields);
     const batch = rows(
       driver,
-      `SELECT "_rowid", ${select} FROM ${q(table)} WHERE "_rowid" > ? AND "_rowid" <= ? ORDER BY "_rowid" LIMIT ?`,
+      `SELECT "_rowid", ${key?.sparse ? `${q(key.column)} IS NOT NULL AS "_had", ` : ""}${select} FROM ${q(table)} WHERE "_rowid" > ? AND "_rowid" <= ? ORDER BY "_rowid" LIMIT ?`,
       cursor,
       until,
       limit,
@@ -1188,10 +1193,11 @@ function fillIndex(driver: SqlDriver, t: TableManifest, kinds: ReadonlyMap<strin
     end = processed ? Number(batch[processed - 1]!._rowid) : until;
     if (key) {
       // One UPDATE per row: on DO SQLite an `UPDATE … FROM (VALUES …)` bills three rows read per row (one here). A
-      // sparse index skips the rows missing a field: their key stays NULL (the column was added empty).
+      // sparse index skips the rows missing a field: their key stays NULL (the column was added empty), or is one that a
+      // migration of other fields left when it was saved halfway, and goes.
       for (const row of batch) {
         const bytes = storedKeyOf(key, decodeRow(layout, row));
-        if (bytes) driver.exec(`UPDATE ${q(table)} SET ${q(key.column)} = ? WHERE "_rowid" = ?`, bytes, row._rowid as number);
+        if (bytes || row._had === 1) driver.exec(`UPDATE ${q(table)} SET ${q(key.column)} = ? WHERE "_rowid" = ?`, bytes, row._rowid as number);
       }
     } else if (processed > 0) {
       // Live writes skip rows in (cursor, until]; the batch's documents are added here once, one write per group.
@@ -1218,7 +1224,7 @@ function fillIndex(driver: SqlDriver, t: TableManifest, kinds: ReadonlyMap<strin
     }
   }
   const ready = end >= until || processed < limit;
-  if (ready) driver.exec(`DELETE FROM "_ember_indexes" WHERE "tbl" = ? AND "name" = ?`, table, index);
+  if (ready) stays || driver.exec(`DELETE FROM "_ember_indexes" WHERE "tbl" = ? AND "name" = ?`, table, index);
   else driver.exec(`UPDATE "_ember_indexes" SET "cursor" = ? WHERE "tbl" = ? AND "name" = ?`, end, table, index);
   return { table, index, processed, indexReady: ready };
 }
@@ -1291,14 +1297,16 @@ export function smallIndexes(driver: SqlDriver, plan: MigrationPlan, next: Schem
 /** An index that a migration builds itself. */
 export type IndexBuild = { table: string; index: string };
 
-/** One of `smallIndexes`, just staged. One whose build fails stays so: its backfill says why, and the shard does not refuse all work for it. */
-function buildIndex(driver: SqlDriver, m: SchemaManifest, kinds: ReadonlyMap<string, IndexKind>, { table, index }: IndexBuild): void {
+/** One of `smallIndexes`, just staged; true: it is full, and still staged. One whose build fails stays so: its backfill says why, and the shard does not refuse all work for it. */
+function buildIndex(driver: SqlDriver, m: SchemaManifest, kinds: ReadonlyMap<string, IndexKind>, { table, index }: IndexBuild): boolean {
   const staged = () => rows(driver, `SELECT "tbl", "name", "kind", "cursor", "until" FROM "_ember_indexes" WHERE "tbl" = ? AND "name" = ?`, table, index)[0];
   try {
-    driver.transaction(() => fillIndex(driver, m.tables[table]!, kinds, staged()!, Number.MAX_SAFE_INTEGER));
+    driver.transaction(() => fillIndex(driver, m.tables[table]!, kinds, staged()!, Number.MAX_SAFE_INTEGER, undefined, true));
+    return true;
   } catch (e) {
     // Unless SQLite ended the whole transaction (a full database), which takes the index's own row with it.
     if (!staged()) throw e;
+    return false;
   }
 }
 
