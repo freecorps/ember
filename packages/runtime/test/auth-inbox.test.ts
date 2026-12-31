@@ -11,7 +11,7 @@ import { ADMIN_FEATURES, handleAdminApi, type AdminDeps } from "../src/admin-api
 import { setEmberConfig, type EmberConfig } from "../src/config.ts";
 import type { Shard } from "../src/shard.ts";
 import { probes as appProbes } from "./app.ts";
-import { api, shardStub, sleep } from "./helpers.ts";
+import { api, shardStub, sleep, refuseUnless } from "./helpers.ts";
 import { config, probes, syncOutbox, type N1LeftoverBoxInstance } from "./worker.ts";
 
 const auth = (k: number) => env.SYNC_AUTH.get(env.SYNC_AUTH.idFromName(`sync-auth:${k}`));
@@ -444,7 +444,7 @@ describe("POST /api/_ember/auth/events/skip (level 35, `auth/events/skip`)", () 
       env: {},
       json: (b: unknown, status = 200) => Response.json(b, { status }),
       error: (status: number, code: string, message: string) => Response.json({ ok: false, error: { code, message } }, { status }),
-      validShard: (s: string) => /^[a-z]+:\S+$/.test(s),
+      validShard: (s: string) => /^[a-z]+:\S+$/.test(s), refuseShard: refuseUnless((s: string) => /^[a-z]+:\S+$/.test(s)),
       stub: () => ({
         authInboxSkip: async (shard: string, u: string, force?: boolean) => {
           seen.push(shard);
@@ -540,7 +540,7 @@ describe("GET /api/_ember/auth/status at N Auth shards (level 36, `auth/status-s
       env: {},
       json: (b: unknown, code = 200) => Response.json(b, { status: code }),
       error: (code: number, c: string, message: string) => Response.json({ ok: false, error: { code: c, message } }, { status: code }),
-      validShard: (s: string) => /^[a-z]+:\S+$/.test(s),
+      validShard: (s: string) => /^[a-z]+:\S+$/.test(s), refuseShard: refuseUnless((s: string) => /^[a-z]+:\S+$/.test(s)),
       // A promise of the test (a few turns), never the clock: an app shard that hangs is ended by it.
       targetDeadline: () => Promise.resolve().then(() => undefined).then(() => undefined),
       stub: () => ({

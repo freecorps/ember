@@ -6,7 +6,7 @@
 // is level 1 (the endpoints listed in `LEGACY_ADMIN_FEATURES` of the dashboard).
 
 import { compareCodePoints, DIR_PROTOCOL, EmberError, sha256Hex, E2EE_PLANNER_VERSION, isE2eeArmToken, checkReadOnlySql, errorCodesOf, BLOB_MAX_BYTES, fileKey, newImportKey, parseBlobKey, STUCK_PAGE_MAX, type StuckPage, SQL_PARAMS_MAX, SQL_ROWS_MAX, SQL_TEXT_MAX, type DashboardManifest, flattenFunctions, manifestProblem, type PreflightResult, replicatedTablesOf, REPLICATED_SOURCE, sourceMatches, type ActionStorage, type ForeignIds, type Identity, type ImportBatchResult, type ImportBodiesResult, type ImportBodiesTurn, type ImportBody, type ImportFileRow, type ImportFilesResult, type ImportFinishResult, type ColdMark, type ImportHashesPage, type ImportHashPage, type ImportLoad, type ImportLoadAnswer, type LoadClose, type ImportExportPage, type ImportMeta, blobHeaders, type BlobUsageDates, type UpgradeEstimate } from "@freecorps/ember-server";
-import { resolvedCrons, type EmberConfig, type EmberEnv } from "./config.ts";
+import { isValidShardName, resolvedCrons, type EmberConfig, type EmberEnv } from "./config.ts";
 import { type FileRpc, readBody, ORPHAN_DELETE_MAX, ORPHAN_GRACE_MS, ORPHAN_PAGE_MAX, type OrphanDeleteResult, type OrphanSweepOptions, type OrphanSweepPage, type FileResult, type StuckCollectResult, putContent } from "./files.ts";
 import { ADMIN_MODULE, schemaSummary } from "./admin-data.ts";
 import { DUE_PARKED_PAGE, type DueListed, type DueParkedPage } from "./due.ts";
@@ -16,13 +16,14 @@ import type { ProfileResult, ReactivityReport } from "./reactivity.ts";
 import { revokeMatchError, revokeMsOf, type RevokeMatch } from "./shard.ts";
 import { STUCK_LISTED, type SkipAnswer, type StuckUser } from "./auth-inbox.ts";
 import type { SessionSkipAnswer } from "./auth-session-inbox.ts";
+import { shardCatalog } from "./admin-shard.ts";
 import { handleIndexAdmin, INDEX_ADMIN_FEATURES } from "./index-admin.ts";
 import { dirStub, hasSystemBinding, rootStub } from "./stubs.ts";
 import { dirGenOf, dirLayoutOf, type DirAnswer, type DirBucketStatus, type DirLossesArgs, type DirOccupancyAnswer, type DirRootStatus, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
 import { layoutOf } from "./replicated-publish.ts";
 import { failingTargets } from "./pull-failures.ts";
 import { invocationBudget, readCatalogPage, type CatalogPage, type CatalogRange } from "./directory-reader.ts";
-import { deriveRevokeTargets, eachLimited, fromAuthKinds, knownClaims, REVOKE_IN_FLIGHT, type DerivedTargets, type RevokeCatalog } from "./revoke-targets.ts";
+import { deriveRevokeTargets, eachLimited, fromAuthKinds, knownClaims, REVOKE_IN_FLIGHT, type DerivedTargets } from "./revoke-targets.ts";
 import type { CopyAnswer, CopyArgs, LegacyCatalog, LegacyStatus, OpenAnswer, StartAnswer, VerifyAnswer } from "./directory-legacy.ts";
 import { singletonScopesAvailable } from "./singletons.ts";
 import { readLimited, readLimitedText } from "./body.ts";
@@ -32,7 +33,7 @@ import { BehindWait, callerVersion, codeVersionOf } from "./behind.ts";
 import { validate, withDefaults } from "@freecorps/ember-values";
 
 /** Bumped whenever an admin endpoint is added or changes shape. */
-export const ADMIN_API_LEVEL = 53;
+export const ADMIN_API_LEVEL = 54;
 
 /** Issuer of the identities the dashboard runs functions as ("act as user"): functions can tell them apart. */
 export const DASHBOARD_ISSUER = "ember-dashboard";
@@ -271,6 +272,9 @@ export const ADMIN_FEATURES = [
   // level 53 (#222): the archive in an export. `cold=1` in `GET import/meta`, `import/export` and `import/hash?tables=` holds its rows where they are, and
   // the answer's `cold.mark` is the `cold=` of the next page; `GET import/cold?shard=&cold=<mark>&after=` has the old rows (`hash=1`: their `DocSetHash` by table)
   "import/cold",
+  // level 54 (#1156): `GET shards/exists?shard=`, whether the app declares its kind and whether the catalog has it, without making it. Since this
+  // level an admin route that names a shard of a kind that is not declared opens it only when the catalog has it (admin-shard.ts)
+  "shards/exists",
 ] as const;
 
 /** `POST storage/upgrade`. `working`: an upgrade, or the deletion of what one left, goes on. */
@@ -441,9 +445,14 @@ export interface AdminDeps {
   env: EmberEnv;
   json: (body: unknown, status?: number) => Response;
   error: (status: number, code: string, message: string) => Response;
-  /** The shard's stub (only for valid shard names). */
+  /** The shard's stub (only for a name that `refuseShard` or `validShard` lets through: its first call makes the object). */
   stub: (shard: string) => AdminShardRpc;
+  /** Whether it is the name of a shard of a declared kind: for names that no operator typed (a user's claims, a sweep's keys). */
   validShard: (shard: string) => boolean;
+  /** The answer to a request that names a shard which the admin API does not open (admin-shard.ts), or null. `given`: what the request had, for the message. */
+  refuseShard: (shard: string, given?: unknown) => Promise<Response | null>;
+  /** `GET shards/exists`: whether the kind is declared, and whether the catalog has the shard (null: it cannot say). */
+  shardExists: (shard: string) => Promise<{ declared: boolean; exists: boolean | null }>;
   /** Test knob: ends one app shard's call in `auth/status`'s inbox fan-out (absent: `TARGET_CALL_MS`). */
   targetDeadline?: () => Promise<unknown>;
   /** Runs an action in this Worker (ActionRunner.run). */
@@ -572,6 +581,12 @@ export async function handleAdminApi(request: Request, url: URL, deps: AdminDeps
   if (url.pathname === "/api/_ember/shards/migration/verify") return handleMigrationVerify(url, request, deps);
   if (url.pathname === "/api/_ember/shards/losses") return handleShardsLosses(request, deps);
   if (url.pathname === "/api/_ember/shards/buckets") return handleShardsBuckets(url, request, deps);
+  if (url.pathname === "/api/_ember/shards/exists") {
+    if (request.method !== "GET") return deps.error(405, "method_not_allowed", "use GET");
+    const shard = url.searchParams.get("shard") ?? "";
+    if (!isValidShardName(shard)) return deps.error(400, "bad_shard", `invalid shard ${JSON.stringify(shard)}`);
+    return deps.json({ ok: true, shard, ...(await deps.shardExists(shard)) });
+  }
   if (url.pathname === "/api/_ember/schema") {
     if (request.method !== "GET") return deps.error(405, "method_not_allowed", "use GET");
     return deps.json({ ok: true, ...schemaSummary(deps.config.schema.manifest) });
@@ -582,7 +597,8 @@ export async function handleAdminApi(request: Request, url: URL, deps: AdminDeps
     if (request.method !== "GET") return deps.error(405, "method_not_allowed", "use GET");
     const q = url.searchParams;
     const shard = q.get("shard") ?? "global:main";
-    if (!deps.validShard(shard)) return deps.error(400, "bad_shard", `invalid shard ${JSON.stringify(shard)}`);
+    const closed = await deps.refuseShard(shard);
+    if (closed) return closed;
     let eq: unknown;
     try {
       eq = q.has("eq") ? parse(q.get("eq")!) : undefined;
@@ -623,7 +639,8 @@ export async function handleAdminApi(request: Request, url: URL, deps: AdminDeps
   if (url.pathname === "/api/_ember/reactivity" || url.pathname === "/api/_ember/reactivity/profile") {
     if (request.method !== "GET") return deps.error(405, "method_not_allowed", "use GET");
     const shard = url.searchParams.get("shard") ?? "global:main";
-    if (!deps.validShard(shard)) return deps.error(400, "bad_shard", `invalid shard ${JSON.stringify(shard)}`);
+    const closed = await deps.refuseShard(shard);
+    if (closed) return closed;
     if (url.pathname === "/api/_ember/reactivity") return deps.json({ ok: true, report: await deps.stub(shard).reactivity(shard) });
     const key = url.searchParams.get("key") ?? "";
     const r = await deps.stub(shard).profileQuery(shard, key);
@@ -645,7 +662,8 @@ export async function handleAdminApi(request: Request, url: URL, deps: AdminDeps
     const info = functionListing(deps.config).find((f) => f.name === name);
     if (!info) return deps.error(404, "FunctionNotFound", `Function ${JSON.stringify(name)} not found`);
     const shard = typeof body.shard === "string" ? body.shard : "global:main";
-    if (!deps.validShard(shard)) return deps.error(400, "bad_shard", `invalid shard ${JSON.stringify(body.shard)}`);
+    const closed = await deps.refuseShard(shard, body.shard);
+    if (closed) return closed;
     const args = body.args ?? {};
     if (typeof args !== "object" || args === null || Array.isArray(args)) return deps.error(400, "bad_request", "args must be an object");
     if (body.readOnly !== undefined && typeof body.readOnly !== "boolean") return deps.error(400, "bad_request", "readOnly must be a boolean");
@@ -674,7 +692,7 @@ export async function handleAdminApi(request: Request, url: URL, deps: AdminDeps
   if (url.pathname === "/api/_ember/dashboards/embed") return handleEmbed(request, url, deps);
   // Only these read the schema: every other endpoint answers without one.
   if (url.pathname.startsWith("/api/_ember/directory/")) {
-    const indexes = await handleIndexAdmin(request, url, { env: deps.env, manifest: deps.config.schema.manifest, projections: deps.config.app?.projections ?? [], validShard: deps.validShard, arm: (s) => deps.stub(s).gidxArm(s), error: deps.error, json: deps.json });
+    const indexes = await handleIndexAdmin(request, url, { env: deps.env, manifest: deps.config.schema.manifest, projections: deps.config.app?.projections ?? [], refuseShard: deps.refuseShard, arm: (s) => deps.stub(s).gidxArm(s), error: deps.error, json: deps.json });
     if (indexes) return indexes;
   }
   const ops = await handleOps(request, url, deps, reply);
@@ -695,7 +713,8 @@ export async function handleAdminApi(request: Request, url: URL, deps: AdminDeps
       return deps.error(400, "bad_request", "body must be a JSON object");
     }
     const shard = typeof body.shard === "string" ? body.shard : "";
-    if (!deps.validShard(shard)) return deps.error(400, "bad_shard", `invalid shard ${JSON.stringify(body.shard)}`);
+    const closed = await deps.refuseShard(shard, body.shard);
+    if (closed) return closed;
     const { shard: _s, ...args } = body;
     return reply(await deps.stub(shard).mutation(shard, `${ADMIN_MODULE}:${fn}`, args, null, true));
   }
@@ -728,7 +747,8 @@ async function handleSql(request: Request, deps: AdminDeps): Promise<Response> {
   }
   if (!b) return deps.error(400, "bad_request", usage);
   const shard = typeof b.shard === "string" ? b.shard : "";
-  if (!deps.validShard(shard)) return deps.error(400, "bad_shard", `invalid shard ${JSON.stringify(b.shard)}`);
+  const closed = await deps.refuseShard(shard, b.shard);
+  if (closed) return closed;
   if (typeof b.sql !== "string" || !b.sql.trim()) return deps.error(400, "bad_request", usage);
   if (b.sql.length > SQL_TEXT_MAX) return deps.error(413, "too_large", `SQL up to ${SQL_TEXT_MAX} characters`);
   if (b.explain !== undefined && typeof b.explain !== "boolean") return deps.error(400, "bad_request", "explain must be a boolean");
@@ -809,7 +829,8 @@ async function handleDashboards(request: Request, url: URL, deps: AdminDeps): Pr
     if (input.shard !== undefined && shard !== fixed) return deps.error(400, "bad_shard", `the ${spec.key || "app"} dashboard runs on ${fixed} only (scope "global")`);
     shard = fixed;
   }
-  if (!deps.validShard(shard)) return deps.error(400, "bad_shard", `invalid shard ${JSON.stringify(input.shard)}`);
+  const closed = await deps.refuseShard(shard, input.shard);
+  if (closed) return closed;
   // A destructive write runs only when the caller saw it as one (`destructive: true`): the dashboard decides the typed
   // confirmation from the spec it read, so a deploy that made the function destructive since then is refused here
   // instead of running unconfirmed (the dashboard reads the spec again on the next try).
@@ -893,7 +914,8 @@ async function handlePreflight(request: Request, deps: AdminDeps): Promise<Respo
     return deps.error(400, "bad_request", "body must be a JSON object {shard, schema}");
   }
   const shard = typeof body.shard === "string" ? body.shard : "";
-  if (!deps.validShard(shard)) return deps.error(400, "bad_shard", `invalid shard ${JSON.stringify(body.shard)}`);
+  const closed = await deps.refuseShard(shard, body.shard);
+  if (closed) return closed;
   const bad = manifestProblem(body.schema);
   if (bad) return deps.error(400, "bad_manifest", bad);
   // `e2eeAllow`: the deploy's `--allow-e2ee-*` flags (docs/design/e2ee.md §7.1), planned as the deploy would set them.
@@ -1438,8 +1460,8 @@ async function revokeSocketsEndpoint(request: Request, deps: AdminDeps): Promise
   if (!b || revokeMatchError(b.match)) return deps.error(400, "bad_request", usage);
   const shards = Array.isArray(b.shards) ? b.shards : [];
   if (!shards.length || shards.length > 50) return deps.error(400, "bad_request", usage);
-  const bad = shards.find((s) => typeof s !== "string" || !deps.validShard(s));
-  if (bad !== undefined) return deps.error(400, "bad_shard", `invalid shard ${JSON.stringify(bad)}`);
+  const closed = (await Promise.all([...new Set(shards)].map((x) => deps.refuseShard(typeof x === "string" ? x : "", x)))).find((r) => r !== null);
+  if (closed) return closed;
   if (b.forMs !== undefined && (typeof b.forMs !== "number" || !Number.isFinite(b.forMs) || b.forMs < 0)) return deps.error(400, "bad_request", "forMs must be a number of milliseconds >= 0");
   if (b.close !== undefined && typeof b.close !== "boolean") return deps.error(400, "bad_request", "close must be a boolean");
   const m = b.match as Record<string, unknown>;
@@ -1473,7 +1495,8 @@ async function eventsSkipEndpoint(request: Request, deps: AdminDeps): Promise<Re
   const sync = session ? deps.config.auth?.sessionEvents : deps.config.auth?.appSync;
   if (!sync && session) return deps.error(404, "no_session_events", "the app subscribes to no session events (ember.replicate.events in auth.config.ts): nothing to skip");
   if (!sync) return deps.error(404, "no_app_sync", "profile rows reach an app shard's inbox only with N Auth shards: nothing to skip");
-  if (b.appShard !== undefined && !deps.validShard(b.appShard)) return deps.error(400, "bad_shard", `invalid shard ${JSON.stringify(b.appShard)}`);
+  const closed = b.appShard === undefined ? null : await deps.refuseShard(b.appShard);
+  if (closed) return closed;
   const userId = b.userId;
   let shards: string[];
   try {
@@ -1494,28 +1517,6 @@ async function eventsSkipEndpoint(request: Request, deps: AdminDeps): Promise<Re
   return deps.json({ ok: true, value: { userId, kind: b.kind, shards: results } });
 }
 
-/** `POST auth/revoke`'s catalog lookups (catalog §7.2): the layout this Worker knows, read as `GET shards` reads it. */
-function revokeCatalog(deps: AdminDeps): RevokeCatalog {
-  const layout = dirLayoutOf(deps.env);
-  return {
-    layout,
-    async legacy(shards) {
-      const r = await (deps.stub(REPLICATED_SOURCE) as unknown as { legacyHas(s: string[]): Promise<{ shards: string[] } | { moved: true }> }).legacyHas(shards);
-      return "moved" in r ? "moved" : r.shards;
-    },
-    async bucket(b, shard) {
-      const r = await (dirStub(deps.env, b) as unknown as { dirGet(a: { b: number; shard: string }): Promise<DirAnswer<{ row: unknown }>> }).dirGet({ b, shard });
-      if (!r.ok) throw new Error(`bucket ${b} refused dirGet: ${r.code} (${r.reason})`);
-      return r.row !== null;
-    },
-    async occupancy(grp) {
-      const occ = await (rootStub(deps.env) as unknown as { dirOccupancy(a: unknown): Promise<DirOccupancyAnswer> }).dirOccupancy({ p: DIR_PROTOCOL, record: { layout: "buckets", n: layout!.n, incarnation: layout!.incarnation }, ns: "shards", grp, losses: true });
-      if (!occ.ok) throw new Error(`the directory root refused: ${occ.code} (${occ.reason})`);
-      return { lossy: occ.lossy === true, buckets: new Set(occ.buckets.filter(([, g]) => g === grp).map(([, , b]) => b)) };
-    },
-  };
-}
-
 /** The operator's view of a shard's due indexes (due-indexes.md §10): list them, page through the parked rows, retry those. */
 async function dueEndpoint(request: Request, url: URL, deps: AdminDeps): Promise<Response> {
   const op = url.pathname.slice("/api/_ember/due".length);
@@ -1525,7 +1526,8 @@ async function dueEndpoint(request: Request, url: URL, deps: AdminDeps): Promise
   const q = url.searchParams;
   const field = (k: string): string => (post ? (typeof b?.[k] === "string" ? (b[k] as string) : "") : (q.get(k) ?? ""));
   const shard = field("shard");
-  if (!deps.validShard(shard)) return deps.error(400, "bad_shard", `invalid shard ${JSON.stringify(shard)}`);
+  const closed = await deps.refuseShard(shard);
+  if (closed) return closed;
   const reply = <T>(r: FileResult<T>) => (r.ok ? deps.json({ ok: true, value: r.value }) : deps.json({ ok: false, error: { code: r.code, message: r.message } }, statusOf(r.code)));
   if (op === "") return reply(await deps.stub(shard).dueList(shard));
   const table = field("table");
@@ -1561,7 +1563,8 @@ async function handleOps(request: Request, url: URL, deps: AdminDeps, reply: (r:
     const b = await jsonBody(request);
     if (!b) return deps.error(400, "bad_request", "body must be a JSON object");
     const shard = typeof b.shard === "string" ? b.shard : "";
-    if (!deps.validShard(shard)) return deps.error(400, "bad_shard", `invalid shard ${JSON.stringify(b.shard)}`);
+    const closed = await deps.refuseShard(shard, b.shard);
+    if (closed) return closed;
     if (p.endsWith("/cancel")) {
       if (typeof b.id !== "string" || !b.id) return deps.error(400, "bad_request", "id: the job id");
       return reply(await deps.stub(shard).mutation(shard, `${ADMIN_MODULE}:jobCancel`, { id: b.id }, null, true));
@@ -1576,7 +1579,8 @@ async function handleOps(request: Request, url: URL, deps: AdminDeps, reply: (r:
     const b = await jsonBody(request);
     if (!b) return deps.error(400, "bad_request", "body must be a JSON object { shard }");
     const shard = typeof b.shard === "string" ? b.shard : "";
-    if (!deps.validShard(shard)) return deps.error(400, "bad_shard", `invalid shard ${JSON.stringify(b.shard)}`);
+    const closed = await deps.refuseShard(shard, b.shard);
+    if (closed) return closed;
     return Response.json({ ok: true, shard, ...(await deps.stub(shard).dueArm(shard)) });
   }
   if (["", "/verify", "/restore", "/erase"].some((x) => p === `/api/_ember/cold${x}`)) return coldEndpoint(p.slice("/api/_ember/cold".length), request, url, deps);
@@ -1586,7 +1590,8 @@ async function handleOps(request: Request, url: URL, deps: AdminDeps, reply: (r:
     const { action, tables } = b ?? {};
     if (action !== "plan" && action !== "start" && action !== "stop") return deps.error(400, "bad_request", 'body must be a JSON object { shard, action: "plan" | "start" | "stop", tables? }');
     const shard = typeof b?.shard === "string" ? b.shard : "";
-    if (!deps.validShard(shard)) return deps.error(400, "bad_shard", `invalid shard ${JSON.stringify(b?.shard)}`);
+    const closed = await deps.refuseShard(shard, b?.shard);
+    if (closed) return closed;
     // Left out it means every table, so a malformed one is refused, never read as absent.
     if (tables !== undefined && !(Array.isArray(tables) && tables.length > 0 && tables.every((t) => typeof t === "string"))) return deps.error(400, "bad_request", "tables: names of tables (leave it out for every table)");
     const r = await deps.stub(shard).storageUpgrade(shard, { action, tables: (tables as string[] | undefined) ?? null });
@@ -1605,7 +1610,8 @@ async function handleOps(request: Request, url: URL, deps: AdminDeps, reply: (r:
   if (p === "/api/_ember/blobs" || p === "/api/_ember/blobs/body") {
     if (request.method !== "GET") return deps.error(405, "method_not_allowed", "use GET");
     const shard = url.searchParams.get("shard") ?? "";
-    if (!deps.validShard(shard)) return deps.error(400, "bad_shard", `invalid shard ${JSON.stringify(shard)}`);
+    const closed = await deps.refuseShard(shard);
+    if (closed) return closed;
     const stub = deps.stub(shard);
     if (p.endsWith("/blobs")) {
       const r = await stub.blobUsage(shard);
@@ -1659,7 +1665,8 @@ async function handleOps(request: Request, url: URL, deps: AdminDeps, reply: (r:
     const b = list ? null : await jsonBody(request);
     const q = url.searchParams;
     const shard = list ? (q.get("shard") ?? "") : typeof b?.shard === "string" ? b.shard : "";
-    if (!deps.validShard(shard)) return deps.error(400, "bad_shard", `invalid shard ${JSON.stringify(shard)}`);
+    const closed = await deps.refuseShard(shard);
+    if (closed) return closed;
     const graceRaw = list ? (q.get("graceMs") === null ? undefined : Number(q.get("graceMs"))) : b?.graceMs;
     if (graceRaw !== undefined && (!Number.isSafeInteger(graceRaw) || (graceRaw as number) < 0)) return deps.error(400, "bad_request", "graceMs must be a non-negative integer");
     const graceMs = (graceRaw as number | undefined) ?? ORPHAN_GRACE_MS;
@@ -1677,7 +1684,8 @@ async function handleOps(request: Request, url: URL, deps: AdminDeps, reply: (r:
   }
   if (p === "/api/_ember/files/content" || p === "/api/_ember/files/upload" || p === "/api/_ember/files/delete") {
     const shard = url.searchParams.get("shard") ?? "";
-    if (!deps.validShard(shard)) return deps.error(400, "bad_shard", `invalid shard ${JSON.stringify(shard)}`);
+    const closed = await deps.refuseShard(shard);
+    if (closed) return closed;
     const storage = deps.files(shard);
     if (!storage) return deps.error(501, "files_unavailable", "this deployment has no files bucket (resources.files in ember.json)");
     try {
@@ -1726,13 +1734,15 @@ async function coldEndpoint(what: string, request: Request, url: URL, deps: Admi
   if (what !== "/restore" && what !== "/erase") {
     if (request.method !== "GET") return deps.error(405, "method_not_allowed", "use GET");
     const shard = url.searchParams.get("shard") ?? "";
-    if (!deps.validShard(shard)) return deps.error(400, "bad_shard", `invalid shard ${JSON.stringify(shard)}`);
+    const closed = await deps.refuseShard(shard);
+    if (closed) return closed;
     return done(what ? await deps.stub(shard).coldVerify(shard, Number(url.searchParams.get("after") ?? 0) || 0) : await deps.stub(shard).coldStatus(shard));
   }
   if (request.method !== "POST") return deps.error(405, "method_not_allowed", "use POST");
   const b = await jsonBody(request);
   const shard = typeof b?.shard === "string" ? b.shard : "";
-  if (!deps.validShard(shard)) return deps.error(400, "bad_shard", `invalid shard ${JSON.stringify(b?.shard)}`);
+  const closed = await deps.refuseShard(shard, b?.shard);
+  if (closed) return closed;
   const { id, table, from, to, all, holdMs, after = 0 } = b!;
   const finite = (x: unknown): x is number => typeof x === "number" && Number.isFinite(x);
   // One document, or a range with both its ends: what is left out is never taken for everything.
@@ -1759,7 +1769,8 @@ async function handleImport(request: Request, url: URL, deps: AdminDeps): Promis
     if (request.method !== "GET") return deps.error(405, "method_not_allowed", "use GET");
     const q = url.searchParams;
     const shard = q.get("shard") ?? "";
-    if (!deps.validShard(shard)) return deps.error(400, "bad_shard", `invalid shard ${JSON.stringify(shard)}`);
+    const closed = await deps.refuseShard(shard);
+    if (closed) return closed;
     const stub = deps.stub(shard);
     const blobs = q.get("blobs") === "1";
     const cold = q.get("cold");
@@ -1780,7 +1791,8 @@ async function handleImport(request: Request, url: URL, deps: AdminDeps): Promis
     // Bytes of one imported file, at the shard's content-addressed key (R2 checks the sha256). Idempotent.
     if (request.method !== "PUT") return deps.error(405, "method_not_allowed", "use PUT");
     const shard = url.searchParams.get("shard") ?? "";
-    if (!deps.validShard(shard)) return deps.error(400, "bad_shard", `invalid shard ${JSON.stringify(shard)}`);
+    const closed = await deps.refuseShard(shard);
+    if (closed) return closed;
     const sha = url.searchParams.get("sha256") ?? "";
     if (!/^[0-9a-f]{64}$/.test(sha)) return deps.error(400, "bad_request", "?sha256= must be the hex SHA-256 of the body");
     const bucket = deps.bucket?.() ?? null;
@@ -1808,7 +1820,8 @@ async function handleImport(request: Request, url: URL, deps: AdminDeps): Promis
   const b = await jsonBody(request);
   if (!b) return deps.error(400, "bad_request", "body must be a JSON object");
   const shard = typeof b.shard === "string" ? b.shard : "";
-  if (!deps.validShard(shard)) return deps.error(400, "bad_shard", `invalid shard ${JSON.stringify(b.shard)}`);
+  const closed = await deps.refuseShard(shard, b.shard);
+  if (closed) return closed;
   const stub = deps.stub(shard);
   if (p === "begin") {
     const tables = Array.isArray(b.tables) ? b.tables.filter((t): t is string => typeof t === "string") : [];
@@ -1908,7 +1921,8 @@ async function handleImport(request: Request, url: URL, deps: AdminDeps): Promis
 async function importBody(request: Request, url: URL, deps: AdminDeps, done: (r: ImportOutcome<unknown>) => Response): Promise<Response> {
   if (request.method !== "PUT" && request.method !== "GET") return deps.error(405, "method_not_allowed", "use PUT or GET");
   const [shard, id, sha] = ["shard", "id", "sha256"].map((k) => url.searchParams.get(k) ?? "") as [string, string, string];
-  if (!deps.validShard(shard)) return deps.error(400, "bad_shard", `invalid shard ${JSON.stringify(shard)}`);
+  const closed = await deps.refuseShard(shard);
+  if (closed) return closed;
   const bucket = deps.bucket?.() ?? null;
   if (!bucket) return deps.error(501, "files_unavailable", "this deployment has no files bucket (resources.files in ember.json)");
   const stub = deps.stub(shard);
@@ -2069,7 +2083,7 @@ async function handleSettings(request: Request, url: URL, deps: AdminDeps): Prom
       const kinds = fromAuthKinds(functionListing(deps.config));
       let d: DerivedTargets;
       try {
-        d = await deriveRevokeTargets({ kinds, claims: knownClaims(r.claims), partial: Array.isArray(r.partial) ? r.partial : [], valid: deps.validShard, catalog: revokeCatalog(deps), budget, cut: cutOne });
+        d = await deriveRevokeTargets({ kinds, claims: knownClaims(r.claims), partial: Array.isArray(r.partial) ? r.partial : [], valid: deps.validShard, catalog: shardCatalog(deps.env, () => deps.stub(REPLICATED_SOURCE)), budget, cut: cutOne });
       } catch {
         // Never expected (every catalog call is caught): what was cut stays cut, and nothing is claimed as derived.
         d = { shards: [], derived: {}, underived: [...new Set([...kinds.values()].flat())].sort(), partial: [], uncataloged: {}, unresolved: [] };
@@ -2148,7 +2162,8 @@ async function replicasEndpoint(request: Request, url: URL, deps: AdminDeps): Pr
       const names = pick(url.searchParams.get("source"));
       if (!names) return deps.error(404, "unknown_source", "no such replication source");
       const shard = url.searchParams.get("shard") ?? undefined;
-      if (shard !== undefined && !deps.validShard(shard)) return deps.error(400, "bad_request", "invalid shard name");
+      const closed = shard === undefined ? null : await deps.refuseShard(shard);
+      if (closed) return closed;
       const out: Record<string, unknown> = {};
       for (const n of names) {
         const f = family(n);
@@ -2168,7 +2183,9 @@ async function replicasEndpoint(request: Request, url: URL, deps: AdminDeps): Pr
     const b = await jsonBody(request);
     const all = b?.all === true;
     const shard = typeof b?.shard === "string" ? b.shard : null;
-    if (all === (shard !== null) || (shard !== null && !deps.validShard(shard))) return deps.error(400, "bad_request", "body must be { shard, source? } or { all: true, source? }");
+    if (all === (shard !== null)) return deps.error(400, "bad_request", "body must be { shard, source? } or { all: true, source? }");
+    const closed = shard === null ? null : await deps.refuseShard(shard);
+    if (closed) return closed;
     const names = pick(typeof b?.source === "string" ? b.source : null);
     if (!names || !names.length) return deps.error(404, "unknown_source", "no such replication source (no replica tables in this deployment?)");
     const results: Record<string, unknown> = {};

@@ -89,11 +89,16 @@ describe("dashboard API", () => {
     const data = await get("/api/data?project=chat&env=prod&shard=org:acme&table=messages&cursor=5&evil=1", env, auth);
     expect(data.status).toBe(200);
     expect(seen.map((x) => x.url)).toEqual([
-      "https://ember-chat-prod.internal/api/_ember/status?shard=org%3Aacme",
+      "https://ember-chat-prod.internal/api/_ember/status?shard=org%3Aacme&unlisted=1",
       "https://ember-chat-prod.internal/api/_ember/capabilities",
       "https://ember-chat-prod.internal/api/_ember/data?shard=org%3Aacme&table=messages&cursor=5",
     ]);
     expect(seen.every((x) => x.auth === "Bearer proj-admin")).toBe(true);
+    // A page that was told to open a shard which the project's catalog does not list says so (#1156).
+    seen.length = 0;
+    await get("/api/crons?project=chat&env=prod", env, { ...auth, "x-ember-unlisted": "1" });
+    await get("/api/data?project=chat&env=prod&shard=old:a", env, { ...auth, "x-ember-unlisted": "1" });
+    expect(seen.map((x) => x.url.split("/_ember/")[1])).toEqual(["crons?unlisted=1", "data?shard=old%3Aa&unlisted=1"]);
     expect((await get("/api/crons?project=chat&env=nope", env, auth)).status).toBe(404);
   });
 

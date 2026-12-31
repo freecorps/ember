@@ -41,6 +41,8 @@ export interface MigrationsOptions {
   fetch?: typeof fetch;
   /** One shard (default `global:main`), or every shard of the catalog (`all`, optionally only `kind`). */
   shard?: string;
+  /** `--unlisted`: it exists, whatever the runtime's catalog says. (The shards of `all` do: the registry lists them.) */
+  unlisted?: boolean;
   all?: boolean;
   kind?: string;
   /** Install name of the component (default: the only `migrations` install in the manifest). */
@@ -100,8 +102,8 @@ export function resolveMigration(manifest: EmberManifest, name: string): string 
 }
 
 /** Runs a function through the admin function runner (`POST /api/_ember/run`); throws with the error code and message. */
-export async function adminRun<T>(o: Pick<MigrationsOptions, "url" | "adminToken" | "fetch">, fn: string, args: Record<string, unknown>, shard: string): Promise<T> {
-  const res = await directFetch(o.fetch)(apiUrl(checkCredentialUrl(o.url), "/api/_ember/run"), {
+export async function adminRun<T>(o: Pick<MigrationsOptions, "url" | "adminToken" | "fetch" | "all" | "unlisted">, fn: string, args: Record<string, unknown>, shard: string): Promise<T> {
+  const res = await directFetch(o.fetch)(apiUrl(checkCredentialUrl(o.url), "/api/_ember/run", o.unlisted || o.all), {
     method: "POST",
     headers: { authorization: `Bearer ${o.adminToken}`, "content-type": "application/json" },
     body: JSON.stringify({ fn, args, shard }),

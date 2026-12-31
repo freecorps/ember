@@ -10,7 +10,7 @@ import type { EmberConfig } from "../src/index.ts";
 import { GIDX_BUCKETS_PAGE, handleIndexAdmin, type GidxBucketAnswer } from "../src/index-admin.ts";
 import { Shard } from "../src/shard.ts";
 import { gidxStub } from "../src/stubs.ts";
-import { shardStub } from "./helpers.ts";
+import { shardStub, refuseUnless } from "./helpers.ts";
 import { config } from "./worker.ts";
 
 const N = 128;
@@ -31,7 +31,7 @@ const post = async (path: string, body: unknown): Promise<Answer> => {
   const json = (b: unknown, status = 200) => Response.json(b, { status });
   const r = await handleIndexAdmin(new Request(url, { method: "POST", body: JSON.stringify(body) }), url, {
     env: env as never, manifest: schema.manifest, projections: [], json,
-    validShard: (s) => /^(?!dropped:)[a-z]+:.+$/.test(s),
+    refuseShard: refuseUnless((s) => /^(?!dropped:)[a-z]+:.+$/.test(s)),
     arm: (s) => shardStub(s).gidxArm(s),
     error: (status, code, message) => json({ ok: false, error: { code, message } }, status),
   });

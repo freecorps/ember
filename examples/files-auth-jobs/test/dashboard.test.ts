@@ -388,6 +388,22 @@ describe("dashboard → runtime (workerd)", () => {
     expect(log.body.entries[4]!.args).toBe(JSON.stringify({ dashboard: "", fn: "rates:setRate", fields: ["base", "quote", "rate"] }));
   });
 
+  it("whether a shard exists, by the project's own catalog, and nothing is made by the question (#1156)", async () => {
+    const q = "/api/shards/exists?project=files-auth-jobs&env=test&shard=";
+    const names = ["global:main", "org:never-used", "org:never-used", "messages:send"];
+    const said: unknown[] = [];
+    for (const name of names) said.push(await read(q + name).then((r) => r.body));
+    expect(said).toEqual([
+      { ok: true, shard: "global:main", declared: true, exists: true },
+      { ok: true, shard: "org:never-used", declared: true, exists: false },
+      { ok: true, shard: "org:never-used", declared: true, exists: false },
+      { ok: true, shard: "messages:send", declared: false, exists: false },
+    ]);
+    const opened = await read<{ error?: { code: string; message: string } }>("/api/data?project=files-auth-jobs&env=test&shard=messages:send");
+    expect([opened.status, opened.body.error?.code]).toEqual([400, "bad_shard"]);
+    expect(opened.body.error?.message).toContain('the app declares no shard kind "messages"');
+  });
+
   it("SQL Explorer: one read-only query on the shard through the dashboard, audited with its text; writes refused by the project", async () => {
     const target = { project: "files-auth-jobs", env: "test", shard: "global:main" };
     type Answer = { value: { columns: string[]; rows: unknown[][]; rowsRead: number; rowsWritten: number; truncated: boolean; ms: number; plan?: Array<{ detail: string }> } };

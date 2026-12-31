@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 import { api, ApiError, path } from "../api.ts";
 import { ago, blobBacklogText, fmtBytes, fmtNum, fmtTime, short } from "../format.ts";
 import { href, useApi, useSession } from "../hooks.ts";
+import { ShardGate } from "../shard-gate.tsx";
 import { Badge, ConfirmDialog, Empty, Loading, Mono, Problem, Section, Stat, Table } from "../ui.tsx";
 import { catalogState, migrationState, statusPath } from "./health.tsx";
 import type { BlobUsageBody, BlobWaiting, Bookmark, ShardRow, StatusBody } from "./types.ts";
@@ -98,7 +99,11 @@ export function Shards({ project, env, shard }: { project: string; env: string; 
           </>
         )}
       </div>
-      {shard && <ShardDetail key={shard} project={project} env={env} shard={shard} />}
+      {shard && (
+        <ShardGate key={shard} project={project} env={env} shard={shard}>
+          <ShardDetail project={project} env={env} shard={shard} />
+        </ShardGate>
+      )}
     </div>
   );
 }

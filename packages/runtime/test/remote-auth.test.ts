@@ -5,7 +5,7 @@
 import { SELF } from "cloudflare:test";
 import { afterEach, describe, expect, it } from "vitest";
 import { ADMIN_FEATURES, handleAdminApi, noLocalAuth, type AdminDeps } from "../src/admin-api.ts";
-import { api, connect, hello, is, sleep } from "./helpers.ts";
+import { api, connect, hello, is, sleep, refuseUnless } from "./helpers.ts";
 import { config, probes, remote, REMOTE_KEY, REMOTE_ORIGIN } from "./worker.ts";
 
 const b64url = (b: Uint8Array | string) => {
@@ -102,7 +102,7 @@ describe("remoteAuth with session lookup (L14)", () => {
       env: {},
       json: (b: unknown, status = 200) => Response.json(b, { status }),
       error: (status: number, code: string, message: string) => Response.json({ ok: false, error: { code, message } }, { status }),
-      validShard: () => true,
+      validShard: () => true, refuseShard: refuseUnless(() => true),
       revokeSockets: async (s: string) => {
         if (down.has(s)) throw new Error("unreachable");
         return { sockets: 2 };

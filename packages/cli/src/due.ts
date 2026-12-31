@@ -193,10 +193,10 @@ export const dueArmShard = (t: AdminTarget, shard: string) => adminRequest<DueAr
 
 type Outcome = { armed: number | null; parked?: Record<string, number> | undefined } | NotDone;
 
-/** One shard armed for `bindings`, or why not. */
+/** One shard, of those that the catalog or the registry lists, armed for `bindings`, or why not. */
 async function armOne(t: AdminTarget, shard: string, bindings: readonly string[]): Promise<Outcome> {
   try {
-    const a = await dueArmShard(t, shard);
+    const a = await dueArmShard({ ...t, unlisted: true }, shard);
     const missing = bindings.filter((b) => !a.bindings.includes(b));
     if (missing.length) return { error: `still on a version without ${missing.join(", ")}`, old: true };
     if (a.refused) return { error: `${a.refused.code}: ${a.refused.message.split("\n")[0]}`, refused: true };
@@ -406,19 +406,20 @@ export async function dueArmCommand(o: DueArmCommand): Promise<DueArmReport | nu
 /** One shard an `ember due` command names; `known`: the shard catalog. */
 export type DueOne = { target: AdminTarget; shard: string; force?: boolean; known: () => Promise<string[]> };
 
-/** A name nobody registered would create the shard, so it is refused unless `force`. */
-async function existing(o: DueOne): Promise<void> {
-  if (o.force || o.shard === "global:main") return;
+/** A name nobody registered would create the shard, so it is refused unless `force`. The target to ask it on: the runtime does not refuse it again. */
+async function existing(o: DueOne): Promise<AdminTarget> {
+  const target = { ...o.target, unlisted: true };
+  if (o.force || o.shard === "global:main") return target;
   const known = await o.known().catch((e: unknown) => {
     throw new Error(`the shard catalog could not be read (${(e as Error).message}), so ${o.shard} may not exist; --force asks it anyway`);
   });
   if (!known.includes(o.shard)) throw new Error(`${o.shard} is not in the shard catalog: asking for it would create it (--force does it anyway)`);
+  return target;
 }
 
 /** `ember due arm --shard`. */
 export async function dueArmOne(o: DueOne): Promise<DueArmAnswer> {
-  await existing(o);
-  const a = await dueArmShard(o.target, o.shard);
+  const a = await dueArmShard(await existing(o), o.shard);
   if (a.refused) throw new Error(`${o.shard}: ${a.refused.code}: ${a.refused.message}`);
   return a;
 }
@@ -459,8 +460,7 @@ export function dueIndexArg(v: string): { table: string; index: string } {
 
 /** `ember due ls --shard`. */
 export async function dueLs(o: DueOne): Promise<DueListed[]> {
-  await existing(o);
-  return dueList(o.target, o.shard);
+  return dueList(await existing(o), o.shard);
 }
 
 /** A due time as printed: an app's "never" (`Number.MAX_SAFE_INTEGER`) is past what a Date holds. */
@@ -482,9 +482,9 @@ export type DueParkedList = { table: string; index: string; parked: number; rows
 
 /** `ember due parked --shard`: up to `limit` parked rows of one due index, or of each that has some. */
 export async function dueParked(o: DueOne & { index?: string; limit?: number }): Promise<DueParkedList[]> {
-  await existing(o);
+  const target = await existing(o);
   const want = o.index === undefined ? null : dueIndexArg(o.index);
-  const all = await dueList(o.target, o.shard);
+  const all = await dueList(target, o.shard);
   if (want && !all.some((d) => d.table === want.table && d.index === want.index)) throw new Error(`${o.index} is not a .due() index of the deployed schema${all.length ? ` (${all.map((d) => `${d.table}.${d.index}`).join(", ")})` : ""}`);
   const limit = o.limit ?? 100;
   const out: DueParkedList[] = [];
@@ -494,7 +494,7 @@ export async function dueParked(o: DueOne & { index?: string; limit?: number }):
     let cursor: string | null = null;
     do {
       const q: Record<string, string> = { shard: o.shard, table: d.table, index: d.index, limit: String(Math.min(PAGE, limit - rows.length)), ...(cursor === null ? {} : { cursor }) };
-      const page: { rows: DueParkedRow[]; cursor: string | null } = await dueCall(o.target, "GET", `due/parked?${new URLSearchParams(q)}`);
+      const page: { rows: DueParkedRow[]; cursor: string | null } = await dueCall(target, "GET", `due/parked?${new URLSearchParams(q)}`);
       rows.push(...page.rows);
       cursor = page.cursor;
     } while (cursor !== null && rows.length < limit);
@@ -516,9 +516,9 @@ export function dueParkedLines(shard: string, lists: readonly DueParkedList[]): 
 /** `ember due retry --shard --index`: the parked rows of `ids`, or all of them. Returns how many are delivered again. */
 export async function dueRetry(o: DueOne & { index: string; ids: readonly string[] | null }): Promise<number> {
   const at = dueIndexArg(o.index);
-  await existing(o);
+  const target = await existing(o);
   const body = { shard: o.shard, ...at };
-  const post = async (ids?: string[]) => (await dueCall<{ retried: number }>(o.target, "POST", "due/retry", { ...body, ...(ids ? { ids } : {}) })).retried;
+  const post = async (ids?: string[]) => (await dueCall<{ retried: number }>(target, "POST", "due/retry", { ...body, ...(ids ? { ids } : {}) })).retried;
   if (o.ids === null) return post();
   const ids = [...new Set(o.ids)];
   let n = 0;

@@ -139,6 +139,9 @@ describe("a bucketed environment", () => {
     expect(await json(await losses({ ack: { loss: 1, fast: false } }))).toEqual({ status: 200, body: { ok: true, since: 1, acked: 1 } });
     expect(await json(await call("/api/_ember/shards?kinds=all"))).toMatchObject({ status: 200, body: { ok: true, next: null } });
     expect((await json(await call("/api/_ember/shards?kinds=all&lossy=ok"))).body).not.toHaveProperty("lossy");
+    // (A shard that has not booted since may still have no row, so who asks about one name is told that there was a loss, #1156.)
+    const occ = await root().dirOccupancy({ p: DIR_PROTOCOL, record: REC, ns: "shards", losses: true });
+    expect([occ, "lossy" in occ]).toMatchObject([{ ok: true, lost: true }, false]);
     // A newer registry loss, then its ack re-sent before its record reached the root: merged by maximum (no row needed).
     expect(await json(await losses({ ack: { loss: 3, fast: true } }))).toEqual({ status: 200, body: { ok: true, since: 3, acked: 3 } });
     // An older ack re-sent later changes nothing.

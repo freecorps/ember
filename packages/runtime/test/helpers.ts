@@ -75,6 +75,10 @@ export async function evicted(stub: DurableObjectStub): Promise<void> {
   });
 }
 
+/** `refuseShard` for a fake of the admin API's dependencies: what the Worker answers to a name that is not `valid` (src/admin-shard.ts). */
+export const refuseUnless = (valid: (shard: string) => boolean) => async (shard: string, given: unknown = shard) =>
+  valid(shard) ? null : Response.json({ ok: false, error: { code: "bad_shard", message: `invalid shard ${JSON.stringify(given)}` } }, { status: 400 });
+
 export function shardStub(name: string) {
   return env.SHARD.get(env.SHARD.idFromName(name));
 }

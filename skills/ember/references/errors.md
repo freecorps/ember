@@ -24,6 +24,7 @@ Search this page for the code or a part of the message. `X` stands for a functio
 | No error, and a list is empty | A query with no `shard:` read `global:main` | Declare `shard:` |
 | `WrongShard: T is in "org" shards (.shard("org", "orgId")), and this is global:main` | A mutation with no `shard:` writes a tenant's table | Declare `shard:` on the mutation |
 | `WrongShard: X runs in "org" shards, not in global:main` | An action or `ember run` called it without a shard | ``ctx.onShard(`org:${id}`).runMutation(ref, args)``, or `--shard org:acme` |
+| `bad_shard: no shard "messages:send": the app declares no shard kind "messages", and the shard catalog does not list it` | A command named a shard with a typo, or with a function's name | Write `<kind>:<key>` with a kind of `defineShard`; `npx ember shards ls` lists them. `--unlisted` opens it all the same, and creates it if there is none: only for a shard that the user knows to exist (its kind was removed from the schema) |
 | `WrongShard: T.orgId is "b", which belongs in org:b, not in org:a` | The document's field names another tenant | Take it from `requireMember(ctx).organizationId`, not from the arguments |
 | `WrongShard: X runs in the shard of the caller's org claim (org:a), not in org:b` | `fromAuth`, and the call names another shard | Do not pass `{ shard }`; to change organization, set the active one |
 | `no_shard: X runs in "org" shards: pass { shard: "org:<key>" }` | A client called a `shard: "org"` function without one | `{ shard: shards.org(id) }` |

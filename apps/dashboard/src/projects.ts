@@ -21,6 +21,8 @@ export interface Target {
   env?: string;
   worker: string;
   url: string | null;
+  /** The shards that a request names exist, whatever the runtime's catalog says (`?unlisted=1`, runtime `admin-shard.ts`). */
+  unlisted?: boolean;
 }
 
 function parseMap(raw: unknown): Record<string, string> {
@@ -100,6 +102,7 @@ export async function projectAdmin(
     headers["content-type"] = "application/json";
     body = JSON.stringify(init.body);
   }
+  if (target.unlisted) path += `${path.includes("?") ? "&" : "?"}unlisted=1`;
   const reqInit: RequestInit = { method, headers, ...(body !== undefined ? { body } : {}), redirect: "manual" };
   const binding = parseMap(env.EMBER_SERVICES)[target.worker];
   const svc = binding ? (env[binding] as FetcherLike | undefined) : undefined;

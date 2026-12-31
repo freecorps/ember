@@ -6,6 +6,7 @@ import { describe, expect, it } from "vitest";
 import { handleAdminApi, type AdminDeps } from "../src/admin-api.ts";
 import type { ReplicaResyncResult, ReplicationSourceRpc } from "../src/config.ts";
 import { config } from "./worker.ts";
+import { refuseUnless } from "./helpers.ts";
 
 const at: string[] = [];
 const member = (name: string): ReplicationSourceRpc => ({
@@ -27,7 +28,7 @@ async function admin(method: "GET" | "POST", path: string, body?: unknown, sourc
     env: {},
     json: (b: unknown, status = 200) => Response.json(b, { status }),
     error: (status: number, code: string, message: string) => Response.json({ ok: false, error: { code, message } }, { status }),
-    validShard: (s: string) => /^[a-z]+:\S+$/.test(s),
+    validShard: (s: string) => /^[a-z]+:\S+$/.test(s), refuseShard: refuseUnless((s: string) => /^[a-z]+:\S+$/.test(s)),
   } as unknown as AdminDeps;
   const url = new URL(`http://ember/api/_ember/${path}`);
   const res = (await handleAdminApi(new Request(url, { method, ...(body ? { body: JSON.stringify(body) } : {}) }), url, deps))!;

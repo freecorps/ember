@@ -31,6 +31,7 @@ import { SchemaExplorer } from "./pages/schema.tsx";
 import { SqlExplorer } from "./pages/sql.tsx";
 import type { Project, ShardRow } from "./pages/types.ts";
 import { Dialog, Loading, Mono, Problem, Toasts, type ToastItem } from "./ui.tsx";
+import { ShardGate } from "./shard-gate.tsx";
 import { Palette, usePaletteShortcut } from "./palette.tsx";
 import { forgetHistory } from "./runner.ts";
 
@@ -296,6 +297,13 @@ function Shell({ me, onSignOut }: { me: Me; onSignOut: () => void }) {
         <Audit {...p} />
       ) : (
         <Health key={`${p.project}/${p.env}`} {...p} />
+      );
+    // (The Shards screen asks for its detail alone: its list opens none.)
+    if (route.shard && SHARD_SECTIONS.has(section.id) && section.id !== "shards")
+      body = (
+        <ShardGate key={`${p.project}/${p.env}/${route.shard}`} {...p} shard={route.shard}>
+          {body}
+        </ShardGate>
       );
   }
 

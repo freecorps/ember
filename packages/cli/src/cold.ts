@@ -70,9 +70,10 @@ const walkLines = (r: ShardWalkReport) => [
 ];
 const complete = (r: ShardWalkReport) => !r.failed.length && !r.stopped && !r.incomplete;
 
+/** (`unlisted`: the names come from the catalog and the registry, or `known` asked them.) */
 async function request<T>(o: ColdOptions, method: "GET" | "POST", path: string, body?: object): Promise<T> {
   try {
-    return (await adminRequest<{ value: T }>({ ...o.target, timeoutMs: o.target.timeoutMs ?? TIMEOUT_MS }, method, `/api/_ember/${path}`, body)).value;
+    return (await adminRequest<{ value: T }>({ ...o.target, unlisted: true, timeoutMs: o.target.timeoutMs ?? TIMEOUT_MS }, method, `/api/_ember/${path}`, body)).value;
   } catch (e) {
     if (e instanceof AdminApiError && e.status === 404) throw new Error(`the deployed runtime has no such command for old rows (it needs admin API level ${path === "cold/erase" ? 52 : 51}): deploy a newer one`);
     throw e;

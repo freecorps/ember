@@ -73,8 +73,9 @@ async function walk(o: UpgradeOptions, action: "plan" | "start" | "stop"): Promi
   const notes: UpgradeReport["notes"] = [];
   let [shards, databaseSize] = [0, 0];
   const started = new Set<string>();
+  // (`unlisted`: the names come from the catalog and the registry, or were asked of them.)
   const request = (shard: string, what: typeof action) =>
-    adminRequest<{ value: UpgradeAnswer }>({ ...o.target, timeoutMs: o.target.timeoutMs ?? PLAN_TIMEOUT_MS }, "POST", "/api/_ember/storage/upgrade", { shard, action: what, ...(o.tables ? { tables: o.tables } : {}) }).then((r) => r.value);
+    adminRequest<{ value: UpgradeAnswer }>({ ...o.target, unlisted: true, timeoutMs: o.target.timeoutMs ?? PLAN_TIMEOUT_MS }, "POST", "/api/_ember/storage/upgrade", { shard, action: what, ...(o.tables ? { tables: o.tables } : {}) }).then((r) => r.value);
   const ask = async (shard: string): Promise<NotDone | null> => {
     let a: UpgradeAnswer;
     try {

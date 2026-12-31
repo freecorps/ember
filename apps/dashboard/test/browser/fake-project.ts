@@ -154,6 +154,9 @@ export function fakeProject(o: { legacy?: boolean } = {}) {
       const url = new URL(req.url);
       const p = url.pathname.replace("/api/_ember/", "");
       calls.push(`${req.method} ${p}${url.searchParams.getAll("shard").length ? `?${url.searchParams.getAll("shard").join(",")}` : ""}`);
+      // As the runtime does (admin-shard.ts): a shard that is neither declared nor listed, unless the caller says that it exists.
+      const named = url.searchParams.get("shard") ?? (req.method === "POST" && req.headers.get("content-type") === "application/json" ? ((await req.clone().json()) as { shard?: string }).shard : null);
+      if (named?.startsWith("nokind:") && p !== "shards/exists" && url.searchParams.get("unlisted") !== "1") return json({ ok: false, error: { code: "bad_shard", message: `no shard ${named}` } }, 400);
       if (state.authFrom && (p === "keys/rotate" || (p.startsWith("auth/") && p !== "auth/revoke-sockets"))) return noLocalAuth();
       if (req.method === "POST" && p === "files/upload") {
         const bytes = await req.text();
@@ -225,7 +228,12 @@ export function fakeProject(o: { legacy?: boolean } = {}) {
       if (p === "capabilities" && state.userShards?.capsDown) return json({ ok: false, error: { code: "internal", message: "capabilities unavailable" } }, 500);
       if (p === "capabilities") {
         if (o.legacy) return json({ ok: false, error: { code: "not_found", message: "not found" } }, 404);
-        return json({ ok: true, level: 3, features: ["capabilities", "status", "data", "crons", "inspect", "bookmarks", "bookmark", "restore", "schema", "data/list", "data/insert", "data/patch", "data/replace", "data/delete", "functions", "run", "reactivity", "reactivity/profile", "jobs/run", "jobs/cancel", "crons/run", "due", "due/parked", "due/retry", "files/content", "files/upload", "files/delete", "env/reveal", "keys/rotate", "env", "auth/users", "auth/sessions", "auth/revoke", "dashboards", "dashboards/query", "dashboards/run", "sql", "dashboards/embed", "replicas", "replicas/resync", "replicas/lag", "files/orphans", "files/orphans/delete", "files/stuck", "files/stuck/delete", "metrics/singletons", ...(state.userShards?.old ? [] : ["auth/users-cursor"])], auth: !state.authFrom, ...(state.authFrom ? { authFrom: state.authFrom } : {}), files: true, system: true, ...(state.directory ? { directory: { layout: state.directory, n: state.directory === "buckets" ? 32 : null, protocol: 1, gen: 0, born: state.directory === "buckets", instance: null } } : {}) });
+        return json({ ok: true, level: 3, features: ["capabilities", "shards/exists", "status", "data", "crons", "inspect", "bookmarks", "bookmark", "restore", "schema", "data/list", "data/insert", "data/patch", "data/replace", "data/delete", "functions", "run", "reactivity", "reactivity/profile", "jobs/run", "jobs/cancel", "crons/run", "due", "due/parked", "due/retry", "files/content", "files/upload", "files/delete", "env/reveal", "keys/rotate", "env", "auth/users", "auth/sessions", "auth/revoke", "dashboards", "dashboards/query", "dashboards/run", "sql", "dashboards/embed", "replicas", "replicas/resync", "replicas/lag", "files/orphans", "files/orphans/delete", "files/stuck", "files/stuck/delete", "metrics/singletons", ...(state.userShards?.old ? [] : ["auth/users-cursor"])], auth: !state.authFrom, ...(state.authFrom ? { authFrom: state.authFrom } : {}), files: true, system: true, ...(state.directory ? { directory: { layout: state.directory, n: state.directory === "buckets" ? 32 : null, protocol: 1, gen: 0, born: state.directory === "buckets", instance: null } } : {}) });
+      }
+      if (p === "shards/exists" && !o.legacy) {
+        // `org:zz…` is not listed, nor is `nokind`, which is not declared either, and of `org:??` the catalog cannot say.
+        const shard = url.searchParams.get("shard")!;
+        return json({ ok: true, shard, declared: !shard.startsWith("nokind:"), exists: shard === "org:??" ? null : !/^(org:zz|nokind:)/.test(shard) });
       }
       if (p === "dashboards") return json({ ok: true, dashboards: o.legacy ? [] : [POOL_SPEC, LAB_SPEC] });
       if (p === "dashboards/embed") {

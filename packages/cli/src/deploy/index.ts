@@ -113,7 +113,7 @@ export interface DeployOptions {
    */
   dashboardAdminToken?: string;
   /** After deploying, poll the status of `global:main` + `shards` until migrated; throws on a refused migration. */
-  wait?: { shards?: string[]; timeoutMs?: number; intervalMs?: number; url?: string } | boolean;
+  wait?: { shards?: string[]; unlisted?: boolean; timeoutMs?: number; intervalMs?: number; url?: string } | boolean;
   /**
    * The arm walk of due indexes (due.ts, docs/design/due-indexes.md §6.1): by default, a deploy with `.due()` bindings
    * no walk has covered yet wakes every shard once it is live. `false` (`--no-due-arm`): they take effect at each
@@ -1377,6 +1377,7 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
       expectedVersion: schemaVersion,
       log,
       ...(wait.shards ? { shards: wait.shards } : {}),
+      ...(wait.unlisted ? { unlisted: true } : {}),
       ...(wait.timeoutMs !== undefined ? { timeoutMs: wait.timeoutMs } : {}),
       ...(wait.intervalMs !== undefined ? { intervalMs: wait.intervalMs } : {}),
       ...(opts.fetch ? { fetch: opts.fetch } : {}),

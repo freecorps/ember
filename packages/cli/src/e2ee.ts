@@ -89,6 +89,8 @@ export interface E2eeCliOptions {
   project: Project;
   fetch?: typeof fetch;
   shard?: string;
+  /** `--unlisted`: it exists, whatever the runtime's catalog says. (The shards of `all` do: the registry lists them.) */
+  unlisted?: boolean;
   all?: boolean;
   kind?: string;
   /** The ember/ module exporting `E2eeMigrations.functions()` (default: the only one in the manifest). */
@@ -223,8 +225,8 @@ export function e2eeModule(manifest: EmberManifest, module?: string): string {
 }
 
 /** Tagged-JSON admin call (bytes and int64 survive, unlike `ember run`'s plain JSON). */
-export async function adminCall<T>(o: Pick<E2eeCliOptions, "url" | "adminToken" | "fetch" | "as">, fn: string, args: Record<string, unknown>, shard: string, signal?: AbortSignal): Promise<T> {
-  const res = await directFetch(o.fetch)(apiUrl(checkCredentialUrl(o.url), "/api/_ember/run"), {
+export async function adminCall<T>(o: Pick<E2eeCliOptions, "url" | "adminToken" | "fetch" | "as" | "all" | "unlisted">, fn: string, args: Record<string, unknown>, shard: string, signal?: AbortSignal): Promise<T> {
+  const res = await directFetch(o.fetch)(apiUrl(checkCredentialUrl(o.url), "/api/_ember/run", o.unlisted || o.all), {
     method: "POST",
     headers: { authorization: `Bearer ${o.adminToken}`, "content-type": "application/json" },
     body: encodeJson({ fn, args, shard, ...(o.as ? { as: { subject: o.as } } : {}) }),
@@ -283,7 +285,7 @@ async function withOldBodies(o: E2eeCliOptions, outs: E2eeShardOutcome[]): Promi
     const [replaced, held] = [job?.bodiesReplaced ?? 0, job?.bodiesHeld ?? 0];
     if (x.error || job?.state !== "done" || !(replaced + held)) return x;
     try {
-      const url = new URL(apiUrl(checkCredentialUrl(o.url), "/api/_ember/blobs"));
+      const url = apiUrl(checkCredentialUrl(o.url), "/api/_ember/blobs", o.unlisted || o.all);
       url.searchParams.set("shard", x.shard);
       const res = await directFetch(o.fetch)(url.href, { headers: { authorization: `Bearer ${o.adminToken}` }, signal: AbortSignal.timeout(30_000) });
       const b = (await res.json().catch(() => null)) as (BlobDates & { error?: { message?: string } }) | null;

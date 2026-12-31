@@ -279,13 +279,19 @@ async function bodyOf(admin: AdminClient, shard: string, id: string, size: numbe
 type ImportEmberState = { version: 1; zip: { path: string; size: number; mtimeMs: number }; url: string; done: Record<string, number>; finished: string[]; invalid?: Record<string, number> };
 
 export interface EmberImportReport {
-  shards: Array<{ name: string; documents: number; invalid: number; files: number; blobs: number; skippedTables: string[]; /** Its documents name files or bodies that it does not have: importing it again sends them again. */ missing?: true; /** Documents whose `_creationTime` another one had (`movedText`). */ moved?: number; /** Rows of `.replicated()` tables that the export has, or had, in this shard's copy and not at their source: not imported. */ unsourced?: Record<string, Unsourced> }>;
+  shards: Array<{ name: string; documents: number; invalid: number; files: number; blobs: number; skippedTables: string[]; /** Its documents name files or bodies that it does not have: importing it again sends them again. */ missing?: true; /** Not imported: the target has no such shard, and its app does not declare the kind. */ refused?: true; /** Documents whose `_creationTime` another one had (`movedText`). */ moved?: number; /** Rows of `.replicated()` tables that the export has, or had, in this shard's copy and not at their source: not imported. */ unsourced?: Record<string, Unsourced> }>;
 }
 
 /** The documents that the shards refused, in words; null: none. */
 export function invalidLack(shards: ReadonlyArray<{ name: string; invalid: number }>): string | null {
   const all = shards.filter((s) => s.invalid).map((s) => `${s.invalid} in ${s.name}`);
   return all.length ? `documents that the schema or the table's .shard() does not allow are left out (${all.slice(0, 10).join(", ")}${all.length > 10 ? ", ..." : ""}; named in the run that sent them)` : null;
+}
+
+/** The shards that the target did not take, in words; null: none. */
+export function refusedLack(shards: ReadonlyArray<{ name: string; refused?: true }>): string | null {
+  const all = shards.filter((s) => s.refused).map((s) => s.name);
+  return all.length ? `shards of a kind that the app does not declare are left out (${all.slice(0, 10).join(", ")}${all.length > 10 ? ", ..." : ""}): to import them, declare the kind (defineShard), deploy, and run it again` : null;
 }
 
 /** `ember import ember <zip>`: every shard of an `ember export`, resumable per (shard, table). */
@@ -352,7 +358,15 @@ export async function importEmber(o: { project: Project; target: ImportTarget; z
       if (copies.length) log(`${s.name}: ${copies.join(", ")} not imported: here they are copies, whose rows come from their source`);
       const own = r.skippedTables.filter((t) => !projections.includes(t) && !copies.includes(t));
       if (own.length) log(`warning: ${s.name}: tables not in ember/schema.ts, not imported: ${own.join(", ")}`);
-      await admin.call("POST", "/api/_ember/import/begin", { shard: s.name, tables, blobs: true, ...(s.foreignIds ? { foreignIds: s.foreignIds } : {}) });
+      try {
+        await admin.call("POST", "/api/_ember/import/begin", { shard: s.name, tables, blobs: true, ...(s.foreignIds ? { foreignIds: s.foreignIds } : {}) });
+      } catch (e) {
+        // A shard of a kind that was taken out of the schema, which the target does not have: `export --all` has it, and the others go on.
+        if ((e as { code?: string }).code !== "bad_shard") throw e;
+        log(`warning: ${s.name} is not imported, with its ${Object.values(s.tables).reduce((a, n) => a + n, 0)} documents: the target has no such shard, and the app deployed there does not declare its kind (bad_shard)`);
+        r.refused = true;
+        continue;
+      }
       const bodiesEntry = zip.entry(`shards/${b64url(s.name)}/_blobs/documents.jsonl`);
       if (bodiesEntry) {
         const key = `${s.name}\u0000_blobs`;

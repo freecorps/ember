@@ -12,7 +12,7 @@ import { SESSION_GAP_MS, SESSION_INBOX_DDL, sessionBehind, sessionPick, sessionR
 import { setEmberConfig, type EmberConfig } from "../src/config.ts";
 import type { Shard } from "../src/shard.ts";
 import { runAlarm } from "./alarms.ts";
-import { shardStub, sleep } from "./helpers.ts";
+import { shardStub, sleep, refuseUnless } from "./helpers.ts";
 import { config } from "./worker.ts";
 
 const FN = "sess:onEvent";
@@ -920,7 +920,7 @@ describe("where nothing subscribes, and the operator's skip", () => {
         env,
         config: cfg,
         stub: (name: string) => shardStub(name),
-        validShard: (x: string) => /^[a-z]+:[^/]+$/.test(x),
+        validShard: (x: string) => /^[a-z]+:[^/]+$/.test(x), refuseShard: refuseUnless((x: string) => /^[a-z]+:[^/]+$/.test(x)),
         json: (b: unknown, status = 200) => new Response(JSON.stringify(b), { status }),
         error: (status: number, code: string, message: string) => new Response(JSON.stringify({ ok: false, error: { code, message } }), { status }),
       } as unknown as AdminDeps;

@@ -152,6 +152,6 @@ it.each([
     restoreCopies,
   };
   const url = new URL("http://ember/api/_ember/restore");
-  const res = await handleRestoreRequest(new Request(url, { method: "POST", body: JSON.stringify({ shard: "org:a", bookmark }) }), url, () => stub as unknown as RestoreRpc, () => true);
+  const res = await handleRestoreRequest(new Request(url, { method: "POST", body: JSON.stringify({ shard: "org:a", bookmark }) }), url, () => stub as unknown as RestoreRpc, async () => null);
   expect([res!.status, await res!.json()]).toEqual([200, { ok: true, shard: "org:a", restoredTo: bookmark, undo, version: 1, epoch: "e", schemaVersion: null, ...more }]);
 });

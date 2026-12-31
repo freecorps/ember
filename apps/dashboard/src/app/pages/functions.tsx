@@ -9,6 +9,7 @@ import { api, ApiError, path } from "../api.ts";
 import { TimeChart } from "../chart.tsx";
 import { ago, fmtBytes, fmtNum, fmtPct, fmtTime, windowLabel, windows } from "../format.ts";
 import { href, useApi, useSession } from "../hooks.ts";
+import { askShard, markOpened, type ShardState, ShardUnlisted, unlistedTitle } from "../shard-gate.tsx";
 import { Badge, ConfirmDialog, Dialog, Empty, JsonView, Loading, Mono, Problem, Section, Table } from "../ui.tsx";
 import { limitWarnings, seriesPeaks } from "../../metrics-sql.ts";
 import type { FunctionRow, Project } from "./types.ts";
@@ -263,7 +264,7 @@ function Runner({ project, env, info, url }: { project: string; env: string; inf
   }, []);
   const mine = history.filter((e) => e.project === project && e.env === env && e.fn === info.name);
   /** The run waiting for the protected environment's confirmation (the form's, or a history entry's). */
-  const [pending, setPending] = useState<RunInput | null>(null);
+  const [pending, setPending] = useState<(RunInput & { state: ShardState }) | null>(null);
   const [snippet, setSnippet] = useState<{ title: string; text: string } | null>(null);
 
   let args: Record<string, unknown> | null = null;
@@ -338,10 +339,13 @@ function Runner({ project, env, info, url }: { project: string; env: string; inf
       setPending(null);
     }
   };
-  /** Runs now, or after the confirmation on a protected environment (writes). */
-  const start = (input: RunInput) => {
-    if (writes && s.isProtected(env)) {
-      setPending(input);
+  /** Runs now, or after a confirmation: a write on a protected environment, and a shard that the run may create. */
+  const start = async (input: RunInput) => {
+    setBusy(true);
+    const state = await askShard({ project, env, shard: input.shard });
+    setBusy(false);
+    if ((writes && s.isProtected(env)) || state !== "open") {
+      setPending({ ...input, state });
       setConfirming(true);
     } else void run(input);
   };
@@ -352,7 +356,7 @@ function Runner({ project, env, info, url }: { project: string; env: string; inf
     if (!info.shard?.fromArg) setShard(e.shard);
     setAsUser(e.as ?? "");
     setClaims(e.claims ? JSON.stringify(e.claims) : "");
-    if (again) start({ args: e.args, shard: e.shard, as: e.as ? { subject: e.as, ...(e.claims ? { claims: e.claims } : {}) } : null });
+    if (again) void start({ args: e.args, shard: e.shard, as: e.as ? { subject: e.as, ...(e.claims ? { claims: e.claims } : {}) } : null });
   };
   const copy = async (title: string, text: string) => {
     setSnippet({ title, text });
@@ -372,7 +376,7 @@ function Runner({ project, env, info, url }: { project: string; env: string; inf
         e.preventDefault();
         const input = current();
         if (!input || claimsError || refusedAs) return;
-        start(input);
+        void start(input);
       }}
     >
       <div className="tabs-inline" role="tablist" aria-label="Arguments editor">
@@ -478,10 +482,23 @@ function Runner({ project, env, info, url }: { project: string; env: string; inf
     </form>
       <RunHistory entries={mine} busy={busy} onLoad={(e) => load(e, false)} onRerun={(e) => load(e, true)} onClear={() => setHistory(clearHistory(history, { project, env, fn: info.name }))} />
       {/* Outside the form: the dialog has its own form, and forms do not nest. */}
-      <ConfirmDialog open={confirming} title={`Run ${info.name} on ${env}?`} confirmLabel={`Run ${info.type}`} busy={busy} onCancel={() => (setConfirming(false), setPending(null))} onConfirm={() => pending && void run(pending)}>
+      <ConfirmDialog open={confirming} title={`Run ${info.name} on ${env}?`} confirmLabel={`Run ${info.type}`} busy={busy} onCancel={() => (setConfirming(false), setPending(null))} onConfirm={() => {
+        if (!pending) return;
+        const { state, ...input } = pending;
+        if (state !== "open") markOpened({ project, env, shard: input.shard });
+        void run(input);
+      }}>
         <p>
-          This {info.type} runs on <Mono>{pending?.shard ?? target}</Mono> in a protected environment{pending?.as ? <> as <Mono>{pending.as.subject}</Mono></> : null}. It is recorded in the audit log.
+          This {info.type} runs on <Mono>{pending?.shard ?? target}</Mono>
+          {s.isProtected(env) ? " in a protected environment" : ""}
+          {pending?.as ? <> as <Mono>{pending.as.subject}</Mono></> : null}. It is recorded in the audit log.
         </p>
+        {pending && pending.state !== "open" && (
+          <>
+            <strong>{unlistedTitle(pending.shard, pending.state)}</strong>
+            <ShardUnlisted shard={pending.shard} state={pending.state} />
+          </>
+        )}
       </ConfirmDialog>
       <Dialog open={!!snippet} onClose={() => setSnippet(null)} title={`${info.name} as ${snippet?.title ?? ""}`} wide>
         <div className="dialog-body">

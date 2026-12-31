@@ -24,7 +24,8 @@ opens the command palette (environments, sections, screens, shards, tables, func
 
 - **What it costs the project.** Opening a screen wakes no shard: Health and Shards read the shard catalog (D1) and ask
   for the live status (one request that wakes each shard it names, up to 50) only from the "Check live status" button
-  or for the shard you select. The shard search is debounced and reads D1 only.
+  or for the shard you select. The shard search is debounced and reads D1 only. A name that the shard catalog
+  does not list asks before it is opened, since that creates the shard if there is none.
 - **Estimated cost** (`src/pricing.ts`): a month projected from the metrics (Workers and Durable Object requests,
   SQLite rows read and written, SQLite storage) at Cloudflare's published prices — the module lists the pages and the
   date they were read. An estimate, labelled as one: CPU time, Durable Object duration and what the app keeps in
