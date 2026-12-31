@@ -183,8 +183,10 @@ Commands:
   destroy [--env name | --preview branch] --yes
                                           Delete ember-<project>-<env>: its dashboard link, the Worker and its Durable Object data, this
                                           env's Vectorize indexes / AI Search instances / indexing queue, the files
-                                          queue and (if empty) bucket; then the registry's shard catalog of the
-                                          env (its rows, directory and instance state; deploy history is kept)
+                                          queue and (if empty) bucket; the registry's shard catalog of the
+                                          env (its rows, directory and instance state; deploy history is kept);
+                                          and the R2 bucket ember-<project>-<env>-replicas, emptied first when it
+                                          holds only the copies of .replicated() tables, else kept with a warning
   run <fn> ['<json args>'] [--shard kind:key] [--env name | --url URL] [--token T] [--query|--mutation|--action]
                                           Call a query, mutation or action over HTTP (dev by default)
   logs [--env name] [--fn module:fn] [--shard kind[:key]] [--errors] [--json]
