@@ -363,7 +363,7 @@ export async function importEmber(o: { project: Project; target: ImportTarget; z
       } catch (e) {
         // A shard of a kind that was taken out of the schema, which the target does not have: `export --all` has it, and the others go on.
         if ((e as { code?: string }).code !== "bad_shard") throw e;
-        log(`warning: ${s.name} is not imported, with its ${Object.values(s.tables).reduce((a, n) => a + n, 0)} documents: ${(e as Error).message}`);
+        log(`warning: ${s.name} is not imported, with its ${Object.values(s.tables).reduce((a, n) => a + n, 0)} documents: the target has no such shard, and the app deployed there does not declare its kind (bad_shard)`);
         r.refused = true;
         continue;
       }

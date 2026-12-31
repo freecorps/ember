@@ -357,7 +357,9 @@ Commands:
                                           Load an \`ember export\` (refresh staging without Convex). Exits 1 as above,
                                           and when it leaves documents out, naming each: one that the schema or the
                                           table's .shard() does not allow, and a row of a .replicated() table that a
-                                          shard's copy has and the export's global:main does not
+                                          shard's copy has and the export's global:main does not. The same for a whole
+                                          shard whose kind the target does not declare: deploy there first.
+                                          --allow-missing accepts all of that
   export --out <file.zip> (--shard kind:key ... | --all) [--allow-missing] [--env name | --url URL]
                                           Every document, file and v.blob() body of the shards, in Ember's export
                                           format. Exits 1, with the ZIP written, when a shard does not have the bytes
