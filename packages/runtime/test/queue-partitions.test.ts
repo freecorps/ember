@@ -389,8 +389,15 @@ describe("queue partitions: producers and consumer (workerd)", () => {
     await useEnv(a, queueEnv(4, [0, 2, 3]));
     await useEnv(b, queueEnv(4, [0, 1, 2, 3]));
     failNext.add(2);
-    const runAt = Date.now() + 300;
+    const runAt = Date.now() + 3_600_000;
     for (const s of [a, b]) for (const k of [0, 1, 2]) await shardStub(s).enqueueJob(s, { fn: "actions:count", args: { label: `${s}#${k}` }, kind: "action", runAt });
+    // All of a shard's are there by the time that they are due, however slow the machine: one batch.
+    for (const s of [a, b]) {
+      await runInDurableObject(shardStub(s), async (_i, { storage }) => {
+        storage.sql.exec("UPDATE _jobs SET run_at = ?", Date.now() - 1);
+        await storage.setAlarm(Date.now());
+      });
+    }
     await until(() => sent.length, (n) => n === 6);
     expect(sent.every((m) => m.partition === 0 && m.via === "sendBatch" && m.body.attempt === 1)).toBe(true);
     expect(queueEvents(points).sort((x, y) => `${x.shard}${x.event}`.localeCompare(`${y.shard}${y.event}`))).toEqual(

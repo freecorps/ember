@@ -228,6 +228,30 @@ describe("replication outbox", () => {
         expect(w.tries()).toBe(1);
       });
     });
+
+    it("has one place of a turn that others which failed would fill, and one only", async () => {
+      await parked(async (w) => {
+        const others = Array.from({ length: 10 }, (_, i) => `org:busy-${i}`);
+        for (const target of [...others, "org:down-2"]) {
+          w.t.failing.add(target);
+          w.add(target);
+        }
+        const turn = async () => {
+          w.t.calls.length = 0;
+          w.sql.exec(`UPDATE _ember_replication_targets SET attempts = 1, next_at = 1 WHERE target LIKE 'org:busy-%'`);
+          await w.drain({ concurrency: 8, maxAttempts: 100 });
+          return w.t.calls.map((c) => c.target).filter((x) => x.startsWith("org:down"));
+        };
+        w.sql.exec(`UPDATE _ember_replication_targets SET dead = 1, snapshot = 1, attempts = 2, next_at = 2 WHERE target = 'org:down-2'`);
+        w.t.failing.delete("org:down");
+        w.due();
+        expect([await turn(), w.t.calls.length]).toEqual([["org:down"], 8]);
+        expect(w.down()).toMatchObject({ dead: 0, snapshot: 0 });
+        expect([await turn(), w.t.calls.length]).toEqual([["org:down-2"], 8]);
+        // None is due: the others have all of them.
+        expect([await turn(), w.t.calls.length]).toEqual([[], 8]);
+      });
+    });
   });
 
   it("a target that answers resync (gap) gets a snapshot; deltas up to its cut are dropped, later ones apply", async () => {
