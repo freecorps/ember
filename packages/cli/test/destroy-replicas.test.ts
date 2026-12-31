@@ -251,7 +251,18 @@ describe("a bucket that may be another environment's is kept whole, whatever is 
       if (what === "GET /queues" && w.sent.includes(LIST) && w.sent.at(-2) !== what) return refusal(429, "slow down", { "retry-after": String(LONG) });
     };
     const r = await w.destroy();
-    expect(r.warnings).toEqual([expect.stringMatching(/the questions about whose it is took too long, twice; nothing in it was deleted/)]);
+    expect(r.warnings).toEqual([expect.stringMatching(/the questions about whose it is took too long, twice; nothing in it was deleted\): look whether the environment was deployed again\. .* run `ember destroy --env prod --yes` again to go on$/)]);
+    expect(w.left()).toBe(10);
+  });
+
+  it("the connection is lost as the environment is deployed again: whether it is there is not known, and the warning says to look first", async () => {
+    const w = world(copies(10));
+    w.on = (what) => {
+      if (what === EMPTY) w.deployed("prod");
+      if (w.sent.includes(EMPTY)) throw new TypeError("fetch failed");
+    };
+    const r = await w.destroy();
+    expect(r.warnings[0]).toMatch(/was kept \(.*; 0 objects known to be deleted\): look whether the environment was deployed again\. If it was, leave the bucket as it is; if not, run `ember destroy --env prod --yes` again to go on$/);
     expect(w.left()).toBe(10);
   });
 

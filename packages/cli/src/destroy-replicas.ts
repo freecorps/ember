@@ -51,7 +51,8 @@ export async function deleteReplicasBucket(o: ReplicasBucketOptions): Promise<{ 
   const look = ({ why, next }: Doubt) => kept(why, next ?? "look at what it holds; if nobody needs that, empty it, then delete it");
   /** A delete was refused, or had no answer. To run again is right only while the environment is still gone: that is asked once more. */
   const again = async (why: string) => {
-    const now = await doubt(o, bucket).catch(() => null);
+    const now = await doubt(o, bucket).catch(() => "unknown" as const);
+    if (now === "unknown") return kept(why, unlessBack(o.env));
     return now ? look(now) : kept(why, `run \`ember destroy --env ${o.env} --yes\` again to go on, or empty it, then delete it`);
   };
   try {
@@ -100,8 +101,11 @@ async function doubt(o: ReplicasBucketOptions, bucket: string): Promise<Doubt | 
     // (After a long wait for the last answer, the first one may no longer hold.)
     if (why || Date.now() - since <= WITHIN_MS) return why;
   }
-  throw new Error("the questions about whose it is took too long, twice");
+  return { why: "the questions about whose it is took too long, twice", next: unlessBack(o.env) };
 }
+
+/** What to do when it could not be asked whether the environment is there again. */
+const unlessBack = (env: string): string => `look whether the environment was deployed again. If it was, leave the bucket as it is; if not, run \`ember destroy --env ${env} --yes\` again to go on`;
 
 async function ask(o: ReplicasBucketOptions, bucket: string): Promise<Doubt | null> {
   const { project } = o.project.config;
