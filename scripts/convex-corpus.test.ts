@@ -5,8 +5,8 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { compare, readBaselines, realThrough, run, summary, updated, type Baselines } from "./convex-corpus-ci.ts";
-import { formatError, formatMeasure, inside, parseMeasure, REPO, type Measure } from "./convex-corpus.ts";
+import { compare, installSelf, measure, readBaselines, realThrough, run, summary, updated, type Baselines } from "./convex-corpus-ci.ts";
+import { childEnv, formatError, formatMeasure, inside, parseMeasure, REPO, type Measure } from "./convex-corpus.ts";
 
 const SCRIPT = join(REPO, "scripts", "convex-corpus.ts");
 const CI = join(REPO, "scripts", "convex-corpus-ci.ts");
@@ -16,8 +16,8 @@ afterAll(() => rmSync(TMP, { recursive: true, force: true }));
 const FIELDS = /^manual=\d+\nroots=\d+\ntsc=(\d+|n\/a)\ncodegen=(ok|failed)\n$/;
 const JSON_FIELDS = /^\{"manual":\d+,"roots":\d+,"tsc":(\d+|null),"codegen":"(ok|failed)"\}\n$/;
 
-function corpus(args: string[]) {
-  const r = spawnSync(process.execPath, [SCRIPT, ...args], { encoding: "utf8", cwd: TMP });
+function corpus(args: string[], env: Record<string, string> = {}) {
+  const r = spawnSync(process.execPath, [SCRIPT, ...args], { encoding: "utf8", cwd: TMP, env: { ...process.env, ...env } });
   return { stdout: r.stdout, stderr: r.stderr, status: r.status };
 }
 
@@ -200,6 +200,99 @@ describe("convex-corpus: no leaks (sentinel app)", () => {
     expect(readFileSync(join(dir, "measure.txt"), "utf8")).toBe(out.stdout);
     expectClean(app);
   }, 60_000);
+});
+
+describe("the environment of what runs an app's code (#466)", () => {
+  // What a job could hold one day: nothing here knows these names, so only a list of what goes in keeps them out.
+  const held = { GITHUB_TOKEN: "held", ACTIONS_RUNTIME_TOKEN: "held", [`EMBER_${tag}`]: "held" };
+
+  test("a module that codegen evaluates sees no variable outside the list", () => {
+    const app = sentinelApp("env", { "env.ts": `declare const process: any;\nthrow new Error("env: " + Object.keys(process.env).join(" ") + " :end");\nexport {};\n` });
+    const dir = join(TMP, "report-env");
+    expect(corpus(["--app", app, "--report-dir", dir], held).stdout).toMatch(FIELDS);
+    const { codegenError } = JSON.parse(readFileSync(join(dir, "verify.json"), "utf8")) as { codegenError: string };
+    const seen = /env: (.*) :end/.exec(codegenError)?.[1]?.split(" ") ?? [];
+    expect(seen).toContain("PATH");
+    for (const name of Object.keys(held)) expect(seen).not.toContain(name);
+  }, 60_000);
+
+  test("the script that measures an app of the corpus gets none either", () => {
+    const script = join(TMP, "print-env.ts");
+    const file = join(TMP, "seen.json");
+    writeFileSync(script, `require("node:fs").writeFileSync(${JSON.stringify(file)}, JSON.stringify(Object.keys(process.env)));\nconsole.log("manual=1\\nroots=1\\ntsc=1\\ncodegen=ok");\n`);
+    Object.assign(process.env, held);
+    try {
+      expect(measure({ name: "env", src: "convex" }, TMP, join(TMP, "reports-env"), script)).toEqual({ measure: { manual: 1, roots: 1, tsc: 1, codegen: "ok" } });
+    } finally {
+      for (const name of Object.keys(held)) delete process.env[name];
+    }
+    const seen = JSON.parse(readFileSync(file, "utf8")) as string[];
+    expect(seen).toContain("PATH");
+    for (const name of Object.keys(held)) expect(seen).not.toContain(name);
+  }, 30_000);
+
+  test("childEnv() keeps what is on the list and set, by its exact name", () => {
+    expect(childEnv({ PATH: "/bin", CI: "true", HOME: undefined, PATH_TOKEN: "x", ...held })).toEqual({ PATH: "/bin", CI: "true" });
+  });
+});
+
+describe("convex-corpus-ci: an app that imports the package of its own repository (#463)", () => {
+  const files = (dir: string, all: Record<string, string>) => {
+    for (const [f, text] of Object.entries(all)) {
+      mkdirSync(join(dir, f, ".."), { recursive: true });
+      writeFileSync(join(dir, f), text);
+    }
+    return dir;
+  };
+  const exports = {
+    ".": { types: "./dist/index.d.ts", default: "./dist/index.js" },
+    "./react": { import: { types: "./dist/react.d.ts", default: "./dist/react.js" } },
+    "./parts/*": "./dist/parts/*.js",
+    "./gone": "./dist/gone.js",
+    "./package.json": "./package.json",
+  };
+
+  test("it gets that package from node_modules with its sources as the exports, and nothing is built", () => {
+    const dir = files(join(TMP, "self"), {
+      "package.json": JSON.stringify({ name: "@acme/self", version: "1.0.0", exports, scripts: { build: "exit 1" } }),
+      "src/index.ts": `export const from: string = "source";\n`,
+      "src/react.tsx": `export const from: string = "react";\n`,
+      "src/parts/a.ts": `export const from: string = "part";\n`,
+      "example/main.ts": `import { from as a } from "@acme/self";\nimport { from as b } from "@acme/self/react";\nimport { from as c } from "@acme/self/parts/a";\nconsole.log(a, b, c);\n`,
+    });
+    // As a workspace's install leaves it: a link to the repository.
+    mkdirSync(join(dir, "example", "node_modules", "@acme"), { recursive: true });
+    symlinkSync(dir, join(dir, "example", "node_modules", "@acme", "self"), "dir");
+    installSelf(dir, join(dir, "example"), { dist: "./dist/", src: "./src/" });
+
+    const installed = join(dir, "example", "node_modules", "@acme", "self");
+    expect((JSON.parse(readFileSync(join(installed, "package.json"), "utf8")) as { exports: unknown }).exports).toEqual({
+      ".": { types: "./src/index.ts", default: "./src/index.ts" },
+      "./react": { import: { types: "./src/react.tsx", default: "./src/react.tsx" } },
+      "./parts/*": "./src/parts/*.ts",
+      "./gone": "./dist/gone.js", // (no source: left, and an import of it still fails by its name)
+      "./package.json": "./package.json",
+    });
+    expect(existsSync(join(dir, "src", "index.ts"))).toBe(true); // (the link was removed, not what it led to)
+    const r = spawnSync(process.execPath, [join(dir, "example", "main.ts")], { encoding: "utf8" });
+    expect(r.stdout + r.stderr).toBe("source react part\n");
+  });
+
+  test("an app inside the package itself resolves to the copy, not to the repository's own exports", () => {
+    const dir = files(join(TMP, "self-root"), {
+      "package.json": JSON.stringify({ name: "self-root", exports: { ".": "./dist/index.js" } }),
+      "src/index.ts": `export const from: string = "source";\n`,
+      "convex/main.ts": `import { from } from "self-root";\nconsole.log(from);\n`,
+    });
+    installSelf(dir, dir, { dist: "./dist/", src: "./src/" });
+    const r = spawnSync(process.execPath, [join(dir, "convex", "main.ts")], { encoding: "utf8" });
+    expect(r.stdout + r.stderr).toBe("source\n");
+  });
+
+  test("a declaration that no longer fits the package fails instead of measuring it unresolved", () => {
+    const dir = files(join(TMP, "self-moved"), { "package.json": JSON.stringify({ name: "moved", exports: { ".": "./lib/index.js" } }), "src/index.ts": "export {};\n" });
+    expect(() => installSelf(dir, dir, { dist: "./dist/", src: "./src/" })).toThrow("no export under ./dist/ has a source under ./src/");
+  });
 });
 
 describe("convex-corpus-ci: the ratchet", () => {

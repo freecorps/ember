@@ -1,8 +1,8 @@
 {
   "$comment": "scripts/convex-corpus-ci.ts: the ratchet's baseline per corpus app (#246). Lower is better; `bun scripts/convex-corpus-ci.ts --update` writes improvements.",
   "agent": {
-    "manual": 54,
-    "roots": 53,
+    "manual": 52,
+    "roots": 51,
     "tsc": null,
     "codegen": "failed"
   },
