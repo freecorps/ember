@@ -237,3 +237,61 @@ export const ask${i} = action({ args: { id: v.id("docs") }, handler: async (ctx:
     expect(out[`see${i}`]!.converted).toEqual(out[`see${i}`]!.original);
   });
 });
+
+/**
+ * A helper of the module that becomes synchronous itself, and reads after its hash what it was given (#787): who asks is the action that calls
+ * it. `$`: the number of the case, so that each hash has its own item.
+ */
+describe("a race of a helper that becomes synchronous itself", () => {
+  const SHARED = `type Plan = { at: string; n: number };
+const late = async (p: Plan) => { for (let i = 0; i < 3; i++) await turn(); p.at = "z"; };
+const looks = async (p: Plan, to: string[]) => { for (let i = 0; i < 3; i++) await turn(); to.push(p.at); };\n`;
+  const TAG = `const tag$ = async (p: Plan) => { const key = await hash$("a"); return p.at + key; };`;
+  const COUNTS = `const counts$ = async (p: Plan) => { p.n++; await hash$("a"); return p.n; };`;
+  const SEES = `const sees$ = async (p: Plan) => { await hash$("a"); return p.n; };`;
+  const PLAN = `const plan: Plan = { at: "a", n: 0 };`;
+  type Row = readonly [what: string, more: string, body: string, ...item: string[]];
+  const OTHER: readonly Row[] = [
+    ["a call that was started before it", TAG, "void late(plan); const tag = await tag$(plan); return { tag };", "`p.at`", "`late(plan)`"],
+    ["one beside it in a list", TAG, "return await Promise.all([tag$(plan), late(plan)]);", "`p.at`", "`late(plan)`"],
+    ["by way of another helper", `${TAG} const outer$ = async (p: Plan) => { const x = await tag$(p); return x + 1; };`, "void late(plan); return await outer$(plan);", "`p.at`", "`late(plan)`"],
+    ["a method", `const kit$ = { tag: async (p: Plan) => { const key = await hash$("a"); return p.at + key; } };`, "void late(plan); return await kit$.tag(plan);", "`p.at`", "`late(plan)`"],
+    ["what it changes, and the other reads", `const sets$ = async (p: Plan) => { await hash$("a"); p.at = "y"; };`, "const to: string[] = []; const l = looks(plan, to); await sets$(plan); await l; return to;", '`p.at = "y"`', "`looks(plan, to)`"],
+    ["one beside it in a helper that is given both", `const both$ = async (f: () => Promise<string>, g: () => Promise<string>) => await Promise.all([f(), g()]);`, `return await both$(async () => { const key = await hash$("a"); return plan.at + key; }, async () => { await late(plan); return ""; });`, "`plan.at`", "`g()`"],
+    ["another run of it", COUNTS, "return await Promise.all([1, 2].map(async () => await counts$(plan)));", "`p.n`", "`p.n++`"],
+    ["another run of it, started later", COUNTS, "const x = counts$(plan); await turn(); const y = counts$(plan); return [await x, await y];", "`p.n`", "`p.n++`"],
+    ["another run of who calls it", SEES, "return await Promise.all([1, 2].map(async () => { plan.n++; return await sees$(plan); }));", "`p.n`", "`plan.n++`"],
+  ];
+  const AS_IT_WAS: readonly Row[] = [
+    ["the other is given another object", TAG, `void late({ at: "q", n: 0 }); return await tag$(plan);`],
+    ["the other is over", TAG, "await late(plan); return await tag$(plan);"],
+    ["the other comes after it", TAG, "const t = await tag$(plan); await late(plan); return t;"],
+    ["it reads before its hash", `const b4$ = async (p: Plan) => { const at = p.at; return at + (await hash$("a")); };`, "void late(plan); return await b4$(plan);"],
+    ["the hash is given what was read", "", `void late(plan); return await hash$(plan.at);`],
+    ["runs of it that only read", TAG, "return await Promise.all([1, 2].map(async () => await tag$(plan)));"],
+    ["runs of it in turn", COUNTS, "const x = await counts$(plan); const y = await counts$(plan); return [x, y];"],
+    ["runs of it with an object each", COUNTS, `return await Promise.all([1, 2].map(async (n) => await counts$({ at: "a", n })));`],
+    ["runs of who calls it, of which each puts its own in a list", TAG, `const out: string[] = []; await Promise.all([1, 2].map(async (n) => { out.push(await tag$({ at: String(n), n })); })); return out;`],
+  ];
+  const all = [...OTHER, ...AS_IT_WAS];
+  let a: Awaited<ReturnType<typeof app>>;
+  let out: Awaited<ReturnType<typeof compare>>;
+  beforeAll(async () => {
+    const text = all.map(([, more, body], i) => `${PRE(i)}${more}\nexport const ask$ = action({ args: { id: v.id("docs") }, handler: async (_ctx: ActionCtx): Promise<any> => { ${PLAN} ${body} } });\n`.replaceAll("$", String(i)));
+    a = await app("races-helper", `${HEAD}const encoder = new TextEncoder();\nconst turn = () => Promise.resolve();\n${SHARED}${text.join("")}`);
+    out = await compare(a, all.map((_, i) => ({ fn: `ask${i}`, kind: "action" as const })), ["ana"]);
+  });
+  const itemsOf = (i: number) => manualOf(a.r).filter((m) => m.includes(`mutation add${i} `));
+  it.each(OTHER.map(([what, , , at, by], i) => [what, i, at!, by!] as const))("is an item: %s", (_, i, at, by) => {
+    expect(out[`ask${i}`]!.original[0]).toHaveProperty("value");
+    expect(out[`ask${i}`]!.converted).toEqual(out[`ask${i}`]!.original);
+    expect(itemsOf(i)).toEqual([expect.stringContaining(`before ${at} (b.ts:`)]);
+    expect(itemsOf(i)[0]).toContain(by);
+  });
+  it.each(AS_IT_WAS.map(([what], i) => [what, i + OTHER.length] as const))("is none, and answers the same: %s", (_, i) => {
+    expect(itemsOf(i)).toEqual([]);
+    expect(a.r.outputs["b.ts"]).not.toContain(`async function hash${i}(`);
+    expect(out[`ask${i}`]!.original[0]).toHaveProperty("value");
+    expect(out[`ask${i}`]!.converted).toEqual(out[`ask${i}`]!.original);
+  });
+});

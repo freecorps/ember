@@ -44,6 +44,8 @@ type Early = Record<"mid" | "start", Parts>;
 interface Run {
   late: () => Parts;
   early: () => Early;
+  /** Nothing is waited for from its start on: it is of a function that becomes synchronous whole. So one is over before the next starts. */
+  isAtOnce?: boolean | undefined;
 }
 /** A call of a function, or one that it is given to. */
 interface Around {
@@ -175,10 +177,22 @@ export class Races {
     if (!found) for (const c of seen) this.clear.add(c);
     return this.named(found);
   }
-  /** The same of what the function that has `n` started before it, and nothing else: for one that becomes synchronous whole. */
+  /**
+   * The same for a function that becomes synchronous whole: of what it started itself before `n`, and of what runs beside a call of it, further up,
+   * in one that stays async. (`void late(plan); const tag = await planTag(plan);`, where `planTag` reads `plan` after its hash.) What comes after its
+   * call is asked there, by `of`.
+   */
   before(n: ts.Expression): Race | undefined {
     const home = homeOf(n);
-    return home?.body && this.named(first(this.waitsOf(n), (at) => this.held(this.runAt(n, at, home), this.startedBefore(at, home))));
+    return (
+      home?.body &&
+      this.named(
+        first(this.waitsOf(n), (at) => {
+          const run = { ...this.runAt(n, at, home), isAtOnce: true };
+          return this.held(run, this.startedBefore(at, home)) ?? this.higher(home, run);
+        }),
+      )
+    );
   }
   /** The calls that have none, nor any of those of the functions that they are in. */
   private readonly clear = new Set<ts.Node>();
@@ -298,8 +312,8 @@ export class Races {
     const seen = [new Map<FnNode, Set<ts.Node>>(), new Map<FnNode, Set<ts.Node>>()] as const;
     const next: Array<[g: FnNode, e: ts.Node, isLeft: boolean]> = [];
     const go = (g: FnNode, e: ts.Node, isLeft: boolean): void => {
-      // (What none does to it, none does to it when it is left.)
-      if (isLeft && (seen[0].get(g)?.has(e) || at(g, false).get(e) === null)) return;
+      // (What none does to it, none does to it when it is left. What is known to have none is not gone through again.)
+      if (at(g, false).get(e) === null || (isLeft && (seen[0].get(g)?.has(e) || at(g, true).get(e) === null))) return;
       const of = seen[isLeft ? 1 : 0];
       const es = of.get(g) ?? of.set(g, new Set()).get(g)!;
       if (!es.has(e)) es.add(e), next.push([g, e, isLeft]);
@@ -321,12 +335,21 @@ export class Races {
     return undefined;
   }
 
-  /** Every call of `f` in what waits: also `list.map(f)`, which gives a list of them. (One in what is synchronous now is of the copy of `f`.) */
+  /**
+   * Every call of `f` in what waits: also `list.map(f)`, which gives a list of them. (One in what is synchronous now is of the copy of `f`, or `f` is
+   * synchronous too: then what is beside it there is not asked, started.ts did, but what is above.)
+   */
   private readonly callsOf = kept((f: FnNode): ts.CallExpression[] =>
+    this.everyCallOf(f).filter((c) => {
+      const home = homeOf(c);
+      return !(home && this.a.becomesSync(home) && !this.a.becomesSync(f));
+    }),
+  );
+  /** The same, wherever it is: for what `f` is given. */
+  private readonly everyCallOf = kept((f: FnNode): ts.CallExpression[] =>
     this.a.callers.records.ends(f).flatMap(({ at }) => {
       const x = outerOf(at).parent;
-      const home = homeOf(x);
-      return ts.isCallExpression(x) && !(home && this.a.becomesSync(home)) ? [x] : [];
+      return ts.isCallExpression(x) ? [x] : [];
     }),
   );
   /** Whether `f` is what the call runs, or one of those that it may run, and not something that it is given. */
@@ -347,9 +370,9 @@ export class Races {
     if (!late.length) return undefined;
     for (const x of this.around(f)) {
       const { c, home, isCallee, again, isLate } = x;
-      const own = this.givenBy({ late: () => late, early: run.early }, f, x);
+      const own = this.givenBy({ ...run, late: () => late }, f, x);
       if (!own.late().length) continue;
-      const given: Run = { late: own.late, early: once(() => ({ ...own.early(), mid: [...own.early().mid, ...this.insteadOf(f, x)] })) };
+      const given: Run = { ...own, early: once(() => ({ ...own.early(), mid: [...own.early().mid, ...this.insteadOf(f, x)] })) };
       const found = (again && this.twice(given, again, again !== c && this.waitsAt(again, home))) ?? first(x.twins, (y) => this.twice(given, y, ts.isAwaitExpression(y) || this.waits(home).some((w) => Math.min(c.end, y.end) <= w.pos && w.end <= Math.max(c.pos, y.pos))));
       if (found) return found;
       const early = once((): Early => {
@@ -359,14 +382,15 @@ export class Races {
         // (What it does at its start comes after a wait, when its call does.)
         return isLate ? { mid: [...own.mid, ...own.start, mid, ...args], start: [start] } : { mid: own.mid, start: [...own.start, start, ...args] };
       });
-      const up = this.above(home, { late: given.late, early }, seen);
+      // (Of a run that waited before the call: what comes before that wait, all of them do first.)
+      const up = this.above(home, { late: given.late, early, isAtOnce: run.isAtOnce && !isLate }, seen);
       if (up) return up;
     }
     return undefined;
   }
   /** Where `f` goes, when not all of its calls are found: `new Map([["lend", f]])`. (Convex calls a handler, each run by itself.) */
   private readonly lostAt = kept((f: FnNode): ts.Node | undefined => {
-    if (this.a.actionHandlers.has(f)) return undefined;
+    if (this.a.actionHandlers.has(f) || this.a.candidates.get(f)?.role === "handler") return undefined;
     return this.a.callers.records.ends(f).find(({ at, call }) => {
       const x = outerOf(at);
       return !call && !(ts.isCallExpression(x.parent) && homeOf(x));
@@ -405,6 +429,7 @@ export class Races {
       if (!home?.body) return [];
       // (Also of a table: `const run = RUNS[name]; await run(ctx, org)`.)
       const isCallee = this.isCalleeOf(c, f);
+      if (this.a.becomesSync(home)) return [{ c, home, isCallee, again: undefined, twins: [], others: [], isLate: this.firstWait(c, home) !== undefined }];
       const beside = [...this.beside(c, home), ...this.startedBefore(c, home)];
       return [{ c, home, isCallee, again: isCallee ? this.inLoop(c, home) : c, twins: isCallee ? beside.filter((x) => this.mayCall(x, f)) : [], others: isCallee ? beside.filter((x) => this.calledIn(x) !== f) : beside, isLate: this.firstWait(c, home) !== undefined }];
     }),
@@ -437,11 +462,11 @@ export class Races {
   });
   private readonly alone = new Set<FnNode>();
   /** Two runs of what `run` is of. `isApart`: they are not started together. */
-  private twice({ late: after, early: of }: Run, by: ts.Node, isApart: boolean): Race | undefined {
+  private twice({ late: after, early: of, isAtOnce }: Run, by: ts.Node, isApart: boolean): Race | undefined {
     const late = after();
     if (!late.length) return undefined;
     const { mid, start } = of();
-    const early = isApart ? [...mid, ...start] : mid;
+    const early = isApart || isAtOnce ? [...mid, ...start] : mid;
     // (What is found says more than what is not.)
     for (const isFound of [true, false])
       for (const [mine, other, isRead] of [["sees", "changes", true], ["changes", "sees", false]] as const)
@@ -520,7 +545,7 @@ export class Races {
         }
       return up.sees.size || up.changes.size || up.calls.size ? [up] : [];
     };
-    return { late: once(() => all(run.late())), early: once(() => ({ mid: all(run.early().mid), start: all(run.early().start) })) };
+    return { ...run, late: once(() => all(run.late())), early: once(() => ({ mid: all(run.early().mid), start: all(run.early().start) })) };
   }
 
   // --------------------------------------------------------------------------------------------- what comes after
@@ -535,14 +560,19 @@ export class Races {
       else if (ts.isPropertyAccessExpression(p) ? !isSettle(p.parent) : ts.isCallExpression(p) ? !this.a.promiseStatic(p) && !isSettle(p) : !ts.isSpreadElement(p) && !ts.isBinaryExpression(p) && !(ts.isConditionalExpression(p) && p.condition !== x)) return [];
     }
   }
-  private put(n: ts.Node, to: Does): void {
+  /** `but`: a part of `n` that ran before: a variable of `home` that only that part has is nothing to the rest (`hex(await digest(shelf.at))`). */
+  private put(n: ts.Node, to: Does, but?: ts.Node, home = homeOf(n)): void {
     // (A function that is declared there is asked where it is called.)
     if (ts.isFunctionDeclaration(n) || (ts.isVariableStatement(n) && n.declarationList.declarations.every((d) => d.initializer && isFnNode(skipOuter(d.initializer))))) return;
     const { sees, changes } = this.db.outline(n);
-    for (const d of changes.keys()) for (const y of this.namesOf(d, n, false)) add(to.changes, y, { n, d });
-    for (const d of sees) for (const y of this.namesOf(d, n, true)) add(to.sees, y, { n, d });
+    const isOver = (d: ts.Node): boolean => !!but && !!home && this.isNamed(d) && this.db.isOf(d, home) && this.a.refsOf(d).every((r) => !isIn(r, n) || isIn(r, but));
+    for (const d of changes.keys()) if (!isOver(d)) for (const y of this.namesOf(d, n, false)) add(to.changes, y, { n, d });
+    for (const d of sees) if (!isOver(d)) for (const y of this.namesOf(d, n, true)) add(to.sees, y, { n, d });
     for (const d of this.db.calledIn(n)) for (const what of ["sees", "calls"] as const) add(to[what], d, { n, d });
     if (this.isOpen(n)) for (const what of ["sees", "changes"] as const) add(to[what], ANY, { n, d: ANY });
+  }
+  private isNamed(d: ts.Node): d is ts.VariableDeclaration | ts.ParameterDeclaration | ts.BindingElement {
+    return (ts.isVariableDeclaration(d) || ts.isParameter(d) || ts.isBindingElement(d)) && ts.isIdentifier(d.name);
   }
   /** Where the first of `uses` is, of those that read it or of those that change it: undefined when none does. */
   private place(uses: Uses, isRead: boolean, seen = new Set<Uses>()): ts.Node | undefined {
@@ -585,7 +615,11 @@ export class Races {
     for (let x = at; x !== home.body; x = x.parent) {
       const p = x.parent;
       const isSet = ts.isBinaryExpression(p) && p.right === x && writeOf(p.left) !== undefined;
-      if (isLoop(p) || isSet || (ts.isCallExpression(p) && p.expression !== x)) put(p);
+      if (ts.isCallExpression(p) && p.expression !== x) {
+        const late = does();
+        this.put(p, late, x);
+        out.push(late);
+      } else if (isLoop(p) || isSet) put(p);
       else if (ts.isBlock(p)) out.push(this.tails(p)[p.statements.indexOf(x as ts.Statement) + 1]!);
       else if (!(ts.isIfStatement(p) || ts.isConditionalExpression(p)) || p.getChildAt(ts.isIfStatement(p) ? 2 : 0) === x) {
         const rest: ts.Node[] = [];
@@ -612,7 +646,7 @@ export class Races {
    * `null`: none of them reads it, as of `out.key = key` and `out.push(key)`.
    */
   private useIn(n: ts.Node, d: ts.Node, isRead: boolean): ts.Node | null | undefined {
-    if (!(ts.isVariableDeclaration(d) || ts.isParameter(d) || ts.isBindingElement(d)) || !ts.isIdentifier(d.name)) return undefined;
+    if (!this.isNamed(d)) return undefined;
     const runs = this.runsIn(n);
     const uses = this.a.refsOf(d).filter((r) => r !== d.name && runs.some((x) => isIn(r, x)));
     if (!uses.length) return undefined;
@@ -1041,7 +1075,7 @@ export class Races {
   private readonly givenAll = kept((p: ts.Node): ReadonlyArray<{ e: ts.Expression; by: ReturnType<Database["changedBy"]> }> => {
     const f = homeOf(p);
     // (Of `(f) => f()`, given to `map`, what the list has.)
-    return f ? this.callsOf(f).flatMap((c) => this.givenFor(p, f, { c, isCallee: this.isCalleeOf(c, f) }).map((e) => ({ e, by: this.db.changedBy(e) }))) : [];
+    return f ? this.everyCallOf(f).flatMap((c) => this.givenFor(p, f, { c, isCallee: this.isCalleeOf(c, f) }).map((e) => ({ e, by: this.db.changedBy(e) }))) : [];
   });
   private unseenAt(d: ts.Node, by: ts.Node): { isUnseen?: true } {
     return d === ANY || this.doneBy(by).sees.has(ANY) || (ts.isExpression(by) && ts.isAwaitExpression(by) ? this.isUnseenIn(by) : this.db.runsOf(by).waits) ? { isUnseen: true } : {};
