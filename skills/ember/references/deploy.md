@@ -32,8 +32,9 @@ the state is quick, and it deletes the user's local data: ask.
 2. **The user asked for this deploy, to this environment.** Nothing else is a reason to run one.
 3. `npx ember deploy --env prod --dry-run` uploads nothing. `npx ember deploy --env prod --preflight` asks each live shard whether its
    rows fit the new schema. Show the user what it says. `--preflight`, `--wait` and `ember migrations` need `EMBER_ADMIN_TOKEN` in the
-   environment: a long random secret that the user makes and keeps, and that a deploy with it set uploads to the Worker.
-4. `npx ember deploy --env prod --wait` waits until `global:main` has migrated and fails when it refuses.
+   environment: a long random secret that the user makes and keeps, and that a deploy with it set uploads to the Worker. With several
+   environments, one each: `EMBER_ADMIN_TOKEN__PROD` wins over `EMBER_ADMIN_TOKEN` for `prod` (the name in capitals, `-` as `_`).
+4. `npx ember deploy --env prod --wait` waits until `global:main` runs the new code and has migrated, and fails when it refuses.
 
 A deploy uses the user's own Cloudflare login (`npx wrangler login`, or `CLOUDFLARE_API_TOKEN` in their environment). Never ask them to
 paste a token to you. For a try-out that

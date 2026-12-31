@@ -276,6 +276,54 @@ describe("re-registration after a bump (m10, §4.3)", () => {
   });
 });
 
+describe("a bump while a legacy shard still waits in its 24 h spread (#368 m1, F10)", () => {
+  /** A legacy shard whose spread has more than the bump's window left, and the bump deployed: its next boot is to come. */
+  const waiting = async (b: number) => {
+    let name = nameIn(b);
+    while (stableHash(`ember-rereg:${name}`) % 86_400_000 < 7_200_000) name = nameIn(b);
+    expect(await bucket(b).dirImport({ ...L, b, rows: [{ shard: name, registeredAt: 5 }] })).toMatchObject({ ok: true, inserted: 1 });
+    await runInDurableObject(byName(name), (i: Shard) => {
+      inner(i).setMeta("catalog_registered", "5");
+      inner(i).setShardName(name);
+    });
+    const legacy = Number((await meta(name, "dir_rereg_at")).dir_rereg_at);
+    expect(legacy - clock).toBeGreaterThan(3_600_000);
+    dirTest.gen = JSON.stringify({ b: { [b]: [1, 3600] } });
+    const due = () => runInDurableObject(byName(name), (i: Shard) => inner(i).registrationDue());
+    return { name, legacy, due };
+  };
+
+  it("re-registers within the bump's window, once", async () => {
+    const w = await waiting(18);
+    const at = clock + (stableHash(`ember-rereg:${w.name}`) % 3_600_000);
+    expect(await w.due()).toBe(false);
+    expect((await meta(w.name, "dir_rereg_at")).dir_rereg_at).toBe(String(at));
+    // Its alarm is set for it, and a later check does not move it.
+    clock += 1000;
+    expect(await w.due()).toBe(at <= clock);
+    expect((await meta(w.name, "dir_rereg_at")).dir_rereg_at).toBe(String(at));
+    clock = at;
+    expect(await w.due()).toBe(true);
+    await runInDurableObject(byName(w.name), (i: Shard) => inner(i).registerInCatalog(false));
+    expect(await meta(w.name, "dir_gen", "dir_rereg_at")).toEqual({ dir_gen: "1", dir_rereg_at: null });
+    // The legacy shard's one re-registration was this one.
+    clock = w.legacy;
+    expect(await w.due()).toBe(false);
+  });
+
+  it("without a bump, or after a failure (its wait is the backoff's), the time stays", async () => {
+    const w = await waiting(19);
+    const at = async () => (await meta(w.name, "dir_rereg_at")).dir_rereg_at;
+    const gen = dirTest.gen;
+    delete dirTest.gen;
+    clock += 1000;
+    expect([await w.due(), await at()]).toEqual([false, String(w.legacy)]);
+    dirTest.gen = gen!;
+    await runInDurableObject(byName(w.name), (i: Shard) => inner(i).setMeta("dir_rereg_fail", "6"));
+    expect([await w.due(), await at()]).toEqual([false, String(w.legacy)]);
+  });
+});
+
 describe("the availability watch (DD1, EE9, EE10)", () => {
   const W = 600_000;
   const row = (o: Partial<ShedRow>): ShedRow => ({ gen: 1, n: 0, lastAt: 0, watch: "running", watchAt: 0, startedAt: 0, ...o });

@@ -126,7 +126,7 @@ describe("ember.json limits.cpuMs and placement", () => {
     expect(w.scriptPuts[0]!.metadata.limits).toEqual({ cpu_ms: 120_000 });
     expect(w.versions).toHaveLength(0);
     expect(w.deployments).toHaveLength(0);
-    expect(r.versionId).toBe("v0");
+    expect(r.versionId).toBe("put-2");
     // And then nothing more to change.
     const again = cf.calls.length;
     expect((await run(cf, p)).plan.strategy).toBe("code-only");

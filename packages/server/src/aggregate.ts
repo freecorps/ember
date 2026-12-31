@@ -31,6 +31,7 @@ import {
 } from "@freecorps/ember-values";
 import { q, type SqlRow, type SqlValue } from "./driver.ts";
 import { EmberError } from "./errors.ts";
+import { TABLE_SEP } from "./ids.ts";
 import type { IndexKind } from "./indexKinds.ts";
 import { fieldOf } from "./layout.ts";
 import type { SchemaManifest } from "./schema.ts";
@@ -153,6 +154,120 @@ const asBytes = (x: unknown): Uint8Array => (x instanceof Uint8Array ? x : new U
 
 type Exec = (sql: string, ...params: SqlValue[]) => SqlRow[];
 
+// Half a surrogate pair does not come back from a TEXT column as it was written: it reads as U+FFFD (three of them on DO SQLite, one in
+// Node). A group is always that of the document *as it is read*, so the engine gives this module such documents only, and a reader's group
+// goes through `StoredValue`. Up to 0.13.5 the group of an insert was that of the text as given: a *twin* of the one its documents read as.
+// Which documents a twin counts nothing in the database says, so none can be taken out of it (nor could it before): `twinsOf` finds the twin,
+// a read adds it up, and a document that leaves the group is refused with the way to build the aggregate anew (`leftByOlder`). So a twin never changes.
+
+/** What reading `field` gives once `value` was written to it. */
+export type StoredValue = (field: string, value: unknown) => unknown;
+
+const REPLACEMENT = "\ufffd";
+const mayHaveTwin = (x: unknown): x is string => typeof x === "string" && x.includes(REPLACEMENT);
+
+/**
+ * What keys of `table` begin with (the last one first): `head` and then values that read as `values` (of `fields`, the first ones of the key), but were
+ * written with half a surrogate pair. A key has such a half as ED A0 80 .. ED BF BF, where that of `values` has U+FFFD (EF BF BD, once or three times).
+ * So at each U+FFFD a twin goes one of two ways, and all else in it is as in `values`. Each statement takes the next key before; where that key leaves
+ * the ways, the next one asks for the last key that may be a twin before it. So keys that share a half and then differ (another text after it, another
+ * value of a later field) are passed over at once, however many they are: two statements or so for each half that is there. Texts with U+FFFD itself
+ * that begin as `values` do cost one each. A statement walks the key once and copies it a few times, never once per U+FFFD: a text may be all of them.
+ */
+function twinsOf(exec: Exec, table: string, head: Uint8Array, fields: readonly string[], values: readonly unknown[], stored: StoredValue): Uint8Array[] {
+  if (!values.some(mayHaveTwin)) return [];
+  const own = concatBytes(head, encodeKey([...values]));
+  /** Where `own` has a U+FFFD that may have been a half, and where it goes on after that. */
+  const halves = new Map<number, number>();
+  let from = head.length;
+  values.forEach((x, n) => {
+    const end = from + encodeKey([x]).length;
+    const asRead = mayHaveTwin(x) ? stored(fields[n]!, "\ud800") : "";
+    if (mayHaveTwin(asRead)) {
+      const size = 3 * (asRead as string).length;
+      const isMark = (i: number) => own[i] === 0xef && own[i + 1] === 0xbf && own[i + 2] === 0xbd;
+      for (let i = from; i + size <= end; i++) {
+        let k = 0;
+        while (k < size && isMark(i + k)) k += 3;
+        if (k === size) halves.set(i, i + size);
+      }
+    }
+    from = end;
+  });
+  if (!halves.size) return [];
+  const upTo = (key: Uint8Array, i: number, ...next: number[]) => concatBytes(key.slice(0, i), Uint8Array.from(next));
+  // (The first one of the map. A text may have so many that they are no list of arguments, nor each worth a copy of the key.)
+  const lo = upTo(own, halves.keys().next().value!, 0xed, 0xa0);
+  const out: Uint8Array[] = [];
+  let hi: Uint8Array | null = own;
+  while (hi) {
+    const row: SqlRow | undefined = exec(`SELECT "key" FROM ${table} WHERE "key" >= ? AND "key" < ? ORDER BY "key" DESC LIMIT 1`, lo, hi)[0];
+    if (!row) break;
+    const near = asBytes(row.key);
+    // The last key before `near` that may be a twin is before the first `back` bytes of it: at the last U+FFFD so far, the half that comes before
+    // the one in `near`, or (`every`) all halves, where `near` has the U+FFFD itself.
+    let back = -1;
+    let every = false;
+    let i = 0;
+    let j = 0;
+    for (; j < own.length; i++, j++) {
+      const after = halves.get(j);
+      if (after !== undefined && near[i] === 0xed && near[i + 1]! >= 0xa0) {
+        back = i + 3;
+        every = false;
+        i += 2;
+        j = after - 1;
+        continue;
+      }
+      if (after !== undefined && near[i]! > 0xed) {
+        back = i;
+        every = true;
+      }
+      if (near[i] !== own[j]) break;
+    }
+    // (A tag comes next or the end: with 0xFF the text goes on after a NUL.)
+    const found = j === own.length && near[i] !== 0xff;
+    if (found) out.push(near.slice(0, i));
+    // `near` is past every twin that begins as it does up to here: the last of them has the rest as in `values`.
+    if (!found && (j === own.length || near[i]! > own[j]!)) hi = concatBytes(near.slice(0, i), concatBytes(own.slice(j), Uint8Array.of(0xff)));
+    else hi = back < 0 ? null : every ? upTo(near, back, 0xee) : upTo(near, back);
+  }
+  return out;
+}
+
+const NO_BYTES = new Uint8Array(0);
+/**
+ * The repair that always works. (Without the aggregate and then with it does not: a shard that nothing woke in between finds the schema that it has, and
+ * `ember deploy` refuses to go back to a schema of before.) A component's table is `mail$items`, and only the component's author names its aggregates.
+ */
+function rebuild(table: string): string {
+  const component = table.split(TABLE_SEP).slice(0, -1).join("/");
+  return `Nothing was changed. Build the aggregate anew from the documents: ${component ? `it is part of the component "${component}", which needs a new version with another name for it` : "deploy the schema with another name for it"}`;
+}
+
+/** A document leaves a group that has no row. */
+const notCounted = (table: string, spec: AggregateSpec): EmberError =>
+  new EmberError("SchemaError", `aggregate ${table}.${spec.name}: this document cannot be changed or deleted, because the aggregate does not count it. ${rebuild(table)}`);
+
+/** What is refused where a group is counted under a text that no document is read with. */
+const leftByOlder = (table: string, spec: AggregateSpec, what: string): EmberError =>
+  new EmberError(
+    "SchemaError",
+    `aggregate ${table}.${spec.name}: ${what}: a version up to 0.13.5 counted a document with broken text (half a surrogate pair, as of an emoji cut in two) in ${spec.fields.join(" or ")} in a group of its own. ${rebuild(table)}`,
+  );
+
+/** `from`, another group's value, into `into`. */
+function addValue(spec: AggregateSpec, into: AggregateValue, from: AggregateValue): void {
+  into.count += from.count;
+  for (const f of spec.config.sum) addSum(f, into, from.sum[f], 1);
+  for (const [k, sign] of [["min", -1], ["max", 1]] as const) {
+    for (const f of spec.config[k]) {
+      const x = from[k][f];
+      if (x !== null && x !== undefined && (into[k][f] === null || compareValues(x, into[k][f]) * sign > 0)) into[k][f] = x;
+    }
+  }
+}
+
 /** What maintaining one aggregate needs, worked out once per spec (not per document change). */
 type Plan = {
   name: string;
@@ -176,6 +291,7 @@ export class AggregateMaintainer {
     private readonly table: string,
     private readonly document: ObjectShape,
     private readonly onChange?: (spec: AggregateSpec, key: Uint8Array, before: AggregateValue | null, after: AggregateValue | null) => void,
+    private readonly stored: StoredValue = (_, x) => x,
   ) {}
 
   private plans = new Map<AggregateSpec, Plan>();
@@ -204,8 +320,11 @@ export class AggregateMaintainer {
     // A patch that leaves the group (same primitives: same key bytes) and the contributed values alone: nothing to
     // encode, read or write. Non-primitive group values go through the key comparison below.
     if (before && after && spec.fields.every((f) => Object.is(fieldOf(before, f), fieldOf(after, f))) && sameContribution(plan, before, after)) return;
-    const kb = before && encodeKey(spec.fields.map((f) => fieldOf(before, f)));
-    const ka = after && encodeKey(spec.fields.map((f) => fieldOf(after, f)));
+    const gb = before && spec.fields.map((f) => fieldOf(before, f));
+    const ga = after && spec.fields.map((f) => fieldOf(after, f));
+    const kb = gb && encodeKey(gb);
+    const ka = ga && encodeKey(ga);
+    if (gb && twinsOf(this.exec, q(plan.name), NO_BYTES, spec.fields, gb, this.stored).length) throw leftByOlder(this.table, spec, "this document cannot be changed or deleted");
     if (kb && ka && compareBytes(kb, ka) === 0) {
       if (sameContribution(plan, before!, after!)) return;
       // Same group, other values: one read, the deltas, one write (not a remove and an add of the whole document).
@@ -329,10 +448,12 @@ export class AggregateMaintainer {
         return;
       }
       const gone = this.exec(`DELETE FROM ${q(name)} WHERE "key" = ? RETURNING "count"`, key)[0];
-      this.onChange?.(spec, key, gone ? countOnlyValue(Number(gone.count)) : null, null);
+      if (!gone) throw notCounted(this.table, spec);
+      this.onChange?.(spec, key, countOnlyValue(Number(gone.count)), null);
       return;
     }
     const cur = this.read(spec, key);
+    if (!cur && sign < 0) throw notCounted(this.table, spec);
     const next: AggregateValue = cur ? structuredCloneValue(cur) : emptyAggregate(spec, plan.int64Sums);
     next.count += sign;
     addSums(spec.config.sum, next, doc, sign);
@@ -366,6 +487,14 @@ export class AggregateMaintainer {
     if (out === "none" && x === 0) {
       x = Object.is(x, -0) ? 0 : -0;
       out = takeOut(concatBytes(prefix, encodeKey([x])));
+    }
+    // The same of a text written with half a surrogate pair (`twinsOf`).
+    if (out === "none" && mayHaveTwin(x)) {
+      const twin = twinsOf(this.exec, mmTable, prefix, [f], [x], this.stored)[0];
+      if (twin) {
+        x = decodeKey(twin.slice(prefix.length))[0];
+        out = takeOut(twin);
+      }
     }
     if (out === "copies left" || !seek) return;
     const first = (dir: "ASC" | "DESC"): unknown => {
@@ -405,12 +534,13 @@ const encodeV = (v: AggregateValue): string => encodeJson({ sum: v.sum, min: v.m
 
 /** A document's sums of `fields` in or out of `next` (in place). */
 function addSums(fields: readonly string[], next: AggregateValue, doc: Doc, sign: 1 | -1): void {
-  for (const f of fields) {
-    const x = fieldOf(doc, f);
-    const s = next.sum[f] ?? 0;
-    if (typeof x === "bigint") next.sum[f] = typeof s === "bigint" ? s + BigInt(sign) * x : Number(s) + sign * Number(x);
-    else if (typeof x === "number") next.sum[f] = typeof s === "bigint" && Number.isInteger(x) ? s + BigInt(sign * x) : Number(s) + sign * x;
-  }
+  for (const f of fields) addSum(f, next, fieldOf(doc, f), sign);
+}
+
+function addSum(f: string, next: AggregateValue, x: unknown, sign: 1 | -1): void {
+  const s = next.sum[f] ?? 0;
+  if (typeof x === "bigint") next.sum[f] = typeof s === "bigint" ? s + BigInt(sign) * x : Number(s) + sign * Number(x);
+  else if (typeof x === "number") next.sum[f] = typeof s === "bigint" && Number.isInteger(x) ? s + BigInt(sign * x) : Number(s) + sign * x;
 }
 
 /** Fields with a min/max multiset (index = field number in the mm key). */
@@ -451,6 +581,7 @@ export interface AggregateReadEnv {
   table: string;
   spec: AggregateSpec;
   document: ObjectShape;
+  stored: StoredValue;
 }
 
 type RangeOp = { op: "eq" | "gt" | "gte" | "lt" | "lte"; field: string; value: unknown };
@@ -463,10 +594,15 @@ export function aggregateReader(env: AggregateReadEnv) {
   const record = (lo: Uint8Array, hi: Uint8Array) => readSet?.push({ table: pseudo, index: AGGREGATE_INDEX, lo, hi, kind: "db" });
   return {
     get(group: unknown[]): AggregateValue {
-      const key = encodeKey(checkGroup(spec, table, group));
+      const values = checkGroup(spec, table, group).map((x, i) => env.stored(spec.fields[i]!, x));
+      const key = encodeKey(values);
       record(key, concatBytes(key, Uint8Array.of(0)));
-      const row = exec(`SELECT "count", "v" FROM ${q(pseudo)} WHERE "key" = ?`, key)[0];
-      return row ? decodeRow(row) : emptyAggregate(spec, int64);
+      const read = (k: Uint8Array) => exec(`SELECT "count", "v" FROM ${q(pseudo)} WHERE "key" = ?`, k)[0];
+      const row = read(key);
+      const value = row ? decodeRow(row) : emptyAggregate(spec, int64);
+      // (No write changes a twin: the group's own key is all that has to be recorded.)
+      for (const twin of twinsOf(exec, q(pseudo), NO_BYTES, spec.fields, values, env.stored)) addValue(spec, value, decodeRow(read(twin)!));
+      return value;
     },
     range(build?: (q: any) => unknown, opts: AggregateRangeOptions = {}): AggregateRow[] {
       const ops: RangeOp[] = [];
@@ -500,19 +636,25 @@ export function aggregateReader(env: AggregateReadEnv) {
       const limit = opts.limit ?? Infinity;
       if (limit !== Infinity && (!Number.isInteger(limit) || limit < 0)) throw new EmberError("QueryError", "range(): limit must be a non-negative integer");
       const asc = (opts.order ?? "asc") === "asc";
-      const { lo, hi } = rangeFor(eqs, lower, upper);
-      const rows =
-        limit === 0
-          ? []
-          : exec(
-              `SELECT "key", "count", "v" FROM ${q(pseudo)} WHERE "key" >= ? AND "key" < ? ORDER BY "key" ${asc ? "ASC" : "DESC"}${limit === Infinity ? "" : " LIMIT ?"}`,
-              ...(limit === Infinity ? [lo, hi] : [lo, hi, limit]),
-            );
-      // Stopped at the limit: only up to the last group read is covered (like take(n)).
+      const asRead = eqs.map((x, n) => env.stored(spec.fields[n]!, x));
+      const { lo, hi } = rangeFor(asRead, lower, upper);
+      // Groups that an older version made for these texts are listed too, each as it is: all of them come before the others.
+      const older = limit === 0 ? [] : twinsOf(exec, q(pseudo), NO_BYTES, spec.fields, asRead, env.stored).map((k) => rangeFor(decodeKey(k), lower, upper));
+      const rows: SqlRow[] = [];
+      for (const x of asc ? [...older.reverse(), { lo, hi }] : [{ lo, hi }, ...older]) {
+        if (rows.length >= limit) break;
+        rows.push(
+          ...exec(
+            `SELECT "key", "count", "v" FROM ${q(pseudo)} WHERE "key" >= ? AND "key" < ? ORDER BY "key" ${asc ? "ASC" : "DESC"}${limit === Infinity ? "" : " LIMIT ?"}`,
+            ...(limit === Infinity ? [x.lo, x.hi] : [x.lo, x.hi, limit - rows.length]),
+          ),
+        );
+      }
+      // Stopped at the limit: only up to the last group read is covered (like take(n)). (No write changes a group of an older version.)
       let rlo = lo;
       let rhi = hi;
       if (limit === 0) asc ? (rhi = lo) : (rlo = hi);
-      else if (rows.length === limit) {
+      else if (rows.length === limit && !older.length) {
         const last = asBytes(rows[rows.length - 1]!.key);
         asc ? (rhi = concatBytes(last, Uint8Array.of(0))) : (rlo = last);
       }

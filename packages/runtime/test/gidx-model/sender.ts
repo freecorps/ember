@@ -105,6 +105,41 @@ check(
   }),
   61,
 );
+/**
+ * #864: a commit each second to buckets that are well, `hung` buckets whose calls end after `hold` ms, and one lost call to yet another bucket that is
+ * well, at each second of 90. How long that commit's key took: how many took over 3 s, the mean and the longest.
+ */
+const LOST = 200;
+const lostCall = async (hung: number, hold: number): Promise<[over: number, mean: number, longest: number]> => {
+  const took: number[] = [];
+  for (const at of range(90, 1)) {
+    took.push(await world({ connections: 6, does: (b, n) => (b < hung ? { ms: hold, what: "lose" } : b === LOST && n === 1 ? HANG : WELL) }, async (w) => {
+      if (hung) w.commit(...range(hung));
+      for (let i = 0; i < at + 60 && !w.took(LOST).length; i++) {
+        await w.until(1000 * i + 500);
+        w.commit(100 + (i % 20));
+        if (i + 1 !== at) continue;
+        await w.until(1000 * at);
+        w.commit(LOST);
+      }
+      await w.until(w.now() + 1000);
+      return w.took(LOST)[0] ?? Infinity;
+    }));
+  }
+  return [took.filter((t) => t > 3000).length, s(took.reduce((x, y) => x + y, 0) / took.length), s(Math.max(...took))];
+};
+// Most of them wait for the end of a run whose last 10 s began (routing.md §3.3 has the table). The limits have some air above that.
+const LOST_CALL: Array<[hung: number, hold: number, now: number[]]> = [
+  [0, 0, [0, 2.96, 2.96]], [1, 10_000, [0, 2.96, 2.96]], [1, 16_000, [0, 2.96, 2.96]], [2, 10_000, [7, 3.2, 9.06]], [3, 10_000, [44, 5.01, 12.06]], [4, 10_000, [49, 5.4, 18.12]],
+  [2, 16_000, [23, 3.95, 15.06]], [3, 16_000, [50, 5.51, 15.36]], [4, 16_000, [69, 8.4, 20.06]],
+];
+for (const [hung, hold, now] of LOST_CALL) {
+  const got = await lostCall(hung, hold);
+  // With one that hangs at most, 2.96 s is so near to 3 s that the count would say nothing: the longest does.
+  const air = hung > 1 ? [5, 0.5, 1.5] : [0, 0.14, 0.14];
+  for (const [i, of] of ["how many of 90 took over 3 s", "mean", "longest"].entries()) if (i || hung > 1) check(`one call lost at each second of 90, ${hung} hung for ${hold / 1000} s: ${of}`, got[i]!, s(1000 * (now[i]! + air[i]!)));
+}
+
 // A call may carry 1 MiB of keys. Its lane waits here for its next one, and the call itself, which has not settled, is needed no more.
 setFlagsFromString("--expose-gc");
 const gc = runInNewContext("gc") as () => void;

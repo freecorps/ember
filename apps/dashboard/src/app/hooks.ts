@@ -34,6 +34,17 @@ export function useApi<T>(path: string | null): Loaded<T> {
   return { data: current ? state.data : null, error: current ? state.error : null, loading: current ? state.loading : !!path, reload };
 }
 
+/**
+ * A search as it is typed: its last answer while the next one loads, so that the list does not empty (and Enter does not go
+ * nowhere) between two terms. The caller filters it by what is typed now. A failure, or another `scope`, has none.
+ */
+export function useSearch<T>(search: Loaded<T>, scope: string): T | null {
+  const last = useRef<{ data: T; scope: string } | null>(null);
+  if (search.data) last.current = { data: search.data, scope };
+  else if (!search.loading || last.current?.scope !== scope) last.current = null;
+  return last.current?.data ?? null;
+}
+
 // ------------------------------------------------------------------------------------------- route
 
 export interface Route {

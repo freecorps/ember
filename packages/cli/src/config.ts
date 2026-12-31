@@ -423,6 +423,37 @@ export function targetEnv(project: Project, env: string | undefined, command: st
 }
 
 /**
+ * The shell variable with the admin token of one environment: `EMBER_ADMIN_TOKEN__` + its name upper-cased, `-` as `_` (`preview-feat-x`:
+ * `EMBER_ADMIN_TOKEN__PREVIEW_FEAT_X`), as the dashboard names its token of a Worker (`adminTokenKey`). A name has no `_` and no capital of
+ * its own (`NAME`), so no two environments share a variable. Asked here, since a command with `--url` may look the name up nowhere else.
+ */
+export function adminTokenVar(env: string): string {
+  if (!NAME.test(env)) throw new ConfigError(`"${env}" is no name of an environment (${NAME}): no admin token is taken for it`);
+  return `EMBER_ADMIN_TOKEN__${env.toUpperCase().replaceAll("-", "_")}`;
+}
+
+/** The environment whose token goes to where a command asks: `--url` without `--env` names none, whichever one the command takes for the rest. */
+export const tokenEnv = (flags: { env?: string | undefined; url?: string | undefined }, env: { name: string }): string | undefined => (flags.url && !flags.env ? undefined : env.name);
+
+/**
+ * The admin token of a command: the one given (`--admin-token`), else the environment's own variable, else EMBER_ADMIN_TOKEN. `env`: the
+ * environment the command names or takes by itself; none when it acts on `ember dev` or on an address alone. A variable of the environment
+ * that is empty (a secret that CI does not have) is an error: the token of another environment must not go there in its place (#1076). One that no
+ * header can carry is refused here, since the error of `fetch` prints the whole token.
+ */
+export function adminTokenOf(env: string | null | undefined, given?: string): string | undefined {
+  const token = given ?? shellAdminToken(env);
+  if (token !== undefined && /[\r\n\0]/.test(token.trim())) throw new ConfigError("The admin token (--admin-token, EMBER_ADMIN_TOKEN or the environment's own variable) has a line break inside, which no request can carry");
+  return token;
+}
+
+function shellAdminToken(env: string | null | undefined): string | undefined {
+  const own = env ? process.env[adminTokenVar(env)] : undefined;
+  if (own === "") throw new ConfigError(`${adminTokenVar(env!)} is set and empty: give it the admin token of "${env}", or unset it to use EMBER_ADMIN_TOKEN`);
+  return own ?? process.env.EMBER_ADMIN_TOKEN;
+}
+
+/**
  * Ephemeral preview environments (`ember deploy --preview <branch>`): `preview-<slug>`, never declared in ember.json,
  * derived from `environments.preview` (vars, account, auth overrides but its `url`, limits, placement). Every resource
  * name derives from the environment (`ember-<project>-preview-<slug>`: the Worker, its Durable Objects, R2 bucket,

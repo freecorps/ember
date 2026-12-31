@@ -16,7 +16,7 @@ import { toJSONValue, v, validate, type GenericValidator, type Infer, type Objec
 import { EmberError, type FunctionErrorHandler } from "./errors.ts";
 import { isRuntimeFunction, runtimeFunctionError } from "./runtime-names.ts";
 import { checkLimits, type Limits } from "./limits.ts";
-import { idPrefix } from "./ids.ts";
+import { idPrefix, TABLE_SEP } from "./ids.ts";
 import {
   flattenFunctions,
   getFunctionName,
@@ -43,8 +43,7 @@ import { appOrigins, type AppOrigins, type OriginsInput } from "./origins.ts";
 import { checkProjections, type ProjectionDefinition } from "./projection.ts";
 import { checkDashboardShape, mountDashboard, prefixDashboard, resolveDashboard, type DashboardManifest, type DashboardSpec, type DashboardSpecInput } from "./dashboard.ts";
 
-/** Separator of physical table names: `<component>$<table>`. Never valid in an app table name. */
-export const TABLE_SEP = "$";
+export { TABLE_SEP };
 const NAME = /^[A-Za-z][A-Za-z0-9_]{0,39}$/;
 const QUEUE_NAME = /^[a-z][a-z0-9-]{0,19}$/;
 const BINDING_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
