@@ -677,6 +677,14 @@ describe("ember deploy (mocked Cloudflare API)", () => {
     });
   });
 
+  it("waitForShards names the shards that the environment does not have (#1156)", async () => {
+    const lines: string[] = [];
+    const main = { shard: "global:main", expectedVersion: "v", schemaVersion: "v", ready: true, staged: [], migrationError: null };
+    const answer = async () => Response.json({ ok: true, expectedVersion: "v", shards: [main], unknown: ["typo:x"] });
+    await waitForShards({ url: "https://x.workers.dev", adminToken: "t", expectedVersion: "v", shards: ["typo:x"], fetch: answer as unknown as typeof fetch, log: (l) => lines.push(l) });
+    expect(lines).toEqual(["  shards ready: global:main", "  not checked, the environment has no such shard: typo:x"]);
+  });
+
   it("waitForShards: admin disabled, wrong token and timeout are errors", async () => {
     const reply = (status: number, body: unknown) => (async () => new Response(JSON.stringify(body), { status })) as unknown as typeof fetch;
     const base = { url: "https://x.workers.dev", adminToken: "t", expectedVersion: "v", sleep: async () => {}, log: () => {} };

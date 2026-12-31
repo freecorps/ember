@@ -21,7 +21,7 @@ export interface ShardStatus {
   version: number;
   databaseSize: number;
 }
-type StatusResponse = { ok: true; expectedVersion: string; codeVersion?: string; shards: ShardStatus[] };
+type StatusResponse = { ok: true; expectedVersion: string; codeVersion?: string; shards: ShardStatus[]; /** Names that it did not open: no such shard, of a kind that the app does not declare (admin level 54). */ unknown?: string[] };
 
 export class MigrationRefusedError extends Error {
   override readonly name = "MigrationRefusedError";
@@ -117,6 +117,7 @@ export async function waitForShards(o: WaitOptions): Promise<ShardStatus[]> {
         if (refused.length) throw new MigrationRefusedError(refused);
         if (!behind.size && body.shards.every((s) => s.ready) && left() > 0) {
           log(`  shards ready: ${body.shards.map((s) => s.shard).join(", ")}`);
+          if (body.unknown?.length) log(`  not checked, the environment has no such shard: ${body.unknown.join(", ")}`);
           return body.shards;
         }
         line = lastShards = body.shards.map(say).join("; ");
