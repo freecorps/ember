@@ -617,10 +617,12 @@ export class Races {
   /** The same of a call of `f`, but for what only names an object: `out`, of `hashInto(chunk, i, out)`, is read and changed in there. */
   private argsAtOnce(c: ts.CallExpression, f: FnNode): Does {
     const out = does();
-    const params = paramsOf(f);
+    const spread = c.arguments.findIndex(ts.isSpreadElement);
     for (const [i, x] of c.arguments.entries()) {
-      const p = c.arguments.slice(0, i + 1).some(ts.isSpreadElement) ? undefined : params[i];
-      if (!this.isNaming(x) || (p && !p.dotDotDotToken && this.takesOut(p.name, x))) this.put(x, out);
+      // (After a spread, any parameter from there on may have it. `...[{ n }, st]` is not followed: it counts as read.)
+      const isAfter = spread >= 0 && spread <= i;
+      const isTaken = paramsOf(f).some((p, k) => (p.dotDotDotToken ? !ts.isIdentifier(p.name) && (isAfter || k <= i) : (isAfter ? k >= spread : k === i) && this.takesOut(p.name, x)));
+      if (isTaken || !this.isNaming(x)) this.put(x, out);
     }
     return out;
   }

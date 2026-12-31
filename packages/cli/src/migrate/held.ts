@@ -2013,8 +2013,10 @@ export class Held {
       return (
         ts.isCallExpression(x) &&
         (this.callees(x.expression) ?? []).some((f) => !isAsync(f) && x.arguments.some((e, i) => {
-          const d = paramsOf(f)[i];
-          return !!d && ts.isIdentifier(d.name) && this.isSaidToBe(e) && !a.refsOf(d).some((r) => testOf(r)) && a.refsOf(d).some((r) => isMemberOf(outer(r)));
+          // (After a spread, any parameter from there on may have it.)
+          const spread = x.arguments.slice(0, i).findIndex(ts.isSpreadElement);
+          const isRead = (d: ts.ParameterDeclaration): boolean => ts.isIdentifier(d.name) && !a.refsOf(d).some((r) => testOf(r)) && a.refsOf(d).some((r) => isMemberOf(outer(r)));
+          return this.isSaidToBe(e) && (spread < 0 ? paramsOf(f).slice(i, i + 1) : paramsOf(f).slice(spread)).some(isRead);
         }))
       );
     }
