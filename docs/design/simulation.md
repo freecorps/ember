@@ -29,6 +29,7 @@ events on the same commit, so a failure in CI is run again on a laptop with its 
 | `scenario.ts` | One seed: who does what, what breaks, then calm, then the last read and the check |
 | `checker.ts` | §4 |
 | `ranges.ts` | Linear token lookup and per-object receipts for a cold call, five warm calls and a stale route (§6) |
+| `range-sql.ts` | SQL refusal in a mutation, a result getter or a batch with a conditional branch (§6) |
 | `build.ts`, `faults.ts` | The bundles from the sources, with a planted bug when one is asked for (§5) |
 | `run.ts` | Seeds over all cores |
 
@@ -108,6 +109,9 @@ time (a text that must be there exactly once, so a fault that no longer fits fai
 
 | Fault | What is broken |
 |---|---|
+| `caught-sql` | A caught SQL refusal lets a range commit both writes (seed 0) |
+| `deferred-sql` | A getter catches a refusal during answer encoding after the last check (seed 48) |
+| `replay-sql` | A batch retries a refused item with a fresh random stream and skips SQL (seed 96) |
 | `child-token` | A child encodes the wrong low bit of its assigned token (seed 0) |
 | `root-outside` | A new root accepts a candidate outside the request's owner (seed 1) |
 | `skip-owner` | The handler runs without checking the receiving object's binding (seed 0) |
@@ -145,6 +149,14 @@ with that independent token and reuses the id when the same token is probed agai
 checks the mutation home and the first acceptable id against a seeded reference stream. One seed in eight has
 one candidate left, the others have 64. The budgets are specific to the probe. A production turn budget
 and the cost on skewed maps still need measurement.
+
+Every sixteenth seed also runs a mutation on a separate range engine and simulated disk
+(`range-sql.ts`). Seeds 0, 16 and 32 try `ctx.db.sql`, `ctx.sql.exec` and `ctx.sql.transaction`
+respectively. Each group of three probes repeats those operations in one of three settings. First the
+handler catches the exception between writes, then a result getter catches it, then a conditional batch
+item catches it on a random branch that a second attempt would skip. The last case also checks that the
+sibling item succeeds. The host checks the operation, `SplitSql` and zero committed rows directly on disk.
+This probe covers engine refusal independently of the public routing path.
 
 The seven calls are counted separately from the application's history. They exercise the internal dispatch
 and admission path with synthetic metadata. They do not cover a production RPC, publication during a call,

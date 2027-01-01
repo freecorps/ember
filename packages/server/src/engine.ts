@@ -69,6 +69,7 @@ import { gidxKeyOf } from "./gidx.ts";
 import { PROJECTION_VALUE_BYTES, type ProjectionCtx, type ProjectionDefinition } from "./projection.ts";
 import { QueryImpl, rowBytes, sqlPluginQuery, sqlScan, sqlValueBytes, type QueryEnv, type QueryProfile, type TableRuntime } from "./query.ts";
 import type { AnyDataModel, PrivateSql, SchemaDefinition, SchemaManifest } from "./schema.ts";
+import { RANGE_ENGINE, RangeSql } from "./range-sql.ts";
 import { makeSqlReader, SqlCache } from "./sqlQuery.ts";
 import { pushFilter, type PushedFilter } from "./pushdown.ts";
 import type { AuthCtx, Doc, FilterExpr, Identity, Job, ReadSet, ReadSetEntry, RowChange } from "./types.ts";
@@ -840,6 +841,7 @@ const WINDOW_SQL = [...WINDOW_METAS.map(() => `SELECT "key", "value" FROM "_embe
 class EngineImpl implements Engine {
   readonly manifest: SchemaManifest;
   private readonly replicaKinds: Readonly<Record<string, string>>;
+  private readonly rangeEngine: boolean;
   private readonly privateSql: PrivateSql | undefined;
   private readonly kinds: ReadonlyMap<string, IndexKind>;
   private readonly driver: SqlDriver;
@@ -926,10 +928,12 @@ class EngineImpl implements Engine {
   readonly importer: Importer;
   readonly cold: ColdStore;
 
-  constructor(o: CreateEngineOptions) {
+  constructor(o: CreateEngineOptions & { [RANGE_ENGINE]?: true }) {
     this.manifest = o.schema.manifest;
     this.replicaKinds = o.schema.replicaKinds ?? {};
-    this.privateSql = o.schema.privateSql;
+    this.rangeEngine = o[RANGE_ENGINE] === true;
+    // Private ledgers belong to the logical shard. Never create a copy on a physical range.
+    this.privateSql = this.rangeEngine ? undefined : o.schema.privateSql;
     this.kinds = o.schema.indexKinds;
     this.driver = o.driver;
     this.textTruncates = o.driver.truncatesTextAtNul === true;
@@ -1453,7 +1457,7 @@ class EngineImpl implements Engine {
    * One transaction's counters, shared by the nested calls it makes (they spend the outer call's budget). `of`: a
    * second budget of the same transaction (`MutationState.appTx`), which shares its documents and bodies.
    */
-  private tx(readSet: ReadSet | null, limits: Limits = this.limits, of?: { rows: Map<string, SqlRow> | undefined; blobs: BlobTx }) {
+  private tx(readSet: ReadSet | null, limits: Limits = this.limits, of?: { rows: Map<string, SqlRow> | undefined; blobs: BlobTx; rangeSql: RangeSql | undefined }) {
     const { driver } = this;
     const usage = newUsage(limits);
     const exec = (sql: string, ...params: SqlValue[]): SqlRow[] => {
@@ -1491,7 +1495,8 @@ class EngineImpl implements Engine {
     const meta: QueryMeta = { getTransactionMetrics: () => transactionMetrics(usage) };
     // `ended`: the top-level function's name, once it is over. Shared by every ctx of the transaction (nested calls, triggers):
     // they are synchronous too, so none of them runs late while it is still open.
-    const tx = { exec, execRaw, docs, readSet, rows, usage, limits, meta, ended: null as string | null, cold: undefined as ColdRun | undefined, unwatched: false, writesRetained: false, shardOnly: false, numbers: undefined as Set<number> | undefined, blobs: of ? of.blobs : newBlobTx() };
+    const rangeSql = of ? of.rangeSql : this.rangeEngine ? new RangeSql() : undefined;
+    const tx = { exec, execRaw, docs, readSet, rows, usage, limits, meta, rangeSql, ended: null as string | null, cold: undefined as ColdRun | undefined, unwatched: false, writesRetained: false, shardOnly: false, numbers: undefined as Set<number> | undefined, blobs: of ? of.blobs : newBlobTx() };
     return tx;
   }
 
@@ -1701,7 +1706,7 @@ class EngineImpl implements Engine {
         return readReplicaStatus(tx.exec, t.manifest.replica?.source ?? REPLICATED_SOURCE);
       },
       // Read-only SQL; reactivity is table-level: the full key range of every table it references.
-      sql: makeSqlReader(
+      sql: tx.rangeSql?.reader ?? makeSqlReader(
         (c) => {
           alive(tx);
           if (profile) profile.sql++;
@@ -2676,7 +2681,8 @@ class EngineImpl implements Engine {
     const cold = opts?.cold && (tx.cold = new ColdRun(opts.cold));
     const phase = opts?.phase;
     if (phase && !gated(fn)) throw new EmberError("InvalidFunction", `${fnName} has no authorize`);
-    const memo = opts?.asGiven ? undefined : opts?.nested; // (what it holds no longer says that nothing was returned)
+    // A memo has no placement stamp. An answer from an unsplit call must not bypass range admission.
+    const memo = this.rangeEngine || opts?.asGiven ? undefined : opts?.nested; // (what it holds no longer says that nothing was returned)
     let value: unknown;
     try {
       // (A copy: the caller runs a subscription again with these, and they are the memo's key below.)
@@ -2685,7 +2691,9 @@ class EngineImpl implements Engine {
       throw cold?.miss ?? e;
     } finally {
       tx.ended = fnName;
+      tx.rangeSql?.check();
     }
+    if (tx.rangeSql) value = tx.rangeSql.answer(fnName, value);
     // Whatever the handler made of it without the rows it asked for.
     if (cold?.miss) throw cold.miss;
     // A run that did not read the identity serves the nested calls of the runs after it (the same list for everyone).
@@ -2707,6 +2715,9 @@ class EngineImpl implements Engine {
     try {
       const { db } = this.reader(tx, touched);
       value = deterministicSection("projection", p.name, () => p.map({ db } as unknown as ProjectionCtx));
+    } catch (e) {
+      tx.rangeSql?.check();
+      throw e;
     } finally {
       tx.ended = name;
     }
@@ -2714,6 +2725,7 @@ class EngineImpl implements Engine {
       Promise.resolve(value).catch(() => {});
       throw new EmberError("AsyncHandler", `${name}: map returned a Promise: it must be synchronous`);
     }
+    if (tx.rangeSql) value = tx.rangeSql.answer(name, value);
     // An aggregate is read from tables of its own, which change with its table's commits.
     const named = new Set(p.manifest.from.flatMap((t) => [t, ...(this.table(t).aggregates ?? []).map((a) => aggregateTable(t, a.name))]));
     for (const t of touched) if (!named.has(t)) throw new EmberError("InvalidFunction", `${name}: map read ${t}, which from does not name: its changes would not make the row due`);
@@ -2894,10 +2906,15 @@ class EngineImpl implements Engine {
     try {
       const value = answerOf(await deterministicSection("mutation", fnName, () => fn.handler(c, args)));
       deterministicSection("mutation", fnName, () => this.flushTxn(st));
+      if (st.tx.rangeSql) {
+        st.tx.ended = fnName;
+        return this.mutationResult(st, st.tx.rangeSql.answer(fnName, value));
+      }
       return this.mutationResult(st, value);
     } finally {
       st.txn.close();
       st.tx.ended = fnName;
+      st.tx.rangeSql?.check();
     }
   }
 
@@ -2907,7 +2924,9 @@ class EngineImpl implements Engine {
       // Most batches have no failing item: run them all under one savepoint, not one each (map #6). If one fails,
       // that savepoint undoes the whole batch and it runs again with a savepoint per item, so a failing item is
       // undone alone exactly as before (the first pass leaves nothing behind: its writes and results are dropped).
-      if (items.length > 1 && !opts.savepointEach && !opts.afterEach) {
+      // Range calls get one attempt per item. A new random stream or time on replay
+      // could skip a conditional SQL call that already invalidated the item.
+      if (!this.rangeEngine && items.length > 1 && !opts.savepointEach && !opts.afterEach) {
         const whole = this.batchWhole(items, opts);
         if (whole) return whole;
       }
@@ -2917,6 +2936,7 @@ class EngineImpl implements Engine {
 
   commitMutationBatch<T>(items: MutationBatchItem[], commit: (results: MutationBatchResult[]) => T, opts: MutationBatchLimit & MutationAnswer = {}): T {
     this.ensureMigrated();
+    if (this.rangeEngine && items.length > 1) return this.transaction(() => commit(this.batchEach(items, opts)));
     try {
       // The common case: every item and the commit in the one transaction, no savepoint (no journal either).
       return this.transaction(() => commit(this.batchPass(items, opts)));
@@ -3049,7 +3069,8 @@ class EngineImpl implements Engine {
     this.mutating = true;
     try {
       value = deterministicSection("mutation", fnName, () => this.mutateIn(fnName, fn, args, st));
-      late = lateCtx?.() === true;
+      // The test harness can keep an unsplit ctx alive. A range's admission ends with the turn.
+      late = !this.rangeEngine && lateCtx?.() === true;
     } finally {
       this.mutating = false;
       const u = st.tx.usage;
@@ -3061,7 +3082,9 @@ class EngineImpl implements Engine {
         st.tx.ended = fnName;
         if (st.appTx) st.appTx.ended = fnName;
       }
+      st.tx.rangeSql?.check();
     }
+    if (st.tx.rangeSql) value = st.tx.rangeSql.answer(fnName, value);
     const result = this.mutationResult(st, value);
     if (!late) return result;
     // (`result` has those so far.)
@@ -3446,6 +3469,7 @@ class EngineImpl implements Engine {
 
   /** `ctx.sql`: the app's private tables, in this transaction (`SchemaOptions.privateSql`). */
   private privateSqlCtx(st: MutationState): PrivateSqlCtx {
+    if (st.tx.rangeSql) return st.tx.rangeSql.privateSql;
     // Without private tables both calls refuse, whatever the state: one object for every call.
     if (!this.privateSql) return NO_PRIVATE_SQL;
     const { tx } = st;

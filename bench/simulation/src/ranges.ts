@@ -12,6 +12,7 @@ type Send = (name: string, route: RangeRoute, input: string) => Promise<Reply>;
 
 // Only the bundle sees Worker types (entry-runtime.ts).
 export interface RangeRuntime {
+  checkRangeSql: typeof import("./range-sql.ts").checkRangeSql;
   rangeIds: typeof RangeIds;
   RangeRouter: new (load: (name: string, shard: string) => Promise<RangeMap>, now: () => number) => {
     call(shard: string, token: number, input: string, send: Send): Promise<Reply>;
@@ -172,6 +173,25 @@ export async function checkRanges(world: World, rt: RangeRuntime): Promise<strin
         rt.rangeIds.initialLocator(root.id, "root") !== root.token))) throw new Error("wrong root candidate");
     world.note(`range root ${JSON.stringify({ home, root, draws, budget })}`);
     world.count(root ? "root placed" : "root budget exhausted");
+    // Keep the engine probe separate from the directory and the application history.
+    if (world.seed % 16 === 0) {
+      const disk = new Disk();
+      try {
+        const db = new rt.DoSqlDriver({ sql: disk, transactionSync: disk.transactionSync.bind(disk) });
+        const op = ["ctx.db.sql", "ctx.sql.exec", "ctx.sql.transaction"][(world.seed / 16) % 3]!;
+        const mode = (["direct", "getter", "batch"] as const)[Math.floor(world.seed / 48) % 3]!;
+        const refusal = rt.checkRangeSql(db, op, mode);
+        disk.flush();
+        const rows = disk.exec("SELECT count(*) AS n FROM marks").one().n;
+        world.note(`range SQL ${op} ${mode} ${JSON.stringify(refusal)} rows=${rows}`);
+        if (rows !== 0) throw new Error("caught SQL committed rows in " + mode);
+        if (refusal?.code !== "SplitSql" || refusal.operation !== op) throw new Error("wrong range SQL refusal");
+        world.count("range SQL " + op);
+        world.count("range SQL " + mode);
+      } finally {
+        disk.close();
+      }
+    }
     publish(before, 1);
     if (objects.size !== 5) throw new Error("range object names collided");
     for (const e of before) await call(r.pick([e.lo, e.hi - 1, e.lo + r.int(e.hi - e.lo)]), before, e === before[0] ? "cold" : "warm");

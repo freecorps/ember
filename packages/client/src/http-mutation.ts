@@ -34,7 +34,7 @@ export const NOTHING_WRITTEN: Readonly<Record<number, string>> = {
     "bad_request bad_shard unauthenticated Error " +
     "Unauthenticated WrongShard FunctionNotFound InvalidFunction AsyncHandler ValidationError NotFound ParentNotFound ChildrenExist RetainedRowImmutable ArchivedDocument ArchiveTooWide DocumentExists DocumentTooLarge BlobTooLarge BlobRefUnknown E2eeBodyConflict BlobBacklogFull " +
     "TooManyReads TooManyDocumentsRead TooManyBytesRead TooManyWrites TooManyBytesWritten LimitExceeded QueryError InvalidCursor " +
-    "IndexNotReady PrivateSql ReadOnlyTable FileNotFound FileInUse EnvNotPublic TokenSecretMissing TriggerLoop InvalidTxnState " +
+    "IndexNotReady PrivateSql SplitSql ReadOnlyTable FileNotFound FileInUse EnvNotPublic TokenSecretMissing TriggerLoop InvalidTxnState " +
     "TxnStateFlushed TxnStateRolledBack CommandNotRoutable CommandKeyReused ResultNotEncodable SchemaError Unavailable " +
     // A shard that runs nothing until it is migrated, or its runtime is newer.
     "MigrationRefused MigrationFailed StorageFormatTooNew RuntimeSchemaTooNew TransactionGuardOff",

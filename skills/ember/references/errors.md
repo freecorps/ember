@@ -22,6 +22,7 @@ Search this page for the code or a part of the message. `X` stands for a functio
 | Code: message | Cause | Fix |
 |---|---|---|
 | No error, and a list is empty | A query with no `shard:` read `global:main` | Declare `shard:` |
+| `SplitSql` | A split shard cannot run raw SQL, even in a nested call | Use document reads and indexes. Keep private SQL ledgers on an unsplit shard. Catching the error cannot save the mutation. |
 | `WrongShard: T is in "org" shards (.shard("org", "orgId")), and this is global:main` | A mutation with no `shard:` writes a tenant's table | Declare `shard:` on the mutation |
 | `WrongShard: X runs in "org" shards, not in global:main` | An action or `ember run` called it without a shard | ``ctx.onShard(`org:${id}`).runMutation(ref, args)``, or `--shard org:acme` |
 | `bad_shard: no shard "messages:send": the app declares no shard kind "messages", and the shard catalog does not list it` | A command named a shard with a typo, or with a function's name | Write `<kind>:<key>` with a kind of `defineShard`; `npx ember shards ls` lists them. `--unlisted` opens it all the same, and creates it if there is none: only for a shard that the user knows to exist (its kind was removed from the schema) |

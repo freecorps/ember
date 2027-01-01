@@ -46,6 +46,7 @@ const CODES: Record<EmberErrorCode, "nothing" | "may have written" | "not a muta
   DirectorySecretMissing: "not a mutation's",
   OfflineUnsupported: "not a mutation's",
   PrivateSql: "nothing",
+  SplitSql: "nothing",
   Unauthenticated: "nothing",
   WrongShard: "nothing",
   ResultNotEncodable: "nothing",
@@ -83,6 +84,6 @@ it("a 400 says that nothing was written with exactly these codes", () => {
 it("no code, a name of every object's, another status: unknown", () => {
   for (const [status, error] of [
     [400, undefined], [400, {}], [400, { code: "" }], [400, { code: "constructor" }], [400, { code: "ValidationError NotFound" }],
-    [500, { code: "ValidationError" }], [404, { code: "not_found" }], [200, { code: "ValidationError" }], [503, { code: "unavailable" }],
+    [500, { code: "SplitSql" }], [500, { code: "ValidationError" }], [404, { code: "not_found" }], [200, { code: "ValidationError" }], [503, { code: "unavailable" }],
   ] as const) expect([status, error, httpOutcome(status, error)]).toEqual([status, error, "unknown"]);
 });
