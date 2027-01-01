@@ -5,9 +5,16 @@ import { FAULTS } from "../src/faults.ts";
 import { programsOf, simulate, unhandled, type Outcome, type Programs } from "../src/scenario.ts";
 
 let programs: Programs;
+let earlyAck: Programs;
 beforeAll(async () => {
   process.on("unhandledRejection", unhandled);
   programs = programsOf(await buildCode());
+  // Keep the counterexample live. A change of scenario can otherwise turn the same seed into a passing but unrelated run.
+  earlyAck = programsOf(await buildCode([{
+    file: "client/src/client.ts",
+    was: "conn.ack && !outstanding ? conn.gen : undefined",
+    is: "conn.ack && !p.restored ? conn.gen : undefined",
+  }]));
 });
 
 afterAll(() => { process.off("unhandledRejection", unhandled); });
@@ -55,9 +62,10 @@ test("seed 44 accepts a job published while an earlier read is returning", async
   expect((await simulate(44, programs)).violation).toBeNull();
 });
 
-test.each([8450547, 8647087, 8713529, 8805349])("seed %i keeps the outcome until old frames arrive (#1210)", async (seed) => {
+test.each([8277082, 8450547, 8647087, 8713529, 8805349])("seed %i keeps the outcome until old frames arrive (#1210)", async (seed) => {
   const result = await simulate(seed, programs);
   expect(result.counts["frame after its client left"]).toBeGreaterThan(0);
+  expect((await simulate(seed, earlyAck)).violation).toMatch(/ran twice/);
   expect(result.violation).toBeNull();
 });
 
