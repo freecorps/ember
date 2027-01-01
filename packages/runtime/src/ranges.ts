@@ -1,6 +1,6 @@
 // #225, docs/design/ranges.md. Internal only. Admission to the logical shard and the split kind
 // precedes this layer. No traffic until creation, placement, dedup and the upgrade checks are wired.
-import { admitsRange, RangeCache, RangeTable, wellFormed, type RangeBinding, type RangeMap, type RangeRoute } from "@freecorps/ember-server";
+import { admitsRange, EmberError, RangeCache, RangeTable, wellFormed, type RangeBinding, type RangeMap, type RangeRoute } from "@freecorps/ember-server";
 import { isValidShardName } from "./shard-name.ts";
 import type { DoSqlDriver } from "./sql-driver.ts";
 
@@ -19,12 +19,24 @@ export function rangeOwnerName({ shard, generation, owner }: Pick<RangeRoute, "s
   return "_range:" + JSON.stringify([logical(shard), generation, owner]);
 }
 
+// A stopped driver still permits diagnostic SELECTs. Neither role may serve from them.
+// Only a missing table on this read means "unbound". Errors from the operation must escape.
+function metadata(db: DoSqlDriver, key: "range:head" | "range:binding") {
+  if (db.readOnly) throw new EmberError(db.readOnly.code, db.readOnly.message, db.readOnly.data);
+  try {
+    return db.exec("SELECT v FROM _ember_rt_meta WHERE k = ?", key).rows[0]?.v;
+  } catch (error) {
+    if (error instanceof Error && /no such table: _ember_rt_meta(?:$|:)/i.test(error.message)) return undefined;
+    throw error;
+  }
+}
+
 // Existing runtime metadata, read only. A directory stores its header separately from the entries
 // so even a 65,536-entry map never has to fit in one SQLite value. Missing state never creates data.
 export function readRangeMap(db: DoSqlDriver, name: string | undefined, shard: string): RangeMap {
   if (name !== rangeDirectoryName(shard)) throw new Error("Wrong range directory");
   return db.transaction(() => {
-    const head = db.exec("SELECT v FROM _ember_rt_meta WHERE k = 'range:head'").rows[0]?.v;
+    const head = metadata(db, "range:head");
     if (typeof head !== "string") throw new Error("Missing range directory");
     const { shard: stored, generation, version } = JSON.parse(head) as RangeMap;
     const rows = db.exec("SELECT k, v FROM _ember_rt_meta WHERE k >= 'range:entry:' AND k < 'range:entry;' ORDER BY k LIMIT 65537").rows;
@@ -45,7 +57,7 @@ export function runOnRange<T>(db: DoSqlDriver, name: string | undefined, route: 
   if (name !== rangeOwnerName(route)) return wrong;
   let admitted = false;
   const value = db.transaction(() => {
-    const raw = db.exec("SELECT v FROM _ember_rt_meta WHERE k = 'range:binding'").rows[0]?.v;
+    const raw = metadata(db, "range:binding");
     if (typeof raw !== "string" || !admitsRange(JSON.parse(raw) as RangeBinding, route)) return;
     admitted = true;
     return run();

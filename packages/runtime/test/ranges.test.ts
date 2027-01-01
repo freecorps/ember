@@ -135,3 +135,39 @@ it("does not interpret an application answer as a refusal or fall back when refr
   await expect(call()).rejects.toThrow("directory unavailable");
   expect([loads, sends]).toEqual([3, 1]);
 });
+
+it("refreshes when a stale map reaches a pristine object without even a metadata table", async () => {
+  const absent = { ...route, owner: 17 };
+  let loads = 0;
+  const router = new RangeRouter(async () => ++loads === 1
+    ? { ...map, entries: entries.map((e) => e.owner === 3 ? { ...e, owner: absent.owner } : e) }
+    : { ...map, version: 2 }, () => 0);
+  const owners: number[] = [];
+  await inside(rangeOwnerName(route), (db) => fixture(db, binding));
+  const result = await router.call(shard, token, input, (name, ask) => {
+    owners.push(ask.owner);
+    return inside(name, (db, own) => {
+      const answer = runOnRange(db, own, ask, () => ask.owner);
+      expect(db.rowsWritten).toBe(0);
+      return answer;
+    });
+  });
+  expect(result).toEqual({ ok: true, value: 3 });
+  expect(owners).toEqual([17, 3]);
+  expect(loads).toBe(2);
+});
+
+it("propagates stops even on reads, and does not reinterpret a handler's SQL error", async () => {
+  const stop = { code: "PartialWrite", message: "stopped after a partial write" };
+  await inside(rangeDirectoryName(shard), (db, name) => {
+    fixture(db, { shard, generation: 1, version: 1 }, entries);
+    db.readOnly = stop;
+    expect(() => readRangeMap(db, name, shard)).toThrow(stop.message);
+  });
+  await inside(rangeOwnerName(route), (db, name) => {
+    fixture(db, binding);
+    expect(() => runOnRange(db, name, route, () => { throw new Error("no such table: _ember_rt_meta"); })).toThrow(/no such table/);
+    db.readOnly = { code: "RuntimeSchemaTooNew", message: "newer runtime" };
+    expect(() => runOnRange(db, name, route, () => 1)).toThrow("newer runtime");
+  });
+});
