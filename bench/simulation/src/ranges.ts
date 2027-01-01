@@ -1,6 +1,9 @@
 // #225: exercise the real router and guarded admission between two static snapshots. No move
 // algorithm here. The transport is synchronous apart from the router's own awaits.
 import type { RangeEntry, RangeMap, RangeRoute, SqlDriver } from "@freecorps/ember-server";
+import { stableHash } from "../../../packages/server/src/hash.ts";
+import { makeIdMicros } from "../../../packages/server/src/ids.ts";
+import type * as RangeIds from "../../../packages/server/src/range-ids.ts";
 import { Disk } from "./storage.ts";
 import type { World } from "./world.ts";
 
@@ -9,6 +12,7 @@ type Send = (name: string, route: RangeRoute, input: string) => Promise<Reply>;
 
 // Only the bundle sees Worker types (entry-runtime.ts).
 export interface RangeRuntime {
+  rangeIds: typeof RangeIds;
   RangeRouter: new (load: (name: string, shard: string) => Promise<RangeMap>, now: () => number) => {
     call(shard: string, token: number, input: string, send: Send): Promise<Reply>;
   };
@@ -87,15 +91,21 @@ export async function checkRanges(world: World, rt: RangeRuntime): Promise<strin
   }, () => world.now);
   // Judge actual object selection by linear containment, independent of the runtime's cut search.
   const at = (entries: RangeEntry[], t: number) => entries.find((e) => e.lo <= t && t < e.hi)!;
+  const childRandom = world.random("range children");
+  const children = new Map<number, string>();
   let serial = 0;
   let refreshed = false;
   async function call(t: number, current: RangeEntry[], kind: "cold" | "warm" | "stale") {
     const home = at(current, t);
     const target = nameOf(home);
     const want = kind === "cold" ? [directory, target] : kind === "warm" ? [target] : [nameOf(at(before, t)), directory, target];
-    const input = JSON.stringify({ id: serial++, time: world.now, seed: world.seed, token: t, identity: "a" });
+    const docId = children.get(t) ?? rt.rangeIds.makeRangeChild("line", world.now * 1000 + serial, childRandom.next, t);
+    children.set(t, docId);
+    const locator = rt.rangeIds.initialLocator(docId, "child");
+    if (locator !== t) throw new Error("child locator differs from assigned parent token");
+    const input = JSON.stringify({ id: serial++, time: world.now, seed: world.seed, docId, identity: "a" });
     const attempts: { route: RangeRoute; sent: string; runs: number; reply?: Reply; dirty?: boolean }[] = [];
-    const result = await router.call(shard, t, input, async (name, ask, sent) => {
+    const result = await router.call(shard, locator, input, async (name, ask, sent) => {
       path.push(name);
       // Keep observations outside the runtime's transaction, including a call it rolls back or catches.
       const attempt: (typeof attempts)[number] = { route: { ...ask }, sent, runs: 0 };
@@ -135,6 +145,33 @@ export async function checkRanges(world: World, rt: RangeRuntime): Promise<strin
   }
 
   try {
+    // The request and the new root can have different tokens in one interval. Draw the
+    // reference candidates from an independent copy of the stream, outside the faulted bundle.
+    const mid = String(world.seed);
+    const home = rt.rangeIds.mutationHome(shard, "a", "device", mid);
+    if (home !== (stableHash(`6:t:four1:a6:device${mid.length}:${mid}`) >>> 16)) throw new Error("wrong mutation home");
+    const owner = at(before, home);
+    const micros = world.now * 1000;
+    // Some turns have already spent all but one draw. Exercise exhaustion even on broad intervals.
+    const budget = world.seed % 8 === 1 ? 1 : 64;
+    const source = world.random("range root");
+    let digits = 0;
+    const root = rt.rangeIds.drawRangeRoot("order", micros, () => {
+      if (++digits > 16 * budget) throw new Error("root draw budget exceeded");
+      return source.next();
+    }, { ...owner }, budget);
+    const reference = world.random("range root");
+    let first: string | undefined;
+    let draws = 0;
+    while (draws < budget && !first) {
+      draws++;
+      const id = makeIdMicros("order", micros, reference.next);
+      if (at(before, stableHash(id) >>> 16) === owner) first = id;
+    }
+    if (digits !== 16 * draws || root?.id !== first || (root && (root.draws !== draws || root.token !== (stableHash(root.id) >>> 16) ||
+        rt.rangeIds.initialLocator(root.id, "root") !== root.token))) throw new Error("wrong root candidate");
+    world.note(`range root ${JSON.stringify({ home, root, draws, budget })}`);
+    world.count(root ? "root placed" : "root budget exhausted");
     publish(before, 1);
     if (objects.size !== 5) throw new Error("range object names collided");
     for (const e of before) await call(r.pick([e.lo, e.hi - 1, e.lo + r.int(e.hi - e.lo)]), before, e === before[0] ? "cold" : "warm");

@@ -63,6 +63,11 @@ The routing unit is the **assigned** 16-bit token of a [group](within.md#3-what-
 Store it with the row before any cut. A root starts at `groupToken(id)`, never a timestamp interval. For a new
 root without an id argument, the home token is the top 16 bits of `stableHash` over the length-delimited
 logical shard, identity, client id and mutation id. Use an equivalent stable invocation id for internal calls.
+For each of the four strings write its decimal length in UTF-16 code units, a colon and the string itself.
+Concatenate the fields in order. Use the same identity key, client id and mutation id as dedup, including
+the empty client id and internal call markers. Use the serialized wire id (`qidKey`) for a socket and
+the original dedup key for an internal RPC. For `org:a`, `person`, `web` and numeric wire id `42` the
+input is `5:org:a6:person3:web2:42` and the token is 29164. String id `"42"` ends in `4:"42"` and gives 39492.
 That token travels with the dedup outcome, even if a later split separates it from a row it created. On a
 retry always check the original home first. The owner generates native root ids by drawing deterministic
 candidates until `groupToken(id)` lies in its interval. Keep time and seed fixed during speculative reruns.
@@ -74,6 +79,12 @@ A child inherits the stored parent token. For split-aware ids keep the prefix, U
 id allocated before a callback supplies the parent, use the provisional token as a hint and check the actual
 parent in the transaction. A supplied id stays unchanged, including ids bound into encrypted data. Exact id,
 table, age, skew, archived-id and collision checks still apply. A collision never overwrites another document.
+
+The zero-based ULID digits 0–9 encode the time and 10–11 the microsecond slot. Put the assigned token
+in digits 12–14 and the high bit of digit 15, most significant bit first. Leave the low four bits of that
+digit and digits 16–25 unchanged. Only new ids use this encoder. For the initial child lookup use the
+existing `parseId` syntax check, even when a legacy ULID lacks a valid microsecond slot. The engine's
+checks for supplied ids still apply independently.
 
 **No magic bit pattern identifies an old id.** Define a deterministic initial locator for every id. For roots use
 `groupToken(id)`. For children use the token bits if parseable, otherwise the hash. Before activation place a

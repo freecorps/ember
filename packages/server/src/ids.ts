@@ -1,7 +1,7 @@
 // Document ids: `<prefix>_<ULID>` (e.g. `msg_01J9Z3...`). Sortable by creation, generable on the client for
 // optimistic mutations, readable. The prefix maps to the table (unique per schema).
 
-const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+export const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const ULID_RE = /^[0-9A-HJKMNP-TV-Z]{26}$/;
 /** char code -> Crockford digit (the ULID alphabet: uppercase, no I L O U), -1 otherwise. */
 const DIGIT = (() => {

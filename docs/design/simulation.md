@@ -108,6 +108,8 @@ time (a text that must be there exactly once, so a fault that no longer fits fai
 
 | Fault | What is broken |
 |---|---|
+| `child-token` | A child encodes the wrong low bit of its assigned token (seed 0) |
+| `root-outside` | A new root accepts a candidate outside the request's owner (seed 1) |
 | `skip-owner` | The handler runs without checking the receiving object's binding (seed 0) |
 | `skip-epoch` | An outdated epoch is accepted when the owner and bounds are unchanged (seed 1) |
 | `detached-retry` | A background task rejects during refresh. The same seed must report the failure (seed 0) |
@@ -137,6 +139,12 @@ directly. The oracle finds the owner by scanning intervals. It records the reque
 and counts handler entries outside the transaction. It checks the sequence of destinations, every observed stamp
 and interval, the refusal, the answer and the complete ordered receipts on every disk.
 The replay digest includes both snapshots, the routes, requests and replies.
+
+Each call starts from a child id carrying a known parent token. The oracle compares the decoded locator
+with that independent token and reuses the id when the same token is probed again. A separate root probe
+checks the mutation home and the first acceptable id against a seeded reference stream. One seed in eight has
+one candidate left, the others have 64. The budgets are specific to the probe. A production turn budget
+and the cost on skewed maps still need measurement.
 
 The seven calls are counted separately from the application's history. They exercise the internal dispatch
 and admission path with synthetic metadata. They do not cover a production RPC, publication during a call,
