@@ -72,14 +72,15 @@ export class Disk {
   exec(sql: string, ...params: unknown[]): Cursor {
     let k = this.kept.get(sql);
     if (!k) {
-      // Several statements, or a trigger's body: `prepare` would run the first one and say nothing of the others.
-      if (params.length === 0 && /;\s*\S/.test(sql)) {
+      // SQLite knows where the first statement ends. A semicolon in a literal (range:entry;)
+      // or trigger body belongs to that statement. Only a script needs exec instead of a cursor.
+      const stmt = this.db.prepare(sql);
+      if (params.length === 0 && sql.slice(stmt.sourceSQL.length).trim()) {
         this.touched();
         this.db.exec(sql);
         this.kept.clear();
         return new Cursor([], [], 0);
       }
-      const stmt = this.db.prepare(sql);
       k = { stmt, names: stmt.columns().map((c) => c.name), write: !READ.test(sql) };
       stmt.setReturnArrays(true);
       // A changed table changes the columns of `SELECT *`: a write may be DDL.

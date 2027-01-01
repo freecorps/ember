@@ -6,10 +6,13 @@ import { fileURLToPath } from "node:url";
 export function summarizeNight(run, parts, result) {
   const sorted = [...parts].sort((a, b) => a.from - b.from);
   const failures = sorted.flatMap((p) => p.bad.map((b) => b.seed));
+  const covered = ({ seeds, counts }) => counts["range cold"] === seeds && counts["range warm"] === 5 * seeds &&
+    counts["range stale"] === seeds && counts["range boundary change"] > 0 && counts["range epoch change"] > 0 &&
+    counts["range boundary change"] + counts["range epoch change"] === seeds;
   const green = result === "success" && failures.length === 0 && sorted.length === 10 &&
-    sorted.every((p, i) => p.from === run * 1000000 + i * 100000 && p.seeds === 100000);
+    sorted.every((p, i) => p.from === run * 1000000 + i * 100000 && p.seeds === 100000 && covered(p));
   const sum = (value) => sorted.reduce((n, p) => n + value(p), 0);
-  return { green, failures, seeds: sum((p) => p.seeds), ops: sum((p) => p.ops), crashes: sum((p) => (p.counts.crash ?? 0) + (p.counts["crash that lost writes"] ?? 0)) };
+  return { green, failures, seeds: sum((p) => p.seeds), ops: sum((p) => p.ops), stale: sum((p) => p.counts["range stale"] ?? 0), crashes: sum((p) => (p.counts.crash ?? 0) + (p.counts["crash that lost writes"] ?? 0)) };
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
@@ -20,7 +23,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const day = gh("api", `repos/${repo}/actions/runs/${id}`, "--jq", ".created_at[:10]");
   const marker = `<!-- simulation-${day.slice(0, 7)} -->`;
   const url = `https://github.com/${repo}/actions/runs/${id}`;
-  const line = `- [${day}](${url}) · \`${sha.slice(0, 9)}\` · ${stats.green ? "green" : "failed or incomplete"} · ${stats.seeds} seeds · ${stats.ops} operations · ${stats.crashes} crashes` +
+  const line = `- [${day}](${url}) · \`${sha.slice(0, 9)}\` · ${stats.green ? "green" : "failed or incomplete"} · ${stats.seeds} seeds · ${stats.ops} single-range operations · ${stats.crashes} crashes · ${stats.stale} four-range stale calls` +
     (stats.failures.length ? ` · failing seeds ${stats.failures.join(", ")}` : "");
   const path = `repos/${repo}/issues`;
   const comments = JSON.parse(gh("api", "--paginate", "--slurp", `${path}/254/comments?per_page=100`)).flat();

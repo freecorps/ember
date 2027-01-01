@@ -15,6 +15,21 @@ const client = "client/src/client.ts";
 const shard = "runtime/src/shard.ts";
 
 export const FAULTS: Record<string, Fault> = {
+  "skip-owner": {
+    symptom: /routing: stale range entered the handler/,
+    what: "an object serves a stale route without checking its durable binding",
+    planted: [{ file: "runtime/src/ranges.ts", was: "!admitsRange(JSON.parse(raw) as RangeBinding, route)", is: "false" }],
+  },
+  "skip-epoch": {
+    symptom: /routing: stale range entered the handler/,
+    what: "a range ignores a change of epoch with unchanged boundaries",
+    planted: [{ file: "server/src/range-map.ts", was: "local.epoch === ask.epoch &&", is: "" }],
+  },
+  "change-retry": {
+    symptom: /routing: range dispatch changed the operation/,
+    what: "the Worker dispatches a different request after WrongRange",
+    planted: [{ file: "runtime/src/ranges.ts", was: "send(rangeOwnerName(retry), retry, input)", is: 'send(rangeOwnerName(retry), retry, input + "x")' }],
+  },
   "drop-pending": {
     symptom: /mutations without an answer/,
     what: "a restart discards stored calls",

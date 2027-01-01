@@ -1,7 +1,8 @@
 # The simulation and its checker (#234)
 
-Status: **first slice implemented** (`bench/simulation`): one shard, one range. Each protocol of epic #252 adds its part when it lands (§6),
-and #234 stays open through the cross-range work and preview gate.
+**Current coverage.** Each seed runs a single-range application history and a separate four-range routing check
+in `bench/simulation`. Each protocol of epic #252 adds its part when it lands (§6). #234 stays open through
+the cross-range work and preview gate.
 
 ## 1. The decision
 
@@ -27,6 +28,7 @@ events on the same commit, so a failure in CI is run again on a laptop with its 
 | `app.ts` | The app under test: transactions of small steps over lists and registers |
 | `scenario.ts` | One seed: who does what, what breaks, then calm, then the last read and the check |
 | `checker.ts` | §4 |
+| `ranges.ts` | Linear token lookup and per-object receipts for a cold call, five warm calls and a stale route (§6) |
 | `build.ts`, `faults.ts` | The bundles from the sources, with a planted bug when one is asked for (§5) |
 | `run.ts` | Seeds over all cores |
 
@@ -106,6 +108,9 @@ time (a text that must be there exactly once, so a fault that no longer fits fai
 
 | Fault | What is broken |
 |---|---|
+| `skip-owner` | The handler runs without checking the receiving object's binding (seed 0) |
+| `skip-epoch` | An outdated epoch is accepted when the owner and bounds are unchanged (seed 1) |
+| `change-retry` | The retry sends a different operation (seed 0) |
 | `drop-pending` | A restart discards the pending queue |
 | `drop-answer` | A restored mutation settles silently |
 | `reject-valid` | A group rejects a valid transaction after its first |
@@ -121,9 +126,24 @@ time (a text that must be there exactly once, so a fault that no longer fits fai
 
 ## 6. What each protocol adds
 
+**Routing (#225).** After a successful history, a separate seeded stream supplies two static directory snapshots
+to the runtime's `RangeRouter`, `readRangeMap` and `runOnRange`. One simulated SQLite database holds the directory
+and four others hold the owners. A test transport calls the code from the runtime bundle. Each of the four
+intervals receives a point call. The second snapshot changes a boundary or only the epoch at one object.
+An unaffected interval still accepts the cached route. The stale call must reach the old owner, refresh
+the directory once and succeed at the current owner with identical input. A final warm call uses that owner
+directly. The oracle finds the owner by scanning intervals. It checks the sequence of destinations,
+the epoch and bounds at handler entry, the answer and the complete ordered receipts on every disk.
+The replay digest includes both snapshots, the routes, requests and replies.
+
+The seven calls are counted separately from the application's history. They exercise the internal dispatch
+and admission path with synthetic metadata. They do not cover a production RPC, publication during a call,
+moving data, cross-range serializability or latency. The unchanged application suite with four forced ranges
+still depends on the public opt-in and its coordinators.
+
 | Issue | To the scenario | To the planted bugs |
 |---|---|---|
-| #225 routing | The same runs with 4 forced ranges; stale maps | A range that does not check its map's version |
+| #225 routing | Static four-range dispatch now, then application histories with four forced ranges | Skipped ownership or epoch checks and altered retries |
 | #226 split and move | Splits, moves and a coordinated restore under load | A missing fence, a skipped validation, dedup that does not move |
 | #227 fan-out reads | Pages and subscriptions over ranges, a split between two pages | A range that is left out of a merge |
 | #228 async indexes | Index reads, which may be late and never wrong or lost | A lost and a repeated entry |
@@ -140,7 +160,8 @@ including partitioned queue stalls, and checks those assumptions in workerd befo
 A manual dispatch with `simulation_only` runs just those ten parts. It does not count as a green night.
 Each run prints how often each kind of frame and fault was met. The first scheduled attempt records its date, commit,
 coverage, run link and failing seeds in one monthly comment on #254 (`scripts/simulation-night.mjs`). A manual run
-or a rerun cannot replace a failed night. Incomplete or repeated parts cannot qualify. Thirty consecutive green
+or a rerun cannot replace a failed night. Every part must report one cold call, five warm calls and one stale
+call per seed in aggregate and exercise both changes. Incomplete or repeated parts cannot qualify. Thirty consecutive green
 nights are required for range splitting to leave preview.
 
 Pin a failing seed with its commit, trace, and a test in the affected package. A change in the scenario may otherwise

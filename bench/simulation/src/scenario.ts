@@ -7,6 +7,7 @@ import { check, type Op } from "./checker.ts";
 import { Device } from "./device.ts";
 import { programOf, type Program } from "./isolate.ts";
 import { Platform } from "./platform.ts";
+import { checkRanges, type RangeRuntime } from "./ranges.ts";
 import { World } from "./world.ts";
 
 export interface Programs {
@@ -52,11 +53,15 @@ export async function simulate(seed: number, programs: Programs, trace = false):
   const period = r.pick([200, 2000, 20_000, MINUTE]);
   // How many versions the change log holds: with few, outcomes leave it and resumes come too late for it.
   const config = { changeLogVersions: r.pick([1, 2, 5, 256]) };
+  let ranges: RangeRuntime | undefined;
   const platform = new Platform({
     world,
     program: programs.runtime,
     weather: { hopMs: r.pick([1, 10, 100, 800]), flushMs: r.pick([0, 5, 50]), alarmLateMs: r.pick([0, 20, 1000]), flushFails: some(0.3, [0.01, 0.05, 0.2], 0), skewMs: r.pick([0, 0, 50, 3000]), startMs: r.pick([0, 0, 100, 3000]) },
-    boot: (x) => x.worker(config),
+    boot: (x) => {
+      ranges ??= x.ranges;
+      return x.worker(config);
+    },
   });
   platform.noOutputGate = programs.noOutputGate ?? false;
 
@@ -294,6 +299,8 @@ export async function simulate(seed: number, programs: Programs, trace = false):
   if (world.broken.length) violation = [...(violation ? [violation] : []), ...world.broken].join("\n");
   for (const d of devices) if (d.app) d.app.isolate.dead = true;
   platform.close();
+  // No change to the scheduler or random streams of the original history.
+  if (!violation) violation = ranges ? await checkRanges(world, ranges) : "routing: no runtime bundle";
   world.observe(JSON.stringify({ history, violation }));
   return { seed, violation, digest: world.digest >>> 0, events: world.events, ops: history.length, counts: world.counts, log: world.log };
 }
