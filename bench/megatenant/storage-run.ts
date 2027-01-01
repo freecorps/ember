@@ -78,14 +78,16 @@ const md = [
   tokenComparison
     ? "All layouts use identical supplied native ids and batched inserts. The local adapter binds a stored integer root token for classicToken. An extra SQLite index covers that column. Every token is checked through the index before and after patches. Routing, child placement, forwarding and other runtime metadata are excluded."
     : nativePair
-    ? "Both layouts use identical native ids and batched inserts. The classic layout includes full keys and the id index. This comparison excludes the range token index, routing and other range metadata."
-    : "Imported tables are loaded through the importer, which reads each id first, and the others through mutations: compare inserts only within the same loading path. A page of 4 KiB holds whole rows only, so the table's bytes move in steps (rows of 1.4 to 2 KB all cost 2 KB); the line without the empty space does not.",
+      ? "Both layouts use identical native ids and batched inserts. The classic layout includes full keys and the id index. This comparison excludes the range token index, routing and other range metadata."
+      : "Imported tables are loaded through the importer, which reads each id first, and the others through mutations: compare inserts only within the same loading path. A page of 4 KiB holds whole rows only, so the table's bytes move in steps (rows of 1.4 to 2 KB all cost 2 KB); the line without the empty space does not.",
   "",
   ...summary.flatMap((s) => {
     const u = s.upgrade;
     return u ? [`**The upgrade: ${FORMATS[s.format]}.** ${u.us} µs per document over ${u.steps} steps, the longest ${u.stepMs} ms; ${u.writes} rows written per document; the database took ${u.peak}× its bytes at the most. What \`--dry-run\` said of the bytes: ${u.estimate.before}× the real ones before, ${u.estimate.after}× after.`, ""] : [];
   }),
-  "Bytes per document of each index, as B-tree + column in the row:",
+  tokenComparison
+    ? "Bytes per document for each index, as B-tree + duplicated encoded key. The integer token is counted in the table payload. Zero in the second term means there is no separate encoded key."
+    : "Bytes per document of each index, as B-tree + column in the row:",
   "",
   `| index | ${summary.map((s) => s.format).join(" | ")} |`,
   `|---|${summary.map(() => "---|").join("")}`,
