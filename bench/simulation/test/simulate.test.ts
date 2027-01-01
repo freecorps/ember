@@ -100,6 +100,7 @@ test.each([[0, "range boundary change"], [1, "range epoch change"]] as const)("s
 test.each([[0, "ctx.db.sql"], [16, "ctx.sql.exec"], [32, "ctx.sql.transaction"]] as const)("seed %i checks a caught %s", async (seed, op) => {
   const o = await simulate(seed, programs);
   expect(o.violation).toBeNull();
+  expect(o.counts[seed % 32 === 0 ? "range nonlocal insert" : "range nonlocal get"]).toBe(1);
   expect(o.counts["range stored root"]).toBe(1);
   expect(o.counts["range stored group"] ?? 0).toBe(seed % 32 === 0 ? 1 : 0);
   expect(o.counts["range SQL " + op]).toBe(1);
@@ -114,7 +115,7 @@ test.each([[0, "range cold pair"], [128, "range cold gap"]] as const)("seed %i c
 test.each([
   ["early-split", 0], ["early-merge", 0],
   ["caught-sql", 0], ["deferred-sql", 48], ["replay-sql", 96],
-  ["leave-descendant", 0], ["lost-delete", 0],
+  ["nonlocal-point", 0], ["leave-descendant", 0], ["lost-delete", 0],
   ["stored-token", 0], ["hint-miss", 0], ["argument-order", 0], ["child-token", 0], ["root-outside", 1], ["skip-owner", 0], ["skip-epoch", 1], ["change-retry", 0],
 ] as const)("seeded routing control %s", async (name, seed) => {
   const fault = FAULTS[name]!;

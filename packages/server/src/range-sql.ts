@@ -3,6 +3,7 @@ import { decodeJson, encodeJson, encodeOrSay } from "@freecorps/ember-values";
 import { notEncodable } from "./answer.ts";
 import { EmberError, errorInfo } from "./errors.ts";
 import type { PrivateSqlCtx } from "./functions.ts";
+import type { PointAccess } from "./range-access.ts";
 import type { SqlReader } from "./sqlQuery.ts";
 
 export const RANGE_ENGINE = Symbol("range engine");
@@ -13,6 +14,7 @@ type Operation = "ctx.db.sql" | "ctx.sql.exec" | "ctx.sql.transaction";
  * its exception, so retain only the operation and make a fresh error at the boundary. */
 export class RangeSql {
   private failed?: Operation;
+  constructor(readonly access?: PointAccess) {}
 
   private refuse(op: Operation): never {
     this.failed ??= op;
@@ -21,6 +23,7 @@ export class RangeSql {
 
   check(): void {
     if (this.failed) this.refuse(this.failed);
+    this.access?.check();
   }
 
   /** Detach the answer before it leaves the call. A getter can attempt SQL and catch

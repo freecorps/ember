@@ -116,6 +116,7 @@ time (a text that must be there exactly once, so a fault that no longer fits fai
 | `caught-sql` | A caught SQL refusal lets a range commit both writes (seed 0) |
 | `deferred-sql` | A getter catches a refusal during answer encoding after the last check (seed 48) |
 | `replay-sql` | A batch retries a refused item with a fresh random stream and skips SQL (seed 96) |
+| `nonlocal-point` | Let a mutation insert a root outside its interval and commit its earlier patch (seed 0) |
 | `leave-descendant` | Skip descendant reassignment when an orphan changes parent (seed 0) |
 | `lost-delete` | Leave a forward live after deleting its assigned row (seed 0) |
 | `stored-token` | Flip the low bit of a root token on insert. The independent index scan detects it (seed 0) |
@@ -179,6 +180,11 @@ Every sixteenth seed, starting with zero, writes a root with a host-supplied id 
 engine on its own disk. The host flushes the insert, loses an unflushed patch and flushes a different
 patch. Each call opens the database anew. After each disk decision the host reads through the named
 token index and checks the id, value and high 16 bits of the id hash. This covers one full-space owner.
+
+Another probe every sixteenth seed uses one interval of the seeded four-owner map. The host
+selects one native root id inside that interval and one outside. A mutation patches the local row,
+then tries a nonlocal get or supplied insert, alternating between probes. The handler catches
+the refusal. The host requires a failed turn and exactly the original row on disk after a flush.
 
 Every 32nd seed, starting with zero, uses another disk with two roots, one child whose locator
 differs from both assignments, and a grandchild. Delete the first root. Lose an unflushed

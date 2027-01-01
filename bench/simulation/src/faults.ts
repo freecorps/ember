@@ -40,6 +40,11 @@ export const FAULTS: Record<string, Fault> = {
     what: "a batch retries a refused mutation with a fresh random stream",
     planted: [{ file: "server/src/engine.ts", was: "if (this.rangeEngine && items.length > 1)", is: "if (false)" }],
   },
+  "nonlocal-point": {
+    symptom: /routing: nonlocal point did not abort/,
+    what: "the point guard lets an out-of-interval id through",
+    planted: [{ file: "server/src/range-access.ts", was: "token < this.interval.lo || token >= this.interval.hi", is: "false" }],
+  },
   "leave-descendant": {
     symptom: /routing: wrong stored group or forward/,
     what: "a reattached parent leaves its descendants at the old token",

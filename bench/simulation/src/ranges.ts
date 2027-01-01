@@ -13,6 +13,7 @@ type Send = (name: string, route: RangeRoute, input: string) => Promise<Reply>;
 
 // Only the bundle sees Worker types (entry-runtime.ts).
 export interface RangeRuntime {
+  checkPoint: typeof import("./range-storage.ts").checkPoint;
   writeGroup: typeof import("./range-storage.ts").writeGroup;
   writeRoot: typeof import("./range-storage.ts").writeRoot;
   locate: typeof import("./range-arguments.ts").locate;
@@ -268,6 +269,28 @@ export async function checkRanges(world: World, rt: RangeRuntime): Promise<strin
         disk.flush();
         check(two, true);
         world.count("range stored group");
+      } finally {
+        disk.close();
+      }
+    }
+    if (world.seed % 16 === 0) {
+      const disk = new Disk();
+      const random = world.random("static point").next;
+      const id = makeIdMicros("root", micros, random);
+      const hash = stableHash(id) >>> 16;
+      const entry = at(before, hash);
+      let other: string;
+      do { other = makeIdMicros("root", micros + 1, random); } while (at(before, stableHash(other) >>> 16) === entry);
+      const write = world.seed % 32 === 0;
+      try {
+        const db = new rt.DoSqlDriver({ sql: disk, transactionSync: disk.transactionSync.bind(disk) });
+        const refused = rt.checkPoint(db, world.now, id, other, entry.lo, entry.hi, write);
+        disk.flush();
+        const rows = [...disk.exec("SELECT _id, _token, n FROM roots")];
+        world.note(`static point ${JSON.stringify({ entry, id, other, write, refused, rows })}`);
+        if (!refused || rows.length !== 1 || rows[0]!._id !== id || rows[0]!._token !== hash || rows[0]!.n !== 1)
+          throw new Error("nonlocal point did not abort");
+        world.count(write ? "range nonlocal insert" : "range nonlocal get");
       } finally {
         disk.close();
       }

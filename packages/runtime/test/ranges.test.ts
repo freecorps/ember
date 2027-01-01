@@ -4,7 +4,9 @@ import { expect, it } from "vitest";
 import { type RangeAnswer, RangeRouter, rangeDirectoryName, rangeOwnerName, readRangeMap, runOnRange } from "../src/ranges.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
 import { isValidShardName } from "../src/shard-name.ts";
-import type { RangeMap, RangeRoute } from "@freecorps/ember-server";
+import { defineSchema, defineShard, defineTable, mutationGeneric, queryGeneric, v, type GenericId, type RangeMap, type RangeRoute } from "@freecorps/ember-server";
+import { rootRangeEngine } from "../../server/src/range-storage.ts";
+import { groupToken } from "../../server/src/groups.ts";
 
 const shard = "org:west:x";
 const entries = Array.from({ length: 4 }, (_, i) => ({ lo: i * 16384, hi: (i + 1) * 16384, owner: i + 1, epoch: 1 }));
@@ -201,4 +203,71 @@ it("checks the locator after stale read hints and never uses a read hint for a m
   expect(path).toEqual([0, token, 65535]);
   expect(await router.call(shard, token, input, async (_, ask) => ({ ok: true, value: ask.token })))
     .toEqual({ ok: true, value: token });
+});
+
+it("four fixed owners serve native gets and patches and refuse a stale epoch before a patch", async () => {
+  const tenant = "org:points";
+  const schema = defineSchema({ shards: { org: defineShard({ key: v.string() }) }, tables: {
+    notes: defineTable({ org: v.string(), n: v.number() }).shard("org", "org"),
+  } });
+  const now = () => 1_800_000_000_000;
+  const directory = rangeDirectoryName(tenant);
+  const owner = (entry: typeof entries[number]) => rangeOwnerName({ shard: tenant, generation: 1, owner: entry.owner });
+  const header = { shard: tenant, generation: 1 };
+  const publish = (version: number, current: typeof entries) =>
+    inside(directory, db => fixture(db, { ...header, version }, current));
+  await publish(1, entries);
+  const ids: GenericId<"notes">[] = [];
+  for (const entry of entries) {
+    const id = await inside(owner(entry), db => {
+      const e = rootRangeEngine({ driver: db, schema, now, random: () => 0.25 }, tenant, "create", { ...entry, draws: 256 });
+      fixture(db, { ...header, ...entry, state: "serving" });
+      return e.runMutation(mutationGeneric({ handler: ({ db }) => db.insert("notes", { org: "points", n: 0 }) }), {}).value as GenericId<"notes">;
+    });
+    expect(groupToken(id)).toBeGreaterThanOrEqual(entry.lo);
+    expect(groupToken(id)).toBeLessThan(entry.hi);
+    ids.push(id);
+  }
+  const path: string[] = [];
+  const router = new RangeRouter((name, s) => {
+    path.push(name);
+    return inside(name, (db, own) => readRangeMap(db, own, s));
+  }, now);
+  const count = [0, 0, 0, 0];
+  let admitted = 0;
+  const call = async (index: number, patch: boolean) => {
+    const id = ids[index]!;
+    const request = JSON.stringify({ id, patch });
+    const result = await router.call<number>(tenant, groupToken(id), request, (name, ask, op) => {
+      path.push(name);
+      expect(op).toBe(request);
+      return inside(name, (db, own) => runOnRange(db, own, ask, () => {
+        admitted++;
+        const e = rootRangeEngine({ driver: db, schema, now }, tenant, "open", { ...ask, draws: 256 });
+        const read = queryGeneric({ handler: ({ db }) => db.get(id)!.n });
+        if (!patch) return Number(e.runQuery(read).value);
+        return Number(e.runMutation(mutationGeneric({ handler: ({ db }) => {
+          const n = Number(db.get(id)!.n) + 1;
+          db.patch(id, { n });
+          return n;
+        } }), {}).value);
+      }));
+    });
+    if (patch) count[index] = count[index]! + 1;
+    expect(result).toEqual({ ok: true, value: count[index] });
+  };
+  for (let i = 0; i < 200; i++) {
+    const index = Math.floor(i / 2) % 4;
+    const name = owner(entries[index]!);
+    if (i === 97) {
+      const current = entries.map((entry, j) => j === index ? { ...entry, epoch: 2 } : entry);
+      await inside(name, db => fixture(db, { ...header, ...current[index], state: "serving" }));
+      await publish(2, current);
+    }
+    await call(index, i % 2 === 1);
+    expect(path.splice(0)).toEqual(i === 0 ? [directory, name] : i === 97 ? [name, directory, name] : [name]);
+  }
+  for (let i = 0; i < 4; i++) await call(i, false);
+  expect(admitted).toBe(204);
+  expect(count).toEqual([25, 25, 25, 25]);
 });

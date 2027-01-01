@@ -437,8 +437,11 @@ type TxState = ReturnType<EngineImpl["tx"]>;
  * transaction is over, so a write would be stored by itself, with no version and no change record. Every SQL statement
  * of a ctx passes here (`tx`), and so does each member that may do its work without one.
  */
-const alive = (tx: { ended: string | null; cold: ColdRun | undefined }): void => {
-  if (tx.ended !== null) throw new EmberError("AsyncHandler", `ctx was used after its function, ${tx.ended}, ended (after an await, in a timer or in a promise): nothing was read or written. Queries and mutations must be synchronous`);
+const alive = (tx: { ended: string | null; cold: ColdRun | undefined; rangeSql?: RangeSql | undefined }): void => {
+  if (tx.ended !== null) {
+    tx.rangeSql?.access?.refuse("late access");
+    throw new EmberError("AsyncHandler", `ctx was used after its function, ${tx.ended}, ended (after an await, in a timer or in a promise): nothing was read or written. Queries and mutations must be synchronous`);
+  }
   // The handler caught it, and goes on for nothing.
   if (tx.cold?.miss) throw tx.cold.miss;
 };
@@ -961,7 +964,8 @@ class EngineImpl implements Engine {
     this.authShards = typeof authShards === "function" ? authShards : () => authShards;
     this.tokenKeys = o.tokens ?? (() => tokenKeys([]));
     this.jobs = o.scheduledFunctions;
-    this.operatorCheck = { occupied: () => this.occupied(), ...(o.anyOperatorToken ? { anyToken: true } : {}) };
+    // A physical owner cannot establish occupancy of the logical tenant.
+    this.operatorCheck = { occupied: () => !this.roots?.access && this.occupied(), ...(o.anyOperatorToken ? { anyToken: true } : {}) };
     this.scopes = scopesOf(o.schema);
     this.compact = (o.tableStorage ?? "compact") === "compact";
     this.compactFormat = o.compactFormat;
@@ -994,6 +998,12 @@ class EngineImpl implements Engine {
         ...(t.e2ee ? { e2ee: { ...e2eePlan(name, t.document, t.e2ee, hasFiles), aggregatesClearOnly: aggregates.map((a) => readsEncrypted(t.e2ee, a)) } } : {}),
       });
       this.prefixes.set(t.idPrefix, name);
+    }
+    if (this.roots?.access) {
+      for (const t of this.tables.values()) {
+        if (t.hasFiles || t.blobs || t.external.length || t.manifest.projection)
+          throw new Error("Unsupported table in a static point interval");
+      }
     }
     for (const [parent, of] of childrenOf(this.manifest)) {
       const acting = of.filter((c) => c.onDelete);
@@ -1511,7 +1521,7 @@ class EngineImpl implements Engine {
     const meta: QueryMeta = { getTransactionMetrics: () => transactionMetrics(usage) };
     // `ended`: the top-level function's name, once it is over. Shared by every ctx of the transaction (nested calls, triggers):
     // they are synchronous too, so none of them runs late while it is still open.
-    const rangeSql = of ? of.rangeSql : this.rangeEngine ? new RangeSql() : undefined;
+    const rangeSql = of ? of.rangeSql : this.rangeEngine ? new RangeSql(this.roots?.access?.()) : undefined;
     const tx = { exec, execRaw, docs, readSet, rows, usage, limits, meta, rangeSql, ended: null as string | null, cold: undefined as ColdRun | undefined, unwatched: false, writesRetained: false, shardOnly: false, numbers: undefined as Set<number> | undefined, blobs: of ? of.blobs : newBlobTx() };
     return tx;
   }
@@ -1532,6 +1542,7 @@ class EngineImpl implements Engine {
       if (!table) return null;
       this.ownTable(scope, table, id);
       const t = this.table(table);
+      tx.rangeSql?.access?.point(id);
       const cached = cache?.get(id);
       // A cached row's bytes are never handed out: the document gets its own copies.
       if (cached) {
@@ -1598,6 +1609,7 @@ class EngineImpl implements Engine {
       const raw = cache ? undefined : tx.execRaw;
       if (raw) {
         const t = this.table(table);
+        tx.rangeSql?.access?.point(id);
         const vals = selectById(raw, table, t.storage, id, t.dataColumnsSql);
         if (!vals) return absent(table, id);
         tx.docs(1);
@@ -1620,6 +1632,7 @@ class EngineImpl implements Engine {
     };
     const notHere = (table: string, id: string) => new EmberError("ArchivedDocument", `${id} is in the archive of its shard (.retain()): a query reads it, a mutation or a projection does not`, { table, id });
     const scan: QueryEnv["scan"] = (t, index, lo, hi, asc, limit, filter) => {
+      tx.rangeSql?.access?.refuse("scan");
       // A query keeps no rows (it never writes): only the columns its documents need, read as arrays when the driver
       // can. The `.filter()` goes to SQLite where it can be decided there exactly (pushdown.ts): the same rows.
       const pushed = filter && this.filterPushdown ? this.pushed(t, filter) : undefined;
@@ -1641,6 +1654,7 @@ class EngineImpl implements Engine {
         return undefined;
       },
       pluginQuery: (kind, t, spec, arg, limit) => {
+        tx.rangeSql?.access?.refuse("scan");
         // The bytes of the documents the kind returns (the rows it decoded and dropped are not).
         const sizes = new Map<Doc, number>();
         const columns = t.layout.dataColumns;
@@ -1691,6 +1705,7 @@ class EngineImpl implements Engine {
       },
       aggregate: (logical: string, name: string) => {
         alive(tx);
+        tx.rangeSql?.access?.refuse("aggregate");
         const table = this.phys(scope, logical);
         const t = this.table(table);
         const spec = t.aggregates.find((a) => a.name === name);
@@ -1892,7 +1907,7 @@ class EngineImpl implements Engine {
     /** A write of `table` (undefined: an id of no table, which the write itself refuses) and the triggers it fires. */
     const fire = <T>(table: string | undefined, op: () => T): T => {
       alive(tx);
-      if (groups?.editing) throw new EmberError("ValidationError", "Reentrant write during range document validation");
+      if (this.roots?.editing) throw new EmberError("ValidationError", "Reentrant write during range document validation");
       return hooks && table !== undefined && hooks.has(table) ? hooks.write(op) : op();
     };
     /** `e2ee`: the table's `.e2ee()` plan, whose system fields (`_e2ee`, `_bi_*`) a write may set. */
@@ -2297,14 +2312,14 @@ class EngineImpl implements Engine {
     const patchOne = (id: string, value: unknown): void => fire(typeof id === "string" ? this.tableOfId(id) : undefined, () => {
       const cur = getRaw(id);
       if (!cur) throw new EmberError("NotFound", `Document ${id} not found`);
-      if (groups) atomic(() => groups.edit(() => patchRaw(cur, id, value)));
+      if (this.roots) this.roots.edit(() => patchRaw(cur, id, value), counted(cur.t) ? atomic : undefined);
       else if (counted(cur.t)) atomic(() => patchRaw(cur, id, value));
       else patchRaw(cur, id, value);
     });
     const replaceOne = (id: string, value: unknown): void => fire(typeof id === "string" ? this.tableOfId(id) : undefined, () => {
       const cur = getRaw(id);
       if (!cur) throw new EmberError("NotFound", `Document ${id} not found`);
-      if (groups) atomic(() => groups.edit(() => replaceRaw(cur, id, value)));
+      if (this.roots) this.roots.edit(() => replaceRaw(cur, id, value), counted(cur.t) ? atomic : undefined);
       else if (counted(cur.t)) atomic(() => replaceRaw(cur, id, value));
       else replaceRaw(cur, id, value);
     });
@@ -2439,7 +2454,7 @@ class EngineImpl implements Engine {
               // A builder receives its id before it supplies the parent. Keep random
               // locator bits on this full-space owner and record the actual assignment.
               id = placement?.token !== undefined ? groups!.childId(t.manifest.idPrefix, micros, random, placement.token)
-                : makeIdMicros(t.manifest.idPrefix, micros, random);
+                : tx.rangeSql?.access?.allocate(t.manifest.idPrefix, micros, random) ?? makeIdMicros(t.manifest.idPrefix, micros, random);
             } else id = makeId(t.manifest.idPrefix, ct, random);
             this.lastCreationTime = ct;
             doc = normalize(t, id, ct, given ?? fieldsOf(build!(id)));
@@ -2830,6 +2845,7 @@ class EngineImpl implements Engine {
     }
     // An operator goes on in operator mode, here and in every call from here: also in the handler phase, which checks nothing.
     const auth = checkShard(fnName, fn.shard, this.shardName(), args, st.auth, { ...this.operatorCheck, now: st.now, claims: phase !== "handler" && !vouched, track: st.track });
+    if (auth?.identity?.operator) st.tx.rangeSql?.access?.refuse("operator");
     if (auth !== st.auth) st = { ...st, auth };
     if (phase === "authorize" && !fn.authorize) return undefined;
     const scope = this.scopeOf(fnName);
@@ -2855,6 +2871,7 @@ class EngineImpl implements Engine {
     };
     const scheduler = this.schedulerReader(st.tx, st.touched);
     const c: Record<string, unknown> = { db, auth: this.authOf(st.auth, scope, db, st.track), now: st.now, storage, blobs: this.blobReader(st), scheduler, runQuery, meta: st.tx.meta, fail: failApi(fn) };
+    st.tx.rangeSql?.access?.restrict(c);
     const component = this.componentInfo(scope);
     if (component) c.component = component;
     // `authorize` first (nested calls run it too): the caller's access, then the handler (PLAN §4, shared results).
@@ -2951,6 +2968,7 @@ class EngineImpl implements Engine {
   }
 
   async runMutationHeld(name: FnArg, args: unknown = {}, ctx: AuthCtx = ANON): Promise<MutationResult> {
+    if (this.roots?.access) throw new Error("A static point interval requires synchronous mutations");
     this.ensureMigrated();
     const { name: fnName, fn } = this.resolve(name, "mutation");
     const st = this.mutationState(fn, ctx);
@@ -3156,6 +3174,7 @@ class EngineImpl implements Engine {
     args = withDefaults(shape, args ?? {});
     this.checkArgs(fnName, shape, args);
     const auth = checkShard(fnName, fn.shard, this.shardName(), args, st.auth, { ...this.operatorCheck, now: st.now });
+    if (auth?.identity?.operator) st.tx.rangeSql?.access?.refuse("operator");
     if (auth !== st.auth) st = { ...st, auth };
     // The replication applier (replica.ts) alone may write replica tables; its triggers' ctx may not. It runs in a
     // scope that also sees component tables, so a component's `.replicated()` table is copied like an app's.
@@ -3345,6 +3364,7 @@ class EngineImpl implements Engine {
       authCommands: this.authCommandsOf(scope, st),
       txn: scope === this.scopes.root ? txnOf(st) : NO_TXN,
     };
+    st.tx.rangeSql?.access?.restrict(c);
     const component = this.componentInfo(scope);
     if (component) c.component = component;
     if (applier) {
