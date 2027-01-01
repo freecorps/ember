@@ -19,7 +19,8 @@ const TTL = 5 * 60 * 1000;
 
 export class RangeCache {
   private readonly lru = new Map<string, Entry>();
-  // A pending RPC holds no reference to the cached table. Eviction can release it immediately.
+  // One observation per actively loading tenant, removed on settlement. This holds no table.
+  // The resident LRU can evict a map without cancelling unrelated callers or splitting a cold read.
   private readonly pending = new Map<string, Fill>();
   private bytes = 0;
 
@@ -55,9 +56,7 @@ export class RangeCache {
     }
     if (hit) hit.until = -Infinity;
     const fill: Fill = { fresh, dispatched: false, result: Promise.resolve().then(() => this.fill(shard, fill)) };
-    this.pending.delete(shard);
     this.pending.set(shard, fill);
-    if (this.pending.size > this.limit.tenants) this.pending.delete(this.pending.keys().next().value!);
     return fill.result;
   }
 

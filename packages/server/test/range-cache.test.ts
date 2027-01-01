@@ -75,17 +75,18 @@ test("bounded LRU and oversized maps do not leave an entry behind", async () => 
   expect(reads.length).toBe(6);
 });
 
-test("eviction leaves an in-flight answer unable to repopulate the cache", async () => {
+test("after eviction a fresh observation supersedes a delayed answer", async () => {
   const old = held();
   let n = 0;
-  const cache = new RangeCache(async (s) => ++n === 1 ? old.promise : map(s, n), () => 0, { tenants: 1, bytes: 8192 });
-  const pending = cache.get(shard);
+  const cache = new RangeCache(async (s) => ++n === 2 ? old.promise : map(s, n), () => 0, { tenants: 1, bytes: 8192 });
+  await cache.get(shard);
+  const pending = cache.refresh(shard);
   await cache.get("org:b");
-  const current = await cache.get(shard);
+  const current = await cache.refresh(shard);
   old.release(map());
   expect(await pending).toBe(current);
   expect(await cache.get(shard)).toBe(current);
-  expect(n).toBe(3);
+  expect(n).toBe(4);
 });
 
 test("a failed loader releases its slot and a restore can restart the version", async () => {
@@ -138,15 +139,49 @@ test("WrongRange after a restore cannot join a refresh dispatched before the res
 
 test("invalidated fills have no right to resurrect evicted tenants", async () => {
   const heldReads = Array.from({ length: 10 }, held);
+  const seen = new Set<string>();
   const cache = new RangeCache((s) => {
+    if (seen.has(s)) return Promise.resolve(map(s, 1, 2));
+    seen.add(s);
     const i = Number(s.slice(4));
     return heldReads[i]?.promise ?? Promise.resolve(map(s));
   }, () => 0, { tenants: 1, bytes: 300 });
   const pending = heldReads.map((_, i) => cache.get("org:" + i));
+  // A refresh supersedes the old generation. Only then evict its replacement from the LRU.
+  for (let i = 0; i < heldReads.length; i++) expect((await cache.refresh("org:" + i)).map.generation).toBe(2);
   const resident = await cache.get("org:next");
   for (const [i, read] of heldReads.entries()) {
     read.release(map("org:" + i));
     await expect(pending[i]).rejects.toThrow("superseded");
   }
   expect(await cache.get("org:next")).toBe(resident);
+});
+
+test("one resident slot does not prevent concurrent cold reads of A, B, A from coalescing", async () => {
+  const reads: string[] = [];
+  const cache = new RangeCache(async (s) => {
+    reads.push(s);
+    return map(s);
+  }, () => 0, { tenants: 1, bytes: 300 });
+  const [a, b, again] = await Promise.all([cache.get(shard), cache.get("org:b"), cache.get(shard)]);
+  expect(reads).toEqual([shard, "org:b"]);
+  expect(a).toBe(again);
+  expect(a.map.shard).toBe(shard);
+  expect(b.map.shard).toBe("org:b");
+});
+
+test("a different tenant can fill the LRU while an earlier cold read still has waiters", async () => {
+  const first = held();
+  const reads: string[] = [];
+  const cache = new RangeCache(async (s) => {
+    reads.push(s);
+    return s === shard ? first.promise : map(s);
+  }, () => 0, { tenants: 1, bytes: 300 });
+  const pending = cache.get(shard);
+  await cache.get("org:b");
+  const joined = cache.get(shard);
+  first.release(map());
+  const [a, b] = await Promise.all([pending, joined]);
+  expect(a).toBe(b);
+  expect(reads).toEqual([shard, "org:b"]);
 });
