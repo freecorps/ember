@@ -87,3 +87,16 @@ describe("an object", () => {
     close();
   });
 });
+
+test("a missing RPC method refuses once, even after a crash", async () => {
+  const { world, object, close } = platform(0);
+  try {
+    const errors: Error[] = [];
+    object.call("missing", [], () => { throw new Error("unexpected answer"); }, (e) => errors.push(e));
+    await world.run(() => errors.length > 0, 1000);
+    object.crash("after refusal");
+    expect(errors.map((e) => e.message)).toEqual(['The RPC receiver does not implement the method "missing".']);
+  } finally {
+    close();
+  }
+});

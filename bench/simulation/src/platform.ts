@@ -445,8 +445,10 @@ export class DurableObjectSim {
   call(method: string, args: unknown[], answer: (v: unknown) => void, refuse: (e: Error) => void): void {
     this.callers.add(refuse);
     const it = this.up();
-    if (typeof it.shard[method] !== "function") return refuse(new TypeError(`The RPC receiver does not implement the method "${method}".`));
-    it.enter(() => it.shard[method]!(...args)).then(
+    it.enter(() => {
+      if (typeof it.shard[method] !== "function") throw new TypeError(`The RPC receiver does not implement the method "${method}".`);
+      return it.shard[method]!(...args);
+    }).then(
       (v) => it.out(() => this.callers.delete(refuse) && answer(v)),
       (e: unknown) => it.out(() => this.callers.delete(refuse) && refuse(e as Error)),
     );

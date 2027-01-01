@@ -5,7 +5,7 @@ and #234 stays open through the cross-range work and preview gate.
 
 ## 1. The decision
 
-**Simulate the platform, not Ember.** What runs is the shipped code: `Shard`, the Worker of `createEmberWorker`, `EmberClient`. What is
+**Run Ember on a simulated platform.** What runs is the shipped code: `Shard`, the Worker of `createEmberWorker`, `EmberClient`. What is
 simulated is Cloudflare below them and the network between them. A model of a protocol (`packages/*/test/*-model`) proves the protocol
 and says nothing of the code. The simulation is the other half: it proves nothing for all orders, and it runs the code itself.
 
@@ -121,8 +121,10 @@ including partitioned queue stalls, and checks those assumptions in workerd befo
 `test (simulation)` runs 10,000 seeds and the planted bugs on every pull request, even with a cached pass or only docs changed.
 `nightly.yml` runs a million seeds that no night has run before (`run_number` × 1,000,000) and opens an issue when one finds something.
 A manual dispatch with `simulation_only` runs just those ten parts. It does not count as a green night.
-Each run prints how often each kind of frame and fault was met. #254 keeps the nights' history: thirty green ones in a row are one of the
-conditions for range splitting to leave preview.
+Each run prints how often each kind of frame and fault was met. The first scheduled attempt records its date, commit,
+coverage, run link and failing seeds in one monthly comment on #254 (`scripts/simulation-night.mjs`). A manual run
+or a rerun cannot replace a failed night. Incomplete or repeated parts cannot qualify. Thirty consecutive green
+nights are required for range splitting to leave preview.
 
 Pin a failing seed with its commit, trace, and a test in the affected package. A change in the scenario may otherwise
 turn the same number into a different history. Keep the failing night in #254 and link the fix. Only Heitor can end preview.
