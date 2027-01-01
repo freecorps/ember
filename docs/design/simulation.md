@@ -29,6 +29,7 @@ events on the same commit, so a failure in CI is run again on a laptop with its 
 | `scenario.ts` | One seed: who does what, what breaks, then calm, then the last read and the check |
 | `checker.ts` | §4 |
 | `ranges.ts` | Linear token lookup and per-object receipts for a cold call, five warm calls and a stale route (§6) |
+| `range-arguments.ts` | The declared id arguments used by the four-range routing probe (§6) |
 | `range-sql.ts` | SQL refusal in a mutation, a result getter or a batch with a conditional branch (§6) |
 | `build.ts`, `faults.ts` | The bundles from the sources, with a planted bug when one is asked for (§5) |
 | `run.ts` | Seeds over all cores |
@@ -114,6 +115,7 @@ time (a text that must be there exactly once, so a fault that no longer fits fai
 | `caught-sql` | A caught SQL refusal lets a range commit both writes (seed 0) |
 | `deferred-sql` | A getter catches a refusal during answer encoding after the last check (seed 48) |
 | `replay-sql` | A batch retries a refused item with a fresh random stream and skips SQL (seed 96) |
+| `argument-order` | A caller reorders two ids and changes the selected point (seed 0) |
 | `child-token` | A child encodes the wrong low bit of its assigned token (seed 0) |
 | `root-outside` | A new root accepts a candidate outside the request's owner (seed 1) |
 | `skip-owner` | The handler runs without checking the receiving object's binding (seed 0) |
@@ -147,7 +149,9 @@ and interval, the refusal, the answer and the complete ordered receipts on every
 The replay digest includes both snapshots, the routes, requests and replies.
 
 Each call starts from a child id carrying a known parent token. The oracle compares the decoded locator
-with that independent token and reuses the id when the same token is probed again. A separate root probe
+with that independent token and reuses the id when the same token is probed again. Before dispatch it gives
+the selector two ids in both property orders. The first declared argument must win both times, including
+when its token is zero. Only one request is dispatched. A separate root probe with no id argument
 checks the mutation home and the first acceptable id against a seeded reference stream. One seed in eight has
 one candidate left, the others have 64. The budgets are specific to the probe. A production turn budget
 and the cost on skewed maps still need measurement.

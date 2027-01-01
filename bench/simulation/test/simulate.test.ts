@@ -92,6 +92,7 @@ test.each([[0, "range boundary change"], [1, "range epoch change"]] as const)("s
   expect(o.violation).toBeNull();
   expect(o.counts).toMatchObject({ "range cold": 1, "range warm": 5, "range stale": 1, [change]: 1 });
   expect(o.log.filter((line) => line.includes("range stale "))).toHaveLength(2);
+  expect(o.counts["range argument replay"]).toBe(7);
   expect(o.counts[seed === 0 ? "root placed" : "root budget exhausted"]).toBe(1);
 });
 
@@ -110,7 +111,7 @@ test.each([[0, "range cold pair"], [128, "range cold gap"]] as const)("seed %i c
 test.each([
   ["early-split", 0], ["early-merge", 0],
   ["caught-sql", 0], ["deferred-sql", 48], ["replay-sql", 96],
-  ["child-token", 0], ["root-outside", 1], ["skip-owner", 0], ["skip-epoch", 1], ["change-retry", 0],
+  ["argument-order", 0], ["child-token", 0], ["root-outside", 1], ["skip-owner", 0], ["skip-epoch", 1], ["change-retry", 0],
 ] as const)("seeded routing control %s", async (name, seed) => {
   const fault = FAULTS[name]!;
   const broken = programsOf(await buildCode(fault.planted));

@@ -157,7 +157,19 @@ slower owner's threshold. Sampling, persistence and journal admission remain sep
 
 ## Execution and handoff
 
-Use the first validated id in schema order as the initial point hint. A hint is never a proof. All engine
+Use the first validated id in schema order as the initial point hint. Validate the entire decoded request
+against the effective wire shape in the function's scope. Traverse supplied object fields in the registered
+shape's field order, arrays by position, record values by key in UTF-16 order and unions through their
+first fully matching member. Only a declared `v.id` contributes a point. Strings, `v.any` and values that
+the engine will supply by default cannot change the route. Without a point, a mutation uses its stable
+request home and a query has no point hint. Invalid arguments never select the fallback.
+
+An imported id can match more than one declared table without the owner's table-number map. Its token
+is the same hash for every candidate. The declared table is only a hint. The receiving owner must still
+resolve and validate the id before using it. An implementation that persists the placement shape must
+preserve field order explicitly, including when comparing two deployments for compatibility.
+
+A hint is never a proof. All engine
 access paths, including triggers, nested calls, jobs and blind writes, check locality. A nonlocal access sets
 a sticky abort on the transaction even if app code catches it. Roll back speculative effects before yielding
 a private request for ranges. No I/O inside a synchronous handler (D6). A coordinator reruns with fixed time,

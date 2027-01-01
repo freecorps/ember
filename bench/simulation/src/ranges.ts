@@ -13,6 +13,7 @@ type Send = (name: string, route: RangeRoute, input: string) => Promise<Reply>;
 
 // Only the bundle sees Worker types (entry-runtime.ts).
 export interface RangeRuntime {
+  locate: typeof import("./range-arguments.ts").locate;
   signals: typeof import("../../../packages/server/src/range-signals.ts");
   checkRangeSql: typeof import("./range-sql.ts").checkRangeSql;
   rangeIds: typeof RangeIds;
@@ -95,6 +96,7 @@ export async function checkRanges(world: World, rt: RangeRuntime): Promise<strin
   // Judge actual object selection by linear containment, independent of the runtime's cut search.
   const at = (entries: RangeEntry[], t: number) => entries.find((e) => e.lo <= t && t < e.hi)!;
   const childRandom = world.random("range children");
+  const otherRandom = world.random("range other ids");
   const children = new Map<number, string>();
   let serial = 0;
   let refreshed = false;
@@ -104,9 +106,17 @@ export async function checkRanges(world: World, rt: RangeRuntime): Promise<strin
     const want = kind === "cold" ? [directory, target] : kind === "warm" ? [target] : [nameOf(at(before, t)), directory, target];
     const docId = children.get(t) ?? rt.rangeIds.makeRangeChild("line", world.now * 1000 + serial, childRandom.next, t);
     children.set(t, docId);
-    const locator = rt.rangeIds.initialLocator(docId, "child");
-    if (locator !== t) throw new Error("child locator differs from assigned parent token");
-    const input = JSON.stringify({ id: serial++, time: world.now, seed: world.seed, docId, identity: "a" });
+    if (rt.rangeIds.initialLocator(docId, "child") !== t) throw new Error("child locator differs from assigned parent token");
+    const other = rt.rangeIds.makeRangeChild("line", world.now * 1000 + serial, otherRandom.next, t ^ 32768);
+    const request = { shard, identity: "a", clientId: "device", mid: String(serial) };
+    const args = { other, target: docId };
+    const first = rt.locate(args, request);
+    const replay = rt.locate({ target: docId, other }, request);
+    if (!first.ok || !replay.ok || first.token !== t || replay.token !== t || first.point?.id !== docId || replay.point?.id !== docId)
+      throw new Error("argument order changed the initial locator");
+    const locator = first.token;
+    world.count("range argument replay");
+    const input = JSON.stringify({ id: serial++, time: world.now, seed: world.seed, args, identity: "a" });
     const attempts: { route: RangeRoute; sent: string; runs: number; reply?: Reply; dirty?: boolean }[] = [];
     const result = await router.call(shard, locator, input, async (name, ask, sent) => {
       path.push(name);
@@ -151,7 +161,9 @@ export async function checkRanges(world: World, rt: RangeRuntime): Promise<strin
     // The request and the new root can have different tokens in one interval. Draw the
     // reference candidates from an independent copy of the stream, outside the faulted bundle.
     const mid = String(world.seed);
-    const home = rt.rangeIds.mutationHome(shard, "a", "device", mid);
+    const placement = rt.locate({}, { shard, identity: "a", clientId: "device", mid });
+    if (!placement.ok || placement.point || placement.token === null) throw new Error("missing mutation home");
+    const home = placement.token;
     if (home !== (stableHash(`6:t:four1:a6:device${mid.length}:${mid}`) >>> 16)) throw new Error("wrong mutation home");
     const owner = at(before, home);
     const micros = world.now * 1000;
