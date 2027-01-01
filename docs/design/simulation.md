@@ -109,6 +109,8 @@ time (a text that must be there exactly once, so a fault that no longer fits fai
 
 | Fault | What is broken |
 |---|---|
+| `early-split` | Four hot minutes trigger a proposal (seed 0) |
+| `early-merge` | A cold pair can merge after 1,439 minutes (seed 0) |
 | `caught-sql` | A caught SQL refusal lets a range commit both writes (seed 0) |
 | `deferred-sql` | A getter catches a refusal during answer encoding after the last check (seed 48) |
 | `replay-sql` | A batch retries a refused item with a fresh random stream and skips SQL (seed 96) |
@@ -149,6 +151,12 @@ with that independent token and reuses the id when the same token is probed agai
 checks the mutation home and the first acceptable id against a seeded reference stream. One seed in eight has
 one candidate left, the others have 64. The budgets are specific to the probe. A production turn budget
 and the cost on skewed maps still need measurement.
+
+On each seed the checker also feeds eight synthetic minutes into the advisory range planner.
+It compares each recommendation with the last five raw observations and an expected cut between
+two assigned tokens. Every 128th seed checks a pair of neighbours at minutes 1,439 and 1,440,
+alternating between a complete day and one missing observation. These probes cover decisions only.
+They neither sample a live owner nor publish a map change.
 
 Every sixteenth seed also runs a mutation on a separate range engine and simulated disk
 (`range-sql.ts`). Seeds 0, 16 and 32 try `ctx.db.sql`, `ctx.sql.exec` and `ctx.sql.transaction`
