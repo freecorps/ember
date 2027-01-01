@@ -325,6 +325,33 @@ Run either one alone, under the heavy lock (`mkdir /tmp/ember-heavy.lock` with y
 - **Classic was not larger than format 3 here**, against the 137 B per document that #216 measured on an older version. Its two additional indexes take 147 B (104 B in B-trees, 43 B in the row), and its other entries are smaller: ids 2 characters shorter, and a small `_rowid`, where compact storage has one of 8 bytes in every index entry.
 - **Assumptions**: the shape is made up (`storage-shape.ts` lists what was picked). Another ratio of indexes to document gives another capacity.
 
+### Full keys with native ids for the range preview (#225, local)
+
+The [range design](design/ranges.md) keeps complete logical keys so two owners can later merge rows with the same creation time.
+The classic import above changes the ids and the loading path. Here both layouts use the same native ids, shard key, batched
+inserts and 14 declared indexes. Only the table layout changes. This measures the table and its indexes before the range
+token index, forwarding, routing and extra runtime state.
+
+On 2027-01-01, five interleaved runs per format at `569fe01048` on the same Apple M3, Node 24.22.1, in-memory SQLite 3.54.1.
+Seed 251, 50,000 synthetic entries per run. All ten full readbacks returned the same count and `DocSetHash`. Bytes matched exactly
+across repetitions. Each run timed 2,000 calls per operation, 500 for each pagination case, after a 10% warmup.
+[All runs and hashes](../bench/megatenant/evidence/storage-native.json) · [Per-index bytes and timing ranges](../bench/megatenant/evidence/storage-native.md).
+
+| Per document or call | Compact 4 | Classic with native ids |
+|---|---:|---:|
+| Allocated bytes including indexes | 1,133.7 | 3,711.5 |
+| Key columns in the row, bytes | 231.5 | 1,283.1 |
+| Index B-trees, bytes | 454.5 | 1,658.4 |
+| Insert, median µs/doc in batches of 100 | 26.3 | 45.1 |
+| Get, median p50 µs | 6.2 | 6.6 |
+| Patch moving four indexes, median p50 µs | 28.4 | 34.0 |
+
+Full keys and the extra indexes cost **3.27× the space** here. Insertion took 71% longer and the patch took 20% longer.
+These are local engine times. The application's index mix, page occupancy and placement skew matter.
+At this fixture's measured density, 1B rows would take at least 743 perfectly balanced classic ranges to keep each
+strictly below 5 GB, versus 227 at the compact density. For a strict limit the minimum is `floor(1,000,000,000 × measured bytes per row / 5,000,000,000) + 1`. A 1,024-way split would average 3.62 GB of classic data per range
+before other state. These are projections. The full workload and maximum range size remain [unmeasured](https://github.com/freecorps/ember/issues/283#issuecomment-8284621227).
+
 ## The large tenant before and after Hyperscale 1 (#251, local)
 
 The scale harness (#233) on v0.12.4 (`78d7bdab8`) and on `69808439e`, which has key format 4 (#212 to #214), `.within()` (#224) and the archive (#222). AMD Ryzen 7 9800X3D in WSL, SQLite on disk, two runs of each in turn, all valid; both values are given. Not to be compared with the baseline above, which is of another machine. No table here has `.retain()`.
@@ -526,6 +553,7 @@ bun --conditions=@freecorps/ember-source run docs/spikes/local-bench/auth-shards
 # Auth refresh spill (#330): the prune's worst case and the filter rebuild in workerd against 100 ms each; numbers in docs/design/auth-refresh.md b3-4 (env: PRUNE_BENCH_RUNS)
 (cd packages/auth && bun run bench:refresh-prune)
 # scale harness (#233): writes bench/megatenant/evidence/; env in the header of bench/megatenant/run.ts (RUNS, SCALE, MODES, MIX_RATES, STEP_RATES, ...)
+(cd bench/megatenant && FORMATS=compact4,classicNative ROWS=50000 RUNS=5 SEED=251 bun run bench:storage)  # native ids (#225)
 (cd bench/megatenant && bun run bench:storage)    # storage formats (#251): bytes per document; env in the header of storage.ts (ROWS, RUNS, FORMATS)
 (cd bench/megatenant && bun run bench:import)     # ember import convex (#223): requests, documents/s, memory; env in the header of import-run.ts (ROWS, SHARDS, RTT, REAL, LARGE)
 (cd bench/megatenant && bun run bench:cold)       # old rows to R2 (#222): env in the header of cold-run.ts (ROWS, STATE)
