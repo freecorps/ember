@@ -34,6 +34,7 @@ export {
 } from "./global-index.ts";
 /** @internal Range routing between a Worker and its objects (#225). */
 export { RangeCache } from "./range-cache.ts";
+export { RangePointReader, type RangePoint, type PointSource, type PointProof } from "./range-point.ts";
 export { RangeTable, admitsRange, type RangeMap, type RangeRoute, type RangeBinding, type RangeEntry } from "./range-map.ts";
 export * from "./gidx.ts";
 export * from "./projection.ts";

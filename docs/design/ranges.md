@@ -95,6 +95,18 @@ hint must reach an owner that can prove the placement, including on a miss, or r
 positive hints. The asynchronous [#248 index](routing.md#8-what-others-may-build-on-and-what-stays-out) can
 prefetch a candidate. A delayed, empty or stale index cannot authorize absence, a duplicate insert or a write.
 
+The internal static point reader tries at most one candidate, the original locator and one assigned
+token, in that order. Only a verified hit can end the candidate probe. A refusal at any hop consumes
+the read's single directory refresh and restarts at the locator. The locator can prove absence or
+return one forwarding token. An empty lookup at a forwarded owner needs durable evidence of deletion.
+Without that evidence, or on a second forward, fail the read. A timeout does not authorize replay.
+Only the receiver can establish these facts inside guarded admission. Static tests supply those
+observations. Durable forwarding entries, tombstones and a live #248 candidate source remain open.
+
+Keep up to 32 positive hints per immutable map, keyed by physical table, exact id and initial token.
+Skip caching when table and id together exceed 256 UTF-16 units. Replacing the map discards access
+to its hints, even for late responses. No mutation consults the reader.
+
 For a new exception whose locator is remote, reserve the id there durably **before** a commit. The reservation
 names the token and operation id. Until decided, readers join the decision at that owner. A lost answer is
 resolved by its durable outcome. Never clear on timeout alone. Such a claim needs the #230 coordinator or an

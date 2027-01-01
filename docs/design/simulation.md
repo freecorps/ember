@@ -115,6 +115,7 @@ time (a text that must be there exactly once, so a fault that no longer fits fai
 | `caught-sql` | A caught SQL refusal lets a range commit both writes (seed 0) |
 | `deferred-sql` | A getter catches a refusal during answer encoding after the last check (seed 48) |
 | `replay-sql` | A batch retries a refused item with a fresh random stream and skips SQL (seed 96) |
+| `hint-miss` | An outdated placement hint returns false absence without visiting the locator (seed 0) |
 | `argument-order` | A caller reorders two ids and changes the selected point (seed 0) |
 | `child-token` | A child encodes the wrong low bit of its assigned token (seed 0) |
 | `root-outside` | A new root accepts a candidate outside the request's owner (seed 1) |
@@ -154,7 +155,15 @@ the selector two ids in both property orders. The first declared argument must w
 when its token is zero. Only one request is dispatched. A separate root probe with no id argument
 checks the mutation home and the first acceptable id against a seeded reference stream. One seed in eight has
 one candidate left, the others have 64. The budgets are specific to the probe. A production turn budget
-and the cost on skewed maps still need measurement.
+is still open. [Local measurements](../PERFORMANCE.md#generating-a-root-id-in-its-assigned-range-225-local)
+include the single-token exhaustion case.
+
+Each seed then probes five point reads. Four owners play the locator, a stale candidate and two successive
+assignments. The host checks the owner and token sequence and the answer after an outdated candidate,
+a warm hit, reassignment, deletion and reinsertion. The locator retains its forwarding entry on deletion.
+The assigned owner proves the deletion. Placement changes only between completed reads.
+These synthetic observations test fallback and positive hint caching independently of durable forwarding
+writes and the asynchronous index.
 
 On each seed the checker also feeds eight synthetic minutes into the advisory range planner.
 It compares each recommendation with the last five raw observations and an expected cut between
@@ -170,7 +179,7 @@ item catches it on a random branch that a second attempt would skip. The last ca
 sibling item succeeds. The host checks the operation, `SplitSql` and zero committed rows directly on disk.
 This probe covers engine refusal independently of the public routing path.
 
-The seven calls are counted separately from the application's history. They exercise the internal dispatch
+The seven dispatches and five point reads are counted separately from the application's history. They exercise the internal dispatch
 and admission path with synthetic metadata. They do not cover a production RPC, publication during a call,
 moving data, cross-range serializability or latency. The unchanged application suite with four forced ranges
 still depends on the public opt-in and its coordinators.
