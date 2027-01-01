@@ -19,7 +19,7 @@ events on the same commit, so a failure in CI is run again on a laptop with its 
 
 | File of `src/` | What it is |
 |---|---|
-| `world.ts` | One queue of events in virtual time. After each event all microtasks run. A digest of the events tells two runs apart |
+| `world.ts` | One queue of events in virtual time. After each event all microtasks run. The replay digest covers events, virtual times, frame payloads, inspection results, history and verdict |
 | `isolate.ts` | One evaluation of a built file, as a function whose parameters are named `Date`, `Math`, `setTimeout`, `crypto`, ... Nothing of the process is replaced. An object that restarts, or a client's app, gets a new one: no memory survives |
 | `storage.ts` | DO SQLite over `node:sqlite`: what was not flushed is one open transaction, which a crash rolls back |
 | `platform.ts` | Objects (input order, output gate, alarms with retries, hibernating sockets, eviction, crash), sockets, RPC, Workers |
@@ -39,13 +39,21 @@ bun run sim --faults                   # each planted bug has to be found
 
 **A run** draws its own kind first: few clients or several, a quick network or a slow one, a change log of 1, 2, 5 or 256 versions, which
 faults happen at all. With every fault in every run, nothing would get far enough to meet the rare ones. Then the clients act and the
-faults happen, for 0.2 to 60 virtual seconds. Then the faults stop, and within 15 virtual minutes every mutation must have its answer,
-every job that is owed must have run, and every subscription must show what a fresh client reads.
+faults happen, for 0.2 to 60 virtual seconds. Once they stop, mutations have 15 virtual minutes to answer. Every call
+that reached device storage still needs an answer after a restart, even if its row is gone. The only exception is an app
+killed before storing its call. Only an intentionally failing transaction may receive a definite rejection.
+
+Within 30 virtual minutes of the last fault the jobs must have run and subscriptions must agree with a fresh read.
+After first convergence the simulation checks again, keeping that first read in the history. It allows ten virtual
+seconds for buffered requests, or six minutes when a schedule committed, to catch late duplicate jobs. Effects
+after that observation window are outside this check.
 
 **The faults:** an object crashes (idle, or with writes that are not durable), a flush fails, an object is evicted, starts slowly or has a clock
 of its own; an alarm is late, or comes again after its turn was lost; a socket breaks and each side learns of it at a time of its own, and
 frames sent before may still arrive later; a request or its answer is lost; an app is killed with mutations pending and starts
-again; a device is offline; a Worker starts anew.
+again; a device is offline; a Worker starts anew. Eviction preserves socket attachments. A crash removes every
+attachment, even if the network already broke and the object has yet to hear of it. A queued frame or close
+for the old socket cannot enter the next instance.
 
 ## 3. What is modelled, and what is not
 
@@ -73,8 +81,9 @@ serializable**.
 Beside the cycle, it refuses: a value twice (a mutation ran twice), a value of a mutation that failed or that nobody wrote, a part of
 what one mutation wrote, two orders of one list, an answered write that is gone, a job that never ran though its mutation was answered.
 
-**A mutation without an answer** may have run or not. The test app writes a receipt with each transaction, including a
-scheduled one, in the same commit. A fresh client reads the keys and receipts in one query. A duplicate receipt is a double
+**An unknown outcome** may mean the mutation ran or did not. The test app writes a receipt with each transaction, including a
+scheduled one, in the same commit. Scheduling a job writes its own receipt. Even with an unknown response the
+schedule then requires exactly one execution. A fresh client reads the keys and both kinds of receipts in one query. A duplicate receipt is a double
 execution even for a register overwritten afterwards. A missing receipt rules out a committed transaction. A receipt recovers
 the steps' results when the answer was lost and must agree with any answer. Its order in the table is ignored. Failed
 inspections are retried within the virtual settling period. A read that races a pending job is an ordinary read in the
@@ -83,7 +92,9 @@ history (seed 44). A later subscription value cannot turn that earlier snapshot 
 **A subscription's value** is a read transaction. It may be old, so nothing that ended before it was shown has to be in it. It never goes back,
 and it shows nothing of an operation that began after it was shown.
 
-**What it cannot see:** an anomaly that no read observed. The mix therefore reads in most transactions, and all keys are read at the end.
+**Limits.** A later publish may cover a missed update before any observer notices. Successful transactions write a receipt,
+so this mix does not exercise successful write-free mutations. It does not yet test cancellations, early execution
+relative to the requested delay or rollback of a failed scheduling mutation.
 
 ## 5. Planted bugs
 
@@ -93,6 +104,10 @@ time (a text that must be there exactly once, so a fault that no longer fits fai
 
 | Fault | What is broken |
 |---|---|
+| `drop-pending` | A restart discards the pending queue |
+| `drop-answer` | A restored mutation settles silently |
+| `reject-valid` | A group rejects a valid transaction after its first |
+| `late-job` | A completed job runs again five minutes later |
 | `batch-dedup` | Two requests with one id in one group both run (seed 7) |
 | `no-dedup` | A mutation that comes again runs again |
 | `missed-publish` | Subscriptions hear of a commit's first change only |

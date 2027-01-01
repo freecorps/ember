@@ -50,7 +50,11 @@ async function child(): Promise<void> {
       done.ops += o.ops;
       for (const [k, n] of Object.entries(o.counts)) done.counts[k] = (done.counts[k] ?? 0) + n;
       if (o.violation) done.bad.push({ seed, violation: o.violation });
-      else if (seed % TWICE === 0 && (await simulate(seed, p)).digest !== o.digest) done.bad.push({ seed, violation: "two runs of this seed differ: something in it is not simulated" });
+      else if (seed % TWICE === 0) {
+        const replay = await simulate(seed, p);
+        if (replay.violation || replay.digest !== o.digest)
+          done.bad.push({ seed, violation: replay.violation ?? "two runs of this seed differ: something in it is not simulated" });
+      }
       if (done.bad.length) break;
     }
     process.send!(done);

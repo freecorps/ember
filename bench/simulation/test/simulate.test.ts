@@ -55,8 +55,20 @@ test("seed 44 accepts a job published while an earlier read is returning", async
   expect((await simulate(44, programs)).violation).toBeNull();
 });
 
-test.each([8450547, 8523338, 8647087, 8713529, 8805349, 8920338])("seed %i keeps the outcome until old frames arrive (#1210)", async (seed) => {
+test.each([8450547, 8647087, 8713529, 8805349])("seed %i keeps the outcome until old frames arrive (#1210)", async (seed) => {
   const result = await simulate(seed, programs);
   expect(result.counts["frame after its client left"]).toBeGreaterThan(0);
   expect(result.violation).toBeNull();
+});
+
+test.each([8523338, 8920338])("seed %i drops buffered frames when the object crashes", async (seed) => {
+  const result = await simulate(seed, programs);
+  expect(result.counts["frame after its client left"] ?? 0).toBe(0);
+  expect(result.violation).toBeNull();
+});
+
+test.each(["drop-pending", "drop-answer", "reject-valid", "late-job"])("seed 0 catches %s", async (name) => {
+  const fault = FAULTS[name]!;
+  const broken = programsOf(await buildCode(fault.planted));
+  expect((await simulate(0, broken)).violation).toMatch(fault.symptom);
 });

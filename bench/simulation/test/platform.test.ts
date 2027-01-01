@@ -1,7 +1,7 @@
 // What the simulated Cloudflare promises to an object, which no scenario would notice missing.
 import { describe, expect, test } from "vitest";
 import { programOf } from "../src/isolate.ts";
-import { Platform } from "../src/platform.ts";
+import { Platform, Socket } from "../src/platform.ts";
 import { Disk } from "../src/storage.ts";
 import { World } from "../src/world.ts";
 
@@ -43,8 +43,8 @@ const code = `
     async alarm({ retryCount }) { this.sql.exec("INSERT INTO t VALUES (?)", "alarm " + retryCount); }
   };
 `;
-function platform(flushMs: number) {
-  const world = new World(1);
+function platform(flushMs: number, seed = 1) {
+  const world = new World(seed);
   const p = new Platform({ world, program: programOf(code), weather: { hopMs: 0, flushMs, alarmLateMs: 0, flushFails: 0, skewMs: 0, startMs: 0 }, boot: () => ({ fetch: () => Promise.reject(new Error("no Worker")) }) });
   const shard = (p.envFor({ alive: true, out: (send) => send() }).SHARD as { get(id: { name: string }): Record<string, (...a: unknown[]) => Promise<unknown>> }).get({ name: "one" });
   const wait = async <T>(what: Promise<T>): Promise<T | Error> => {
@@ -99,4 +99,43 @@ test("a missing RPC method refuses once, even after a crash", async () => {
   } finally {
     close();
   }
+});
+
+test.each([false, true])("a cut socket delivers late frames only until a crash (crash=%s)", async (crash) => {
+  const { world, object, close } = platform(0, 2);
+  try {
+    // This seed sends after 952 ms, cuts at 148 ms, and buffers the frame.
+    object.platform.weather.hopMs = 1000;
+    const socket = new Socket(object.platform, "cut");
+    socket.object = object;
+    object.sockets.add(socket);
+    const events: string[] = [];
+    object.socketMessage = (_, data) => { events.push(data); };
+    object.socketClosed = () => { events.push("closed"); };
+    socket.up("late");
+    socket.cut();
+    let buffered = false;
+    world.after(952, "frame buffered", () => (buffered = true));
+    await world.run(() => buffered, 1000);
+    if (crash) object.crash("while cut");
+    expect(object.sockets.has(socket)).toBe(!crash);
+    await world.run(() => false, 20_000);
+    expect(events).toEqual(crash ? [] : ["late", "closed"]);
+    expect(world.counts["frame after its client left"] ?? 0).toBe(crash ? 0 : 1);
+  } finally {
+    close();
+  }
+});
+
+test("the replay digest distinguishes payloads on the same schedule without tracing", () => {
+  const digest = (value: string) => {
+    const { world, object, close } = platform(0);
+    try {
+      new Socket(object.platform, "ws").up(value);
+      return world.digest;
+    } finally {
+      close();
+    }
+  };
+  expect(digest("left")).not.toBe(digest("lost"));
 });

@@ -17,3 +17,8 @@ test("a partial result keeps its failing seeds", () => {
   const one = { ...parts[0]!, seeds: 9, bad: [{ seed: 9000008 }] };
   expect(summarizeNight(9, [one], "failure")).toMatchObject({ green: false, seeds: 9, failures: [9000008] });
 });
+
+test("the nightly count includes crashes that rolled back dirty writes", () => {
+  const dirty = { ...parts[0]!, counts: { crash: 2, "crash that lost writes": 3 } };
+  expect(summarizeNight(9, [dirty], "failure").crashes).toBe(5);
+});

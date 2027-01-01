@@ -10,6 +10,7 @@ export type Seen = number[] | number | null;
 export const schema = defineSchema({
   tables: {
     // An ordinary app table. The last query can recover the read set of a job or a call whose reply was lost.
+    scheduled: defineTable({ op: v.number() }),
     receipts: defineTable({ op: v.number(), seen: v.string() }),
     arrays: defineTable({ k: v.string(), items: v.array(v.number()) }).index("by_k", ["k"]),
     rows: defineTable({ k: v.string(), v: v.number() }).index("by_k", ["k"]),
@@ -54,6 +55,7 @@ export const functions = {
       args: { ks: v.array(v.string()) },
       handler: (ctx: any, a: any) => ({
         values: a.ks.map((k: string) => read(ctx.db, k)),
+        scheduled: ctx.db.query("scheduled").collect().map(({ op }: { op: number }) => op),
         receipts: ctx.db.query("receipts").collect().map(({ op, seen }: { op: number; seen: string }) => ({ op, seen })),
       }),
     } as any),
@@ -69,6 +71,12 @@ export const functions = {
       },
     } as any),
     /** Runs its steps in a job, `ms` from now, once. */
-    later: mutationGeneric({ args: { steps: v.array(step), ms: v.number(), op: v.number() }, handler: (ctx: any, a: any) => void ctx.scheduler.runAfter(a.ms, unsafeRef("app:txn"), { steps: a.steps, op: a.op }) } as any),
+    later: mutationGeneric({
+      args: { steps: v.array(step), ms: v.number(), op: v.number() },
+      handler: (ctx: any, a: any) => {
+        ctx.scheduler.runAfter(a.ms, unsafeRef("app:txn"), { steps: a.steps, op: a.op });
+        ctx.db.insert("scheduled", { op: a.op });
+      },
+    } as any),
   },
 };

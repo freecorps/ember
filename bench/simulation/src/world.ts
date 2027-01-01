@@ -54,6 +54,12 @@ export class World {
 
   note(what: string): void {
     if (this.trace) this.log.push(`${String(this.now - START).padStart(7)} ${what}`);
+    this.observe(what);
+  }
+
+  /** Include payloads and results even in runs without a trace. */
+  observe(what: string): void {
+    this.digest = Math.imul(this.digest ^ what.length, 0x01000193);
     for (let i = 0; i < what.length; i++) this.digest = Math.imul(this.digest ^ what.charCodeAt(i), 0x01000193);
   }
 

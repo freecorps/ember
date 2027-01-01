@@ -9,7 +9,7 @@ export function summarizeNight(run, parts, result) {
   const green = result === "success" && failures.length === 0 && sorted.length === 10 &&
     sorted.every((p, i) => p.from === run * 1000000 + i * 100000 && p.seeds === 100000);
   const sum = (value) => sorted.reduce((n, p) => n + value(p), 0);
-  return { green, failures, seeds: sum((p) => p.seeds), ops: sum((p) => p.ops), crashes: sum((p) => p.counts.crash ?? 0) };
+  return { green, failures, seeds: sum((p) => p.seeds), ops: sum((p) => p.ops), crashes: sum((p) => (p.counts.crash ?? 0) + (p.counts["crash that lost writes"] ?? 0)) };
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

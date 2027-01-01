@@ -68,6 +68,7 @@ export class Socket {
 
   private count(way: string, data: string): void {
     const { world } = this.platform;
+    world.observe(data);
     if (world.trace) world.log.push(`        ${this.name} ${way} ${data}`);
     for (const [, t] of data.matchAll(/"t":"(\w+)"/g)) world.count(`${way} ${t}`);
   }
@@ -94,7 +95,11 @@ export class Socket {
     };
     world.after(at - world.now, `${this.name} up`, () => {
       if (world.now <= this.cutUp) arrive();
-      else if (this.late) world.after(this.late, `${this.name} up, late`, () => (world.count("frame after its client left"), arrive()));
+      else if (this.late) world.after(this.late, `${this.name} up, late`, () => {
+        if (!this.object?.sockets.has(this)) return;
+        world.count("frame after its client left");
+        arrive();
+      });
     });
   }
 
@@ -382,7 +387,13 @@ export class DurableObjectSim {
       this.arm();
     }
     this.fired = false;
-    for (const s of [...this.sockets]) s.closeDown(1006);
+    // A cut or client-closed socket already has open=false but may still have frames in flight.
+    // Unlike eviction, a crash detaches those sockets too, before a new instance can see them.
+    for (const s of this.sockets) {
+      s.closeDown(1006);
+      s.object = null;
+    }
+    this.sockets.clear();
     for (const reject of this.callers) reject(Object.assign(new Error("Durable Object reset"), random.chance(0.5) ? { retryable: true } : {}));
     this.callers.clear();
   }

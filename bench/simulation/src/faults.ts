@@ -11,9 +11,25 @@ export interface Fault {
   noOutputGate?: boolean;
 }
 
+const client = "client/src/client.ts";
 const shard = "runtime/src/shard.ts";
 
 export const FAULTS: Record<string, Fault> = {
+  "drop-pending": {
+    symptom: /mutations without an answer/,
+    what: "a restart discards stored calls",
+    planted: [{ file: client, was: "restored = await this.storage.load();", is: "for (const row of await this.storage.load()) await this.storage.remove(row.mid); restored = [];" }],
+  },
+  "drop-answer": {
+    symptom: /mutations without an answer/,
+    what: "the client removes a restored call but never reports its success",
+    planted: [{ file: client, was: "resolve: (value) => this.options.onRestoredMutationResult?.(record, { ok: true, value }),", is: "resolve: () => {}," }],
+  },
+  "reject-valid": {
+    symptom: /unexpected rejection/,
+    what: "a valid transaction after the first in a batch is rejected",
+    planted: [{ file: shard, was: "args: batch[i]!.args, ctx: batch[i]!.ctx", is: 'args: i && batch[i]!.fn === "app:txn" ? { ...batch[i]!.args, fail: true } : batch[i]!.args, ctx: batch[i]!.ctx' }],
+  },
   "batch-dedup": {
     symptom: /ran twice/,
     what: "two requests with the same id both run in one group commit",
@@ -33,6 +49,11 @@ export const FAULTS: Record<string, Fault> = {
     symptom: /never came to/,
     what: "a client that comes back is told that nothing changed, whatever did",
     planted: [{ file: shard, was: "const unchanged = changes !== null && !this.engine.matches(readSet, changes);", is: "const unchanged = changes !== null;" }],
+  },
+  "late-job": {
+    symptom: /ran twice/,
+    what: "a completed job runs again five minutes later",
+    planted: [{ file: shard, was: "SET state = 'success', dedup_key = NULL, run_at = ?, updated_at = ?, attempts = attempts + 1", is: "SET state = 'pending', dedup_key = NULL, run_at = ? + 300000, updated_at = ?, attempts = attempts + 1" }],
   },
   "lost-alarm": {
     symptom: /never ran/,

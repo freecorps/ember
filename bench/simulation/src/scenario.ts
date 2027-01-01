@@ -68,13 +68,15 @@ export async function simulate(seed: number, programs: Programs, trace = false):
     return o;
   };
   /** Mutations by `op`, with the job that each one is to start. */
-  const calls = new Map<number, { o: Op | null; job: Op | null; device: Device; start: number; settled: boolean }>();
+  const calls = new Map<number, { o: Op | null; job: Op | null; device: Device; start: number; fail: boolean; settled: boolean }>();
   const answered = (id: number, result: { ok: true; value: unknown } | { ok: false; error: unknown }) => {
     const c = calls.get(id)!;
     if (c.settled) return void world.broken.push(`mutation ${id} was answered twice`);
     c.settled = true;
     const outcome = result.ok ? "ok" : (result.error as { outcome?: string }).outcome === "rejected" ? "failed" : "unknown";
     world.count(`mutation ${outcome}`);
+    if (outcome === "failed" && !c.fail) world.broken.push(`mutation ${id}: unexpected rejection: ${String(result.ok ? "" : result.error)}`);
+    if (result.ok && c.fail) world.broken.push(`mutation ${id}: planned failure succeeded`);
     if (c.o) {
       c.o.outcome = outcome;
       if (outcome !== "unknown") c.o.end = world.events;
@@ -140,8 +142,9 @@ export async function simulate(seed: number, programs: Programs, trace = false):
     const later = kind < lateJobs;
     const o = later ? null : op("txn", steps);
     const job = later ? op("job", steps) : null;
-    calls.set(id, { o, job, device: d, start: d.starts, settled: false });
-    const args = later ? { steps, ms: r.pick([0, 0, 50, 5000]), op: id } : { steps, op: id, ...(r.chance(0.1) ? { fail: true } : {}) };
+    const fail = !later && r.chance(0.1);
+    calls.set(id, { o, job, device: d, start: d.starts, fail, settled: false });
+    const args = later ? { steps, ms: r.pick([0, 0, 50, 5000]), op: id } : { steps, op: id, ...(fail ? { fail: true } : {}) };
     client.mutation(ref(later ? "app:later" : "app:txn"), args, { shard: SHARD }).then(
       (v: unknown) => answered(id, { ok: true, value: v }),
       (error: unknown) => answered(id, { ok: false, error }),
@@ -190,7 +193,13 @@ export async function simulate(seed: number, programs: Programs, trace = false):
   });
 
   // Receipts travel through an application query. No runtime version, dedup state or internal order enters the oracle.
-  const audit = (rows: { op: number; seen: string }[], final: Op): string | null => {
+  const audit = (rows: { op: number; seen: string }[], scheduled: number[], final: Op): string | null => {
+    const schedules = new Set<number>();
+    for (const id of scheduled) {
+      if (!calls.get(id)?.job) return `unexpected schedule for mutation ${id}`;
+      if (schedules.has(id)) return `scheduling mutation ${id} ran twice`;
+      schedules.add(id);
+    }
     const receipts = new Map<number, Seen[]>();
     for (const { op, seen } of rows) {
       if (!calls.has(op)) return `receipt of an unknown call ${op}`;
@@ -201,12 +210,13 @@ export async function simulate(seed: number, programs: Programs, trace = false):
     for (const [id, c] of calls) {
       const call = (c.o ?? c.job)!;
       const seen = receipts.get(id);
+      if (c.job && !schedules.has(id) && (c.job.owed || seen)) return `scheduling mutation ${id} receipt is lost`;
       if (!seen) {
         if (call.outcome === "ok" || call.owed) return `mutation ${id} answered but its receipt is lost`;
         recovered.set(call, { ...call, outcome: "failed" });
         continue;
       }
-      if (call.outcome === "failed") return `failed mutation ${id} left a receipt`;
+      if (c.fail || call.outcome === "failed") return `failed mutation ${id} left a receipt`;
       if (call.seen && JSON.stringify(call.seen) !== JSON.stringify(seen)) return `mutation ${id} answered differently from its receipt`;
       recovered.set(call, { ...call, outcome: "ok", seen, owed: call.kind === "job" });
     }
@@ -215,7 +225,7 @@ export async function simulate(seed: number, programs: Programs, trace = false):
 
   const problems = async (): Promise<string | null> => {
     // A call whose app was killed before it had stored it is nobody's to finish.
-    const open = () => [...calls].filter(([id, c]) => !c.settled && (c.device.starts === c.start || [...c.device.pending.values()].some((p) => (JSON.parse(p) as { args: { op: number } }).args.op === id)));
+    const open = () => [...calls].filter(([id, c]) => !c.settled && (c.device.starts === c.start || c.device.stored.has(id)));
     let left = -1;
     const settled = await world.run(() => (left === world.events ? false : ((left = world.events), open().length === 0)), period + CALM);
     if (!settled) return `mutations without an answer, long after the faults ended: ${open().map(([id]) => id).join(", ")}`;
@@ -224,24 +234,39 @@ export async function simulate(seed: number, programs: Programs, trace = false):
     reader.start();
     const { client, ref } = reader.app!;
     let wrong = "";
+    let recheck = false;
     for (;;) {
       const final = op("query", keys.map((k) => ({ f: "read", k })));
       // Detach before awaiting. Subscriptions may report new values while this query is in flight.
       history.pop();
+      let scheduled: number[] = [];
       let receipts: { op: number; seen: string }[] = [];
       let done = false;
       let ok = false;
       void client.query(ref("app:inspect"), { ks: keys }, { shard: SHARD }).then(
-        (result: { values: Seen[]; receipts: typeof receipts }) => {
+        (result: { values: Seen[]; receipts: typeof receipts; scheduled: number[] }) => {
           Object.assign(final, { seen: result.values, outcome: "ok", end: world.events });
           receipts = result.receipts;
+          scheduled = result.scheduled;
+          world.observe(JSON.stringify(result));
           ok = done = true;
         },
         () => (done = true),
       );
       if (!(await world.run(() => done, period + 2 * CALM))) return wrong || "the last read never ended";
-      wrong = ok ? unfinished(final, new Set(receipts.map((r) => r.op))) : "the last read failed";
-      if (!wrong) return audit(receipts, final);
+      wrong = ok ? unfinished(final, new Set(receipts.map((r) => r.op)), scheduled) : "the last read failed";
+      if (!wrong) {
+        const error = audit(receipts, scheduled, final);
+        if (error || recheck) return error;
+        // Check again after buffered frames, and after minutes of alarm traffic for a scheduled job.
+        // The first snapshot stays in the history so a second one cannot hide a transient anomaly.
+        recheck = true;
+        history.push(final);
+        let elapsed = false;
+        world.after(scheduled.length ? 6 * MINUTE : 10_000, "check for late effects", () => (elapsed = true));
+        if (!(await world.run(() => elapsed, period + 2 * CALM))) return "late effects did not settle";
+        continue;
+      }
       // Seed 44: a job can commit and publish while an older read travels back. Keep it as an ordinary
       // overlapping read. Only the snapshot after all owed jobs ran can serve as the final state.
       if (ok) history.push(final);
@@ -250,7 +275,8 @@ export async function simulate(seed: number, programs: Programs, trace = false):
       if (!(await world.run(() => slept, period + 2 * CALM))) return wrong;
     }
   };
-  const unfinished = (final: Op, received: Set<number>): string => {
+  const unfinished = (final: Op, received: Set<number>, scheduled: number[]): string => {
+    for (const id of scheduled) if (!received.has(id)) return `job ${id} never ran, though its schedule committed`;
     for (const [id, call] of calls) if (call.job?.owed && !received.has(id)) return `job ${id} never ran, though the mutation that scheduled it was answered`;
     const now = new Map(final.steps.map((s, i) => [s.k, final.seen![i]!]));
     for (const o of history)
@@ -268,5 +294,6 @@ export async function simulate(seed: number, programs: Programs, trace = false):
   if (world.broken.length) violation = [...(violation ? [violation] : []), ...world.broken].join("\n");
   for (const d of devices) if (d.app) d.app.isolate.dead = true;
   platform.close();
+  world.observe(JSON.stringify({ history, violation }));
   return { seed, violation, digest: world.digest >>> 0, events: world.events, ops: history.length, counts: world.counts, log: world.log };
 }

@@ -6,13 +6,16 @@ import type { World } from "./world.ts";
 
 interface Stored {
   mid: string;
+  args: { op: number };
 }
 
 export class Device {
   app: { isolate: Isolate; client: any; ref: (name: string) => unknown } | null = null;
   starts = 0;
   /** The device's own storage: what it holds when the app is killed is what the next start finds. */
-  readonly pending = new Map<string, string>();
+  /** Once put succeeds, even removing the row cannot discharge the obligation to answer. */
+  readonly stored = new Set<number>();
+  private readonly pending = new Map<string, string>();
   private clientId: string | null = null;
   private sockets = new Set<Socket>();
   private online = true;
@@ -90,7 +93,10 @@ export class Device {
         getClientId: () => here(() => this.clientId),
         setClientId: (id: string) => here(() => void (this.clientId = id)),
         load: () => here(() => [...this.pending.values()].map((r) => JSON.parse(r) as Stored)),
-        put: (r: Stored) => here(() => void this.pending.set(r.mid, JSON.stringify(r))),
+        put: (r: Stored) => here(() => {
+          this.pending.set(r.mid, JSON.stringify(r));
+          this.stored.add(r.args.op);
+        }),
         remove: (mid: string) => here(() => void this.pending.delete(mid)),
       },
       onRestoredMutationResult: (r: { args: unknown }, result: { ok: true; value: unknown }) => {
