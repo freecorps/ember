@@ -88,7 +88,6 @@ const md = [
     const u = s.upgrade;
     return u ? [`**The upgrade: ${FORMATS[s.format]}.** ${u.us} µs per document over ${u.steps} steps, the longest ${u.stepMs} ms; ${u.writes} rows written per document; the database took ${u.peak}× its bytes at the most. What \`--dry-run\` said of the bytes: ${u.estimate.before}× the real ones before, ${u.estimate.after}× after.`, ""] : [];
   }),
-  ...(guardComparison ? ["The classicGuard control enables range SQL refusal and answer copying on the same physical layout as classicNative. The indexed root engine also enables those checks.", ""] : []),
   tokenComparison
     ? "Bytes per document for each index, as B-tree + duplicated encoded key. The integer token is counted in the table payload. Zero in the second term means there is no separate encoded key."
     : "Bytes per document of each index, as B-tree + column in the row:",

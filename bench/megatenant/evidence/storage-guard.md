@@ -25,8 +25,6 @@ The classicGuard control enables range SQL refusal and answer copying on the sam
 
 All layouts use identical supplied native ids and batched inserts. The internal root engine binds the stored integer token for classicToken in the same INSERT. An extra SQLite index covers that column. Every token is checked through the index before and after patches. Routing, child placement, forwarding and other runtime metadata are excluded.
 
-The classicGuard control enables range SQL refusal and answer copying on the same physical layout as classicNative. The indexed root engine also enables those checks.
-
 Bytes per document for each index, as B-tree + duplicated encoded key. The integer token is counted in the table payload. Zero in the second term means there is no separate encoded key.
 
 | index | compact4 | classicNative | classicGuard | classicToken |
