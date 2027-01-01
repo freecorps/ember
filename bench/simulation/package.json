@@ -1,0 +1,19 @@
+{
+  "name": "@freecorps/ember-simulation",
+  "version": "0.0.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "Deterministic simulation of Ember's runtime and client on a simulated Cloudflare, with fault injection and a history checker (#234).",
+  "scripts": {
+    "sim": "node --conditions=@freecorps/ember-source --experimental-transform-types --no-warnings src/run.ts",
+    "test": "tsgo -p tsconfig.json && vitest run"
+  },
+  "dependencies": {
+    "@freecorps/ember-server": "workspace:*"
+  },
+  "devDependencies": {
+    "@freecorps/ember-client": "workspace:*",
+    "@freecorps/ember-runtime": "workspace:*"
+  }
+}
