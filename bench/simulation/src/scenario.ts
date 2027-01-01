@@ -8,7 +8,7 @@ import { Device } from "./device.ts";
 import { programOf, type Program } from "./isolate.ts";
 import { Platform } from "./platform.ts";
 import { checkRanges, type RangeRuntime } from "./ranges.ts";
-import { World } from "./world.ts";
+import { settled, World } from "./world.ts";
 
 export interface Programs {
   runtime: Program;
@@ -296,11 +296,14 @@ export async function simulate(seed: number, programs: Programs, trace = false):
   };
 
   let violation = await problems();
-  if (world.broken.length) violation = [...(violation ? [violation] : []), ...world.broken].join("\n");
   for (const d of devices) if (d.app) d.app.isolate.dead = true;
   platform.close();
   // No change to the scheduler or random streams of the original history.
-  if (!violation) violation = ranges ? await checkRanges(world, ranges) : "routing: no runtime bundle";
+  if (!violation && !world.broken.length) violation = ranges ? await checkRanges(world, ranges) : "routing: no runtime bundle";
+  // A detached rejection from the last dispatch belongs to this seed, even on the last run of a worker.
+  await settled();
+  if (world.broken.length) violation = [...(violation ? [violation] : []), ...world.broken].join("\n");
+  current = null;
   world.observe(JSON.stringify({ history, violation }));
   return { seed, violation, digest: world.digest >>> 0, events: world.events, ops: history.length, counts: world.counts, log: world.log };
 }

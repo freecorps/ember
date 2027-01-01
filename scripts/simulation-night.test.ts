@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { summarizeNight } from "./simulation-night.mjs";
 
 const parts = Array.from({ length: 10 }, (_, i) => ({
-  from: 9000000 + i * 100000, seeds: 100000, ops: 2000000, bad: [] as { seed: number }[], counts: {
+  from: 9000000 + i * 100000, seeds: 100000, ops: 2000000, events: 9000000, bad: [] as { seed: number }[], counts: {
     crash: 4, "range cold": 100000, "range warm": 500000, "range stale": 100000, "range boundary change": 75000, "range epoch change": 25000,
   },
 }));
@@ -29,4 +29,10 @@ test("missing range coverage cannot qualify, even if two parts compensate in the
   const part = (i: number, patch: Record<string, number>) => ({ ...parts[i]!, counts: { ...parts[i]!.counts, ...patch } });
   expect(summarizeNight(9, [part(0, { "range stale": 99999 }), part(1, { "range stale": 100001 }), ...parts.slice(2)], "success").green).toBe(false);
   expect(summarizeNight(9, [part(0, { "range epoch change": 0, "range boundary change": 100000 }), ...parts.slice(1)], "success").green).toBe(false);
+});
+
+test("every part needs application traffic as well as routing", () => {
+  for (const field of ["ops", "events"]) for (const value of [0, 99999, undefined]) {
+    expect(summarizeNight(9, [{ ...parts[0]!, [field]: value }, ...parts.slice(1)], "success").green).toBe(false);
+  }
 });

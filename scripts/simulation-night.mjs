@@ -6,7 +6,9 @@ import { fileURLToPath } from "node:url";
 export function summarizeNight(run, parts, result) {
   const sorted = [...parts].sort((a, b) => a.from - b.from);
   const failures = sorted.flatMap((p) => p.bad.map((b) => b.seed));
-  const covered = ({ seeds, counts }) => counts["range cold"] === seeds && counts["range warm"] === 5 * seeds &&
+  // Even the shortest successful application history retains the first final read and at least one event.
+  const covered = ({ seeds, ops, events, counts }) => Number.isSafeInteger(ops) && ops >= seeds &&
+    Number.isSafeInteger(events) && events >= seeds && counts["range cold"] === seeds && counts["range warm"] === 5 * seeds &&
     counts["range stale"] === seeds && counts["range boundary change"] > 0 && counts["range epoch change"] > 0 &&
     counts["range boundary change"] + counts["range epoch change"] === seeds;
   const green = result === "success" && failures.length === 0 && sorted.length === 10 &&

@@ -25,6 +25,12 @@ export const FAULTS: Record<string, Fault> = {
     what: "a range ignores a change of epoch with unchanged boundaries",
     planted: [{ file: "server/src/range-map.ts", was: "local.epoch === ask.epoch &&", is: "" }],
   },
+  "detached-retry": {
+    symptom: /unhandled rejection: detached range retry/,
+    what: "a rejected background task during routing escapes its seed",
+    // A stable reason, independent of the worker process's stack. Run in the CLI, which owns rejection handling.
+    planted: [{ file: "runtime/src/ranges.ts", was: "const retry = (await this.cache.refresh", is: 'void Promise.reject("detached range retry"); const retry = (await this.cache.refresh' }],
+  },
   "change-retry": {
     symptom: /routing: range dispatch changed the operation/,
     what: "the Worker dispatches a different request after WrongRange",

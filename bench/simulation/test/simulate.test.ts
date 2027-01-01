@@ -102,3 +102,12 @@ test.each([["skip-owner", 0], ["skip-epoch", 1], ["change-retry", 0]] as const)(
   expect(await simulate(seed, broken, true)).toEqual(witness);
   expect((await simulate(seed, programs)).violation).toBeNull();
 });
+
+test.each([
+  ["send(rangeOwnerName(first), first, input)", "send(rangeOwnerName(first), { ...first, version: 999 }, input)", /range observation/],
+  ["send(rangeOwnerName(retry), retry, input)", "send(rangeOwnerName(retry), { ...retry, version: 1 }, input)", /range observation/],
+  ["if (typeof raw", "if (route.version === 1 && !admitsRange(JSON.parse(raw), route)) { try { run(); } catch {} } if (typeof raw", /stale range entered/],
+] as const)("the transport records %s independently of the runtime", async (was, is, symptom) => {
+  const broken = programsOf(await buildCode([{ file: "runtime/src/ranges.ts", was, is }]));
+  expect((await simulate(0, broken)).violation).toMatch(symptom);
+});

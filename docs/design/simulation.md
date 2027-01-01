@@ -110,6 +110,7 @@ time (a text that must be there exactly once, so a fault that no longer fits fai
 |---|---|
 | `skip-owner` | The handler runs without checking the receiving object's binding (seed 0) |
 | `skip-epoch` | An outdated epoch is accepted when the owner and bounds are unchanged (seed 1) |
+| `detached-retry` | A background task rejects during refresh. The same seed must report the failure (seed 0) |
 | `change-retry` | The retry sends a different operation (seed 0) |
 | `drop-pending` | A restart discards the pending queue |
 | `drop-answer` | A restored mutation settles silently |
@@ -132,8 +133,9 @@ and four others hold the owners. A test transport calls the code from the runtim
 intervals receives a point call. The second snapshot changes a boundary or only the epoch at one object.
 An unaffected interval still accepts the cached route. The stale call must reach the old owner, refresh
 the directory once and succeed at the current owner with identical input. A final warm call uses that owner
-directly. The oracle finds the owner by scanning intervals. It checks the sequence of destinations,
-the epoch and bounds at handler entry, the answer and the complete ordered receipts on every disk.
+directly. The oracle finds the owner by scanning intervals. It records the request before dispatch
+and counts handler entries outside the transaction. It checks the sequence of destinations, every observed stamp
+and interval, the refusal, the answer and the complete ordered receipts on every disk.
 The replay digest includes both snapshots, the routes, requests and replies.
 
 The seven calls are counted separately from the application's history. They exercise the internal dispatch
@@ -161,8 +163,9 @@ A manual dispatch with `simulation_only` runs just those ten parts. It does not 
 Each run prints how often each kind of frame and fault was met. The first scheduled attempt records its date, commit,
 coverage, run link and failing seeds in one monthly comment on #254 (`scripts/simulation-night.mjs`). A manual run
 or a rerun cannot replace a failed night. Every part must report one cold call, five warm calls and one stale
-call per seed in aggregate and exercise both changes. Incomplete or repeated parts cannot qualify. Thirty consecutive green
-nights are required for range splitting to leave preview.
+call per seed in aggregate and exercise both changes. Application operations and events must each
+total at least the number of seeds in each part. Incomplete or repeated parts cannot qualify. Thirty
+consecutive green nights are required for range splitting to leave preview.
 
 Pin a failing seed with its commit, trace, and a test in the affected package. A change in the scenario may otherwise
 turn the same number into a different history. Keep the failing night in #254 and link the fix. Only Heitor can end preview.

@@ -39,7 +39,8 @@ export function readRangeMap(db: DoSqlDriver, name: string | undefined, shard: s
     const head = metadata(db, "range:head");
     if (typeof head !== "string") throw new Error("Missing range directory");
     const { shard: stored, generation, version } = JSON.parse(head) as RangeMap;
-    const rows = db.exec("SELECT k, v FROM _ember_rt_meta WHERE k >= 'range:entry:' AND k < 'range:entry;' ORDER BY k LIMIT 65537").rows;
+    // The guard conservatively treats a semicolon in SQL text as a possible second statement.
+    const rows = db.exec("SELECT k, v FROM _ember_rt_meta WHERE k >= ? AND k < ? ORDER BY k LIMIT 65537", "range:entry:", "range:entry;").rows;
     const entries = rows.map(({ k, v }, i) => {
       if (k !== "range:entry:" + String(i).padStart(5, "0") || typeof v !== "string") throw new Error("Invalid range directory entry");
       return JSON.parse(v) as RangeMap["entries"][number];

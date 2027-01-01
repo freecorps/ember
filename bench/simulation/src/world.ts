@@ -5,7 +5,7 @@ import { randomOf, type Random } from "./random.ts";
 // Kept before anything can replace them.
 const immediate = setImmediate;
 /** All microtasks, and what Node does before its next turn (`process.nextTick`, a stream's body). */
-const settled = () => new Promise<void>((done) => void immediate(done));
+export const settled = () => new Promise<void>((done) => void immediate(done));
 
 export interface Scheduled {
   cancelled: boolean;

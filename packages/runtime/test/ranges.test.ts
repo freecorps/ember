@@ -47,7 +47,9 @@ it("reads the complete directory or fails without creating a replacement", async
     expect(() => readRangeMap(db, name, shard)).toThrow(/Missing/);
     expect(db.rowsWritten).toBe(writes);
     fixture(db, { shard, generation: 1, version: 1 }, entries);
+    const guardWrites = db.guardRows.rowsWritten;
     expect(readRangeMap(db, name, shard)).toEqual(map);
+    expect(db.guardRows.rowsWritten).toBe(guardWrites);
     expect(() => readRangeMap(db, name, "org:other")).toThrow(/Wrong/);
     db.transaction(() => db.exec("DELETE FROM _ember_rt_meta WHERE k = 'range:entry:00001'"));
     expect(() => readRangeMap(db, name, shard)).toThrow(/entry/);

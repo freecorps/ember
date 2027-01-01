@@ -80,32 +80,53 @@ export async function checkRanges(world: World, rt: RangeRuntime): Promise<strin
   const router = new rt.RangeRouter(async (name, logical) => {
     path.push(name);
     if (name !== directory || logical !== shard) throw new Error("wrong directory");
-    return rt.readRangeMap(objects.get(name)!.db, name, logical);
+    const { db, disk } = objects.get(name)!;
+    const map = rt.readRangeMap(db, name, logical);
+    if (disk.dirty) throw new Error("directory read wrote data");
+    return map;
   }, () => world.now);
   // Judge actual object selection by linear containment, independent of the runtime's cut search.
   const at = (entries: RangeEntry[], t: number) => entries.find((e) => e.lo <= t && t < e.hi)!;
   let serial = 0;
+  let refreshed = false;
   async function call(t: number, current: RangeEntry[], kind: "cold" | "warm" | "stale") {
     const home = at(current, t);
     const target = nameOf(home);
     const want = kind === "cold" ? [directory, target] : kind === "warm" ? [target] : [nameOf(at(before, t)), directory, target];
     const input = JSON.stringify({ id: serial++, time: world.now, seed: world.seed, token: t, identity: "a" });
+    const attempts: { route: RangeRoute; sent: string; runs: number; reply?: Reply; dirty?: boolean }[] = [];
     const result = await router.call(shard, t, input, async (name, ask, sent) => {
       path.push(name);
+      // Keep observations outside the runtime's transaction, including a call it rolls back or catches.
+      const attempt: (typeof attempts)[number] = { route: { ...ask }, sent, runs: 0 };
+      attempts.push(attempt);
       world.note(`range ${kind} ${name} ${JSON.stringify(ask)} ${sent}`);
-      if (sent !== input || ask.token !== t) throw new Error("range dispatch changed the operation");
       const { db, disk } = objects.get(name)!;
       const reply = rt.runOnRange(db, name, ask, () => {
-        if (name !== target || ask.epoch !== home.epoch || ask.lo !== home.lo || ask.hi !== home.hi)
-          throw new Error("stale range entered the handler");
+        attempt.runs++;
         db.exec("INSERT INTO receipts VALUES (?)", sent);
         return sent;
       });
-      if (!reply.ok && disk.dirty) throw new Error("refused range wrote data");
+      attempt.reply = { ...reply };
+      attempt.dirty = disk.dirty;
       disk.flush();
       return reply;
     });
-    world.note(`range result ${JSON.stringify({ path, result })}`);
+    world.note(`range result ${JSON.stringify({ path, attempts, result })}`);
+    for (const [index, { route, sent, runs, reply, dirty }] of attempts.entries()) {
+      const stale = kind === "stale" && index === 0;
+      const fresh = refreshed || index === 1;
+      const expected = at(fresh ? after : before, t);
+      if (sent !== input || route.token !== t) throw new Error("range dispatch changed the operation");
+      if (route.shard !== shard || route.generation !== 1 || route.version !== (fresh ? 2 : 1) ||
+          route.lo !== expected.lo || route.hi !== expected.hi || route.epoch !== expected.epoch || route.owner !== expected.owner)
+        throw new Error("wrong range observation");
+      if (stale) {
+        if (runs) throw new Error("stale range entered the handler");
+        if (dirty || reply?.ok !== false || reply.code !== "WrongRange") throw new Error("missing clean refusal");
+      } else if (runs !== 1 || !reply?.ok || reply.value !== input) throw new Error("range did not execute exactly once");
+    }
+    if (kind === "stale") refreshed = true;
     if (JSON.stringify(path) !== JSON.stringify(want)) throw new Error(`range path ${path} expected ${want}`);
     path.length = 0;
     if (!result.ok || result.value !== input) throw new Error("range answer lost or changed");
