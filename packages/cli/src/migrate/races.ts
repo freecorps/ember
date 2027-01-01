@@ -160,7 +160,7 @@ export class Races {
     this.a = a;
     this.db = db;
     this.actionCalls = new ActionCalls(a);
-    this.frames = new Frames(a, (f) => this.callsOf(f), (c, f) => this.isCalleeOf(c, f));
+    this.frames = new Frames(a, (f) => this.callsOf(f), (c, f) => this.isCalleeOf(c, f), (f) => !!this.lostAt(f), (f) => this.isHandler(f));
   }
 
   /** The first thing that the call `n`, which gives its value at once now, may make another: undefined when there is none. */
@@ -399,9 +399,12 @@ export class Races {
     }
     return undefined;
   }
+  private isHandler(f: FnNode): boolean {
+    return this.a.actionHandlers.has(f) || this.a.candidates.get(f)?.role === "handler";
+  }
   /** Where `f` goes, when not all of its calls are found: `new Map([["lend", f]])`. (Convex calls a handler, each run by itself.) */
   private readonly lostAt = kept((f: FnNode): ts.Node | undefined => {
-    if (this.a.actionHandlers.has(f) || this.a.candidates.get(f)?.role === "handler") return undefined;
+    if (this.isHandler(f)) return undefined;
     return this.a.callers.records.ends(f).find(({ at, call }) => {
       const x = outerOf(at);
       return !call && !(ts.isCallExpression(x.parent) && homeOf(x));

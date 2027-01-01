@@ -13,7 +13,7 @@
 // no case of its own in `ownOf`, is `ALL`. So is each form that runs code without a call, where that code is not found by
 // the name it has in the app (`Written`): an accessor, a `toJSON`, an iterator, a method that another class or object has too.
 import ts from "typescript";
-import { type Analysis, type FnNode, inType, isAsync, isFnNode, isGiven as isThere, keyOf, LOGICAL, outerOf, skipOuter, usesArguments, writeOf, paramsOf } from "./analyze.ts";
+import { type Analysis, type FnNode, forEachDirect, inType, isAsync, isFnNode, isGiven as isThere, keyOf, LOGICAL, outerOf, paramsOf, skipOuter, usesArguments, writeOf } from "./analyze.ts";
 import { dbArgs, dbTables } from "./db-call.ts";
 import { QUERY_TERMINALS } from "./apis.ts";
 import { claimOf } from "./claims.ts";
@@ -1130,7 +1130,9 @@ export class Database {
     return { fs: [...new Set([...made, ...all.flatMap((y) => y.fs ?? []), ...acts])], by, isLate, isHanded };
   }
   /**
-   * `label.call(null, 1)`, `label.apply(null, [1])`: it runs `label`, which is known where that has no `this`, and is given values that are no objects. (What an object goes by there is not followed: each parameter has the argument after its own.)
+   * `label.call(null, 1)`, `label.apply(null, [1])`: it runs `label`, which is known where that has no `this`, and has to do with no object by
+   * the call: it is given values that are none, gives one, and throws none. (What an object goes by there is not followed: each parameter has
+   * the argument after its own. Nor is a default, `(n: number, s = shelf) => …`, or whose object `label.call(null, 1).at = "b"` changes.)
    */
   private runnerBy(x: ts.CallExpression, on: ts.Expression, how: "call" | "apply"): Runner {
     const [self, ...rest] = x.arguments;
@@ -1139,7 +1141,17 @@ export class Database {
     const given = !list ? rest : ts.isArrayLiteralExpression(list) ? list.elements : undefined;
     const fs = given?.every((e) => !ts.isSpreadElement(e) && isPlain(e)) ? this.runBy(on) : undefined;
     const hasThis = (f: FnNode): boolean => !ts.isArrowFunction(f) && !(self && isPlain(self));
-    return fs?.length && !fs.some(hasThis) ? { fs, by: [] } : { fs: [], by: [], isOpen: true };
+    const hasDefault = (f: FnNode): boolean => paramsOf(f).some((p) => p.initializer || defaultsIn(p.name).length > 0);
+    const { checker } = this.a;
+    // (Its own type: `const go: (n: number) => void = async (n) => …` is called by one that says nothing of the Promise.)
+    const givesValue = (f: FnNode): boolean => ((s) => !!s && isValue(s.getReturnType()))(checker.getSignatureFromDeclaration(f));
+    /** It ends when its call does, and with what it returns: it calls nothing of the app's, and has no `throw`. */
+    const isOver = (f: FnNode): boolean => {
+      let is = true;
+      forEachDirect(f, (n) => void (is &&= !ts.isThrowStatement(n) && !((ts.isCallExpression(n) || ts.isNewExpression(n)) && !isInert(this.a, n))));
+      return is;
+    };
+    return fs?.length && fs.every((f) => !hasThis(f) && !hasDefault(f) && givesValue(f) && isOver(f)) ? { fs, by: [] } : { fs: [], by: [], isOpen: true };
   }
   /**
    * `controller.abort()`, `target.dispatchEvent(event)`: what the app has for an event of that object, `signal.onabort = f`,
@@ -4892,8 +4904,7 @@ export class Database {
   }
   /** Of the language, or of what runs it: `console` and `Buffer` are declared by `@types/node` and the like. */
   private isLibrary(d: ts.Node | undefined): boolean {
-    const sf = d?.getSourceFile();
-    return !!sf && (this.a.program.isSourceFileDefaultLibrary(sf) || GLOBALS.test(sf.fileName));
+    return isLanguages(this.a, d);
   }
   /** A class or an interface of the language. (`Readonly<Seq>`, `Pick<Ctx, "db">` are written there too, and are what they are given.) */
   private isOfLibrary(t: ts.Type): boolean {
@@ -6387,4 +6398,19 @@ function isGiven(d: ts.Node, n: ts.Node): boolean {
 const GLOBALS = /\/node_modules\/(@types\/(node|bun)|bun-types|undici-types|@cloudflare\/workers-types)\//;
 const VALUE = ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.BigIntLike | ts.TypeFlags.ESSymbolLike | ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void | ts.TypeFlags.Never;
 /** What cannot be changed: a text, a number, an id. */
+/** Of the language, or of what runs it: `console` and `Buffer` are declared by `@types/node` and the like. */
+const isLanguages = (a: Analysis, d: ts.Node | undefined): boolean => {
+  const sf = d?.getSourceFile();
+  return !!sf && (a.program.isSourceFileDefaultLibrary(sf) || GLOBALS.test(sf.fileName));
+};
+/**
+ * Whether the call or `new` runs nothing of the app's: `Date.now()`, `console.log(name)`, `name.trim()`, `new Error("late")`. Not one that is given a
+ * function, nor a method of an object (`controller.abort()`, `waiting.shift()`), which may call one that it has.
+ */
+export function isInert(a: Analysis, x: ts.CallExpression | ts.NewExpression): boolean {
+  const callee = skipOuter(x.expression);
+  const on = ts.isPropertyAccessExpression(callee) ? skipOuter(callee.expression) : callee;
+  const isIts = (ts.isIdentifier(on) && isLanguages(a, a.declOf(on))) || (on !== callee && isValue(a.checker.getTypeAtLocation(on)));
+  return isIts && !x.arguments?.some((e) => a.checker.getTypeAtLocation(e).getCallSignatures().length > 0);
+}
 const isValue = (t: ts.Type): boolean => (t.isUnion() ? t.types.every(isValue) : t.isIntersection() ? t.types.some(isValue) : !!(t.flags & VALUE));

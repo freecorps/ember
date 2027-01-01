@@ -21,6 +21,8 @@ async function withOwn(ctx: QueryCtx, id: Id<"docs">, q: { take(n: number): Prom
 const newest = (ctx: QueryCtx) => ctx.db.query("audit").order("desc");
 function ofWho(ctx: QueryCtx, by: string) { const all = ctx.db.query("audit"); if (!by) return all; return all.withIndex("by_creation_time", (q) => q.gt("_creationTime", by.length - 1)).order("desc"); }
 const anyOf = (ctx: QueryCtx, by: string) => (by === "new" ? newest(ctx) : ofWho(ctx, by));
+async function branchOf<T>(q: { collect(): Promise<T[]>; first(): Promise<T | null> }, isOne: boolean) { let n = 0; if (isOne) n = (await q.first()) ? 1 : 0; else n = (await q.collect()).length; return n; }
+async function overOf<T>(q: AsyncIterable<T>) { let n = 0; for await (const _ of q) n++; return n; }
 const allOf = (ctx: QueryCtx) => ctx.db.query("audit");
 const docsOf = (ctx: QueryCtx) => ctx.db.query("docs");
 async function deep(ctx: QueryCtx, by: string) { const { db } = ctx; return await bounded(db.query("audit").order("desc"), 5, { left: by.length }); }
@@ -39,6 +41,7 @@ const TURNS: Record<string, string> = {
   andCtx: `${TWO}return await withOwn(ctx, id, ctx.db.query("audit"));`,
   further: `${TWO}return (await deep(ctx, "one"))?.map((x) => x.by);`,
   readsBeside: `${TWO}const [a, b] = await Promise.all([sizeOf(ctx.db.query("audit")), sizeOf(ctx.db.query("docs"))]); return [a, b];`,
+  inBranches: `${TWO}return [await branchOf(ctx.db.query("audit"), true), await branchOf(ctx.db.query("audit"), false)];`,
   otherTable: `const [n] = await Promise.all([docsIn(ctx.db.query("docs")), ctx.db.insert("audit", { by: "z" })]); return n;`,
 };
 /** Of a query that another function makes. */
@@ -49,6 +52,34 @@ const MADE: Record<string, string> = {
   madeAndBuilt: `${TWO}return await firstOr(allOf(ctx).order("desc"), false, null);`,
   madeNamed: `${TWO}const q = newest(ctx); return await sizeOf(q);`,
   madeOther: `const [n] = await Promise.all([docsIn(docsOf(ctx)), ctx.db.insert("audit", { by: "z" })]); return n;`,
+};
+/** One that is used once in each run: in a branch, made in a loop, by a second name, in the head of a `for … of`. */
+Object.assign(MADE, {
+  madeInBranch: `${TWO}const q = newest(ctx); if (id) return await sizeOf(q); return 0;`,
+  madeEach: `${TWO}let n = 0; for (const _ of [1, 2]) { const q = newest(ctx); n += await sizeOf(q); } return n;`,
+  madeTwoNames: `${TWO}const q = allOf(ctx); const r = q.order("desc"); return await sizeOf(r);`,
+  madeListed: `${TWO}const q = allOf(ctx); let n = 0; for (const x of [await sizeOf(q)]) n += x; return n;`,
+  madeGoneOver: `${TWO}return await overOf(newest(ctx));`,
+});
+/** One that may be used twice: Ember's query runs once, and a name that has `ctx.db.query("audit")` may be read again in Convex. */
+const TWICE: Record<string, string> = {
+  twice: `${TWO}const q = allOf(ctx); return [await sizeOf(q), await sizeOf(q)];`,
+  twiceRead: `${TWO}const q = allOf(ctx); return [await sizeOf(q), (await q.collect()).length];`,
+  twiceBuilt: `${TWO}const q = allOf(ctx); return [await sizeOf(q.order("desc")), await sizeOf(q.order("asc"))];`,
+  twiceNamed: `${TWO}const q = allOf(ctx); const r = q; return [await sizeOf(r), await sizeOf(r)];`,
+  twiceInLoop: `${TWO}const q = allOf(ctx); let n = 0; for (const _ of [1, 2]) n += await sizeOf(q); return n;`,
+  twiceInFunction: `${TWO}const q = allOf(ctx); const count = async () => await sizeOf(q); return [await count(), await count()];`,
+  twiceShared: `${TWO}const q = ctx.db.query("audit"); const own = () => q; return [await sizeOf(own()), await sizeOf(own())];`,
+  twiceGivenOn: `${TWO}const seen = (_: unknown) => 1; const own = (f: (x: unknown) => number) => { const q = ctx.db.query("audit"); f(q); return q; }; return await sizeOf(own(seen));`,
+  twiceSharedEither: `${TWO}const q = ctx.db.query("audit"); const own = (by: string) => (by ? q : ctx.db.query("audit")); return [await sizeOf(own("a")), await sizeOf(own("b"))];`,
+};
+/** The same by what the helper does. */
+const TWICE_BY: Record<string, string> = {
+  twiceByHelper: "const n = (await q.collect()).length; return n + (await q.collect()).length;",
+  twiceByLoop: "let n = 0; while (n < 3) n += (await q.collect()).length; return n;",
+  twiceByTry: "try { return (await q.collect()).length + Number(JSON.parse(\"x\")); } catch { return (await q.collect()).length; }",
+  twiceByReturn: "return (await q.collect()).length + (await q.collect()).length;",
+  twiceByIf: "let n = 0; if (n === 0) n += (await q.collect()).length; return n + (await q.collect()).length;",
 };
 /** What goes on by turns with it in Convex. */
 const BESIDE: Record<string, string> = {
@@ -102,6 +133,26 @@ describe("a helper that is given a query", () => {
     const { diagnostics } = await verifyMigration(b.r.outDir, { compilerOptions: { customConditions: ["@freecorps/ember-source"] } });
     expect(diagnostics).toEqual([]);
   }, 60_000);
+});
+
+describe("a query that another function makes, and that may be used twice", () => {
+  let a: App;
+  // (Each has a helper of its own: one call that does not fit leaves a helper as it is for all.)
+  const OWN = Object.keys(TWICE).map((k) => `async function ${k}Of<T>(q: { collect(): Promise<T[]> }): Promise<number> { return (await q.collect()).length; }\n`).join("");
+  const by = OWN + Object.entries(TWICE_BY).map(([k, body]) => `async function ${k}Of<T>(q: { collect(): Promise<T[]> }): Promise<number> { ${body} }\n`).join("");
+  const all = { ...Object.fromEntries(Object.entries(TWICE).map(([k, body]) => [k, body.replaceAll("sizeOf(", `${k}Of(`)])), ...Object.fromEntries(Object.keys(TWICE_BY).map((k) => [k, `${TWO}return await ${k}Of(allOf(ctx));`])) };
+  const names = Object.keys(all);
+  beforeAll(async () => void (a = await app("given-queries-twice", HELPERS + by + mutations({ ...all, once: `${TWO}return await docsIn(docsOf(ctx));` }))), 120_000);
+  it.each(names)("stays async, with an item: %s", (name) => {
+    expect(isAsync(a, name)).toBe(true);
+    expect(manual(a).filter((m) => m.startsWith(`mutation ${name} `))).toHaveLength(1);
+  });
+  it("answers in Convex, and another beside them converts", async () => {
+    const out = await compare(a, [...names, "once"].map((fn) => ({ fn, kind: "mutation" as const })), ["ana"]);
+    for (const name of names) expect(out[name]!.original[0]).toHaveProperty("value");
+    expect(isAsync(a, "once")).toBe(false);
+    expect(out.once!.converted).toEqual(out.once!.original);
+  });
 });
 
 const ONE = "export const one = mutation({ args: { id: v.id('docs') }, handler: async (ctx, { id }) => await sizeOf(ctx.db.query('audit')) });\n";

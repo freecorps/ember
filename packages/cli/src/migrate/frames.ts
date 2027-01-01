@@ -8,8 +8,15 @@
 // function: what runs beside the second is nothing to it. So where a function is called by a parameter, that goes with it on the way
 // up. A call is left out only where it surely gives another function: one that is written there, or named by a `const` or a
 // declaration. One that is not known (`timed(flag ? a : b)`, after a spread, a member of an object) stays.
+//
+// The other call is nothing to it only as long as it does not wait for this one: `p ??= f(); return await p;`, a `Map` of calls under
+// way, a lock, a list of them. Then who made the other call goes on sooner as well. So a call is left out only where nothing can wait
+// for another: the helper does no more than `await f()` or `return f()` and what the language has (`isOnlyFor`), and the Promise of
+// the call that gives the function is awaited, or returned, where it is made, and so on all the way up (`isSpent`). Everywhere else
+// every call of the helper counts, as for any function.
 import ts from "typescript";
-import { type Analysis, type FnNode, isFnNode, paramsOf, skipOuter } from "./analyze.ts";
+import { type Analysis, type FnNode, forEachDirect, isFnNode, outerOf, paramsOf, skipOuter } from "./analyze.ts";
+import { isInert } from "./touches.ts";
 
 /** A run of `fn`; with `param`, one that has the function `is` by it. The same object each time, so it can be a key. */
 export interface Frame {
@@ -32,10 +39,16 @@ export class Frames {
   private readonly a: Analysis;
   private readonly callsOf: (f: FnNode) => readonly ts.CallExpression[];
   private readonly isCalleeOf: (c: ts.CallExpression, f: FnNode) => boolean;
-  constructor(a: Analysis, callsOf: Frames["callsOf"], isCalleeOf: Frames["isCalleeOf"]) {
+  /** Whether a function goes where not all of its calls are seen. */
+  private readonly isLost: (f: FnNode) => boolean;
+  /** Whether Convex calls it: each run by itself. */
+  private readonly isHandler: (f: FnNode) => boolean;
+  constructor(a: Analysis, callsOf: Frames["callsOf"], isCalleeOf: Frames["isCalleeOf"], isLost: Frames["isLost"], isHandler: Frames["isHandler"]) {
     this.a = a;
     this.callsOf = callsOf;
     this.isCalleeOf = isCalleeOf;
+    this.isLost = isLost;
+    this.isHandler = isHandler;
   }
 
   private readonly plain = new Map<FnNode, Frame>();
@@ -60,6 +73,8 @@ export class Frames {
       const { of, unknown } = this.byGiven(fn, param);
       const own = of.get(is) ?? [];
       calls = (own.length && unknown.length ? [...own, ...unknown].sort((x, y) => x - y) : own.length ? own : unknown).map((i) => this.callsOf(fn)[i]!);
+      // (Some call of it is kept: what waits for that is not known.)
+      if (!calls.every((c) => this.isSpent(c))) return [...this.callers(this.of(fn))];
     }
     return calls.map((c) => {
       let home: ts.Node = c.parent;
@@ -69,10 +84,83 @@ export class Frames {
       // (`again(f)`, of a parameter `f`, that has the function too; and `f()`, by which `fn` itself is called.)
       const passed = param && is && isCallee ? this.argOf(c, fn, param) : undefined;
       const further = passed && this.paramOf(passed, home);
-      if (further) return { c, up: this.with(home, further, is!) };
+      if (further) return { c, up: this.isOnlyFor(home, further) ? this.with(home, further, is!) : this.of(home) };
       const by = isCallee ? this.paramOf(c.expression, home) : undefined;
-      return { c, up: by ? this.with(home, by, fn) : this.of(home) };
+      return { c, up: by && this.isOnlyFor(home, by) ? this.with(home, by, fn) : this.of(home) };
     });
+  }
+
+  private readonly onlyFor = new Map<ts.ParameterDeclaration, boolean>();
+  /**
+   * Whether the helper `home` waits for nothing but the function that it is given by `param`, and lets nothing else wait for that: each
+   * `await` and each Promise that it returns is a call of `param`, or one that gives `param` on (`again(param)`), and it calls nothing
+   * else but the language's own (`Date.now()`, `console.log(name)`), which it gives no function. (One of the app's, `done()`, may be
+   * what another call waits for.)
+   */
+  private isOnlyFor(home: FnNode, param: ts.ParameterDeclaration): boolean {
+    const hit = this.onlyFor.get(param);
+    if (hit !== undefined) return hit;
+    const is = this.isOnly(home, param);
+    this.onlyFor.set(param, is);
+    return is;
+  }
+  private isOnly(home: FnNode, param: ts.ParameterDeclaration): boolean {
+    const { body } = home;
+    if (!body) return false;
+    const { checker } = this.a;
+    const isIt = (e: ts.Expression): boolean => this.paramOf(e, home) === param;
+    const isRun = (e: ts.Expression): boolean => ((x) => ts.isCallExpression(x) && (isIt(x.expression) || x.arguments.some(isIt)))(skipOuter(e));
+    /** The calls of it whose Promise goes no further. */
+    const spent = new Set<ts.Node>();
+    const spend = (e: ts.Expression): boolean => isRun(e) && !!spent.add(skipOuter(e));
+    const isPromise = (e: ts.Expression): boolean => !!checker.getPropertyOfType(checker.getApparentType(checker.getTypeAtLocation(e)), "then");
+    let is = true;
+    if (!ts.isBlock(body)) spend(body);
+    forEachDirect(home, (n) => {
+      if (!is) return;
+      if (ts.isAwaitExpression(n)) is = spend(n.expression);
+      else if (ts.isReturnStatement(n) && n.expression) is = spend(n.expression) || !isPromise(n.expression);
+      else if (ts.isCallExpression(n) || ts.isNewExpression(n)) is = spent.has(n) || isInert(this.a, n);
+      else is = !(ts.isForOfStatement(n) && n.awaitModifier);
+    });
+    return is;
+  }
+  private isLanguages(d: ts.Node | undefined): boolean {
+    return !!d && this.a.program.isSourceFileDefaultLibrary(d.getSourceFile());
+  }
+
+  private readonly spent = new Map<ts.Node, boolean>();
+  /**
+   * Whether the Promise of the call `c` is awaited or returned where it is made, by itself or in the list of a `Promise.all`, and that of
+   * the function that it is in as well, all the way up: nothing else can wait for it. (`inFlight ??= timed(f)` is kept.)
+   */
+  private isSpent(c: ts.CallExpression): boolean {
+    const hit = this.spent.get(c);
+    if (hit !== undefined) return hit;
+    this.spent.set(c, true); // (one that is met again on the way up says nothing else)
+    const is = this.isSpentAt(c);
+    this.spent.set(c, is);
+    return is;
+  }
+  private isSpentAt(c: ts.CallExpression): boolean {
+    let x: ts.Node = outerOf(c);
+    for (;;) {
+      const p: ts.Node = x.parent;
+      const list: ts.Node = ts.isArrayLiteralExpression(p) ? outerOf(p) : x;
+      const all = ts.isCallExpression(list.parent) && list.parent.arguments[0] === list ? list.parent : undefined;
+      if (!all || !this.isAll(all)) break;
+      x = outerOf(all);
+    }
+    const home = ((n: ts.Node | undefined) => {
+      while (n && !isFnNode(n)) n = n.parent;
+      return n;
+    })(x.parent);
+    if (!home || !(ts.isAwaitExpression(x.parent) || ts.isReturnStatement(x.parent) || home.body === x)) return false;
+    return !this.isLost(home) && this.callsOf(home).every((y) => this.isSpent(y) || (this.isHandler(home) && !this.isCalleeOf(y, home)));
+  }
+  private isAll(c: ts.CallExpression): boolean {
+    const callee = skipOuter(c.expression);
+    return ts.isPropertyAccessExpression(callee) && (callee.name.text === "all" || callee.name.text === "allSettled") && callee.expression.getText() === "Promise" && this.isLanguages(this.a.declOf(callee.name));
   }
   private readonly gives = new Map<ts.ParameterDeclaration, ByGiven>();
   private byGiven(fn: FnNode, param: ts.ParameterDeclaration): ByGiven {

@@ -13,7 +13,7 @@
 //
 // The same for one that goes over it, once: `async function matching<T>(rows: AsyncIterable<T>, …) { for await (const row of rows) … }`.
 import ts from "typescript";
-import { type Analysis, type FnNode, isAsync, isFnNode, outerOf, paramsOf, skipOuter, usesArguments } from "./analyze.ts";
+import { type Analysis, type FnNode, isAsync, isFnNode, outerOf, paramsOf, skipOuter, usesArguments, writeOf } from "./analyze.ts";
 import { QUERY_TERMINALS } from "./apis.ts";
 import { fnOf } from "./held.ts";
 import { testsGiveQuery } from "./tested.ts";
@@ -51,6 +51,24 @@ export function isTypedBy(a: Analysis, f: FnNode): boolean {
   if (member && ts.isClassLike(member.parent) && member.parent.heritageClauses?.length) return true;
   const e = ts.isMethodDeclaration(f) ? f.parent : f;
   return ts.isExpression(e) && !!a.checker.getContextualType(e);
+}
+
+/** Whether `n` is in what a `return` gives, or a function of one expression. */
+const isReturned = (n: ts.Node): boolean => !ts.isBlock(n) && !isFnNode(n) && (ts.isReturnStatement(n) || (isFnNode(n.parent) && n.parent.body === n) || isReturned(n.parent));
+
+/** Whether `n` is run again by a loop: not the list that a `for … of` goes over. */
+const isRepeated = (n: ts.Node): boolean => ts.isIterationStatement(n.parent, false) && !(ts.isForOfStatement(n.parent) && n.parent.expression === n);
+
+/** Whether a run of `f` comes to one of `uses` at most: one that is in no loop, or each but the last in a `return` of its own. */
+function isReadOnce(f: FnNode, uses: readonly ts.Node[]): boolean {
+  const around = (n: ts.Node, is: (x: ts.Node) => boolean): ts.Node | undefined => {
+    while (n !== f && !is(n)) n = n.parent;
+    return n === f ? undefined : n;
+  };
+  if (uses.some((n) => around(n, isRepeated))) return false;
+  const ends = uses.map((n) => around(n, ts.isReturnStatement));
+  // (`try { return await q.first(); } catch { return await q.unique(); }` comes to both.)
+  return uses.length === 1 || (ends.slice(0, -1).every(Boolean) && new Set(ends).size === ends.length && !uses.some((n) => around(n, ts.isTryStatement)));
 }
 
 export class GivenQueries {
@@ -92,7 +110,7 @@ export class GivenQueries {
     const calls = a.callers.unseen(f) ? null : a.callsOf(f);
     const i = paramsOf(f).indexOf(p);
     const args = calls?.map((c) => (c.arguments.slice(0, i + 1).some(ts.isSpreadElement) ? undefined : c.arguments[i]));
-    return args?.length && args.every((e): e is ts.Expression => !!e && this.isQuery(e)) && this.isOnlyCalled(f) && testsGiveQuery(a, f, i) ? args : undefined;
+    return args?.length && args.every((e): e is ts.Expression => !!e && this.isQuery(e)) && (args.every((e) => a.isQueryValue(e)) || isReadOnce(f, uses)) && this.isOnlyCalled(f) && testsGiveQuery(a, f, i) ? args : undefined;
   }
   private isQuery(e: ts.Expression, seen: ReadonlySet<ts.Node> = new Set()): boolean {
     if (ts.isParenthesizedExpression(e)) return this.isQuery(e.expression, seen);
@@ -108,15 +126,39 @@ export class GivenQueries {
    */
   private isMadeQuery(e: ts.Expression, seen: ReadonlySet<ts.Node>): boolean {
     const { a } = this;
-    let x = skipOuter(e);
-    for (let on = x; ts.isCallExpression(on) && ts.isPropertyAccessExpression(on.expression) && BUILDS.has(on.expression.name.text) && !a.functionOf(on.expression); ) x = on = skipOuter(on.expression.expression);
+    const x = this.rootOf(e);
     const d = ts.isIdentifier(x) ? a.declOf(x) : undefined;
     const values = d && ts.isVariableDeclaration(d) ? a.assignedValues(d) : undefined;
-    if (values) return !seen.has(d!) && values.length > 0 && values.every((v) => this.isQuery(v, new Set([...seen, d!])));
+    if (values) return !seen.has(d!) && values.length > 0 && this.isUsedOnce(d as ts.VariableDeclaration) && values.every((v) => this.isQuery(v, new Set([...seen, d!])));
     const f = ts.isCallExpression(x) ? a.functionOf(x.expression) : undefined;
     if (!f || seen.has(f) || !a.candidates.has(f)) return false;
     const all = a.returnsOf(f);
-    return all.length > 0 && all.every((r) => !!r && this.isQuery(r, new Set([...seen, f])));
+    return all.length > 0 && all.every((r) => !!r && this.isOwnOf(f, r) && this.isQuery(r, new Set([...seen, f])));
+  }
+  /**
+   * Whether what `d` has is used once: a query of Ember's runs only once, and in Convex `ctx.db.query("loans")` of a name may be read again.
+   * So it has one use, in the function that makes it and in no loop that it is not made in.
+   */
+  private isUsedOnce(d: ts.VariableDeclaration): boolean {
+    const [use, ...more] = this.a.references.of(d).filter((r) => r !== d.name && !writeOf(r));
+    const made = d.parent.parent.parent;
+    let x: ts.Node | undefined = use;
+    while (x && x !== made && !isFnNode(x) && !isRepeated(x)) x = x.parent;
+    return !more.length && x === made;
+  }
+  /** Whether what `f` returns is made in that call of it: no query from around it (`() => q`), and none that it does something else with. */
+  private isOwnOf(f: FnNode, r: ts.Expression): boolean {
+    const x = this.rootOf(r);
+    if (ts.isConditionalExpression(x)) return this.isOwnOf(f, x.whenTrue) && this.isOwnOf(f, x.whenFalse);
+    const d = ts.isIdentifier(x) ? this.a.declOf(x) : undefined;
+    if (!d) return true;
+    return ts.isVariableDeclaration(d) && fnOf(d) === f && this.a.references.of(d).every((u) => u === d.name || (fnOf(u) === f && isReturned(u)));
+  }
+  /** `q`, of `q.withIndex("by_member").order("desc")`. */
+  private rootOf(e: ts.Expression): ts.Expression {
+    let x = skipOuter(e);
+    while (ts.isCallExpression(x) && ts.isPropertyAccessExpression(x.expression) && BUILDS.has(x.expression.name.text) && !this.a.functionOf(x.expression)) x = skipOuter(x.expression.expression);
+    return x;
   }
   /** Whether it is a query of Convex's own by its type. */
   private isOfQuery(e: ts.Expression): boolean {
