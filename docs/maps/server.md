@@ -42,6 +42,8 @@ Cloudflare and no Node-only API. Each file starts with a comment that says more.
 
 ## Routing, tokens and global indexes
 
+- **Range routing** (#225, preview groundwork): `range-map.ts` validates a detached directory answer, looks up an assigned token through `rangeOf` in `groups.ts`, and checks a request against the receiving object's durable interval and epoch (`admitsRange`). `range-cache.ts` holds maps for one environment and deployment, never retry grants. Its LRU bounds completed maps. A separate entry per active tenant coalesces pending reads until settlement or a newer refresh. `test/range-map.test.ts` checks every pair of small layouts against flat ownership, and `test/range-cache.test.ts` reorders fills, restores and evictions. These rules are not yet wired to the Worker.
+
 - **Operator routing** (#249, [operator-routing.md](../design/operator-routing.md)): `checkShard` in `functions.ts` (what an operator's identity keeps: `PERSON_CLAIMS` and `keepClaims`, an allowlist), `Engine.occupied`. `test/operator.test.ts`, here and in runtime; the claim that codegen checks: auth `test/node/operator-claim.test.ts`, cli `test/codegen-operator.test.ts`.
 - **Tokens** (`ctx.tokens`, #248, [routing.md](../design/routing.md) §2) in `tokens.ts`: synchronous both ways; the `et1_` format is pinned by `test/token-vectors.ts` (Node, Bun, workerd).
 - **Global indexes** (#248, routing.md §3): the schema side in `global-index.ts`, both sides of the protocol in `gidx.ts` (`test/gidx.test.ts`), the checks of `ctx.directory` in `global-lookup.ts`, which `emberTest` shares. Its model is runtime `test/gidx-model/` (`test:model:gidx`): change both together.

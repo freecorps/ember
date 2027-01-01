@@ -129,7 +129,12 @@ export function planCuts(weights: Iterable<readonly [token: number, weight: numb
 
 /** The range (0 to `cuts.length`) that holds `token`. */
 export function rangeOf(cuts: readonly number[], token: number): number {
-  let i = 0;
-  while (i < cuts.length && token >= cuts[i]!) i++;
-  return i;
+  let lo = 0;
+  let hi = cuts.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (token < cuts[mid]!) hi = mid;
+    else lo = mid + 1;
+  }
+  return lo;
 }
