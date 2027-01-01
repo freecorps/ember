@@ -12,7 +12,8 @@
     "bench:import": "node --conditions=@freecorps/ember-source --experimental-transform-types --no-warnings import-run.ts",
     "bench:cold": "node --conditions=@freecorps/ember-source --experimental-transform-types --no-warnings cold-run.ts",
     "codegen": "ember codegen",
-    "test": "ember codegen && tsgo -p tsconfig.json && vitest run"
+    "test": "ember codegen && tsgo -p tsconfig.json && tsgo -p tsconfig.points.json && vitest run",
+    "bench:points": "node --conditions=@freecorps/ember-source --experimental-transform-types --no-warnings points-run.ts"
   },
   "dependencies": {
     "@freecorps/ember-server": "workspace:*",
@@ -22,6 +23,9 @@
     "@freecorps/ember-cli": "workspace:*",
     "@freecorps/ember-client": "workspace:*",
     "@freecorps/ember-runtime": "workspace:*",
-    "@freecorps/ember-testing": "workspace:*"
+    "@freecorps/ember-testing": "workspace:*",
+    "@cloudflare/workers-types": "^5.20261104.1",
+    "esbuild": "0.28.2",
+    "miniflare": "5.20261103.0-beta"
   }
 }
