@@ -421,11 +421,11 @@ export interface AuthHooks {
 
 /** One function registered on each of a list of tables (`registerLoop`). */
 export interface RegisterLoop {
-  loop: ts.ForOfStatement;
+  /** `for (const table of over) …`, or `over.forEach(…);`. */
+  loop: ts.Statement;
+  over: ts.Expression;
   /** The function that registers: `(table) => triggers.register(table, fn)`. (None: the loop does.) */
   make?: ts.ArrowFunction | ts.FunctionDeclaration;
-  /** What the loop does for each: the call of that, or of `register`. */
-  does: ts.Statement;
   tables: readonly string[];
   /** The constants that the loop has them of. */
   lists: readonly ts.VariableDeclaration[];
@@ -433,15 +433,20 @@ export interface RegisterLoop {
   asks: readonly ts.VariableDeclaration[];
 }
 interface LoopAt {
-  loop: ts.ForOfStatement;
-  each: ts.VariableDeclaration;
-  does: ts.Statement;
-  where?: ts.Expression;
+  loop: ts.Statement;
+  over: ts.Expression;
+  each?: ts.VariableDeclaration | ts.ParameterDeclaration;
+  where?: Where;
+}
+/** `if (is) watch(table)`, or `if (is) continue; watch(table)`: for those of which it is not so. */
+export interface Where {
+  is: ts.Expression;
+  isNot: boolean;
 }
 /** What keeps a `Triggers` as it is: a use of it that is not converted, or what is not read of the list that a loop goes over. */
 interface Unmoved {
   at: ts.Node;
-  loop?: ts.ForOfStatement;
+  loop?: LoopAt;
   why?: string;
 }
 
@@ -1625,7 +1630,9 @@ export class Analysis {
   unmovedText(d: ts.VariableDeclaration): string {
     const all = this.unmoved(d);
     const each = all.map((x, i) => {
-      const of = x.loop && x.loop !== all[i - 1]?.loop ? `, so the tables of \`for (${norm(x.loop.initializer)} of ${norm(x.loop.expression, 60)})\` are not known for sure` : "";
+      const { loop, over } = x.loop ?? {};
+      const how = loop && (ts.isForOfStatement(loop) ? `for (${norm(loop.initializer)} of ${norm(over!, 60)})` : `${norm(over!, 60)}.forEach`);
+      const of = how && loop !== all[i - 1]?.loop?.loop ? `, so the tables of \`${how}\` are not known for sure` : "";
       return `\`${norm(x.at, 60)}\` (${this.where(x.at)})${of}${x.why ? `: ${x.why}` : ""}`;
     });
     return `Not converted${all.length === MOST_NAMED ? ", the first three" : ""}: ${each.join("; ")}`;
@@ -1636,7 +1643,10 @@ export class Analysis {
    *   const watch = (table: Shelf) => triggers.register(table, async (ctx, change) => { … });
    *   for (const table of SHELVES) watch(table);
    *   for (const table of SHELVES) { if (table !== "maps") watch(table); }
+   *   for (const table of SHELVES) { if (table === "maps") continue; watch(table); }
    *   for (const table of SHELVES) triggers.register(table, async (ctx, change) => { … });
+   *   SHELVES.forEach((table) => watch(table));   // the same, with a `return`
+   *   SHELVES.forEach(watch);
    *
    * Nothing else calls `watch`, and the names in `SHELVES` are known for sure (table-lists.ts).
    */
@@ -1656,7 +1666,7 @@ export class Analysis {
     const [table, fn] = call.arguments;
     if (call.arguments.length !== 2 || !ts.isIdentifier(table!) || !isFnNode(fn!)) return none;
     const named = this.symbolOf(table)?.valueDeclaration;
-    const own = ts.isExpressionStatement(call.parent) ? this.loopAt(call.parent) : undefined;
+    const own = this.loopAt(call);
     if (own) return own.each === named ? this.tablesOf(own, table) : none;
     // `(table) => triggers.register(table, fn)`, or that as the one statement of a body.
     const block = (ts.isExpressionStatement(call.parent) || ts.isReturnStatement(call.parent)) && ts.isBlock(call.parent.parent) && call.parent.parent.statements.length === 1 ? call.parent.parent : undefined;
@@ -1669,38 +1679,68 @@ export class Analysis {
     if (ts.isVariableDeclaration(d) ? !!d.type || !ts.isIdentifier(d.name) || !ts.isSourceFile(d.parent.parent.parent) || !(d.parent.flags & ts.NodeFlags.Const) : !ts.isSourceFile(d.parent)) return none;
     const uses = this.references.of(d);
     const run = uses[0]?.parent;
-    if (uses.length !== 1 || this.references.exposed(d) || this.overloads(make).length || !run || !ts.isCallExpression(run) || run.expression !== uses[0] || run.arguments.length !== 1 || run.typeArguments || !ts.isExpressionStatement(run.parent)) return none;
-    const at = this.loopAt(run.parent);
+    if (uses.length !== 1 || this.references.exposed(d) || this.overloads(make).length || !run || !ts.isCallExpression(run) || run.arguments.length !== 1 || run.typeArguments) return none;
     const given = run.arguments[0]!;
-    if (!at || at.loop.getSourceFile() !== call.getSourceFile() || !ts.isIdentifier(given) || this.symbolOf(given)?.valueDeclaration !== at.each) return none;
+    // (`TABLES.forEach(watch)`: a place and the list, which it is given too, are nothing to one with one parameter.)
+    const at = given === uses[0] ? this.forEachAt(run) : run.expression === uses[0] ? this.loopAt(run) : undefined;
+    if (!at || at.loop.getSourceFile() !== call.getSourceFile() || (given !== uses[0] && (!ts.isIdentifier(given) || !at.each || this.symbolOf(given)?.valueDeclaration !== at.each))) return none;
     return this.tablesOf(at, table, make);
   }
-  /** `for (const table of TABLES) …`, at the top level, that does `s` and nothing else; `where`: for those that a condition says. */
-  private loopAt(s: ts.Statement): LoopAt | undefined {
+  /** `for (const table of TABLES) …`, or `TABLES.forEach((table) => …)`, at the top level, that does `call` and nothing else; `where`: for those that a condition says. */
+  private loopAt(call: ts.CallExpression): LoopAt | undefined {
+    if (ts.isArrowFunction(call.parent)) return this.forEachBy(call.parent);
+    if (!ts.isExpressionStatement(call.parent)) return undefined;
     const alone = (x: ts.Statement): ts.Statement => (ts.isBlock(x.parent) && x.parent.statements.length === 1 ? x.parent : x);
-    let x = alone(s);
+    let x = alone(call.parent);
     const when = ts.isIfStatement(x.parent) && x.parent.thenStatement === x && !x.parent.elseStatement ? x.parent : undefined;
     if (when) x = alone(when);
-    const loop = x.parent;
-    if (!ts.isForOfStatement(loop) || loop.statement !== x || loop.awaitModifier || !ts.isSourceFile(loop.parent)) return undefined;
+    // `{ if (table === "maps") continue; watch(table); }`
+    const [first, second] = !when && ts.isBlock(x.parent) && x.parent.statements.length === 2 ? x.parent.statements : [];
+    const but = second === x && ts.isIfStatement(first!) && !first.elseStatement ? first : undefined;
+    if (but) x = x.parent as ts.Block;
+    const isFn = ts.isArrowFunction(x.parent);
+    if (but) {
+      const then = ts.isBlock(but.thenStatement) && but.thenStatement.statements.length === 1 ? but.thenStatement.statements[0]! : but.thenStatement;
+      if (!(isFn ? ts.isReturnStatement(then) && !then.expression : ts.isContinueStatement(then) && !then.label)) return undefined;
+    }
+    const is = (when ?? but)?.expression;
+    const at = isFn ? this.forEachBy(x.parent as ts.ArrowFunction) : this.forOfAt(x);
+    return at && { ...at, ...(is ? { where: { is, isNot: !!but } } : {}) };
+  }
+  private forOfAt(does: ts.Statement): LoopAt | undefined {
+    const loop = does.parent;
+    if (!ts.isForOfStatement(loop) || loop.statement !== does || loop.awaitModifier || !ts.isSourceFile(loop.parent)) return undefined;
     const each = ts.isVariableDeclarationList(loop.initializer) && loop.initializer.flags & ts.NodeFlags.Const ? loop.initializer.declarations[0] : undefined;
-    return each && ts.isIdentifier(each.name) ? { loop, each, does: s, ...(when ? { where: when.expression } : {}) } : undefined;
+    return each && ts.isIdentifier(each.name) ? { loop, over: loop.expression, each } : undefined;
+  }
+  /** `TABLES.forEach(fn);`, of a `fn` that has only the name. */
+  private forEachBy(fn: ts.ArrowFunction): LoopAt | undefined {
+    const [each] = fn.parameters;
+    if (fn.parameters.length !== 1 || !ts.isIdentifier(each!.name) || each!.initializer || each!.dotDotDotToken || fn.modifiers?.length || this.reassigned(each!)) return undefined;
+    const at = ts.isCallExpression(fn.parent) && fn.parent.arguments[0] === fn ? this.forEachAt(fn.parent) : undefined;
+    return at && { ...at, each: each! };
+  }
+  private forEachAt(call: ts.CallExpression): LoopAt | undefined {
+    const { expression: on, parent: loop } = call;
+    const isEach = ts.isPropertyAccessExpression(on) && on.name.text === "forEach" && !on.questionDotToken && !call.questionDotToken && call.arguments.length === 1;
+    return isEach && ts.isExpressionStatement(loop) && ts.isSourceFile(loop.parent) ? { loop, over: on.expression } : undefined;
   }
   private readonly lists = new TableLists(this);
   /** (`table`: the first of what `register` is given.) */
-  private tablesOf({ loop, each, does, where }: LoopAt, table: ts.Expression, make?: RegisterLoop["make"]): RegisterLoop | readonly Unmoved[] {
+  private tablesOf(at: LoopAt, table: ts.Expression, make?: RegisterLoop["make"]): RegisterLoop | readonly Unmoved[] {
+    const { loop, over, each, where } = at;
     const on = this.registryOf((skipOuter((table.parent as ts.CallExpression).expression) as ts.PropertyAccessExpression).expression);
     // (A class of that name that is not the one of convex-helpers.)
     if (!on) return [{ at: table.parent }];
-    const of = this.lists.of(loop.expression, each, on.getSourceFile(), where);
-    if ("unread" in of) return of.unread.map(({ at, why }) => ({ at, loop, why }));
+    const of = this.lists.of(over, each, on.getSourceFile(), where);
+    if ("unread" in of) return of.unread.map((x) => ({ at: x.at, loop: at, why: x.why }));
     // (`Object.keys(BY) as "docs"[]`: `triggerOn("audit")` would not type-check.)
     const type = this.checker.getTypeAtLocation(table);
     const may = this.checker.getBaseConstraintOfType(type) ?? type;
     const out = isJs(loop) ? undefined : of.names.find((name) => !this.checker.isTypeAssignableTo(this.checker.getStringLiteralType(name), may));
-    if (out !== undefined) return [{ at: loop.expression, loop, why: `its type leaves out \`${out}\`` }];
-    const lists = this.lists.constantsIn(loop.expression);
-    return { loop, does, tables: of.names, lists, asks: where ? this.lists.constantsIn(where).filter((d) => !lists.includes(d)) : [], ...(make ? { make } : {}) };
+    if (out !== undefined) return [{ at: over, loop: at, why: `its type leaves out \`${out}\`` }];
+    const lists = this.lists.constantsIn(over);
+    return { loop, over, tables: of.names, lists, asks: where ? this.lists.constantsIn(where.is).filter((d) => !lists.includes(d)) : [], ...(make ? { make } : {}) };
   }
   /** Segments of a call chain on a ctx path: `ctx.db.query("t").withIndex(...).collect()` → ctx, db, query, withIndex, collect. */
   chain(e: ts.Expression): string[] | undefined {

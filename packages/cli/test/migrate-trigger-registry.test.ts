@@ -24,11 +24,31 @@ describe("triggers that a loop registers", () => {
     ["a function of the language", `${TABLES}const watch = (table: (typeof TABLES)[number]) => triggers.register(table, ${FN.replace("async (ctx: any, change: any) =>", "async function (ctx: any, change: any)")});\n${LOOP}`],
     ["a list made of another", `const FIRST = ["docs"] as const;\nconst TABLES = [...FIRST, "audit"] as const;\n${WATCH}${LOOP}`],
     ["a list that another loop goes through, and a type of", `${TABLES}type Table = (typeof TABLES)[number];\nconst watch = (table: Table) => triggers.register(table, ${FN});\n${LOOP}export const names: string[] = [];\nfor (const t of TABLES) names.push(t);\n`],
+    ["by `forEach`", `${TABLES}${WATCH}TABLES.forEach((t) => watch(t));\n`],
+    ["by `forEach`, with a body", `${TABLES}${WATCH}TABLES.forEach((t): void => { watch(t); });\n`],
+    ["by `forEach`, which is given the function", `${TABLES}${WATCH}TABLES.forEach(watch);\n`],
+    ["by `forEach`, of a declared function further down", `${TABLES}TABLES.forEach(watch);\nfunction watch(table: (typeof TABLES)[number]): void { triggers.register(table, ${FN}); }\n`],
   ])("%s", async (_, source) => {
     const { text, a } = await converts(`${NEW}${source}`);
     expect(text).toMatch(/export const docsTrigger = watch\("docs"\);\nexport const auditTrigger = watch\("audit"\);/);
     expect(text).toContain(`change: any)`);
     expect(a.r.outputs["triggers.ts"]).toMatch(/docs: \[docsTrigger\],\n {2}audit: \[auditTrigger\]/);
+  }, 60_000);
+  it.each<[form: string, loop: string]>([
+    ["a `continue`", `for (const table of TABLES) { if (table === "docs") continue; watch(table); }`],
+    ["a `continue` in a block", `for (const table of TABLES) { if (SKIP.includes(table)) { continue; } watch(table); }`],
+    ["a `return` of `forEach`", `TABLES.forEach((table) => { if (table === "docs") return; watch(table); });`],
+    ["a condition, in `forEach`", `TABLES.forEach((table) => { if (!SKIP.includes(table)) { watch(table); } });`],
+    ["a list that `filter` makes, by `forEach`", `TABLES.filter((table) => table !== "docs").forEach((table) => watch(table));`],
+  ])("but for one table, by %s", async (_, loop) => {
+    const { text, a } = await converts(`${NEW}${TABLES}const SKIP: readonly string[] = ["docs"] as const;\nconst watch = (table: "docs" | "audit") => triggers.register(table, ${FN.replace("!by.startsWith", 'by === "new" && !by.startsWith')});\n${loop}\nexport const skipped = () => SKIP.length;\n`);
+    expect(text).toMatch(/export const auditTrigger = watch\("audit"\);/);
+    expect(text).not.toContain("docsTrigger");
+    expect(a.r.outputs["triggers.ts"]).toContain("audit: [auditTrigger]");
+  }, 60_000);
+  it("by `forEach`, whose function registers", async () => {
+    const { text } = await converts(`${NEW}${TABLES}// Each insert.\nTABLES.forEach((table) => triggers.register(table, ${FN}));\n(["docs"] as const).forEach((table) => {\n  // Once more.\n  triggers.register(table, ${OF_DOCS});\n});\n`);
+    expect(text).toMatch(/\/\/ Each insert\.\nconst triggerOn = \(table: "docs" \| "audit"\) => \(ctx[^]*export const docsTrigger = triggerOn\("docs"\);\nexport const auditTrigger = triggerOn\("audit"\);[^]*\/\/ Once more\.\nconst triggerOn2 = \(table: "docs"\) => [^]*export const docsTrigger2 = triggerOn2\("docs"\);/);
   }, 60_000);
   it("a list exported from another file", async () => {
     await converts(`import { TABLES } from "./tables";\n${NEW}${WATCH}${LOOP}`, { "tables.ts": `export ${TABLES}` });
@@ -74,7 +94,17 @@ describe("triggers that a loop registers", () => {
   }, 60_000);
 
   it.each<[form: string, source: string]>([
-    ["by `forEach`", `${TABLES}${WATCH}TABLES.forEach((t) => watch(t));\n`],
+    ["by `map`", `${TABLES}${WATCH}TABLES.map((t) => watch(t));\n`],
+    ["by `forEach`, with the place too", `${TABLES}${WATCH}TABLES.forEach((t, i) => watch(t));\n`],
+    ["by `forEach`, with something else", `${TABLES}${WATCH}TABLES.forEach((t) => watch(t), null);\n`],
+    ["by `forEach`, where it may not be there", `${TABLES}${WATCH}TABLES?.forEach((t) => watch(t));\n`],
+    ["by `forEach`, that gives something else", `${TABLES}${WATCH}TABLES.forEach((t) => watch("docs"));\n`],
+    ["by `forEach`, that gives its parameter another value", `${TABLES}TABLES.forEach((t) => triggers.register(t, async (ctx: any, change: any) => { t = "docs"; }));\n`],
+    ["by `forEach`, `async`", `${TABLES}${WATCH}TABLES.forEach(async (t) => { watch(t); });\n`],
+    ["by `forEach`, whose list may change", `const TABLES: Array<"docs" | "audit"> = ["docs", "audit"];\n${WATCH}TABLES.forEach(watch);\n`],
+    ["by `forEach`, not at the top level", `${TABLES}${WATCH}const start = () => { TABLES.forEach(watch); };\nstart();\n`],
+    ["by `forEach`, whose guard does more", `${TABLES}let left = 0;\n${WATCH}TABLES.forEach((t) => { if (t === "docs") return void left++; watch(t); });\n`],
+    ["by the `forEach` of the app", `const own = { forEach: (f: (t: "docs" | "audit") => void) => { f("docs"); } };\nconst watch = (table: "docs" | "audit") => triggers.register(table, ${FN});\nown.forEach(watch);\n`],
     ["the list is changed", `${TABLES}${WATCH}(TABLES as unknown as string[]).pop();\n${LOOP}`],
     ["the list may change", `const TABLES: Array<"docs" | "audit"> = ["docs", "audit"];\n${WATCH}${LOOP}`],
     ["the list has more than texts", `const ONE = "audit";\nconst TABLES = ["docs", ONE] as const;\n${WATCH}${LOOP}`],
@@ -83,7 +113,11 @@ describe("triggers that a loop registers", () => {
     ["the function does more", `${TABLES}let count = 0;\nconst watch = (table: (typeof TABLES)[number]) => { count++; triggers.register(table, ${FN}); };\n${LOOP}`],
     ["the function is given more", `${TABLES}const watch = (table: (typeof TABLES)[number], _x: number) => triggers.register(table, ${FN});\nfor (const table of TABLES) watch(table, 1);\n`],
     ["the function gives its parameter another value", `${TABLES}const watch = (table: string) => triggers.register(table as any, async (ctx: any, change: any) => { table = "s"; });\n${LOOP}`],
-    ["the loop does more", `${TABLES}${WATCH}for (const table of TABLES) { if (table === "docs") continue; watch(table); }\n`],
+    ["the loop does more", `${TABLES}let count = 0;\n${WATCH}for (const table of TABLES) { count++; watch(table); }\n`],
+    ["the loop ends at one", `${TABLES}${WATCH}for (const table of TABLES) { if (table === "audit") break; watch(table); }\n`],
+    ["the loop does more where it goes on", `${TABLES}let count = 0;\n${WATCH}for (const table of TABLES) { if (table === "docs") { count++; continue; } watch(table); }\n`],
+    ["the loop has an `else`", `${TABLES}let count = 0;\n${WATCH}for (const table of TABLES) { if (table === "docs") continue; else count++; watch(table); }\n`],
+    ["the loop asks what is not known", `${TABLES}${WATCH}for (const table of TABLES) { if (table === process.env.SKIP) continue; watch(table); }\n`],
     ["the loop is not at the top level", `${TABLES}${WATCH}const start = () => { for (const table of TABLES) watch(table); };\nstart();\n`],
     ["another table is registered", `${TABLES}const watch = (_t: string) => triggers.register("docs", ${FN.replace("table", '"x"')});\n${LOOP}`],
     ["a function that is not written there", `${TABLES}const note = async (ctx: any, change: any) => { void change; };\nconst watch = (table: (typeof TABLES)[number]) => triggers.register(table, note);\n${LOOP}`],

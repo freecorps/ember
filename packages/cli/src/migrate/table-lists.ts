@@ -19,7 +19,7 @@
 // Nor may the module be run before what it reads is there, or the code be in another file than TypeScript reads: that is asked of esbuild (runs.ts),
 // once, and only when another file has a part of it.
 import ts from "typescript";
-import { type Analysis, type FnNode, isAsync, isFnNode, keyOf, norm, outerOf, paramsOf, skipOuter, usesArguments, writeOf } from "./analyze.ts";
+import { type Analysis, type FnNode, isAsync, isFnNode, keyOf, norm, outerOf, paramsOf, skipOuter, usesArguments, type Where, writeOf } from "./analyze.ts";
 import { isInNamespace, isOwn } from "./references.ts";
 import { Runs } from "./runs.ts";
 
@@ -147,14 +147,14 @@ export class TableLists {
    * The names in the list `e`; or what of it is not read, up to `MOST_NAMED`. (`where`: whether a loop does its work for a name, `if (table !== "maps")`.
    * `on`: where the `Triggers` is that it registers on.)
    */
-  of(e: ts.Expression, each: ts.VariableDeclaration, on: ts.SourceFile, where?: ts.Expression): { names: readonly string[] } | { unread: readonly Unread[] } {
+  of(e: ts.Expression, each: ts.VariableDeclaration | ts.ParameterDeclaration | undefined, on: ts.SourceFile, where?: Where): { names: readonly string[] } | { unread: readonly Unread[] } {
     this.uses = [];
     const names = this.names(e, each, where);
-    const other = names instanceof Unread || this.uses.length ? names : this.notRun(e, on, where);
+    const other = names instanceof Unread || this.uses.length ? names : this.notRun(e, on, where?.is);
     if (other instanceof Unread) this.note(other);
     return names instanceof Unread || this.uses.length ? { unread: this.uses.slice(0, MOST_NAMED) } : { names };
   }
-  private names(e: ts.Expression, each: ts.VariableDeclaration, where?: ts.Expression): readonly string[] | Unread {
+  private names(e: ts.Expression, each: ts.VariableDeclaration | ts.ParameterDeclaration | undefined, where?: Where): readonly string[] | Unread {
     try {
       if (isWritten(e) && !isConst(e)) throw new Unread(e, "it is not written `as const`");
       const list = this.value(e, new Map());
@@ -164,7 +164,7 @@ export class TableLists {
         if (typeof x !== "string") throw new Unread(e, "not all that is in it is a text");
         return x;
       });
-      const all = names.filter((name) => !where || this.isTrue(this.value(where, new Map([[each, name]]))));
+      const all = names.filter((name) => !where || !each || this.isTrue(this.value(where.is, new Map([[each, name]]))) !== where.isNot);
       if (!all.length) throw new Unread(e, "no table is left in it");
       return all;
     } catch (x) {

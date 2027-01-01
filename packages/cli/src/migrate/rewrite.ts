@@ -1325,14 +1325,14 @@ export class FileRewriter {
   }
 
   /** The item about the names of a list that are written out: in Convex, one that is added there has the trigger too. */
-  private listItem({ loop, tables, lists, asks }: RegisterLoop): void {
+  private listItem({ loop, over, tables, lists, asks }: RegisterLoop): void {
     const all = (ds: readonly ts.VariableDeclaration[]) => ds.map((d) => `\`${d.name.getText()}\` (${this.a.where(d)})`).join(" and ");
     if (!lists.length && !asks.length) return;
     const from = [
       ...(lists.length ? [`The names come from ${all(lists)}. A table that is added there later has no trigger in Ember: write its \`export const\` here too, and put it in ember/triggers.ts`] : []),
       ...(asks.length ? [`Which of them have it is asked of ${all(asks)}, and a change there changes nothing here`] : []),
     ].join(". ");
-    this.find(loop, "review", "trigger", `the loop over \`${norm(loop.expression, 60)}\` became one trigger for each table that it goes over now: ${tables.join(", ")}. ${from}`);
+    this.find(loop, "review", "trigger", `the loop over \`${norm(over, 60)}\` became one trigger for each table that it goes over now: ${tables.join(", ")}. ${from}`);
   }
   /** The comments before `n` and in it, to `end`, but for those of the function that stays (`but`). */
   private commentsIn(n: ts.Node, end = n.end, but?: ts.Node): ts.CommentRange[] {
