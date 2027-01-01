@@ -145,6 +145,16 @@ of endlessly splitting it. Consider a neighbour merge only after both stay below
 24 continuous hours and their combined footprint has headroom. Reset the observation window on gaps.
 Serialize overlapping plans by generation and map version. #225 only produces plans. #226 owns execution.
 
+The internal planner takes a completed minute number, the high-water marks of bytes and subscribers,
+a count of committed mutations and a measured capacity in mutations per minute. Replaying an identical
+minute adds no evidence. A new generation, owner binding or calibration resets the streaks. With no
+calibration the planner can still suggest a size or subscriber split, but it cannot establish a cold day.
+It uses the current minute and map version for all proposals. When multiple signals fire, it considers
+bytes first, then subscribers, then commits. Weight each assigned token by the chosen signal.
+Missing positive weights yield no cut. One weighted token yields an indivisible result.
+Cold neighbours pair from left to right without overlap, with the combined rate checked against the
+slower owner's threshold. Sampling, persistence and journal admission remain separate steps.
+
 ## Execution and handoff
 
 Use the first validated id in schema order as the initial point hint. A hint is never a proof. All engine

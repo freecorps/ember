@@ -101,7 +101,14 @@ test.each([[0, "ctx.db.sql"], [16, "ctx.sql.exec"], [32, "ctx.sql.transaction"]]
   expect(o.counts["range SQL " + op]).toBe(1);
 });
 
+test.each([[0, "range cold pair"], [128, "range cold gap"]] as const)("seed %i checks %s", async (seed, observation) => {
+  const o = await simulate(seed, programs);
+  expect(o.violation).toBeNull();
+  expect(o.counts).toMatchObject({ "range rate history": 1, [observation]: 1 });
+});
+
 test.each([
+  ["early-split", 0], ["early-merge", 0],
   ["caught-sql", 0], ["deferred-sql", 48], ["replay-sql", 96],
   ["child-token", 0], ["root-outside", 1], ["skip-owner", 0], ["skip-epoch", 1], ["change-retry", 0],
 ] as const)("seeded routing control %s", async (name, seed) => {

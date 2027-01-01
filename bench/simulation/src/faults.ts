@@ -15,6 +15,16 @@ const client = "client/src/client.ts";
 const shard = "runtime/src/shard.ts";
 
 export const FAULTS: Record<string, Fault> = {
+  "early-split": {
+    symptom: /routing: premature rate split/,
+    what: "four hot minutes suffice for a rate split",
+    planted: [{ file: "server/src/range-signals.ts", was: "const HOT = 5;", is: "const HOT = 4;" }],
+  },
+  "early-merge": {
+    symptom: /routing: premature cold merge/,
+    what: "a pair can merge one minute before a full cold day",
+    planted: [{ file: "server/src/range-signals.ts", was: "const COLD = 24 * 60;", is: "const COLD = 1439;" }],
+  },
   "caught-sql": {
     symptom: /routing: caught SQL committed rows/,
     what: "a caught SQL refusal no longer aborts the range mutation",

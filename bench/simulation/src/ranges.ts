@@ -1,8 +1,9 @@
 // #225: exercise the real router and guarded admission between two static snapshots. No move
 // algorithm here. The transport is synchronous apart from the router's own awaits.
-import type { RangeEntry, RangeMap, RangeRoute, SqlDriver } from "@freecorps/ember-server";
+import { RangeTable, type RangeEntry, type RangeMap, type RangeRoute, type SqlDriver } from "@freecorps/ember-server";
 import { stableHash } from "../../../packages/server/src/hash.ts";
 import { makeIdMicros } from "../../../packages/server/src/ids.ts";
+import type { RangeHistory } from "../../../packages/server/src/range-signals.ts";
 import type * as RangeIds from "../../../packages/server/src/range-ids.ts";
 import { Disk } from "./storage.ts";
 import type { World } from "./world.ts";
@@ -12,6 +13,7 @@ type Send = (name: string, route: RangeRoute, input: string) => Promise<Reply>;
 
 // Only the bundle sees Worker types (entry-runtime.ts).
 export interface RangeRuntime {
+  signals: typeof import("../../../packages/server/src/range-signals.ts");
   checkRangeSql: typeof import("./range-sql.ts").checkRangeSql;
   rangeIds: typeof RangeIds;
   RangeRouter: new (load: (name: string, shard: string) => Promise<RangeMap>, now: () => number) => {
@@ -192,6 +194,7 @@ export async function checkRanges(world: World, rt: RangeRuntime): Promise<strin
         disk.close();
       }
     }
+    checkSignals(world, rt.signals, before);
     publish(before, 1);
     if (objects.size !== 5) throw new Error("range object names collided");
     for (const e of before) await call(r.pick([e.lo, e.hi - 1, e.lo + r.int(e.hi - e.lo)]), before, e === before[0] ? "cold" : "warm");
@@ -210,4 +213,50 @@ export async function checkRanges(world: World, rt: RangeRuntime): Promise<strin
   } finally {
     for (const { disk } of objects.values()) disk.close();
   }
+}
+
+// Compare the incremental decision with the original minutes, without reading its counters.
+function checkSignals(world: World, { observeRange, rangeProposals }: RangeRuntime["signals"], entries: RangeEntry[]) {
+  const stamp = { shard, generation: 1, version: 1 };
+  const table = new RangeTable(shard, { ...stamp, entries });
+  const r = world.random("range signals");
+  const entry = r.pick(entries.filter((e) => e.hi - e.lo > 1));
+  const history = new Map<number, RangeHistory>();
+  const minutes: (number | null)[] = [];
+  const load = { ...stamp, ...entry, bytes: 1, subscribers: 0, ceiling: 1000 };
+  const cut = entry.lo + 1 + r.int(entry.hi - entry.lo - 1);
+  for (let minute = 0; minute < 8; minute++) {
+    const commits = world.seed % 4 === 0 ? 601 : r.pick([null, 600, 601, 750, 990]);
+    minutes.push(commits);
+    if (commits !== null) history.set(entry.owner, observeRange(history.get(entry.owner), { ...load, minute, commits }));
+    const expected = minute >= 4 && minutes.slice(-5).every((n) => n !== null && n > 600);
+    const plans = rangeProposals(table, minute, history, () => [[entry.lo, 1], [cut, 1]]);
+    const p = plans[0];
+    world.note(`range signal ${entry.owner} ${minute} commits=${commits} cut=${cut} ${JSON.stringify(plans)}`);
+    if (!expected && plans.length) throw new Error("premature rate split");
+    if (expected && (plans.length !== 1 || p?.kind !== "split" || p.signal !== "commits" || p.entry.owner !== entry.owner || p.cut !== cut))
+      throw new Error("missing or wrong rate split");
+  }
+  world.count("range rate history");
+
+  if (world.seed % 128 !== 0) return;
+  history.clear();
+  const left = r.int(3);
+  const pair = entries.slice(left, left + 2);
+  const gap = world.seed % 256 === 0 ? -1 : r.int(1439);
+  for (let minute = 0; minute < 1440; minute++) {
+    for (const e of pair) {
+      if (minute === gap && e === pair[1]) continue;
+      history.set(e.owner, observeRange(history.get(e.owner), { ...load, ...e, minute, commits: 0 }));
+    }
+    if (minute < 1438) continue;
+    const plans = rangeProposals(table, minute, history, () => []);
+    const p = plans[0];
+    world.note(`range cold ${left} ${minute} gap=${gap} ${JSON.stringify(plans)}`);
+    if (minute < 1439 || gap !== -1) {
+      if (plans.length) throw new Error("premature cold merge");
+    } else if (plans.length !== 1 || p?.kind !== "merge" || p.left.owner !== pair[0]!.owner || p.right.owner !== pair[1]!.owner)
+      throw new Error("missing or wrong cold merge");
+  }
+  world.count(gap === -1 ? "range cold pair" : "range cold gap");
 }
