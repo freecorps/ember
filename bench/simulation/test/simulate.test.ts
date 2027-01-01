@@ -86,3 +86,28 @@ test.each([[8182656, 1], [10163354, 1], [10859931, 2]] as const)("seed %i keeps 
   expect(result.counts["alarm again"]).toBe(retries);
   expect(result.violation).toBeNull();
 });
+
+test.each([[0, "range boundary change"], [1, "range epoch change"]] as const)("seed %i checks four owners including a stale call", async (seed, change) => {
+  const o = await simulate(seed, programs, true);
+  expect(o.violation).toBeNull();
+  expect(o.counts).toMatchObject({ "range cold": 1, "range warm": 5, "range stale": 1, [change]: 1 });
+  expect(o.log.filter((line) => line.includes("range stale "))).toHaveLength(2);
+});
+
+test.each([["skip-owner", 0], ["skip-epoch", 1], ["change-retry", 0]] as const)("seeded routing control %s", async (name, seed) => {
+  const fault = FAULTS[name]!;
+  const broken = programsOf(await buildCode(fault.planted));
+  const witness = await simulate(seed, broken, true);
+  expect(witness.violation).toMatch(fault.symptom);
+  expect(await simulate(seed, broken, true)).toEqual(witness);
+  expect((await simulate(seed, programs)).violation).toBeNull();
+});
+
+test.each([
+  ["send(rangeOwnerName(first), first, input)", "send(rangeOwnerName(first), { ...first, version: 999 }, input)", /range observation/],
+  ["send(rangeOwnerName(retry), retry, input)", "send(rangeOwnerName(retry), { ...retry, version: 1 }, input)", /range observation/],
+  ["if (typeof raw", "if (route.version === 1 && !admitsRange(JSON.parse(raw), route)) { try { run(); } catch {} } if (typeof raw", /stale range entered/],
+] as const)("the transport records %s independently of the runtime", async (was, is, symptom) => {
+  const broken = programsOf(await buildCode([{ file: "runtime/src/ranges.ts", was, is }]));
+  expect((await simulate(0, broken)).violation).toMatch(symptom);
+});

@@ -6,6 +6,17 @@ import { Disk } from "../src/storage.ts";
 import { World } from "../src/world.ts";
 
 describe("storage", () => {
+  test("a semicolon in a directory key cannot turn a SELECT into a script (seed 0)", () => {
+    const d = new Disk();
+    try {
+      d.exec("CREATE TABLE t(k); INSERT INTO t VALUES ('range:entry:0'); INSERT INTO t VALUES ('z')");
+      d.flush();
+      expect(d.exec("SELECT k FROM t WHERE k < 'range:entry;' ORDER BY k").toArray()).toEqual([{ k: "range:entry:0" }]);
+      expect(d.dirty).toBe(false);
+    } finally {
+      d.close();
+    }
+  });
   test("a crash loses what was not flushed, and only that", () => {
     const d = new Disk();
     d.exec("CREATE TABLE t(x)");

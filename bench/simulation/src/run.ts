@@ -36,7 +36,6 @@ const programs = async (fault?: string): Promise<Programs> => {
 };
 
 async function child(): Promise<void> {
-  process.on("unhandledRejection", unhandled);
   const built = new Map<string, Promise<Programs>>();
   async function run({ from, to, fault }: Task) {
     const key = fault ?? "";
@@ -128,7 +127,6 @@ async function main(): Promise<void> {
   const took = () => `${((performance.now() - began) / 1000).toFixed(1)} s`;
 
   if (o.seed !== undefined) {
-    process.on("unhandledRejection", unhandled);
     const r = await simulate(Number(o.seed), await programs(o.fault), true);
     console.log(r.log.join("\n"));
     console.log(r.violation ?? "nothing wrong");
@@ -187,4 +185,6 @@ async function main(): Promise<void> {
   if (all.bad.length || all.seeds !== seeds) process.exitCode = 1;
 }
 
+// Both a child and the parent replaying its witness must attribute rejections to the active seed.
+process.on("unhandledRejection", unhandled);
 await (process.argv.includes("--child") ? child() : main());
