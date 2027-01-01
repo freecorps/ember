@@ -1145,10 +1145,11 @@ export class Database {
     const { checker } = this.a;
     // (Its own type: `const go: (n: number) => void = async (n) => …` is called by one that says nothing of the Promise.)
     const givesValue = (f: FnNode): boolean => ((s) => !!s && isValue(s.getReturnType()))(checker.getSignatureFromDeclaration(f));
-    /** It ends when its call does, and with what it returns: it calls nothing of the app's, and has no `throw`. */
+    /** It ends when its call does, and with what it returns: it calls nothing of the app's, has no `throw`, and goes over nothing: that may be a generator of the app. */
+    const goesOver = (n: ts.Node): boolean => ts.isForOfStatement(n) || ts.isSpreadElement(n) || ts.isArrayBindingPattern(n);
     const isOver = (f: FnNode): boolean => {
       let is = true;
-      forEachDirect(f, (n) => void (is &&= !ts.isThrowStatement(n) && !((ts.isCallExpression(n) || ts.isNewExpression(n)) && !isInert(this.a, n))));
+      forEachDirect(f, (n) => void (is &&= !ts.isThrowStatement(n) && !goesOver(n) && !((ts.isCallExpression(n) || ts.isNewExpression(n)) && !isInert(this.a, n))));
       return is;
     };
     return fs?.length && fs.every((f) => !hasThis(f) && !hasDefault(f) && givesValue(f) && isOver(f)) ? { fs, by: [] } : { fs: [], by: [], isOpen: true };
@@ -6397,7 +6398,6 @@ function isGiven(d: ts.Node, n: ts.Node): boolean {
 }
 const GLOBALS = /\/node_modules\/(@types\/(node|bun)|bun-types|undici-types|@cloudflare\/workers-types)\//;
 const VALUE = ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.BigIntLike | ts.TypeFlags.ESSymbolLike | ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void | ts.TypeFlags.Never;
-/** What cannot be changed: a text, a number, an id. */
 /** Of the language, or of what runs it: `console` and `Buffer` are declared by `@types/node` and the like. */
 export const isLanguages = (a: Analysis, d: ts.Node | undefined): boolean => {
   const sf = d?.getSourceFile();
@@ -6413,4 +6413,5 @@ export function isInert(a: Analysis, x: ts.CallExpression | ts.NewExpression): b
   const isIts = (ts.isIdentifier(on) && isLanguages(a, a.declOf(on))) || (on !== callee && isValue(a.checker.getTypeAtLocation(on)));
   return isIts && !x.arguments?.some((e) => a.checker.getTypeAtLocation(e).getCallSignatures().length > 0);
 }
+/** What cannot be changed: a text, a number, an id. */
 const isValue = (t: ts.Type): boolean => (t.isUnion() ? t.types.every(isValue) : t.isIntersection() ? t.types.some(isValue) : !!(t.flags & VALUE));
