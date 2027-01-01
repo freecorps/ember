@@ -54,3 +54,9 @@ test("seed 7 detects a missing dedup check inside a single commit", async () => 
 test("seed 44 accepts a job published while an earlier read is returning", async () => {
   expect((await simulate(44, programs)).violation).toBeNull();
 });
+
+test.each([8450547, 8523338, 8647087, 8713529, 8805349, 8920338])("seed %i keeps the outcome until old frames arrive (#1210)", async (seed) => {
+  const result = await simulate(seed, programs);
+  expect(result.counts["frame after its client left"]).toBeGreaterThan(0);
+  expect(result.violation).toBeNull();
+});
