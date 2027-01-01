@@ -81,8 +81,8 @@ test.each(["drop-pending", "drop-answer", "reject-valid", "late-job"])("seed 0 c
   expect((await simulate(0, broken)).violation).toMatch(fault.symptom);
 });
 
-test("seed 8182656 keeps just one alarm retry across unrelated restarts", async () => {
-  const result = await simulate(8182656, programs);
+test.each([8182656, 10163354])("seed %i keeps just one alarm retry across unrelated restarts", async (seed) => {
+  const result = await simulate(seed, programs);
   expect(result.counts["alarm again"]).toBe(1);
   expect(result.violation).toBeNull();
 });
