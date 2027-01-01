@@ -82,6 +82,7 @@ jobs:
       test_auth_commands_model: ${{ steps.detect.outputs.test_auth_commands_model }}
       test_e2ee: ${{ steps.detect.outputs.test_e2ee }}
       test_e2ee_example: ${{ steps.detect.outputs.test_e2ee_example }}
+      test_simulation: ${{ steps.detect.outputs.test_simulation }}
       test_browser: ${{ steps.detect.outputs.test_browser }}
       test_rest: ${{ steps.detect.outputs.test_rest }}
       browser_packages: ${{ steps.detect.outputs.browser_packages }}
@@ -403,6 +404,22 @@ jobs:
       - run: node scripts/ci-passes.mjs lock test_e2ee_example
       - run: bun run --cwd examples/e2ee test
 
+  # The runtime and the client on a simulated Cloudflare (#234, docs/design/simulation.md): 10,000 seeds with faults, each history
+  # checked, and each planted bug found. nightly.yml runs a million.
+  test_simulation:
+    name: test (simulation)
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name == 'pull_request' || needs.changes.outputs.test_simulation != 'false') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - run: node scripts/ci-passes.mjs lock test_simulation
+      - run: bun run --cwd bench/simulation test
+      - run: bun run --cwd bench/simulation sim --seeds 10000
+      - run: bun run --cwd bench/simulation sim --faults --seeds 10000
+
   # Real-Chromium suites for offline, dashboard, and packages/e2ee (shared Chromium cache, zero apt when libs exist).
   test_browser:
     name: test (browser)
@@ -475,6 +492,7 @@ jobs:
         test_auth_commands_model,
         test_e2ee,
         test_e2ee_example,
+        test_simulation,
         test_browser,
         test_rest,
       ]

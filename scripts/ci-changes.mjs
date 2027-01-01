@@ -291,6 +291,7 @@ export const DEDICATED_TEST_PACKAGES = new Set([
   "@freecorps/ember-example-tanstack-start",
   "@freecorps/ember-offline",
   "@freecorps/ember-dashboard",
+  "@freecorps/ember-simulation",
 ]);
 
 export const BROWSER_PACKAGES = [
@@ -380,6 +381,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
     test_auth_commands_model: true,
     test_e2ee: true,
     test_e2ee_example: true,
+    test_simulation: true,
     test_browser: true,
     test_rest: true,
     browser_packages: "",
@@ -411,6 +413,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
       test_auth_commands_model: false,
       test_e2ee: false,
       test_e2ee_example: false,
+      test_simulation: false,
       test_browser: false,
       test_rest: false,
       browser_packages: "",
@@ -472,6 +475,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
       test_auth_commands_model: false,
       test_e2ee: false,
       test_e2ee_example: false,
+      test_simulation: false,
       test_browser: false,
       test_rest: false,
       browser_packages: "",
@@ -532,6 +536,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
     test_auth_commands_model: authCommandsModel,
     test_e2ee: has("@freecorps/ember-e2ee"),
     test_e2ee_example: has("@freecorps/ember-example-e2ee"),
+    test_simulation: has("@freecorps/ember-simulation"),
     test_browser: browserAffected.length > 0,
     test_rest: restAffected.length > 0,
     browser_packages: browserAffected.join(" "),
