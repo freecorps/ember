@@ -53,7 +53,11 @@ function platform(flushMs: number, seed = 1) {
     await world.run(() => !!out, 100_000);
     return out!.v;
   };
-  return { world, object: p.object("one"), shard, wait, close: () => p.close() };
+  const object = p.object("one");
+  // Boot DDL and the platform's own end-of-turn write can also dirty the disk. Only the handler inserts this row.
+  const alarmWritten = (retry: number) =>
+    object.disk.dirty && object.disk.exec("SELECT x FROM t WHERE x = ?", "alarm " + retry).toArray().length === 1;
+  return { world, object, shard, wait, alarmWritten, close: () => p.close() };
 }
 
 describe("an object", () => {
@@ -78,9 +82,9 @@ describe("an object", () => {
     close();
   });
   test("an alarm whose turn is lost comes again", async () => {
-    const { world, object, shard, wait, close } = platform(1000);
+    const { world, object, shard, wait, alarmWritten, close } = platform(1000);
     await wait(shard.due!(world.now + 5000));
-    await world.run(() => object.alarm === null && object.disk.dirty, 100_000);
+    expect(await world.run(() => alarmWritten(0), 100_000)).toBe(true);
     object.crash("test");
     await world.run(() => false, 60_000);
     expect(await wait(shard.all!())).toEqual([0, ["alarm 1"]]);
@@ -141,10 +145,10 @@ test("the replay digest distinguishes payloads on the same schedule without trac
 });
 
 test.each([false, true])("restarts preserve a single alarm delivery (lost turn=%s)", async (lost) => {
-  const { world, object, shard, wait, close } = platform(1000);
+  const { world, object, shard, wait, alarmWritten, close } = platform(1000);
   try {
     await wait(shard.due!(world.now + 5000));
-    if (lost) expect(await world.run(() => world.counts.alarm === 1 && object.disk.dirty, 100_000)).toBe(true);
+    if (lost) expect(await world.run(() => alarmWritten(0), 100_000)).toBe(true);
     expect(world.counts.alarm ?? 0).toBe(lost ? 1 : 0);
     object.crash(lost ? "alarm lost" : "before alarm");
     // Neither the original deadline nor a retry should pass during the unrelated restarts.
@@ -164,13 +168,15 @@ test.each([false, true])("restarts preserve a single alarm delivery (lost turn=%
 });
 
 test("a lost alarm exhausts its six retries", async () => {
-  const { world, object, shard, wait, close } = platform(1000);
+  const { world, object, shard, wait, alarmWritten, close } = platform(1000);
   try {
     await wait(shard.due!(world.now + 5000));
     for (let retry = 0; retry <= 6; retry++) {
-      const entered = () => world.counts.alarm === 1 && (world.counts["alarm again"] ?? 0) === retry && object.disk.dirty;
-      expect(await world.run(entered, Infinity)).toBe(true);
+      expect(await world.run(() => alarmWritten(retry), Infinity), `alarm ${retry} did not write`).toBe(true);
+      expect(world.counts.alarm).toBe(1);
+      expect(world.counts["alarm again"] ?? 0).toBe(retry);
       object.crash("alarm lost");
+      expect(object.disk.exec("SELECT x FROM t").toArray()).toEqual([]);
     }
     await world.run(() => false, Infinity);
     expect(world.counts["alarm again"]).toBe(6);
