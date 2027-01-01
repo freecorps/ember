@@ -15,6 +15,21 @@ const client = "client/src/client.ts";
 const shard = "runtime/src/shard.ts";
 
 export const FAULTS: Record<string, Fault> = {
+  "caught-sql": {
+    symptom: /routing: caught SQL committed rows/,
+    what: "a caught SQL refusal no longer aborts the range mutation",
+    planted: [{ file: "server/src/range-sql.ts", was: "if (this.failed) this.refuse(this.failed);", is: "" }],
+  },
+  "deferred-sql": {
+    symptom: /routing: caught SQL committed rows in getter/,
+    what: "the mutation hands a getter to the encoder after checking for SQL",
+    planted: [{ file: "server/src/engine.ts", was: "if (st.tx.rangeSql) value = st.tx.rangeSql.answer(fnName, value);", is: "" }],
+  },
+  "replay-sql": {
+    symptom: /routing: caught SQL committed rows in batch/,
+    what: "a batch retries a refused mutation with a fresh random stream",
+    planted: [{ file: "server/src/engine.ts", was: "if (this.rangeEngine && items.length > 1)", is: "if (false)" }],
+  },
   "child-token": {
     symptom: /routing: child locator differs from assigned parent token/,
     what: "a child encodes the wrong low bit of the assigned parent token",

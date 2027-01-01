@@ -59,6 +59,8 @@ export type EmberErrorCode =
   | "OfflineUnsupported"
   /** `ctx.sql` used without `defineSchema({ privateSql })`, or naming a schema table or an Ember internal. */
   | "PrivateSql"
+  /** Raw SQL cannot establish that every row is local to a split shard's serving range (#225). */
+  | "SplitSql"
   /** `ctx.auth.require()` without a signed-in caller. */
   | "Unauthenticated"
   /** A function declared for one shard kind called on another (`shard:` in its definition). */
@@ -358,6 +360,7 @@ export const REFUSAL_CODES: ReadonlySet<string> = new Set([
   "Unauthorized",
   "Forbidden",
   "WrongShard",
+  "SplitSql",
   "RateLimited",
   "EnvMissing",
   "TooManyReads",

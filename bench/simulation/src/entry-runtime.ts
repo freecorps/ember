@@ -1,5 +1,6 @@
 // What an isolate of the runtime holds (build.ts makes one file of it).
 import { createEmberWorker } from "@freecorps/ember-runtime";
+import { checkRangeSql } from "./range-sql.ts";
 import { functions, schema } from "./app.ts";
 import { RangeRouter, rangeDirectoryName, rangeOwnerName, readRangeMap, runOnRange } from "../../../packages/runtime/src/ranges.ts";
 import * as rangeIds from "../../../packages/server/src/range-ids.ts";
@@ -9,4 +10,4 @@ export { Shard } from "@freecorps/ember-runtime";
 export const worker = (config: object) => createEmberWorker({ schema, functions, ...config });
 
 // Bundle the internal #225 path in the same program so source mutations reach the code under test.
-export const ranges = { rangeIds, RangeRouter, rangeDirectoryName, rangeOwnerName, readRangeMap, runOnRange, DoSqlDriver };
+export const ranges = { checkRangeSql, rangeIds, RangeRouter, rangeDirectoryName, rangeOwnerName, readRangeMap, runOnRange, DoSqlDriver };

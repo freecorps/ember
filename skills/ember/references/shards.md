@@ -26,6 +26,10 @@ What a wrong choice costs:
 `.shard("org", "orgId")` on a table makes the engine refuse a row in the wrong shard. Put it on every table of a tenant. It
 does not route the function: the function still declares `shard`.
 
+When planning for range splitting (preview work in progress), keep shards that need private SQL unsplit.
+A split shard refuses `ctx.db.sql`, `ctx.sql.exec` and `ctx.sql.transaction` with `SplitSql` even with one range.
+Use document APIs and indexes for reads that must work on a range.
+
 ## The shard of a call
 
 | Called from | Function with `shard: { org: "orgId" }` | `shard: { org: fromAuth("org") }` | `shard: "org"` |

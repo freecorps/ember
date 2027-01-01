@@ -95,7 +95,16 @@ test.each([[0, "range boundary change"], [1, "range epoch change"]] as const)("s
   expect(o.counts[seed === 0 ? "root placed" : "root budget exhausted"]).toBe(1);
 });
 
-test.each([["child-token", 0], ["root-outside", 1], ["skip-owner", 0], ["skip-epoch", 1], ["change-retry", 0]] as const)("seeded routing control %s", async (name, seed) => {
+test.each([[0, "ctx.db.sql"], [16, "ctx.sql.exec"], [32, "ctx.sql.transaction"]] as const)("seed %i checks a caught %s", async (seed, op) => {
+  const o = await simulate(seed, programs);
+  expect(o.violation).toBeNull();
+  expect(o.counts["range SQL " + op]).toBe(1);
+});
+
+test.each([
+  ["caught-sql", 0], ["deferred-sql", 48], ["replay-sql", 96],
+  ["child-token", 0], ["root-outside", 1], ["skip-owner", 0], ["skip-epoch", 1], ["change-retry", 0],
+] as const)("seeded routing control %s", async (name, seed) => {
   const fault = FAULTS[name]!;
   const broken = programsOf(await buildCode(fault.planted));
   const witness = await simulate(seed, broken, true);

@@ -120,6 +120,7 @@ export interface DatabaseReader<DM extends GenericDataModel> {
   /**
    * Read-only SQL over this shard's tables (one SELECT / WITH statement; values are bound parameters, identifiers
    * via `sql.id()`). Reactive per table: any write to a referenced table re-runs the query.
+   * A split shard refuses SQL with `SplitSql`, even on one range. Use indexed document reads there.
    */
   sql: SqlReader;
   /**
@@ -302,6 +303,7 @@ export interface MutationCtx<DM extends GenericDataModel = AnyDataModel, Claims 
  * its rows; reads and writes count against the transaction's limits. A statement naming a schema table or an Ember
  * internal (anything starting with "_") is refused. `transaction(fn)` is a savepoint: if `fn` throws, everything it
  * wrote (private rows, documents, scheduled jobs) is undone and the error propagates.
+ * A split shard refuses both operations with `SplitSql`. Catching it cannot save the mutation.
  */
 export interface PrivateSqlCtx {
   exec(sql: string, ...params: SqlValue[]): Record<string, SqlValue>[];
