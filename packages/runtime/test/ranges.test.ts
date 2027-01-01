@@ -173,3 +173,32 @@ it("propagates stops even on reads, and does not reinterpret a handler's SQL err
     expect(() => runOnRange(db, name, route, () => 1)).toThrow("newer runtime");
   });
 });
+
+it("checks the locator after stale read hints and never uses a read hint for a mutation", async () => {
+  const router = new RangeRouter(async () => map, () => 0);
+  const point = { table: "items", id: "legacy", token };
+  const path: number[] = [];
+  for (const entry of entries) {
+    const local = { ...binding, ...entry };
+    await inside(rangeOwnerName(local), db => fixture(db, local));
+  }
+  let assigned = 0;
+  const read = () => router.readPoint<string>(shard, { ...point, candidate: 16384 }, input, (name, ask, sent, source) => {
+    path.push(ask.token);
+    expect(sent).toBe(input);
+    return inside(name, (db, own) => runOnRange(db, own, ask, () => {
+      if (ask.token === assigned) return { kind: "found", value: "row" } as const;
+      if (source === "locator") return { kind: "forward", token: assigned } as const;
+      return { kind: "missing" } as const;
+    }));
+  });
+  expect(await read()).toEqual({ ok: true, value: "row" });
+  expect(path.splice(0)).toEqual([16384, token, 0]);
+  expect(await read()).toEqual({ ok: true, value: "row" });
+  expect(path.splice(0)).toEqual([0]);
+  assigned = 65535;
+  expect(await read()).toEqual({ ok: true, value: "row" });
+  expect(path).toEqual([0, token, 65535]);
+  expect(await router.call(shard, token, input, async (_, ask) => ({ ok: true, value: ask.token })))
+    .toEqual({ ok: true, value: token });
+});

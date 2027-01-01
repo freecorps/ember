@@ -40,6 +40,11 @@ export const FAULTS: Record<string, Fault> = {
     what: "a batch retries a refused mutation with a fresh random stream",
     planted: [{ file: "server/src/engine.ts", was: "if (this.rangeEngine && items.length > 1)", is: "if (false)" }],
   },
+  "hint-miss": {
+    symptom: /routing: point read returned false absence/,
+    what: "a stale placement hint returns absence without checking the locator",
+    planted: [{ file: "server/src/range-point.ts", was: 'if (source === "hint") {', is: 'if (source === "hint") { if (proof.kind === "missing") return { ok: true, value: null };' }],
+  },
   "argument-order": {
     symptom: /routing: argument order changed the initial locator/,
     what: "a request routes by caller key order instead of the declaration",

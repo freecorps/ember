@@ -1,6 +1,6 @@
 // #225, docs/design/ranges.md. Internal only. Admission to the logical shard and the split kind
 // precedes this layer. No traffic until creation, placement, dedup and the upgrade checks are wired.
-import { admitsRange, EmberError, RangeCache, RangeTable, wellFormed, type RangeBinding, type RangeMap, type RangeRoute } from "@freecorps/ember-server";
+import { admitsRange, EmberError, RangeCache, RangePointReader, RangeTable, wellFormed, type RangePoint, type PointSource, type PointProof, type RangeBinding, type RangeMap, type RangeRoute } from "@freecorps/ember-server";
 import { isValidShardName } from "./shard-name.ts";
 import type { DoSqlDriver } from "./sql-driver.ts";
 
@@ -71,9 +71,17 @@ export function runOnRange<T>(db: DoSqlDriver, name: string | undefined, route: 
  * Static maps only. Online cuts need the separate per-request retry grant in #226. */
 export class RangeRouter {
   private readonly cache: RangeCache;
+  private readonly points: RangePointReader;
 
   constructor(load: (name: string, shard: string) => Promise<RangeMap>, now: () => number) {
     this.cache = new RangeCache((shard) => load(rangeDirectoryName(shard), shard), now);
+    this.points = new RangePointReader(this.cache);
+  }
+
+  /** The input is the original immutable point request. Only a read may use placement hints. */
+  readPoint<T>(shard: string, point: RangePoint, input: string,
+    send: (name: string, route: RangeRoute, input: string, source: PointSource) => Promise<RangeAnswer<PointProof<T>>>) {
+    return this.points.read<T>(logical(shard), point, (route, source) => send(rangeOwnerName(route), route, input, source));
   }
 
   async call<T>(shard: string, token: number, input: string,

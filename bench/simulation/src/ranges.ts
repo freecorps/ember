@@ -1,6 +1,6 @@
 // #225: exercise the real router and guarded admission between two static snapshots. No move
 // algorithm here. The transport is synchronous apart from the router's own awaits.
-import { RangeTable, type RangeEntry, type RangeMap, type RangeRoute, type SqlDriver } from "@freecorps/ember-server";
+import { RangeTable, type PointProof, type PointSource, type RangePoint, type RangeEntry, type RangeMap, type RangeRoute, type SqlDriver } from "@freecorps/ember-server";
 import { stableHash } from "../../../packages/server/src/hash.ts";
 import { makeIdMicros } from "../../../packages/server/src/ids.ts";
 import type { RangeHistory } from "../../../packages/server/src/range-signals.ts";
@@ -8,7 +8,7 @@ import type * as RangeIds from "../../../packages/server/src/range-ids.ts";
 import { Disk } from "./storage.ts";
 import type { World } from "./world.ts";
 
-type Reply = { ok: true; value: string } | { ok: false; code: "WrongRange" };
+type Reply<T = string> = { ok: true; value: T } | { ok: false; code: "WrongRange" };
 type Send = (name: string, route: RangeRoute, input: string) => Promise<Reply>;
 
 // Only the bundle sees Worker types (entry-runtime.ts).
@@ -19,12 +19,14 @@ export interface RangeRuntime {
   rangeIds: typeof RangeIds;
   RangeRouter: new (load: (name: string, shard: string) => Promise<RangeMap>, now: () => number) => {
     call(shard: string, token: number, input: string, send: Send): Promise<Reply>;
+    readPoint(shard: string, point: RangePoint, input: string,
+      send: (name: string, route: RangeRoute, input: string, source: PointSource) => Promise<Reply<PointProof<string>>>): Promise<Reply<string | null>>;
   };
   DoSqlDriver: new (storage: { sql: Disk; transactionSync: Disk["transactionSync"] }) => SqlDriver;
   rangeDirectoryName(shard: string): string;
   rangeOwnerName(entry: { shard: string; generation: number; owner: number }): string;
   readRangeMap(db: SqlDriver, name: string, shard: string): RangeMap;
-  runOnRange(db: SqlDriver, name: string, route: RangeRoute, run: () => string): Reply;
+  runOnRange<T>(db: SqlDriver, name: string, route: RangeRoute, run: () => T): Reply<T>;
 }
 
 const shard = "t:four";
@@ -214,6 +216,40 @@ export async function checkRanges(world: World, rt: RangeRuntime): Promise<strin
     await call(after[(i + 2) % 4]!.lo, after, "warm");
     await call(token, after, "stale");
     await call(token, after, "warm");
+    // Four distinct roles. The host knows the placement independently of the Worker's hint.
+    // Change the assignment between completed reads, never during an operation.
+    const pr = world.random("point placement");
+    const start = pr.int(4);
+    const pickToken = (offset: number) => {
+      const e = after[(start + offset) % 4]!;
+      return e.lo + pr.int(e.hi - e.lo);
+    };
+    const locator = pickToken(0), stale = pickToken(1), firstOwner = pickToken(2), newOwner = pickToken(3);
+    const id = rt.rangeIds.makeRangeChild("line", micros, pr.next, locator);
+    const point = { table: "lines", id, token: locator };
+    const input = JSON.stringify({ id, time: world.now });
+    async function read(assigned: number, expected: number[], { candidate, deleted = false }: { candidate?: number; deleted?: boolean } = {}) {
+      const visited: number[] = [];
+      const result = await router.readPoint(shard, { ...point, candidate }, input, async (name, ask, sent, source) => {
+        visited.push(ask.token);
+        if (sent !== input || name !== nameOf(at(after, ask.token))) throw new Error("point read changed request or owner");
+        world.note(`point ${source} ${name} ${ask.token} assigned=${assigned} deleted=${deleted}`);
+        return rt.runOnRange<PointProof<string>>(objects.get(name)!.db, name, ask, () => {
+          if (ask.token === assigned) return deleted ? { kind: "deleted" } : { kind: "found", value: id };
+          if (ask.token === locator) return { kind: "forward", token: assigned };
+          return { kind: "missing" };
+        });
+      });
+      if (!result.ok || result.value !== (deleted ? null : id)) throw new Error("point read returned false absence or wrong value");
+      if (path.length || JSON.stringify(visited) !== JSON.stringify(expected)) throw new Error("unexpected point read path");
+      world.count("range point read");
+    }
+    await read(firstOwner, [stale, locator, firstOwner], { candidate: stale });
+    await read(firstOwner, [firstOwner]);
+    await read(newOwner, [firstOwner, locator, newOwner]);
+    // Deletion retains the locator entry. Only its assigned owner proves the tombstone.
+    await read(newOwner, [newOwner, locator, newOwner], { deleted: true });
+    await read(newOwner, [locator, newOwner]);
     for (const { disk, expected } of objects.values()) {
       const actual = disk.exec("SELECT input FROM receipts ORDER BY rowid").toArray().map((row) => row.input);
       if (JSON.stringify(actual) !== JSON.stringify(expected)) throw new Error("range receipts differ from the requested effects");
