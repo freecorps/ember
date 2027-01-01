@@ -1,0 +1,74 @@
+// #225, docs/design/ranges.md. Internal only. Admission to the logical shard and the split kind
+// precedes this layer. No traffic until creation, placement, dedup and the upgrade checks are wired.
+import { admitsRange, RangeCache, RangeTable, wellFormed, type RangeBinding, type RangeMap, type RangeRoute } from "@freecorps/ember-server";
+import { isValidShardName } from "./shard-name.ts";
+import type { DoSqlDriver } from "./sql-driver.ts";
+
+function logical(shard: string): string {
+  if (typeof shard !== "string" || !isValidShardName(shard) || wellFormed(shard) !== shard ||
+      shard.startsWith("global:") || shard.startsWith("auth:")) throw new Error("Invalid logical shard for range routing");
+  return shard;
+}
+
+// Neither the app namespace nor #218's _dir:. The logical name can itself contain colons and NULs.
+// An epoch change need not change the physical object. A new generation always does.
+export const rangeDirectoryName = (shard: string): string => "_ranges:" + JSON.stringify(logical(shard));
+export function rangeOwnerName({ shard, generation, owner }: Pick<RangeRoute, "shard" | "generation" | "owner">): string {
+  if (!Number.isSafeInteger(generation) || generation < 1 || !Number.isSafeInteger(owner) || owner < 1)
+    throw new Error("Invalid range object identity");
+  return "_range:" + JSON.stringify([logical(shard), generation, owner]);
+}
+
+// Existing runtime metadata, read only. A directory stores its header separately from the entries
+// so even a 65,536-entry map never has to fit in one SQLite value. Missing state never creates data.
+export function readRangeMap(db: DoSqlDriver, name: string | undefined, shard: string): RangeMap {
+  if (name !== rangeDirectoryName(shard)) throw new Error("Wrong range directory");
+  return db.transaction(() => {
+    const head = db.exec("SELECT v FROM _ember_rt_meta WHERE k = 'range:head'").rows[0]?.v;
+    if (typeof head !== "string") throw new Error("Missing range directory");
+    const { shard: stored, generation, version } = JSON.parse(head) as RangeMap;
+    const rows = db.exec("SELECT k, v FROM _ember_rt_meta WHERE k >= 'range:entry:' AND k < 'range:entry;' ORDER BY k LIMIT 65537").rows;
+    const entries = rows.map(({ k, v }, i) => {
+      if (k !== "range:entry:" + String(i).padStart(5, "0") || typeof v !== "string") throw new Error("Invalid range directory entry");
+      return JSON.parse(v) as RangeMap["entries"][number];
+    });
+    return new RangeTable(shard, { shard: stored, generation, version, entries }).map;
+  });
+}
+
+export type RangeAnswer<T> = { ok: true; value: T } | { ok: false; code: "WrongRange" };
+const wrong = Object.freeze({ ok: false, code: "WrongRange" } as const);
+
+/** Re-read the binding in the same guarded turn as the synchronous operation, even on a retry.
+ * Returning the handler's result directly to the driver lets it reject and roll back an async handler. */
+export function runOnRange<T>(db: DoSqlDriver, name: string | undefined, route: RangeRoute, run: () => T): RangeAnswer<T> {
+  if (name !== rangeOwnerName(route)) return wrong;
+  let admitted = false;
+  const value = db.transaction(() => {
+    const raw = db.exec("SELECT v FROM _ember_rt_meta WHERE k = 'range:binding'").rows[0]?.v;
+    if (typeof raw !== "string" || !admitsRange(JSON.parse(raw) as RangeBinding, route)) return;
+    admitted = true;
+    return run();
+  });
+  return admitted ? { ok: true, value: value as T } : wrong;
+}
+
+/** One instance per environment and deployment. The opaque immutable input includes the identity,
+ * request id, time and seed. Only a definite pre-execution refusal allows another dispatch.
+ * Static maps only. Online cuts need the separate per-request retry grant in #226. */
+export class RangeRouter {
+  private readonly cache: RangeCache;
+
+  constructor(load: (name: string, shard: string) => Promise<RangeMap>, now: () => number) {
+    this.cache = new RangeCache((shard) => load(rangeDirectoryName(shard), shard), now);
+  }
+
+  async call<T>(shard: string, token: number, input: string,
+    send: (name: string, route: RangeRoute, input: string) => Promise<RangeAnswer<T>>): Promise<RangeAnswer<T>> {
+    const first = (await this.cache.get(logical(shard))).route(token);
+    const answer = await send(rangeOwnerName(first), first, input);
+    if (answer.ok !== false || answer.code !== "WrongRange") return answer;
+    const retry = (await this.cache.refresh(shard)).route(token);
+    return send(rangeOwnerName(retry), retry, input);
+  }
+}
