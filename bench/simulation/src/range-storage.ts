@@ -33,3 +33,26 @@ export function writeGroup(driver: SqlDriver, time: number, ids: [string, string
     db.delete(a);
   } }), {});
 }
+
+// The host picks the interval independently. Both wrong-range reads and writes are
+// attempted after a local patch. A handler that catches the error must still lose the patch.
+export function checkPoint(driver: SqlDriver, time: number, local: string, remote: string, lo: number, hi: number, write: boolean) {
+  const options = { schema, driver, now: () => time, random: () => 0.5 };
+  const e = rootRangeEngine(options, "org:a", "create", { lo, hi, draws: 8 });
+  const id = local as GenericId<"roots">;
+  const other = remote as GenericId<"roots">;
+  e.runMutation(mutationGeneric({ handler: ({ db }) => db.insert("roots", { org: "a", n: 1 }, { id }) }), {});
+  try {
+    e.runMutation(mutationGeneric({ handler: ({ db }) => {
+      db.patch(id, { n: 2 });
+      try {
+        if (write) db.insert("roots", { org: "a", n: 3 }, { id: other });
+        else db.get(other);
+      } catch { /* the application wants to commit anyway */ }
+    } }), {});
+  } catch (error) {
+    if (error instanceof Error && error.message === "Static range refused nonlocal id") return true;
+    throw error;
+  }
+  return false;
+}

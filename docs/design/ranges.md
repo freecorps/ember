@@ -156,6 +156,29 @@ This representation requires the original locator and the assigned token to be o
 It must not be used to split those records apart. The #226 transfer and #230 decisions must account
 for both before activation. The root-only measurements exclude these extra reads and writes.
 
+### Static point intervals
+
+An internal test path binds a fresh root database to a fixed half-open interval. Its storage marker
+includes the logical tenant and both bounds. Opening it under a different interval or as a full-space
+group database fails. This prevents a test from treating a changed binding as a completed data move.
+It implements no publication, fencing or movement. The recipient must first check the durable binding.
+
+Known native root ids must hash inside that interval before a row or its cached copy can answer.
+This also applies to supplied inserts, writes and equality lookups on `by_id`. Scans, plugin searches,
+aggregate reads, operator mode and services needing tenant-wide state remain unavailable. Physical
+occupancy cannot admit an operator. Require a logical occupancy proof before enabling that path.
+Child placement still requires the single full-space owner.
+
+A refusal survives catches and nested savepoints. A late access from a result getter also invalidates
+the call. A refused mutation rolls back its writes without discarding unrelated batch items.
+Only a refusal before dispatch of the handler can trigger the router's stale-map retry.
+Generated roots share an explicit experimental allowance of 1 to 32,768 candidate draws per call.
+Exhaustion aborts the call. This cap does not solve the [narrow interval case](../PERFORMANCE.md#generating-a-root-id-in-its-assigned-range-225-local).
+
+The local four-owner test uses workerd storage and callbacks for transport. It alternates 100 direct
+reads and 100 patches, changing one epoch before a patch. It checks every callback and the final
+values. The full suite, production RPC counts and cache measurements below remain open.
+
 ### Keeping a mutation on its first route
 
 Freeze the placement rules and id-argument selection per function at activation, including table prefixes,

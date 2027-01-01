@@ -43,14 +43,6 @@ export function childPlacement(driver: SqlDriver, table: string, id: string, ask
 
 export class RangeGroups {
   readonly childId = makeRangeChild;
-  // A getter in a patch can delete and recreate the row being edited, even with
-  // the same SQLite rowid. All writers of this synchronous engine share the guard.
-  editing = false;
-  edit(fn: () => void) {
-    this.editing = true;
-    try { fn(); } finally { this.editing = false; }
-  }
-
   private readonly children;
   constructor(manifest: SchemaManifest) {
     this.children = childrenOf(manifest);

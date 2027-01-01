@@ -1,7 +1,8 @@
-// #225. Internal, one owner covering the entire token space. Never initialize on a lookup.
+// #225. Internal, one owner with fixed bounds. Never initialize on a lookup.
 // The caller admits the logical tenant and binds the physical object separately.
 import { q, type SqlDriver } from "./driver.ts";
 import { createEngine, type CreateEngineOptions, type Engine } from "./engine.ts";
+import { PointAccess, pointInterval, type PointInterval } from "./range-access.ts";
 import { forwardSql, forwardTable, RangeGroups } from "./range-groups.ts";
 import { RANGE_ENGINE } from "./range-sql.ts";
 import { CLASSIC_STORAGE, createTableSql } from "./ddl.ts";
@@ -13,10 +14,19 @@ const indexSql = (table: string) => `CREATE INDEX ${q(rootTokenIndex(table))} ON
 
 /** Non-numeric storage markers already stop ordinary engines before classic-to-compact conversion. */
 export class RootLayout {
+  // A getter in a patch can delete and recreate the row being edited, even with
+  // the same SQLite rowid. All writers of this synchronous engine share the guard.
+  editing = false;
+  edit(fn: () => void, savepoint?: (write: () => void) => void) {
+    this.editing = true;
+    try { savepoint ? savepoint(fn) : fn(); } finally { this.editing = false; }
+  }
+
   readonly marker: string;
   readonly groups?: RangeGroups;
+  readonly access?: () => PointAccess;
   private readonly tables = new Map<string, string>();
-  constructor(shard: string, { manifest, privateSql }: CreateEngineOptions["schema"]) {
+  constructor(shard: string, { manifest, privateSql }: CreateEngineOptions["schema"], interval?: PointInterval) {
     const kind = shard.split(":")[0]!;
     const names = Object.keys(manifest.tables);
     if (!kind || !shard.startsWith(kind + ":") || !shard.slice(kind.length + 1) || kind === "global" || kind === "auth" ||
@@ -33,7 +43,12 @@ export class RootLayout {
       this.groups = new RangeGroups(manifest);
       this.tables.set(forwardTable, forwardSql);
     }
-    this.marker = "range-roots-v1:" + JSON.stringify(shard);
+    if (interval) {
+      if (this.groups) throw new Error("Static point intervals do not support child placement");
+      const bounds = pointInterval(interval);
+      this.access = () => new PointAccess(bounds);
+      this.marker = "range-points-v1:" + JSON.stringify([shard, bounds.lo, bounds.hi]);
+    } else this.marker = "range-roots-v1:" + JSON.stringify(shard);
   }
 
   install(driver: SqlDriver) {
@@ -56,8 +71,8 @@ export class RootLayout {
 
 /** Fresh classic DDL, token columns and the marker commit together. An open never creates
  * or upgrades storage, even for an empty database or an identical ordinary schema. */
-export function rootRangeEngine(options: CreateEngineOptions, shard: string, mode: "create" | "open"): Engine {
-  const layout = new RootLayout(shard, options.schema);
+export function rootRangeEngine(options: CreateEngineOptions, shard: string, mode: "create" | "open", interval?: PointInterval): Engine {
+  const layout = new RootLayout(shard, options.schema, interval);
   const { driver } = options;
   const base = { ...options, tableStorage: "classic" as const, shardName: () => shard, bornAs: shard,
     storage: { ...options.storage, shard: () => shard } };
