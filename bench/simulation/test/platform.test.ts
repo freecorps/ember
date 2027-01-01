@@ -140,20 +140,41 @@ test("the replay digest distinguishes payloads on the same schedule without trac
   expect(digest("left")).not.toBe(digest("lost"));
 });
 
-test("crashes during alarm backoff do not multiply the same retry", async () => {
+test.each([false, true])("restarts preserve a single alarm delivery (lost turn=%s)", async (lost) => {
   const { world, object, shard, wait, close } = platform(1000);
   try {
     await wait(shard.due!(world.now + 5000));
-    expect(await world.run(() => object.alarm === null && object.disk.dirty, 100_000)).toBe(true);
-    object.crash("alarm lost");
-    // No retry has entered the object yet. Restarting for other work cannot lose it again.
+    if (lost) expect(await world.run(() => world.counts.alarm === 1 && object.disk.dirty, 100_000)).toBe(true);
+    expect(world.counts.alarm ?? 0).toBe(lost ? 1 : 0);
+    object.crash(lost ? "alarm lost" : "before alarm");
+    // Neither the original deadline nor a retry should pass during the unrelated restarts.
     for (let i = 0; i < 3; i++) {
-      await wait(shard.all!());
+      expect(await wait(shard.all!())).toEqual([0, []]);
+      expect(world.counts["alarm again"] ?? 0).toBe(0);
+      expect(world.counts.alarm ?? 0).toBe(lost ? 1 : 0);
       object.crash("unrelated restart");
     }
     await world.run(() => false, 60_000);
-    expect(world.counts["alarm again"]).toBe(1);
-    expect(await wait(shard.all!())).toEqual([0, ["alarm 1"]]);
+    expect(world.counts.alarm).toBe(1);
+    expect(world.counts["alarm again"] ?? 0).toBe(lost ? 1 : 0);
+    expect(await wait(shard.all!())).toEqual([0, [lost ? "alarm 1" : "alarm 0"]]);
+  } finally {
+    close();
+  }
+});
+
+test("a lost alarm exhausts its six retries", async () => {
+  const { world, object, shard, wait, close } = platform(1000);
+  try {
+    await wait(shard.due!(world.now + 5000));
+    for (let retry = 0; retry <= 6; retry++) {
+      const entered = () => world.counts.alarm === 1 && (world.counts["alarm again"] ?? 0) === retry && object.disk.dirty;
+      expect(await world.run(entered, Infinity)).toBe(true);
+      object.crash("alarm lost");
+    }
+    await world.run(() => false, Infinity);
+    expect(world.counts["alarm again"]).toBe(6);
+    expect(world.broken).toEqual([]);
   } finally {
     close();
   }
