@@ -53,7 +53,8 @@ of its own; an alarm is late, or comes again after its turn was lost; a socket b
 frames sent before may still arrive later; a request or its answer is lost; an app is killed with mutations pending and starts
 again; a device is offline; a Worker starts anew. Eviction preserves socket attachments. A crash removes every
 attachment, even if the network already broke and the object has yet to hear of it. A queued frame or close
-for the old socket cannot enter the next instance.
+for the old socket cannot enter the next instance. A lost alarm turn queues one retry. Unrelated restarts
+during its backoff keep that same deadline and attempt number (seed 8182656).
 
 ## 3. What is modelled, and what is not
 

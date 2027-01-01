@@ -380,8 +380,12 @@ export class DurableObjectSim {
     this.disk.lose();
     this.alarm = this.durable;
     if (this.firing && this.durable === null && this.firing.retry < 6) {
-      const retry = this.firing.retry + 1;
-      this.armed = world.after(2000 * 2 ** (retry - 1) + random.int(1000), `${this.name} alarm again`, () => this.fire(retry));
+      // The first crash queued this retry on the platform. Other starts and crashes during
+      // backoff must neither start another copy nor move its deadline.
+      if (!this.armed) {
+        const retry = this.firing.retry + 1;
+        this.armed = world.after(2000 * 2 ** (retry - 1) + random.int(1000), `${this.name} alarm again`, () => this.fire(retry));
+      }
     } else {
       this.firing = null;
       this.arm();

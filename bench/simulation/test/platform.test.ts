@@ -139,3 +139,22 @@ test("the replay digest distinguishes payloads on the same schedule without trac
   };
   expect(digest("left")).not.toBe(digest("lost"));
 });
+
+test("crashes during alarm backoff do not multiply the same retry", async () => {
+  const { world, object, shard, wait, close } = platform(1000);
+  try {
+    await wait(shard.due!(world.now + 5000));
+    expect(await world.run(() => object.alarm === null && object.disk.dirty, 100_000)).toBe(true);
+    object.crash("alarm lost");
+    // No retry has entered the object yet. Restarting for other work cannot lose it again.
+    for (let i = 0; i < 3; i++) {
+      await wait(shard.all!());
+      object.crash("unrelated restart");
+    }
+    await world.run(() => false, 60_000);
+    expect(world.counts["alarm again"]).toBe(1);
+    expect(await wait(shard.all!())).toEqual([0, ["alarm 1"]]);
+  } finally {
+    close();
+  }
+});
