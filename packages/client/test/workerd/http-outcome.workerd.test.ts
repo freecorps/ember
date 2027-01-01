@@ -58,6 +58,10 @@ it("refused before or instead of a commit: rejected, and nothing is written", as
   auth.down = true;
   expect(await post(send({ channel: "c", body: "x" }), "good:ana")).toEqual({ ok: false, code: "auth_unavailable", status: 503, outcome: "rejected" });
   auth.down = false;
+  // Inject the range engine's refusal at the shard boundary until the public opt-in lands.
+  await mutation(async () => ({ ok: false, error: { code: "SplitSql", message: "ctx.db.sql is unavailable on a split shard" } }));
+  expect(await post(send({ channel: "c", body: "x" }))).toEqual({ ok: false, code: "SplitSql", status: 400, outcome: "rejected" });
+  undo.pop()!();
   // The registration gate of the `buckets` layout (catalog §5): the Worker answers it with 503.
   await mutation(async () => ({ ok: false, error: { code: "Unavailable", message: "not registered yet; nothing was written" }, gate: { retryAfterMs: 1000 } }));
   expect(await post(send({ channel: "c", body: "x" }))).toEqual({ ok: false, code: "Unavailable", status: 503, outcome: "rejected" });
