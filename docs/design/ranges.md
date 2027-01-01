@@ -1,6 +1,6 @@
 # Routing a logical shard to ranges (#225)
 
-**Proposed for owner review, preview only.** This is the scope change in #256. It authorizes no move protocol.
+**Approved by Heitor on 2027-01-01 as the preview design.** This is the scope change in #256. It authorizes no move protocol.
 #226 requires a separate model, review and owner decision. Neither PR enables splitting by default.
 
 ## What the app sees
@@ -188,9 +188,9 @@ write the former shard after activation. An online move never uses this maintena
   Reject runs with missing traffic, restarted counters or incomplete coverage. Stop on a real failure.
 - The 1B-row proof requires ≥64 ranges, every range below 5 GB, the unchanged app and complete verification.
   Choose enough ranges from measured bytes per row. Simulated weights alone cannot pass it. Track excluded
-  deployments in #283. Preview exit requires 30 consecutive green nights in #254 and Heitor's decision.
+  deployments in #283. Preview exit requires 30 consecutive green nights of #234 recorded in #254 and Heitor's decision.
 
-**Decisions requested.** Approve the preview scope and classic storage tradeoff, the distinction between direct
-warm calls and extra resolution for foreign ids or older sockets, and explicit aborts until the coordinators
-exist. The forced suite needs those coordinators for arbitrary existing handlers. Keep #225 open for the full
-suite and any unmet cost target. Approval of this design does not approve #226 or a preview exit.
+**Scope of approval.** Heitor approved the preview scope and classic storage tradeoff, the distinction between
+direct warm calls and extra resolution for foreign ids or older sockets, and explicit aborts until the coordinators
+exist. All acceptance criteria remain open. The forced suite needs those coordinators for arbitrary existing
+handlers. This decision does not approve #226 or a preview exit.
