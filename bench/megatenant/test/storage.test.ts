@@ -87,6 +87,14 @@ describe("storage benchmark", () => {
     expect(() => summarizeStorage([runs.compact4, { ...native, hash: runs.classic.hash }])).toThrow("different documents");
   });
 
+  it("the range SQL control must preserve classic storage and the supplied documents", () => {
+    const { compact4, classicNative, classicGuard, classicToken } = runs;
+    expect(classicGuard.size).toEqual(classicNative.size);
+    expect(summarizeStorage([compact4, classicNative, classicGuard, classicToken])).toHaveLength(4);
+    expect(() => summarizeStorage([compact4, { ...classicGuard, hash: "wrong" }])).toThrow("different documents");
+    expect(() => summarizeStorage([classicNative, { ...classicGuard, size: classicToken.size }])).toThrow("changed classic storage");
+  });
+
   it("the token fixture adds one physical index and preserves every document and index key", () => {
     const { compact4, classicNative, classicToken } = runs;
     expect(classicToken.indexedRoots).toEqual({ before: o.rows, after: o.rows });

@@ -23,7 +23,7 @@ function int(k: string, d: number): number {
 const rows = int("ROWS", STORAGE_ROWS);
 const runs = int("RUNS", 5);
 const seed = int("SEED", STORAGE_SEED);
-const formats = (process.env.FORMATS || Object.keys(FORMATS).filter(f => f !== "classicToken").join(",")).split(",").map((s) => s.trim()) as Format[];
+const formats = (process.env.FORMATS || Object.keys(FORMATS).filter(f => f !== "classicToken" && f !== "classicGuard").join(",")).split(",").map((s) => s.trim()) as Format[];
 for (const f of formats) if (!Object.hasOwn(FORMATS, f)) fail(`FORMATS: ${JSON.stringify(f)} is not one of ${Object.keys(FORMATS).join(", ")}`);
 
 requireHeavyLock("storage");
@@ -31,8 +31,10 @@ requireHeavyLock("storage");
 // Keep the native-id comparison separate from the full format survey.
 const nativePair = formats.length === 2 && formats.includes("classicNative") && formats.includes("compact4");
 const tokenComparison = formats.includes("classicToken");
-if (tokenComparison && (formats.length !== 3 || !formats.includes("compact4") || !formats.includes("classicNative")))
-  fail("Token measurement requires compact4,classicNative,classicToken");
+const guardComparison = formats.includes("classicGuard");
+if ((tokenComparison || guardComparison) && (!tokenComparison || formats.length !== (guardComparison ? 4 : 3) ||
+    !formats.includes("compact4") || !formats.includes("classicNative")))
+  fail("Token measurement requires compact4,classicNative,classicToken and optionally classicGuard");
 const git = (...a: string[]) => execFileSync("git", a, { cwd: import.meta.dirname, encoding: "utf8" }).trim();
 const commit = git("rev-parse", "HEAD");
 const root = git("rev-parse", "--show-toplevel");
@@ -75,6 +77,7 @@ const md = [
   line("insert, per document (batches of 100)", (s) => cell(s.insertUs)),
   ...(Object.keys(OPS) as Op[]).map((op) => line(OPS[op], (s) => cell(s.p50[op]))),
   "",
+  ...(guardComparison ? ["The classicGuard control enables range SQL refusal and answer copying on the same physical layout as classicNative. The indexed root engine also enables those checks.", ""] : []),
   tokenComparison
     ? "All layouts use identical supplied native ids and batched inserts. The internal root engine binds the stored integer token for classicToken in the same INSERT. An extra SQLite index covers that column. Every token is checked through the index before and after patches. Routing, child placement, forwarding and other runtime metadata are excluded."
     : nativePair
@@ -85,6 +88,7 @@ const md = [
     const u = s.upgrade;
     return u ? [`**The upgrade: ${FORMATS[s.format]}.** ${u.us} µs per document over ${u.steps} steps, the longest ${u.stepMs} ms; ${u.writes} rows written per document; the database took ${u.peak}× its bytes at the most. What \`--dry-run\` said of the bytes: ${u.estimate.before}× the real ones before, ${u.estimate.after}× after.`, ""] : [];
   }),
+  ...(guardComparison ? ["The classicGuard control enables range SQL refusal and answer copying on the same physical layout as classicNative. The indexed root engine also enables those checks.", ""] : []),
   tokenComparison
     ? "Bytes per document for each index, as B-tree + duplicated encoded key. The integer token is counted in the table payload. Zero in the second term means there is no separate encoded key."
     : "Bytes per document of each index, as B-tree + column in the row:",
@@ -96,7 +100,7 @@ const md = [
 ].join("\n");
 const evidence = join(import.meta.dirname, "evidence");
 mkdirSync(evidence, { recursive: true });
-const file = tokenComparison ? "storage-roots" : nativePair ? "storage-native" : "storage";
+const file = guardComparison ? "storage-guard" : tokenComparison ? "storage-roots" : nativePair ? "storage-native" : "storage";
 writeFileSync(join(evidence, `${file}.json`), JSON.stringify({ commit, dirty, date: new Date().toISOString(), node: process.version, sqlite: process.versions.sqlite, cpu: cpus()[0]?.model, options: { rows, runs, seed, formats }, summary, runs: done }, null, 2) + "\n");
 writeFileSync(join(evidence, `${file}.md`), md);
 console.log(md);
