@@ -1808,8 +1808,9 @@ class EngineImpl implements Engine {
       t.blobs ? (blobs().prepare(t.blobs, value, now, (n) => wroteBytes(tx.usage, n), sealed ? t.e2ee?.bodies : undefined) as Record<string, unknown>) : value;
     /** The plan of an `.e2ee()` table that has a `v.blob()` among its encrypted fields: their rules (e2ee-bodies.ts). */
     const sealedBodies = (t: ReturnType<EngineImpl["table"]>): E2eeWritePlan | undefined => (t.e2ee?.bodies.size ? t.e2ee : undefined);
-    /** Whether a write of the table goes in a savepoint: its counts (files, bodies) may refuse it once its row is written. */
-    const counted = (t: ReturnType<EngineImpl["table"]>): boolean => t.hasFiles || t.blobs !== undefined;
+    const groups = this.roots?.groups;
+    /** File counts, blob bodies and child placement can fail after the row was written. */
+    const counted = (t: ReturnType<EngineImpl["table"]>): boolean => t.hasFiles || t.blobs !== undefined || !!(groups && t.manifest.within);
     const maintainers = new Map<string, AggregateMaintainer>();
     const maintainer = (t: ReturnType<EngineImpl["table"]>) => {
       let m = maintainers.get(t.name);
@@ -1891,6 +1892,7 @@ class EngineImpl implements Engine {
     /** A write of `table` (undefined: an id of no table, which the write itself refuses) and the triggers it fires. */
     const fire = <T>(table: string | undefined, op: () => T): T => {
       alive(tx);
+      if (groups?.editing) throw new EmberError("ValidationError", "Reentrant write during range document validation");
       return hooks && table !== undefined && hooks.has(table) ? hooks.write(op) : op();
     };
     /** `e2ee`: the table's `.e2ee()` plan, whose system fields (`_e2ee`, `_bi_*`) a write may set. */
@@ -1915,11 +1917,14 @@ class EngineImpl implements Engine {
       for (const k in fields) if (typeof fields[k] === "object") fields[k] = handOver(fields[k]);
       return fields;
     };
+    type Placement = { token?: number };
     /**
      * `.within()` (groups.ts): the parent is in this shard, and a stored row keeps the one it has. A row whose parent is gone
      * (from before `.within()`, an import, or a parent deleted with `onDelete: "none"`) may be given one that is there.
+     * Carry the stored token out of the parent check. Reading the parent id alone is
+     * insufficient after deletion of an ancestor.
      */
-    const checkParent = (table: string, w: WithinManifest, fields: Record<string, unknown>, before: Doc | undefined): void => {
+    const checkParent = (table: string, w: WithinManifest, fields: Record<string, unknown>, before: Doc | undefined, placement?: Placement): void => {
       const parent = fields[w.field];
       // Its row is not decoded: only whether it is there.
       const there = (id: unknown): boolean => {
@@ -1932,10 +1937,13 @@ class EngineImpl implements Engine {
         if (parent === before[w.field]) return;
         if (there(before[w.field])) throw new EmberError("ValidationError", `${table}.${w.field} cannot change: the row stays with its parent, ${String(before[w.field])} (.within("${w.table}", "${w.field}"))`, { path: w.field });
       }
-      if (!there(parent)) {
-        notArchived(parent, table);
-        throw new EmberError("ParentNotFound", `${table}.${w.field}: ${w.table} has no document ${String(parent)} in this shard (.within("${w.table}", "${w.field}"))`, { table, field: w.field, parent });
-      }
+      if (groups && placement && typeof parent === "string" && this.tableOfId(parent) === w.table) {
+        tx.docs(1);
+        const row = selectById(tx.exec, w.table, CLASSIC_STORAGE, parent, "_token");
+        if (row) { placement.token = Number(row._token); return; }
+      } else if (there(parent)) return;
+      notArchived(parent, table);
+      throw new EmberError("ParentNotFound", `${table}.${w.field}: ${w.table} has no document ${String(parent)} in this shard (.within("${w.table}", "${w.field}"))`, { table, field: w.field, parent });
     };
     /**
      * `.retain()` (retain.ts): refuses a write to a row whose group is old enough to leave the shard. `fields`: a row as it is
@@ -1992,7 +2000,7 @@ class EngineImpl implements Engine {
      * Checks a document about to be written (`before`: the stored one it replaces); returns its encoded size (`bytesWritten`
      * counts it when it is written).
      */
-    const checkDoc = (t: ReturnType<EngineImpl["table"]>, fields: Record<string, unknown>, before?: Doc): number => {
+    const checkDoc = (t: ReturnType<EngineImpl["table"]>, fields: Record<string, unknown>, before?: Doc, placement?: Placement): number => {
       if (t.e2ee) {
         // `.e2ee()` (e2ee.ts): no covered field beside `_e2ee`, the envelope's structure, then the schema. Always run,
         // whatever `schemaValidation` says (invariant §2.2.1).
@@ -2010,7 +2018,7 @@ class EngineImpl implements Engine {
       if (t.manifest.shard || t.own) checkPlace(t.name, t.manifest, fields, this.shardName(), before, t.own);
       if (before) checkRetained(t.name, before._id, before);
       if (t.manifest.within) {
-        checkParent(t.name, t.manifest.within, fields, before);
+        checkParent(t.name, t.manifest.within, fields, before, placement);
         // (A row whose parent was gone may take another.)
         if (!before || before[t.manifest.within.field] !== fields[t.manifest.within.field]) checkRetained(t.name, before?._id, fields, true);
       }
@@ -2072,10 +2080,14 @@ class EngineImpl implements Engine {
       return tx.exec(`SELECT ${q(column)} AS v FROM ${q(cur.t.name)} WHERE "_rowid" = ?`, Number(cur.row._rowid))[0]?.v;
     };
     /** `before` (a rewrite): the stored document; the index keys that stay the same are left out (`keyChanged`). */
-    const rowValues = (t: ReturnType<EngineImpl["table"]>, doc: Doc, before?: { doc: Doc; stored: (column: string) => SqlValue | undefined }): Array<[string, SqlValue]> => {
+    const rowValues = (t: ReturnType<EngineImpl["table"]>, doc: Doc, before?: { doc: Doc; stored: (column: string) => SqlValue | undefined }, token?: number): Array<[string, SqlValue]> => {
       const cols = encodeFields(t.layout, doc);
       const out: Array<[string, SqlValue]> = Object.entries(cols);
-      if (this.roots && !before) out.unshift(["_token", groupToken(doc._id)]);
+      if (this.roots && !before) {
+        if (t.manifest.within && token === undefined) throw new Error("Missing parent placement");
+        if (token !== undefined) out.unshift(["_token", token]);
+        else out.unshift(["_token", groupToken(doc._id)]);
+      }
       for (const i of t.keyIndexes) {
         // An insert sets every key column (NULL: a sparse index without the document): the INSERT's columns are fixed.
         const key = before ? keyChanged(t, before.doc, doc, i, before.stored) : storedKeyOf(i, doc);
@@ -2167,6 +2179,12 @@ class EngineImpl implements Engine {
       }
       return out;
     };
+    // Retoken within the same savepoint as the parent's field and its index keys.
+    const moveGroup = (placement: Placement | undefined, table: string, id: string, changed: Array<[string, SqlValue]>) => {
+      if (placement?.token === undefined) return;
+      changed.push(["_token", placement.token]);
+      groups!.place(tx, table, id, placement.token);
+    };
     /** `patch` of a document already read (`db.increment` reuses its own read). */
     const patchRaw = (cur: NonNullable<ReturnType<typeof getRaw>>, id: string, value: unknown): void => {
       const before = cur.doc;
@@ -2212,13 +2230,15 @@ class EngineImpl implements Engine {
       }
       // (A body is not copied by `handOver`: only its reference stays in the document.)
       if (plan) Object.assign(fields, ownFields(preparedBlobs(cur.t, bodies, isEncryptedDoc(fields))));
-      const size = checkDoc(cur.t, fields, before);
+      const placement: Placement | undefined = groups && cur.t.manifest.within ? {} : undefined;
+      const size = checkDoc(cur.t, fields, before, placement);
       if (cur.t.e2ee) checkBodies(cur.t.e2ee, before._id, before, patch, fields, tx.blobs.read);
       const doc = normalize(cur.t, before._id, before._creationTime, fields);
       const changed = changedValues(cur.row, patchValues(cur.t, before, doc, keys, storedOf(cur)));
       // Nothing changed: no write, no change (no version, change-log row, fan-out or trigger).
       if (!changed.length) return;
       wroteDocument(tx.usage, size);
+      if (placement) moveGroup(placement, cur.t.name, id, changed);
       update(cur.t.name, Number(cur.row._rowid), changed);
       record(cur.t.name, id, before, doc, Number(cur.row._rowid), writtenRow(cur.t, cur.row, changed));
     };
@@ -2261,12 +2281,14 @@ class EngineImpl implements Engine {
       const given = Object.fromEntries(Object.entries(all).filter(([, x]) => x !== undefined));
       const written = preparedBlobs(cur.t, given, isEncryptedDoc(given));
       const fields = ownFields(kept ? { ...written, ...kept } : written);
-      const size = checkDoc(cur.t, fields, cur.doc);
+      const placement: Placement | undefined = groups && cur.t.manifest.within ? {} : undefined;
+      const size = checkDoc(cur.t, fields, cur.doc, placement);
       if (cur.t.e2ee) checkBodies(cur.t.e2ee, cur.doc._id, cur.doc, all, fields, tx.blobs.read);
       const doc = normalize(cur.t, cur.doc._id, cur.doc._creationTime, fields);
       const changed = changedValues(cur.row, rowValues(cur.t, doc, { doc: cur.doc, stored: storedOf(cur) }));
       if (!changed.length) return;
       wroteDocument(tx.usage, size);
+      if (placement) moveGroup(placement, cur.t.name, id, changed);
       update(cur.t.name, Number(cur.row._rowid), changed);
       record(cur.t.name, id, cur.doc, doc, Number(cur.row._rowid), writtenRow(cur.t, cur.row, changed));
     };
@@ -2275,13 +2297,15 @@ class EngineImpl implements Engine {
     const patchOne = (id: string, value: unknown): void => fire(typeof id === "string" ? this.tableOfId(id) : undefined, () => {
       const cur = getRaw(id);
       if (!cur) throw new EmberError("NotFound", `Document ${id} not found`);
-      if (counted(cur.t)) atomic(() => patchRaw(cur, id, value));
+      if (groups) atomic(() => groups.edit(() => patchRaw(cur, id, value)));
+      else if (counted(cur.t)) atomic(() => patchRaw(cur, id, value));
       else patchRaw(cur, id, value);
     });
     const replaceOne = (id: string, value: unknown): void => fire(typeof id === "string" ? this.tableOfId(id) : undefined, () => {
       const cur = getRaw(id);
       if (!cur) throw new EmberError("NotFound", `Document ${id} not found`);
-      if (counted(cur.t)) atomic(() => replaceRaw(cur, id, value));
+      if (groups) atomic(() => groups.edit(() => replaceRaw(cur, id, value)));
+      else if (counted(cur.t)) atomic(() => replaceRaw(cur, id, value));
       else replaceRaw(cur, id, value);
     });
     /** `below`: a row above it is being deleted, and was asked whether its group may change. */
@@ -2291,11 +2315,12 @@ class EngineImpl implements Engine {
       const remove = ({ t, row, doc }: NonNullable<typeof cur>): void => {
         wroteDocument(tx.usage, 0);
         tx.exec(`DELETE FROM ${q(t.name)} WHERE "_rowid" = ?`, Number(row._rowid));
+        if (t.manifest.within) groups?.remove(tx, t.name, id);
         record(t.name, id, doc, null, Number(row._rowid));
       };
       if (!below) checkRetained(cur.t.name, id, cur.doc);
       const children = this.children.get(cur.t.name);
-      if (!children) return remove(cur);
+      if (!children) return groups && cur.t.manifest.within ? atomic(() => remove(cur!)) : remove(cur);
       // All or none, also when the handler catches the refusal of one of them.
       atomic(() => {
         deleteChildren(id, children);
@@ -2361,24 +2386,26 @@ class EngineImpl implements Engine {
           const build = typeof value === "function" ? (value as (id: string) => unknown) : undefined;
           // The encoded size of the document written (`checkDoc`'s, for `bytesWritten`).
           let size = 0;
+          const placement: Placement | undefined = groups && t.manifest.within ? {} : undefined;
           const fieldsOf = (x: unknown) => {
             const given = checkFields(x, undefined, t.e2ee);
             const sealed = sealedBodies(t);
             if (sealed) keptBodies(sealed, given, undefined);
             const f = ownFields(preparedBlobs(t, given, isEncryptedDoc(given)));
-            size = checkDoc(t, f);
+            size = checkDoc(t, f, undefined, placement);
             if (t.e2ee) checkBodies(t.e2ee, undefined, undefined, given, f, tx.blobs.read);
             return f;
           };
           // `{ id }`: an id the caller generated (an `.e2ee()` envelope binds it in its AAD before the insert).
-          const given = options?.id === undefined ? (build ? undefined : fieldsOf(value)) : undefined;
+          const supplied = options?.id;
+          const given = supplied === undefined && !build ? fieldsOf(value) : undefined;
           let rowid: number;
           let id: string;
           let doc: Doc;
           let values: Array<[string, SqlValue]>;
-          if (options?.id !== undefined) {
-            id = options.id;
-            const micros = ownId(t, id, options);
+          if (supplied !== undefined) {
+            id = supplied;
+            const micros = ownId(t, id, options!);
             const ct = t.storage.compact ? timeOf(t.storage, rowidAt(t.storage, micros)) : micros / 1000;
             doc = normalize(t, id, ct, fieldsOf(build ? build(id) : value));
             // The callback may have written: still free?
@@ -2390,7 +2417,7 @@ class EngineImpl implements Engine {
               values = [["_rowid", rowid], ["_id", id], ["_creationTime", ct], ...rowValues(t, doc)];
               insertRow(t, values, false);
             } else {
-              values = [["_id", id], ["_creationTime", ct], ...rowValues(t, doc)];
+              values = [["_id", id], ["_creationTime", ct], ...rowValues(t, doc, undefined, placement?.token)];
               rowid = insertRow(t, values, true)!;
             }
           } else if (t.storage.compact) {
@@ -2405,14 +2432,23 @@ class EngineImpl implements Engine {
             values = [["_rowid", rowid], ["_id", id], ["_creationTime", ct], ...rowValues(t, doc)];
             insertRow(t, values, false);
           } else {
-            const ct = (this.lastCreationTime = Math.max(now, this.lastCreationTime + 0.001));
-            id = makeId(t.manifest.idPrefix, ct, random);
+            let ct = Math.max(now, this.lastCreationTime + 0.001);
+            if (this.roots) {
+              const micros = Math.round(ct * 1000);
+              ct = micros / 1000;
+              // A builder receives its id before it supplies the parent. Keep random
+              // locator bits on this full-space owner and record the actual assignment.
+              id = placement?.token !== undefined ? groups!.childId(t.manifest.idPrefix, micros, random, placement.token)
+                : makeIdMicros(t.manifest.idPrefix, micros, random);
+            } else id = makeId(t.manifest.idPrefix, ct, random);
+            this.lastCreationTime = ct;
             doc = normalize(t, id, ct, given ?? fieldsOf(build!(id)));
             wroteDocument(tx.usage, size);
-            values = [["_id", id], ["_creationTime", ct], ...rowValues(t, doc)];
+            values = [["_id", id], ["_creationTime", ct], ...rowValues(t, doc, undefined, placement?.token)];
             rowid = insertRow(t, values, true)!;
           }
           if (values.length > CHUNK) update(table, rowid, values.slice(CHUNK));
+          if (placement) groups!.place(tx, table, id, placement.token!);
           record(table, id, null, doc, rowid, writtenRow(t, { _rowid: rowid }, values));
           return id;
         });

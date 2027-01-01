@@ -13,6 +13,7 @@ type Send = (name: string, route: RangeRoute, input: string) => Promise<Reply>;
 
 // Only the bundle sees Worker types (entry-runtime.ts).
 export interface RangeRuntime {
+  writeGroup: typeof import("./range-storage.ts").writeGroup;
   writeRoot: typeof import("./range-storage.ts").writeRoot;
   locate: typeof import("./range-arguments.ts").locate;
   signals: typeof import("../../../packages/server/src/range-signals.ts");
@@ -230,6 +231,43 @@ export async function checkRanges(world: World, rt: RangeRuntime): Promise<strin
         disk.flush();
         check(3);
         world.count("range stored root");
+      } finally {
+        disk.close();
+      }
+    }
+    if (world.seed % 32 === 0) {
+      const disk = new Disk();
+      const random = world.random("stored group").next;
+      const a = makeIdMicros("root", micros, random);
+      const b = makeIdMicros("root", micros + 1, random);
+      const one = stableHash(a) >>> 16, two = stableHash(b) >>> 16;
+      const initial = [0, 1, 65535].find(n => n !== one && n !== two)!;
+      const item = rt.rangeIds.makeRangeChild("item", micros, random, initial);
+      const write = (step: "create" | "attach" | "delete") =>
+        rt.writeGroup(new rt.DoSqlDriver({ sql: disk, transactionSync: disk.transactionSync.bind(disk) }), world.now, [a, b, item], step);
+      const check = (token: number, deleted = false) => {
+        const rows = [...disk.exec("SELECT _token FROM items")];
+        const part = disk.exec("SELECT _token FROM parts").one();
+        const f = disk.exec("SELECT assigned, deleted FROM _ember_range_forwards WHERE tbl = 'items' AND id = ?", item).one();
+        world.note(`stored group ${JSON.stringify({ rows, part, f })}`);
+        if ((deleted ? rows.length !== 0 : rows.length !== 1 || rows[0]!._token !== token) ||
+            part._token !== token || f.assigned !== token || f.deleted !== Number(deleted))
+          throw new Error("wrong stored group or forward");
+      };
+      try {
+        write("create");
+        disk.flush();
+        check(one);
+        write("attach");
+        disk.lose();
+        check(one);
+        write("attach");
+        disk.flush();
+        check(two);
+        write("delete");
+        disk.flush();
+        check(two, true);
+        world.count("range stored group");
       } finally {
         disk.close();
       }

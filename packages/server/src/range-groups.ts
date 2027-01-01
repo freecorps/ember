@@ -1,0 +1,90 @@
+// #225. Local to one full-space owner. The parent index, row, and locator evidence
+// change in the writer's savepoint. No network, separate transaction or row-move protocol.
+import { rangeFor } from "@freecorps/ember-values";
+import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
+import { childrenOf } from "./groups.ts";
+import { initialLocator, makeRangeChild } from "./range-ids.ts";
+import { exception, localProof } from "./range-placement.ts";
+import type { PointSource } from "./range-point.ts";
+import type { SchemaManifest } from "./schema.ts";
+import { CLASSIC_STORAGE, keyColumn } from "./storage.ts";
+
+export const forwardTable = "_ember_range_forwards";
+export const forwardSql = `CREATE TABLE "${forwardTable}" (
+  tbl TEXT NOT NULL, id TEXT NOT NULL, assigned INTEGER NOT NULL CHECK (assigned BETWEEN 0 AND 65535),
+  deleted INTEGER NOT NULL CHECK (deleted IN (0, 1)), PRIMARY KEY (tbl, id)
+) STRICT`;
+
+type Tx = {
+  exec(sql: string, ...params: SqlValue[]): SqlRow[];
+  rows: Map<string, SqlRow> | undefined;
+  docs(n: number): void;
+};
+
+function save(tx: Tx, table: string, id: string, token: number) {
+  const entry = exception(initialLocator(id, "child"), token, false);
+  if (entry) {
+    tx.exec(`INSERT INTO "${forwardTable}" VALUES (?, ?, ?, ?) ON CONFLICT(tbl, id)
+      DO UPDATE SET assigned = excluded.assigned, deleted = excluded.deleted`, table, id, entry.token, Number(entry.deleted));
+  } else {
+    // Reinsert or reattach at the locator after an earlier exception.
+    tx.exec(`DELETE FROM "${forwardTable}" WHERE tbl = ? AND id = ?`, table, id);
+  }
+}
+
+/** Only after admission and table/id validation, in the same turn as the application read.
+ * The result proves placement of this id, never authorization to return the document. */
+export function childPlacement(driver: SqlDriver, table: string, id: string, asked: number, source: PointSource) {
+  const row = driver.exec(`SELECT _token FROM ${q(table)} WHERE _id = ?`, id).rows[0];
+  const f = driver.exec(`SELECT assigned, deleted FROM "${forwardTable}" WHERE tbl = ? AND id = ?`, table, id).rows[0];
+  return localProof(initialLocator(id, "child"), asked, source, row && { token: Number(row._token), value: id },
+    f && { token: Number(f.assigned), deleted: f.deleted === 1 });
+}
+
+export class RangeGroups {
+  readonly childId = makeRangeChild;
+  // A getter in a patch can delete and recreate the row being edited, even with
+  // the same SQLite rowid. All writers of this synchronous engine share the guard.
+  editing = false;
+  edit(fn: () => void) {
+    this.editing = true;
+    try { fn(); } finally { this.editing = false; }
+  }
+
+  private readonly children;
+  constructor(manifest: SchemaManifest) {
+    this.children = childrenOf(manifest);
+  }
+
+  remove(tx: Tx, table: string, id: string) {
+    // A direct id needs no tombstone. An exception keeps its last assignment.
+    tx.exec(`UPDATE "${forwardTable}" SET deleted = 1 WHERE tbl = ? AND id = ?`, table, id);
+  }
+
+  /** An insertion may bring back a missing intermediate parent. A new root always
+   * hashes to the same token, so it never needs to visit the children it left behind. */
+  place(tx: Tx, table: string, id: string, token: number) {
+    save(tx, table, id, token);
+    for (const edge of this.children.get(table) ?? []) {
+      const key = q(keyColumn({ name: edge.index, fields: [edge.field] }, CLASSIC_STORAGE)!);
+      const { lo, hi } = rangeFor([id]);
+      // The full key ends in time and id. Only _token changes, so the cursor stays valid.
+      let from = lo;
+      for (;;) {
+        const batch = tx.exec(`SELECT _id, _token FROM ${q(edge.child)}
+          WHERE ${key} > ? AND ${key} < ? ORDER BY ${key} LIMIT 64`, from, hi);
+        tx.docs(batch.length);
+        for (const row of batch) {
+          if (row._token === token) continue;
+          const child = String(row._id);
+          tx.exec(`UPDATE ${q(edge.child)} SET _token = ? WHERE _id = ?`, token, child);
+          tx.rows?.delete(child);
+          this.place(tx, edge.child, child, token);
+        }
+        if (batch.length < 64) break;
+        // The index may include large application fields. Fetch only the cursor's key.
+        from = tx.exec(`SELECT ${key} AS k FROM ${q(edge.child)} WHERE _id = ?`, batch[batch.length - 1]!._id!)[0]!.k as Uint8Array;
+      }
+    }
+  }
+}

@@ -29,7 +29,7 @@ events on the same commit, so a failure in CI is run again on a laptop with its 
 | `scenario.ts` | One seed: who does what, what breaks, then calm, then the last read and the check |
 | `checker.ts` | §4 |
 | `ranges.ts` | Linear token lookup and per-object receipts for a cold call, five warm calls and a stale route (§6) |
-| `range-storage.ts` | Root insert and two patches on a separate disk, including loss and reopen (§6) |
+| `range-storage.ts` | Root and group writes on separate disks, including loss, reattachment and reopen (§6) |
 | `range-arguments.ts` | The declared id arguments used by the four-range routing probe (§6) |
 | `range-sql.ts` | SQL refusal in a mutation, a result getter or a batch with a conditional branch (§6) |
 | `build.ts`, `faults.ts` | The bundles from the sources, with a planted bug when one is asked for (§5) |
@@ -116,6 +116,8 @@ time (a text that must be there exactly once, so a fault that no longer fits fai
 | `caught-sql` | A caught SQL refusal lets a range commit both writes (seed 0) |
 | `deferred-sql` | A getter catches a refusal during answer encoding after the last check (seed 48) |
 | `replay-sql` | A batch retries a refused item with a fresh random stream and skips SQL (seed 96) |
+| `leave-descendant` | Skip descendant reassignment when an orphan changes parent (seed 0) |
+| `lost-delete` | Leave a forward live after deleting its assigned row (seed 0) |
 | `stored-token` | Flip the low bit of a root token on insert. The independent index scan detects it (seed 0) |
 | `hint-miss` | An outdated placement hint returns false absence without visiting the locator (seed 0) |
 | `argument-order` | A caller reorders two ids and changes the selected point (seed 0) |
@@ -177,7 +179,12 @@ Every sixteenth seed, starting with zero, writes a root with a host-supplied id 
 engine on its own disk. The host flushes the insert, loses an unflushed patch and flushes a different
 patch. Each call opens the database anew. After each disk decision the host reads through the named
 token index and checks the id, value and high 16 bits of the id hash. This covers one full-space owner.
-Child placement and movement across owners remain open.
+
+Every 32nd seed, starting with zero, uses another disk with two roots, one child whose locator
+differs from both assignments, and a grandchild. Delete the first root. Lose an unflushed
+reattachment, then repeat it and flush. Delete the child while retaining the grandchild.
+The host checks the child and grandchild tokens and the stored forward and deletion bit after
+each step. The single-owner probes do not move records between different owners.
 
 Every sixteenth seed also runs a mutation on a separate range engine and simulated disk
 (`range-sql.ts`). Seeds 0, 16 and 32 try `ctx.db.sql`, `ctx.sql.exec` and `ctx.sql.transaction`

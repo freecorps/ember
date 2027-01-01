@@ -2,6 +2,7 @@
 // The caller admits the logical tenant and binds the physical object separately.
 import { q, type SqlDriver } from "./driver.ts";
 import { createEngine, type CreateEngineOptions, type Engine } from "./engine.ts";
+import { forwardSql, forwardTable, RangeGroups } from "./range-groups.ts";
 import { RANGE_ENGINE } from "./range-sql.ts";
 import { CLASSIC_STORAGE, createTableSql } from "./ddl.ts";
 import { tableLayout } from "./layout.ts";
@@ -13,6 +14,7 @@ const indexSql = (table: string) => `CREATE INDEX ${q(rootTokenIndex(table))} ON
 /** Non-numeric storage markers already stop ordinary engines before classic-to-compact conversion. */
 export class RootLayout {
   readonly marker: string;
+  readonly groups?: RangeGroups;
   private readonly tables = new Map<string, string>();
   constructor(shard: string, { manifest, privateSql }: CreateEngineOptions["schema"]) {
     const kind = shard.split(":")[0]!;
@@ -22,16 +24,21 @@ export class RootLayout {
       throw new Error("Expected a tenant root schema without private SQL");
     for (const table of names) {
       const t = manifest.tables[table]!;
-      if (t.shard?.name !== kind || t.within || t.replica || t.replicated || t.retain)
+      if (t.shard?.name !== kind || t.replica || t.replicated || t.retain)
         throw new Error(`Unsupported range root table ${table}`);
       const classic = createTableSql(table, tableLayout(table, t), t, CLASSIC_STORAGE);
       this.tables.set(table, classic.replace(/\) STRICT$/, ", " + column + ") STRICT"));
+    }
+    if (names.some(name => manifest.tables[name]!.within)) {
+      this.groups = new RangeGroups(manifest);
+      this.tables.set(forwardTable, forwardSql);
     }
     this.marker = "range-roots-v1:" + JSON.stringify(shard);
   }
 
   install(driver: SqlDriver) {
     for (const table of this.tables.keys()) {
+      if (table === forwardTable) { driver.exec(forwardSql); continue; }
       driver.exec(`ALTER TABLE ${q(table)} ADD COLUMN ${column}`);
       driver.exec(indexSql(table));
     }
@@ -41,7 +48,7 @@ export class RootLayout {
   verify(objects: ReadonlyMap<string, { sql: string }>) {
     for (const [name, expected] of this.tables) {
       if (objects.get(name)?.sql !== expected ||
-          objects.get(rootTokenIndex(name))?.sql !== indexSql(name))
+          (name !== forwardTable && objects.get(rootTokenIndex(name))?.sql !== indexSql(name)))
         throw new Error(`Missing or incompatible range storage for ${name}`);
     }
   }
