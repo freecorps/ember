@@ -5589,7 +5589,8 @@ export class EmberClient {
     if (i >= 0) this.pending.splice(i, 1);
     // Removing it from storage prevents a new send. An unanswered attempt can still arrive on the old socket
     // after this ack would free its ring slot (#1210). A restored call might also be sent by another tab.
-    const ackGen = conn.ack && !mayHaveRun(p) ? conn.gen : undefined;
+    const outstanding = mayHaveRun(p);
+    const ackGen = conn.ack && !outstanding ? conn.gen : undefined;
     const ackAuth = conn.authGen ?? -1;
     if (ackGen !== undefined) conn.acking = (conn.acking ?? 0) + 1;
     void Promise.resolve()
@@ -5613,7 +5614,7 @@ export class EmberClient {
     }
     // (Of a send before, whose answer never came, such a refusal says nothing: that one may have run. And the shard that
     // finds a `PartialWrite` may have saved this very call, as over HTTP.)
-    else p.reject(errorFromWire(m.error, "Error", m.error.kind !== "app" && (m.error.code === "PartialWrite" || (mayHaveRun(p) && BEFORE_MID.test(m.error.code))) ? "unknown" : "rejected"), true);
+    else p.reject(errorFromWire(m.error, "Error", m.error.kind !== "app" && (m.error.code === "PartialWrite" || (outstanding && BEFORE_MID.test(m.error.code))) ? "unknown" : "rejected"), true);
     if (conn.first?.delete(p)) this.sendHeld(conn, p);
     this.emitState();
     this.release(conn.shard);
