@@ -125,6 +125,15 @@ wire and cursors. This spends bytes and billed writes to avoid a new compact enc
 against format 4 with the storage fixture before accepting it. Encoding a range ordinal in the timestamp would
 change existing ids, lose precision or bound the lifetime number of moves.
 
+The full-key cost is accepted only for the opt-in preview. See the [local measurements](../PERFORMANCE.md#full-keys-with-an-indexed-root-token-225-local).
+The internal storage path currently covers a fresh database with one owner and root tables of a single
+tenant kind. Creation commits the classic schema, indexed integer tokens and a versioned storage marker
+in one transaction. Ordinary engines reject this marker. Reopening checks the logical shard, schema
+version, exact table definitions and token indexes before migration. A mismatch stops the open.
+Never recreate the database on a lookup failure. The engine binds the root token in the document insert
+and keeps it through patch and replace. It refuses imports, upgrades, private SQL, replicas, retention
+and child tables. This path has no public activation or conversion of existing data.
+
 ### Keeping a mutation on its first route
 
 Freeze the placement rules and id-argument selection per function at activation, including table prefixes,

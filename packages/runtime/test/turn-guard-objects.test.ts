@@ -13,6 +13,7 @@ import { INDEX_SENDER, IndexSender } from "../src/index-sender.ts";
 import { Shard } from "../src/shard.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
 import { drainReplication, enqueueReplica, ensureReplicationTables, requestSnapshot } from "../src/index.ts";
+import { createRootTurn } from "./cut-turns.ts";
 import { freshOf, rowsWrittenBy, sweepObject, type OwnTurn } from "./cut-objects.ts";
 import { config, outbox, type OutboxBoxInstance, type SyncAuthBoxInstance } from "./worker.ts";
 
@@ -89,6 +90,7 @@ const drainTo = (s: DurableObjectState, deliver: () => Promise<unknown>, more: o
 const applied = async () => ({ seq: 3, applied: 3, skipped: 0 });
 
 const turns: Record<string, OwnTurn> = {
+  "a root range's initial schema and token index": { units: ["_ember_meta schema"], stub: box, run: createRootTurn },
   "a bucket's first start": { units: ["_ember_rt_meta schema", "schema"], stub: box, run: (_i, s) => void bucket(s, false) },
   "a registration with its report": {
     units: ["_ember_dir_gen_counts _ember_dir_kinds _ember_dir_origin_counts _ember_dir_schema_counts _ember_dir_schemas _ember_dir_shards _ember_dir_stats _ember_rt_meta"],

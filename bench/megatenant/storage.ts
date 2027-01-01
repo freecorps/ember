@@ -7,7 +7,7 @@
 //
 //   FORMATS=compact4,classicNative bun run bench:storage   writes evidence/storage-native.{json,md} (#225)
 //
-//   FORMATS=compact4,classicNative,classicToken bun run bench:storage   writes evidence/storage-token.{json,md} (#225)
+//   FORMATS=compact4,classicNative,classicToken bun run bench:storage   writes evidence/storage-roots.{json,md} (#225)
 //
 // Environment: ROWS=50000 RUNS=5 SEED=251 FORMATS=compact4,compact4tied,upgraded,upgradedtied,compact3,compact2,imported,importedtied,classic,classicNative. Run it alone, under the heavy lock (AGENTS.md).
 // The bytes are deterministic: two runs that differ in them are an error. The times are a median over RUNS, each with
@@ -15,7 +15,8 @@
 
 import { createEngine, DocSetHash, indexOfKeyColumn, makeConvexId, mutationGeneric, queryGeneric, seededRandom, type Engine } from "@freecorps/ember-server";
 import { createNodeSqliteDriver, type NodeSqliteDriver } from "@freecorps/ember-server/testing";
-import { bindRootTokens, verifyRootTokens } from "./storage-token.ts";
+import { rootRangeEngine } from "../../packages/server/src/range-storage.ts";
+import { verifyRootTokens } from "./storage-token.ts";
 import { percentile, spread } from "./stats.ts";
 import { ORG, storageData, storageSchema, TABLE } from "./storage-shape.ts";
 
@@ -41,7 +42,7 @@ export const FORMATS = {
   classic: "classic with Convex ids (older imports)",
   /** The full logical keys of #225 with the same native ids and insert path as compact4. No range metadata. */
   classicNative: "classic with native ids",
-  /** Local prototype only. Excluded from the default survey. */
+  /** Internal root engine only. Excluded from the default survey. */
   classicToken: "classic with native ids and an indexed root token",
 } as const;
 export type Format = keyof typeof FORMATS;
@@ -160,9 +161,11 @@ export function sizeOf(driver: NodeSqliteDriver, table: string): StorageSize {
 }
 
 function open(format: Format, now: number, driver = createNodeSqliteDriver()): { engine: Engine; driver: NodeSqliteDriver } {
+  const common = { schema: storageSchema, driver, now: () => now, random: seededRandom(1) };
+  if (format === "classicToken") return { engine: rootRangeEngine(common, `org:${ORG}`, "create"), driver };
   const engine = createEngine({
-    schema: storageSchema, driver, now: () => now, random: seededRandom(1),
-    tableStorage: format === "classicNative" || format === "classicToken" ? "classic" : "compact",
+    ...common,
+    tableStorage: format === "classicNative" ? "classic" : "compact",
     compactFormat: format === "compact2" ? 2 : format === "compact3" || format === "classic" ? 3 : 4,
     shardName: () => (format.endsWith("tied") ? null : `org:${ORG}`),
   });
@@ -189,7 +192,7 @@ function upgrade(engine: Engine, driver: NodeSqliteDriver): Upgrade {
 }
 
 /** One format, from an empty database: load, size, then the timed reads and writes. */
-export function runStorage(format: Format, o: { rows: number; seed: number; samples?: number; tokenComparison?: boolean }): StorageRun {
+export function runStorage(format: Format, o: { rows: number; seed: number; samples?: number }): StorageRun {
   const data = storageData(o.rows, o.seed);
   const docs: Row[] = [];
   for (const r of data.rows({ tables: ["entries"], check: true })) docs.push(r.doc as Row);
@@ -209,7 +212,6 @@ export function runStorage(format: Format, o: { rows: number; seed: number; samp
       engine.importer.begin({ foreignIds: { convex: { "10001": TABLE } }, tables: [TABLE] });
     }
     const indexed = format === "classicToken";
-    const unbind = indexed || o.tokenComparison ? bindRootTokens(driver, indexed) : undefined;
     const t0 = performance.now();
     for (let i = 0; i < docs.length; i += BATCH) {
       const batch = docs.slice(i, i + BATCH);
@@ -220,7 +222,6 @@ export function runStorage(format: Format, o: { rows: number; seed: number; samp
         });
     }
     const insertUs = round(((performance.now() - t0) * 1000) / docs.length);
-    unbind?.();
     const before = indexed ? verifyRootTokens(driver, o.rows) : undefined;
     if (upgrades) ({ engine } = open(format, now, driver));
     const upgraded = upgrades ? upgrade(engine, driver) : undefined;

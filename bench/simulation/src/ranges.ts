@@ -13,6 +13,7 @@ type Send = (name: string, route: RangeRoute, input: string) => Promise<Reply>;
 
 // Only the bundle sees Worker types (entry-runtime.ts).
 export interface RangeRuntime {
+  writeRoot: typeof import("./range-storage.ts").writeRoot;
   locate: typeof import("./range-arguments.ts").locate;
   signals: typeof import("../../../packages/server/src/range-signals.ts");
   checkRangeSql: typeof import("./range-sql.ts").checkRangeSql;
@@ -204,6 +205,31 @@ export async function checkRanges(world: World, rt: RangeRuntime): Promise<strin
         if (refusal?.code !== "SplitSql" || refusal.operation !== op) throw new Error("wrong range SQL refusal");
         world.count("range SQL " + op);
         world.count("range SQL " + mode);
+      } finally {
+        disk.close();
+      }
+    }
+    if (world.seed % 16 === 0) {
+      const disk = new Disk();
+      const driver = () => new rt.DoSqlDriver({ sql: disk, transactionSync: disk.transactionSync.bind(disk) });
+      const id = makeIdMicros("root", micros, world.random("stored root").next);
+      const check = (n: number) => {
+        const row = disk.exec("SELECT _id, _token, n FROM roots INDEXED BY _ember_range_token_roots").one();
+        world.note(`stored root ${JSON.stringify(row)}`);
+        if (row._id !== id || row._token !== (stableHash(id) >>> 16) || row.n !== n)
+          throw new Error("wrong stored root or token");
+      };
+      try {
+        rt.writeRoot(driver(), world.now, id, 1);
+        disk.flush();
+        check(1);
+        rt.writeRoot(driver(), world.now, id, 2);
+        disk.lose();
+        check(1);
+        rt.writeRoot(driver(), world.now, id, 3);
+        disk.flush();
+        check(3);
+        world.count("range stored root");
       } finally {
         disk.close();
       }

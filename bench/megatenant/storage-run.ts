@@ -41,7 +41,7 @@ if (tokenComparison && changes().length) fail("Commit changes before measuring t
 const done: StorageRun[] = [];
 for (let i = 0; i < runs; i++)
   for (const f of formats) {
-    const r = runStorage(f, { rows, seed, tokenComparison });
+    const r = runStorage(f, { rows, seed });
     done.push(r);
     if (nativePair || tokenComparison) summarizeStorage(done); // Stop on the first inconsistent pair or repeat.
     console.log(`run ${i + 1}/${runs} ${f}: ${r.size.bytesPerDoc} B/doc, insert ${r.insertUs} µs/doc, get p50 ${r.times.get.p50} µs`);
@@ -76,7 +76,7 @@ const md = [
   ...(Object.keys(OPS) as Op[]).map((op) => line(OPS[op], (s) => cell(s.p50[op]))),
   "",
   tokenComparison
-    ? "All layouts use identical supplied native ids and batched inserts. The local adapter binds a stored integer root token for classicToken. An extra SQLite index covers that column. Every token is checked through the index before and after patches. Routing, child placement, forwarding and other runtime metadata are excluded."
+    ? "All layouts use identical supplied native ids and batched inserts. The internal root engine binds the stored integer token for classicToken in the same INSERT. An extra SQLite index covers that column. Every token is checked through the index before and after patches. Routing, child placement, forwarding and other runtime metadata are excluded."
     : nativePair
       ? "Both layouts use identical native ids and batched inserts. The classic layout includes full keys and the id index. This comparison excludes the range token index, routing and other range metadata."
       : "Imported tables are loaded through the importer, which reads each id first, and the others through mutations: compare inserts only within the same loading path. A page of 4 KiB holds whole rows only, so the table's bytes move in steps (rows of 1.4 to 2 KB all cost 2 KB); the line without the empty space does not.",
@@ -96,7 +96,7 @@ const md = [
 ].join("\n");
 const evidence = join(import.meta.dirname, "evidence");
 mkdirSync(evidence, { recursive: true });
-const file = tokenComparison ? "storage-token" : nativePair ? "storage-native" : "storage";
+const file = tokenComparison ? "storage-roots" : nativePair ? "storage-native" : "storage";
 writeFileSync(join(evidence, `${file}.json`), JSON.stringify({ commit, dirty, date: new Date().toISOString(), node: process.version, sqlite: process.versions.sqlite, cpu: cpus()[0]?.model, options: { rows, runs, seed, formats }, summary, runs: done }, null, 2) + "\n");
 writeFileSync(join(evidence, `${file}.md`), md);
 console.log(md);
