@@ -40,6 +40,11 @@ export const FAULTS: Record<string, Fault> = {
     what: "a batch retries a refused mutation with a fresh random stream",
     planted: [{ file: "server/src/engine.ts", was: "if (this.rangeEngine && items.length > 1)", is: "if (false)" }],
   },
+  "argument-order": {
+    symptom: /routing: argument order changed the initial locator/,
+    what: "a request routes by caller key order instead of the declaration",
+    planted: [{ file: "server/src/range-arguments.ts", was: "Object.keys(shape.fields)", is: "Object.keys(fields)" }],
+  },
   "child-token": {
     symptom: /routing: child locator differs from assigned parent token/,
     what: "a child encodes the wrong low bit of the assigned parent token",
