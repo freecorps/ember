@@ -72,6 +72,21 @@ describe("storage benchmark", () => {
     }
   });
 
+  it("native classic isolates full keys from the cost of changing ids or importing", () => {
+    const native = runs.classicNative;
+    expect(native.hash).toBe(runs.compact4.hash);
+    expect(native.hash).not.toBe(runs.classic.hash);
+    expect(native.size.rows).toBe(o.rows);
+    expect(columns("classicNative").get("by_creation_time")).toBe(45);
+    expect(native.size.indexes.find((i) => i.name === "by_creation_time")?.tree).toBeGreaterThan(0);
+    expect(native.size.indexes.find((i) => i.name === `sqlite_autoindex_${TABLE}_1`)?.tree).toBeGreaterThan(0);
+    expect(summarizeStorage([runs.compact4, native])).toHaveLength(2);
+    expect(() => summarizeStorage([runs.compact4, { ...native, hash: runs.classic.hash }])).toThrow("different documents");
+    const times = { ...native.times, get: { ...native.times.get, n: 0 } };
+    expect(() => summarizeStorage([runs.compact4, { ...native, times }])).toThrow("get samples");
+    expect(() => summarizeStorage([runs.compact4, native, { ...runs.compact4, times }])).toThrow("get samples");
+  });
+
   it("only classic storage has an index of ids and one of creation times", () => {
     const names = (f: Format) => runs[f].size.indexes.filter((i) => i.tree > 0).map((i) => i.name);
     expect(names("compact3")).toHaveLength(14);
