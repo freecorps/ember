@@ -1,0 +1,118 @@
+// No real time or network. A fill can finish after a restore, an eviction or another request's WrongRange.
+import { expect, test } from "vitest";
+import { RangeCache } from "../src/range-cache.ts";
+import type { RangeMap } from "../src/range-map.ts";
+
+const shard = "org:a";
+function map(name = shard, version = 1, generation = 1): RangeMap {
+  return { shard: name, generation, version, entries: [{ lo: 0, hi: 65536, owner: version, epoch: version }] };
+}
+
+function held() {
+  let release!: (m: RangeMap) => void;
+  const promise = new Promise<RangeMap>((resolve) => { release = resolve; });
+  return { promise, release };
+}
+
+test("coalesce misses per tenant, never across cache owners, expire from fill without sliding", async () => {
+  let now = 0;
+  const reads: string[] = [];
+  const load = async (s: string) => { reads.push(s); return map(s); };
+  const a = new RangeCache(load, () => now);
+  const b = new RangeCache(load, () => now);
+  const [first, second] = await Promise.all([a.get(shard), a.get(shard)]);
+  expect(first).toBe(second);
+  await b.get(shard);
+  await a.get("org:b");
+  now = 299999;
+  expect(await a.get(shard)).toBe(first);
+  now++;
+  expect(await a.get(shard)).not.toBe(first);
+  expect(reads).toEqual([shard, shard, "org:b", shard]);
+});
+
+test("a refresh bypasses an older fill and a delayed answer cannot replace the restored map", async () => {
+  for (const newestFirst of [true, false]) {
+    const old = held();
+    const fresh = held();
+    let n = 0;
+    const cache = new RangeCache(() => ++n === 1 ? old.promise : fresh.promise, () => 0);
+    const a = cache.get(shard);
+    const b = cache.refresh(shard);
+    const c = cache.refresh(shard);
+    const d = cache.get(shard);
+    if (!newestFirst) old.release(map(shard, 20));
+    fresh.release(map(shard, 1, 2));
+    const restored = await b;
+    if (newestFirst) old.release(map(shard, 20));
+    expect((await a).map.generation).toBe(2);
+    expect(await c).toBe(restored);
+    expect(await d).toBe(restored);
+    expect(await cache.get(shard)).toBe(restored);
+    expect(n).toBe(2);
+  }
+});
+
+test("a rejected refresh cannot make the old entry readable or poison the next fill", async () => {
+  for (const wrong of [map(shard, 1, 1), map(shard, 1, 2), map("org:b"), { ...map(shard, 2, 2), entries: map().entries }]) {
+    const answers = [map(shard, 2, 2), wrong, map(shard, 3, 2)];
+    const cache = new RangeCache(async () => answers.shift()!, () => 0);
+    await cache.get(shard);
+    await expect(cache.refresh(shard)).rejects.toThrow();
+    expect((await cache.get(shard)).map.version).toBe(3);
+    expect(answers).toEqual([]);
+  }
+});
+
+test("bounded LRU and oversized maps do not leave an entry behind", async () => {
+  const reads: string[] = [];
+  const load = async (s: string) => { reads.push(s); return map(s); };
+  const cache = new RangeCache(load, () => 0, { tenants: 2, bytes: 8192 });
+  for (const s of ["org:a", "org:b", "org:a", "org:c", "org:a", "org:b"]) await cache.get(s);
+  expect(reads).toEqual(["org:a", "org:b", "org:c", "org:b"]);
+  const tiny = new RangeCache(load, () => 0, { tenants: 2, bytes: 1 });
+  for (let i = 0; i < 2; i++) expect((await tiny.get(shard)).route(0).owner).toBe(1);
+  expect(reads.length).toBe(6);
+});
+
+test("eviction leaves an in-flight answer unable to repopulate the cache", async () => {
+  const old = held();
+  let n = 0;
+  const cache = new RangeCache(async (s) => ++n === 1 ? old.promise : map(s, n), () => 0, { tenants: 1, bytes: 8192 });
+  const pending = cache.get(shard);
+  await cache.get("org:b");
+  const current = await cache.get(shard);
+  old.release(map());
+  await pending;
+  expect(await cache.get(shard)).toBe(current);
+  expect(n).toBe(3);
+});
+
+test("a failed loader releases its slot and a restore can restart the version", async () => {
+  let n = 0;
+  const cache = new RangeCache(() => {
+    if (++n === 1) throw new Error("offline");
+    return Promise.resolve(n === 2 ? map(shard, 99) : map(shard, 1, 2));
+  }, () => 0);
+  await expect(cache.get(shard)).rejects.toThrow("offline");
+  expect((await cache.get(shard)).map.version).toBe(99);
+  expect((await cache.refresh(shard)).map.generation).toBe(2);
+  expect((await cache.get(shard)).map.version).toBe(1);
+  expect(n).toBe(3);
+});
+
+test("an oversized map cannot evict the warm tenants that fit", async () => {
+  const reads: string[] = [];
+  const cache = new RangeCache(async (s) => {
+    reads.push(s);
+    if (s === shard) return map(s);
+    return { ...map(s), entries: [
+      { lo: 0, hi: 1024, owner: 1, epoch: 1 },
+      { lo: 1024, hi: 65536, owner: 2, epoch: 1 },
+    ] };
+  }, () => 0, { tenants: 2, bytes: 300 });
+  await cache.get(shard);
+  await cache.get("org:b");
+  await cache.get(shard);
+  expect(reads).toEqual([shard, "org:b"]);
+});
