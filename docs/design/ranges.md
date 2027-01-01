@@ -1,0 +1,164 @@
+# Routing a logical shard to ranges (#225)
+
+**Proposed for owner review, preview only.** This is the scope change in #256. It authorizes no move protocol.
+#226 requires a separate model, review and owner decision. Neither PR enables splitting by default.
+
+## What the app sees
+
+Only `defineShard({ key, split: true })` opts in. An absent flag leaves schema hashes, codegen, ids, SQL,
+the native stub, the wire and storage byte-for-byte on their old path. No new singleton. No automatic conversion on
+deploy. A split kind starts as one interval. Global, internal, Auth and catalog names cannot opt in.
+An application continues to name `org:X` in functions, subscriptions, jobs, links, imports and offline state.
+
+Check admission, identity, operator rights, token purpose and the **logical** shard before resolving placement.
+Recheck the binding on the recipient. Never accept an internal object name, token or route from the public network
+as authority. Derive location hints, `bornAs`, shard-key checks, file ownership and authorization from the logical
+name. Only the directory registers in #218, once per logical shard. It reports totals from current owners.
+`ctx.shards.list` and `fanOut` see exactly one tenant. Count all directory and range calls through runtime stubs.
+
+Refuse `ctx.db.sql` even on a one-range split kind, including nested calls and caught exceptions. Raw SQL cannot
+prove locality. Make this a typed failure in generated docs, tooling and skills. Until #227, a nonlocal read
+requires a coordinator. Until #230, a nonlocal mutation must abort in full. The preview must say so before
+activation. Never present one range's scan, uniqueness check, projection or aggregate as the tenant's answer.
+
+## One map and one admission rule
+
+For each logical shard the directory owns a durable generation, increasing map version, and sorted, contiguous
+`[lo, hi) → (object, epoch)` entries covering exactly [0, 65536). The generation changes after a restore. Epochs
+and physical names are never recycled. Encode names unambiguously under an internal reserved namespace, distinct
+from #218's directory. Reject gaps, overlap, duplicate owners and version regressions. A missing directory for an
+existing tenant is a recovery condition, never permission to initialize an empty shard. Only a journaled creation
+with catalog admission can initialize a new one. Concurrent creators join the same operation.
+
+1. Resolve the token below. Cache immutable validated maps per Worker isolate, keyed by environment, deployment
+   identity and logical shard. Coalesce misses. Use a bounded LRU (initially 256 tenants and 8 MiB), expire after
+   five minutes and never let a delayed response replace a newer map. On generation change discard the previous
+   map, outstanding fills and id hints. TTL limits memory residency of old routes. It grants no lease.
+2. Send the logical name, generation, observed map version, owner epoch, token, operation and stable request id
+   directly to the range. Inside the guarded turn check its durable serving interval, generation, epoch and fence
+   before reads, dedup lookup, writes or subscription admission. An unchanged owner can accept an older map
+   version for the same interval. An unknown, staging, fenced or retired owner cannot answer from its local rows.
+3. A stale route returns internal `WrongRange` without side effects, including no cached negative answer. Bypass
+   cache and fetch the authoritative route, then replay **once** with the same identity, id, time and seed. No
+   redirect chain. To cover a second cut, the refresh records a short retry pin against the owning epoch in the
+   directory before replying. Publication of another change to that interval waits for release or expiry. Refresh
+   during a fence joins its decision first. Release off the acknowledgement path. Bound and expire pins, coalesce
+   by interval and prohibit new pins on a draining interval to avoid starving a cut. #226 must model pin expiry,
+   crash, delayed packets and fence timing before this can ship. An expired pin or unavailable authority fails
+   explicitly and retryably, never as missing data. Count these as failures in the one-retry experiment.
+4. Lost replies differ from refusals. Retry the same mutation id against its original placement token, with
+   dedup in the same transaction as the result. A move takes that result and pending acknowledgements with it.
+   Never accept a retried id on a new home merely because the map changed.
+
+A map lookup on every hit would put one object in every tenant's critical path. A TTL-only cache could serve
+stale data. The range's own durable check lets a warm point call go straight to its owner.
+
+## Ids, groups and storage
+
+The routing unit is the **assigned** 16-bit token of a [group](within.md#3-what-splits-archives-and-imports-may-rely-on).
+Store it with the row before any cut. A root starts at `groupToken(id)`, never a timestamp interval. For a new
+root without an id argument, the home token is the top 16 bits of `stableHash` over the length-delimited
+logical shard, identity, client id and mutation id. Use an equivalent stable invocation id for internal calls.
+That token travels with the dedup outcome, even if a later split separates it from a row it created. On a
+retry always check the original home first. The owner generates native root ids by drawing deterministic
+candidates until `groupToken(id)` lies in its interval. Keep time and seed fixed during speculative reruns.
+Bound the work per turn and abort before effects on exhaustion. Measure the cost for skewed and uniform
+maps at 1 to 1,024 ranges. A declared id argument takes precedence over the new-root rule.
+
+A child inherits the stored parent token. For split-aware ids keep the prefix, ULID alphabet, 48-bit time and
+10-bit microsecond slot. Use 16 of the remaining 70 bits for a child token, leaving 54 random bits. For a child
+id allocated before a callback supplies the parent, use the provisional token as a hint and check the actual
+parent in the transaction. A supplied id stays unchanged, including ids bound into encrypted data. Exact id,
+table, age, skew, archived-id and collision checks still apply. A collision never overwrites another document.
+
+**No magic bit pattern identifies an old id.** Define a deterministic initial locator for every id. For roots use
+`groupToken(id)`. For children use the token bits if parseable, otherwise the hash. Before activation place a
+durable forwarding entry at that locator for every exception, including imported, callback and old optimistic ids.
+The entry points to the assigned token, never a physical object. Keep it through deletes and moves. A hit or a
+validated local miss at the locator is authoritative. A forward refreshes the map and id hint together. A cached
+hint must reach an owner that can prove the placement, including on a miss, or return to the locator. Cache only
+positive hints. The asynchronous [#248 index](routing.md#8-what-others-may-build-on-and-what-stays-out) can
+prefetch a candidate. A delayed, empty or stale index cannot authorize absence, a duplicate insert or a write.
+
+For a new exception whose locator is remote, reserve the id there durably **before** a commit. The reservation
+names the token and operation id. Until decided, readers join the decision at that owner. A lost answer is
+resolved by its durable outcome. Never clear on timeout alone. Such a claim needs the #230 coordinator or an
+exclusive import. In the interim refuse the cross-range write before commit. No separate reservation for a
+native local id. With `onDelete: "none"`, deleting an intermediate parent leaves descendants in place.
+Reattaching an orphan or reinserting a missing parent retokens affected descendants and updates forwarding
+in the same transaction. A cross-owner change, including rewriting a remote locator, requires #230. Retain
+old locator aliases through retries. A cut uses `planCuts` and `rangeOf` and never divides a token.
+
+**Physical rowids are local.** Two ranges may issue the same microsecond. A merge cannot blindly copy those
+rowids into one compact table or shift one document's time. For preview use the existing classic table layout
+for split tables with full logical index keys, a unique id index and an indexed token. Rebuild rowid references
+locally when copying. Preserve exact ids and times, including imported 1/4096 ms times. Enforce #214 against
+the logical key. Preserve [format 4's public order](key-format-4.md), including the id tiebreaker, read sets,
+wire and cursors. This spends bytes and billed writes to avoid a new compact encoding. Measure the difference
+against format 4 with the storage fixture before accepting it. Encoding a range ordinal in the timestamp would
+change existing ids, lose precision or bound the lifetime number of moves.
+
+## Split signals
+
+Track physical database bytes, committed mutation rate and live subscriptions per owner. Sample rate in
+one-minute windows using counters already held by the owner. Persist enough history to distinguish cold
+starts from idle time. Propose a split at 4 GB, above 60% of the measured per-range commit ceiling for
+five complete minutes, or above 3,000 subscribers. Disable the rate trigger without a measured ceiling.
+Plan a cut by bytes or by traffic for the signal that fired. Report a single indivisible hot token instead
+of endlessly splitting it. Consider a neighbour merge only after both stay below 5% of each threshold for
+24 continuous hours and their combined footprint has headroom. Reset the observation window on gaps.
+Serialize overlapping plans by generation and map version. #225 only produces plans. #226 owns execution.
+
+## Execution and handoff
+
+Use the first validated id in schema order as the initial point hint. A hint is never a proof. All engine
+access paths, including triggers, nested calls, jobs and blind writes, check locality. A nonlocal access sets
+a sticky abort on the transaction even if app code catches it. Roll back speculative effects before yielding
+a private request for ranges. No I/O inside a synchronous handler (D6). A coordinator reruns with fixed time,
+identity and seed. Charge combined read, document and retry work against bounded budgets.
+
+| Consumer | Contract across the boundary |
+|---|---|
+| #226 | Journal a single map transition per affected interval. Carry rows, locator entries, dedup and outcomes, job ids and leases, due state, change lineage, files, migration progress, replica and outbox watermarks. Use #219 partitioned delivery with idempotent page identities. No owner publishes until old admission is fenced. Recovery and coordinated bookmarks need their own approved protocol. |
+| #227 and #232 | Direct coordinator requests return ordered logical keys, read intervals, usage and (generation, range, epoch, version). Validate all intervals before returning a consistent cut. Retry or report lack of a cut. Never silently weaken consistency. Resume and merged pages use lineage and a global last key. Reserve relay transport for #232. |
+| #228 and #1208 | Logical claimant outside, range and history nonce inside. Replace source state at a version, reject obsolete histories and rebuild on restore. Report incomplete coverage during handoff. Ordered async indexes are explicit. Sync uniqueness waits for #230. |
+| #229 | Keep per-range exact partials and validate through #227. Rollups use #249's state outbox with fresh nonces, import hold and explicit missing sources. Refuse arbitrary whole-shard projection maps until whole-shard evaluation is available. Split counters stay with #231. |
+| #230 | Supply the original request identity, pinned execution inputs, participants, observations and buffered intents. A participant validates epoch, interval, fence and read set at prepare. The request's durable decision must outlive its retries. |
+| #1061 | Plan by assigned group token and bytes before loading. One creator journals the cuts, peers verify the same plan and hash. Number batches per range, verify the aggregate `DocSetHash` and keep imports unpublished until complete. |
+
+Keep logical subscriptions and offline queues keyed by tenant. Negotiate direct range sockets for new clients,
+multiplexing locally under that tenant. Recheck auth and revocation for every socket. A one-shot point call
+uses the Worker or an already routed socket. An older socket needs a compatibility proxy and may cost a hop.
+On an unsupported move feature reconnect and resubscribe. Never interpret a scalar old version as a vector.
+Report physical calls, cache misses, redirects and cross-range share per operation in metrics and `ember dev`.
+
+## Activation and proof
+
+Require a bucketed environment and compatible runtime fleet. For existing data use an explicit, resumable
+upgrade with a write pause, PITR bookmark and export, stable manifest, old client inventory and a tested restore.
+Scan the logical key and group ancestry, reject misplaced rows, reconcile orphan tokens, archived references
+and existing id exceptions, and stage the layout. Compare counts and `DocSetHash` before switching. On a cut
+resume the journal or restore the prior bookmark before reopening writes. Do not allow an old runtime to
+write the former shard after activation. An online move never uses this maintenance window.
+
+- Run the unchanged runtime suite and a required second CI row with four forced ranges on eligible kinds,
+  retaining all assertions. Expose incompatible cases, including raw SQL, with the original test and an
+  explicit refusal test. Do not skip a failing test. Keep the feature in preview through #227 and #230 gaps.
+- In local workerd compare the same build and seed with splitting off and on, three runs of 100,000 alternating
+  id gets and patches at 1, 4 and 64 ranges. Record cold starts separately and include them in the overall
+  hit denominator. Report each run, median and worst. Require ≥99% Worker map hits, one DO call per warm
+  direct point operation, no singleton RPCs and exactly one retry at most for each injected stale map.
+  Report foreign-id exceptions, legacy proxy hops and auth separately and in totals. A miss of the issue's
+  unqualified one-call target remains open unless the owner explicitly accepts a narrower guarantee.
+- Exercise duplicate requests, a refreshed map racing publication, wrong tenants, old ids, callback inserts,
+  same-time collisions, deleted parents, queued offline writes, restores and every guarded cut. Extend #234
+  with stale maps and four ranges, then remove ownership validation and require detection within 10,000 seeds.
+  Reject runs with missing traffic, restarted counters or incomplete coverage. Stop on a real failure.
+- The 1B-row proof requires ≥64 ranges, every range below 5 GB, the unchanged app and complete verification.
+  Choose enough ranges from measured bytes per row. Simulated weights alone cannot pass it. Track excluded
+  deployments in #283. Preview exit requires 30 consecutive green nights in #254 and Heitor's decision.
+
+**Decisions requested.** Approve the preview scope and classic storage tradeoff, the distinction between direct
+warm calls and extra resolution for foreign ids or older sockets, and explicit aborts until the coordinators
+exist. The forced suite needs those coordinators for arbitrary existing handlers. Keep #225 open for the full
+suite and any unmet cost target. Approval of this design does not approve #226 or a preview exit.
