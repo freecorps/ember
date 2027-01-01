@@ -1,6 +1,7 @@
 # Routing a logical shard to ranges (#225)
 
-**Approved by Heitor on 2027-01-01 as the preview design.** This is the scope change in #256. It authorizes no move protocol.
+**[Heitor approved the preview design](https://github.com/freecorps/ember/pull/1211#issuecomment-8284933244)**
+for the scope change in #256. The approval covers routing only.
 #226 requires a separate model, review and owner decision. Neither PR enables splitting by default.
 
 ## What the app sees
