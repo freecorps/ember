@@ -16,8 +16,9 @@ as authority. Derive location hints, `bornAs`, shard-key checks, file ownership 
 name. Only the directory registers in #218, once per logical shard. It reports totals from current owners.
 `ctx.shards.list` and `fanOut` see exactly one tenant. Count all directory and range calls through runtime stubs.
 
-Refuse `ctx.db.sql` even on a one-range split kind, including nested calls and caught exceptions. Raw SQL cannot
-prove locality. Make this a typed failure in generated docs, tooling and skills. Until #227, a nonlocal read
+Refuse `ctx.db.sql`, `ctx.sql.exec` and `ctx.sql.transaction` even on a one-range split kind, including
+nested calls and caught exceptions. Do not copy private ledgers into each range. Block activation if that
+tenant has private SQL state until it has been explicitly migrated and verified. Raw SQL cannot prove locality. Make this a typed failure in generated docs, tooling and skills. Until #227, a nonlocal read
 requires a coordinator. Until #230, a nonlocal mutation must abort in full. The preview must say so before
 activation. Never present one range's scan, uniqueness check, projection or aggregate as the tenant's answer.
 
@@ -41,9 +42,11 @@ with catalog admission can initialize a new one. Concurrent creators join the sa
 3. A stale route returns internal `WrongRange` without side effects, including no cached negative answer. Bypass
    cache and fetch the authoritative route, then replay **once** with the same identity, id, time and seed. No
    redirect chain. To cover a second cut, the refresh records a short retry pin against the owning epoch in the
-   directory before replying. Publication of another change to that interval waits for release or expiry. Refresh
-   during a fence joins its decision first. Release off the acknowledgement path. Bound and expire pins, coalesce
-   by interval and prohibit new pins on a draining interval to avoid starving a cut. #226 must model pin expiry,
+   directory before replying. Serialize grants and the start of draining in the same journal. Once draining,
+   queue new refreshes until the decision, while the old owner still serves outstanding grants. Do not begin
+   fencing until every grant is released or expired. Share the map fill but give each request a unique grant.
+   Release it idempotently after its reply, off the acknowledgement path. Bound outstanding grants and expire
+   them on the directory clock. Include draining in end-to-end latency. #226 must model pin expiry,
    crash, delayed packets and fence timing before this can ship. An expired pin or unavailable authority fails
    explicitly and retryably, never as missing data. Count these as failures in the one-retry experiment.
 4. Lost replies differ from refusals. Retry the same mutation id against its original placement token, with
@@ -98,6 +101,27 @@ wire and cursors. This spends bytes and billed writes to avoid a new compact enc
 against format 4 with the storage fixture before accepting it. Encoding a range ordinal in the timestamp would
 change existing ids, lose precision or bound the lifetime number of moves.
 
+### Keeping a mutation on its first route
+
+Freeze the placement rules and id-argument selection per function at activation, including table prefixes,
+argument order and `.within()` edges. A deploy changing them needs a separate migration which preserves
+the prior rules for queued calls and verifies forwarding and dedup. A client never has to remember a physical
+owner. The same logical request always starts at the same token, derived from its original wire arguments
+or stable mutation identity. For an id this is its **initial locator**, even after a reparent. A positive hint
+may bypass the locator for a read only. A write checks for an existing decision at the initial locator before
+following a forward. When the two tokens have different owners, coordinating this decision is #230 work.
+Until then refuse a new cross-owner effect. Never refuse or rerun a committed duplicate in its place.
+Carry decisions by initial token through #226 independently of row location and keep the #1210 ack rule.
+
+At upgrade the old ring and generation tables contain no tokens. Freeze the original shard as a read-only
+outcome lookup after draining its writers. Durably flush pending outcomes first. Before allowing a previously
+unseen mutation to commit, check that lookup by original identity, client and mid. The Worker can do this
+before dispatch, outside D6. The frozen set never gains entries. A lost lookup fails closed and the original
+result wins, also for restored offline calls. Keep it until every old retained result has aged through its
+full retention window from activation, including ring entries with no earlier retirement date. Fence legacy
+traffic from writing the frozen shard. Do not accept stale legacy acks as permission to forget an entry.
+Account separately for the extra lookup during this bridge and test a crash at every activation step.
+
 ## Split signals
 
 Track physical database bytes, committed mutation rate and live subscriptions per owner. Sample rate in
@@ -130,6 +154,11 @@ Keep logical subscriptions and offline queues keyed by tenant. Negotiate direct 
 multiplexing locally under that tenant. Recheck auth and revocation for every socket. A one-shot point call
 uses the Worker or an already routed socket. An older socket needs a compatibility proxy and may cost a hop.
 On an unsupported move feature reconnect and resubscribe. Never interpret a scalar old version as a vector.
+Preserve the [logical shard order](contracts.md) across sockets. Keep one ordered send queue per client and
+logical shard, including restored calls and requests relayed by a tab leader. Pipeline only a contiguous run
+to the same destination on an ordered connection. Before changing destination wait for every earlier mutation
+to settle, including any auth renewal or redirect. A reconnect replays unresolved calls in original order.
+An ambiguous predecessor cannot be overtaken by a later call. Apply the same rule in the compatibility proxy.
 Report physical calls, cache misses, redirects and cross-range share per operation in metrics and `ember dev`.
 
 ## Activation and proof
@@ -151,7 +180,10 @@ write the former shard after activation. An online move never uses this maintena
   Report foreign-id exceptions, legacy proxy hops and auth separately and in totals. A miss of the issue's
   unqualified one-call target remains open unless the owner explicitly accepts a narrower guarantee.
 - Exercise duplicate requests, a refreshed map racing publication, wrong tenants, old ids, callback inserts,
-  same-time collisions, deleted parents, queued offline writes, restores and every guarded cut. Extend #234
+  same-time collisions, deleted parents, queued offline writes, restores and every guarded cut. Delay the
+  first of two calls to different owners across auth renewal, reconnect and leader change. Lose an answer,
+  reparent the child, and retry. Replay a pre-upgrade mid after the first cut. Race two grants with drain,
+  releasing one while the other is in flight. Require original order and one effect in every case. Extend #234
   with stale maps and four ranges, then remove ownership validation and require detection within 10,000 seeds.
   Reject runs with missing traffic, restarted counters or incomplete coverage. Stop on a real failure.
 - The 1B-row proof requires ≥64 ranges, every range below 5 GB, the unchanged app and complete verification.
