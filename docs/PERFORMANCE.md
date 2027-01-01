@@ -363,7 +363,7 @@ prototype, including the adapter's binding work. It excludes id generation, chil
 movement and RPCs. Repeat with the integrated write path before drawing conclusions about deployed costs.
 
 On 2027-01-01 at `8f3c3a1a66` (base `6bd32a68a`), Apple M3, Node 24.22.1, SQLite 3.54.1 in memory.
-Under the heavy lock, run `cd bench/megatenant && ROWS=50000 RUNS=5 SEED=251 FORMATS=compact4,classicNative,classicToken bun run bench:storage`.
+At that commit, under the heavy lock, run `cd bench/megatenant && ROWS=50000 RUNS=5 SEED=251 FORMATS=compact4,classicNative,classicToken bun run bench:storage`.
 Five interleaved rounds per layout. Each loaded 50,000 entries in batches of 100, then measured 2,000 calls
 per operation (500 for each pagination case) after 10% warm-up. All 15 full readbacks matched by count
 and `DocSetHash`. Each token scan checked all 50,000 rows through the index before and after patches.
@@ -384,6 +384,49 @@ the token unchanged. Against format 4, the indexed layout used **3.28× the spac
 insert time and 20% higher patch time. At this density, 1B documents would require at least 745 perfectly
 balanced ranges to stay strictly below 5 GB each. At 1,024 ranges the projected mean is 3.64 GB before
 other state. Skew and the actual maximum remain [unmeasured](https://github.com/freecorps/ember/issues/283#issuecomment-8284621227).
+
+### Indexed roots in the engine (#225, local)
+
+On 2027-01-01 we replaced the prototype adapter with the engine's own insert on a fresh single-owner
+database. We repeated the three-way experiment at `8325006565` (base `b31d490f2`) with the same
+machine, in-memory SQLite, seed, supplied ids, 14 indexes, batch size, warm-up and sample counts.
+All 15 readbacks agreed by count and `DocSetHash`. Every indexed run verified all 50,000 tokens before
+and after patches. The three layouts allocated exactly the same bytes as in the prototype.
+[Raw rounds and p99s](../bench/megatenant/evidence/storage-roots.json) · [Index sizes and timings](../bench/megatenant/evidence/storage-roots.md).
+
+| Per document or call | Format 4 | Full keys | Indexed root engine |
+|---|---:|---:|---:|
+| Allocated bytes | 1,133.7 | 3,711.5 | 3,723.4 |
+| Insert, median µs/doc (min–max) | 26.7 (26.0–26.9) | 45.2 (44.2–46.3) | 47.8 (46.4–49.0) |
+| Get, median p50 µs (min–max) | 6.0 (5.9–6.6) | 6.4 (6.2–7.2) | 9.1 (8.8–9.4) |
+| Patch, median p50 µs (min–max) | 28.0 (27.1–30.8) | 33.9 (33.5–35.0) | 33.9 (33.6–35.0) |
+| Take 50, median p50 µs (min–max) | 121.8 (121.5–125.2) | 117.5 (117.3–118.7) | 188.1 (187.7–188.5) |
+
+Against format 4 the root engine used **3.28× the space**. Median insert time rose 79% and patch p50
+rose 21%. Against ordinary full keys the corresponding changes were +5.8% and 0% at displayed precision.
+The prototype measured +3.3% on insert. The root engine also runs the range SQL checks and detaches
+object answers before they leave the call. The first three layouts alone cannot separate that work
+from the cost of the token.
+
+At `a84356c7a1` we added a fourth path, the same classic table with range SQL refusal enabled and
+no token. All 20 runs passed the same checks. The control had byte-for-byte identical size measurements
+to ordinary classic tables. Its median get p50 increased from 6.2 to 8.9 µs and take(50) from 118.3 to
+187.6 µs. With the token those times were 8.8 and 188.0 µs, within the control's run-to-run variation
+for take(50) and with overlapping ranges for get. The read cost is already visible without the token.
+This comparison includes the whole range call path and does not time answer copying in isolation.
+The guarded insert medians were 46.0 µs without the token and 46.7 µs with it.
+[Control rounds and p99s](../bench/megatenant/evidence/storage-guard.json) · [All timings](../bench/megatenant/evidence/storage-guard.md).
+
+To reproduce, take the heavy lock for each run separately. From `bench/megatenant` at the indicated
+commit, use the first command for the three-way comparison and the second for the control.
+
+```sh
+ROWS=50000 RUNS=5 SEED=251 FORMATS=compact4,classicNative,classicToken bun run bench:storage
+ROWS=50000 RUNS=5 SEED=251 FORMATS=compact4,classicNative,classicGuard,classicToken bun run bench:storage
+```
+
+These local timings exclude id generation, child placement, movement, RPCs and coordinator work.
+The projected minimum of 745 balanced ranges above is unchanged. No billion-row workload ran.
 
 ### Generating a root id in its assigned range (#225, local)
 

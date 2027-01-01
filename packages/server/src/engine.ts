@@ -69,6 +69,7 @@ import { gidxKeyOf } from "./gidx.ts";
 import { PROJECTION_VALUE_BYTES, type ProjectionCtx, type ProjectionDefinition } from "./projection.ts";
 import { QueryImpl, rowBytes, sqlPluginQuery, sqlScan, sqlValueBytes, type QueryEnv, type QueryProfile, type TableRuntime } from "./query.ts";
 import type { AnyDataModel, PrivateSql, SchemaDefinition, SchemaManifest } from "./schema.ts";
+import type { RootLayout } from "./range-storage.ts";
 import { RANGE_ENGINE, RangeSql } from "./range-sql.ts";
 import { makeSqlReader, SqlCache } from "./sqlQuery.ts";
 import { pushFilter, type PushedFilter } from "./pushdown.ts";
@@ -91,7 +92,7 @@ import {
 } from "./scheduled.ts";
 import { isGroupApplier, isReplicaApplier, readReplicaStatus, receivesReplicated, REPLICA_FLUSH, REPLICA_FOREIGN, REPLICA_ID_INDEX, REPLICA_INSERT, REPLICA_PART, REPLICA_SQL, type ReplicaStatus, REPLICATED_SOURCE, replicatedTablesOf, shardKindOf } from "./replica.ts";
 import { idMicros } from "./ids.ts";
-import { childrenOf, groupRoot, type WithinManifest } from "./groups.ts";
+import { childrenOf, groupRoot, groupToken, type WithinManifest } from "./groups.ts";
 import { READ_SHARD, retainRules, WRITE_RETAINED, type RetainRule } from "./retain.ts";
 import { movedAgain } from "./fine.ts";
 import { ColdStore, type ColdLine, type GroupRow } from "./cold.ts";
@@ -842,6 +843,7 @@ class EngineImpl implements Engine {
   readonly manifest: SchemaManifest;
   private readonly replicaKinds: Readonly<Record<string, string>>;
   private readonly rangeEngine: boolean;
+  private readonly roots: RootLayout | undefined;
   private readonly privateSql: PrivateSql | undefined;
   private readonly kinds: ReadonlyMap<string, IndexKind>;
   private readonly driver: SqlDriver;
@@ -925,13 +927,20 @@ class EngineImpl implements Engine {
   /** `CreateEngineOptions.maxIdAgeMs`. */
   private readonly maxIdAgeMs: number;
   private readonly foreignOf = (id: string): string | undefined => foreignTableOf(this.foreign, id);
-  readonly importer: Importer;
+  private readonly imports: Importer | undefined;
+  // Refuse before handing out the importer. Even closing a plan can write without a migration.
+  get importer(): Importer {
+    if (!this.imports) throw new Error("Root ranges cannot import");
+    return this.imports;
+  }
   readonly cold: ColdStore;
 
-  constructor(o: CreateEngineOptions & { [RANGE_ENGINE]?: true }) {
+  constructor(o: CreateEngineOptions & { [RANGE_ENGINE]?: true | RootLayout }) {
     this.manifest = o.schema.manifest;
     this.replicaKinds = o.schema.replicaKinds ?? {};
-    this.rangeEngine = o[RANGE_ENGINE] === true;
+    const range = o[RANGE_ENGINE];
+    this.roots = range === true ? undefined : range;
+    this.rangeEngine = range === true || !!this.roots;
     // Private ledgers belong to the logical shard. Never create a copy on a physical range.
     this.privateSql = this.rangeEngine ? undefined : o.schema.privateSql;
     this.kinds = o.schema.indexKinds;
@@ -1011,7 +1020,7 @@ class EngineImpl implements Engine {
       putBack: (rows, now) => this.putBack(rows, now),
       erase: (rows, refs, now) => this.eraseArchived(rows, refs, now),
     });
-    this.importer = new Importer({
+    this.imports = this.roots ? undefined : new Importer({
       driver: this.driver,
       manifest: this.manifest,
       kinds: this.kinds,
@@ -1088,7 +1097,11 @@ class EngineImpl implements Engine {
     const snap = readBootSnapshot(this.driver);
     // Before any write: a runtime rolled back under a newer one must not convert (and re-mark) the shard.
     const stored = snap.meta ? storageMarker(snap.meta.get("storage")) : undefined;
-    if (storageAhead(stored)) throw storageTooNew(stored!);
+    if (this.roots) {
+      if (stored !== this.roots.marker || snap.meta?.get("version") !== this.manifest.version)
+        throw new Error("Range storage does not match the logical shard and schema");
+      this.roots.verify(snap.objects);
+    } else if (storageAhead(stored)) throw storageTooNew(stored!);
     ensureDdl(this.driver, snap, OWN_DDL);
     if (snap.meta) this.noticeOlder(snap.meta, snap.objects.has(BLOBS_KEPT));
     ensureDdl(this.driver, snap, this.privateSql?.ddl ?? []);
@@ -1148,6 +1161,7 @@ class EngineImpl implements Engine {
 
   storageBehind(): boolean {
     const stored = storedStorageFormat(this.driver);
+    if (this.roots) return stored !== this.roots.marker;
     if (storageAhead(stored)) return true;
     return this.compact && !storageConverted(stored);
   }
@@ -1221,6 +1235,7 @@ class EngineImpl implements Engine {
 
   readonly upgrade: Engine["upgrade"] = {
     plan: (tables) => {
+      if (this.roots) throw new Error("Root ranges cannot upgrade");
       this.ensureMigrated();
       for (const x of tables ?? []) if (!Object.hasOwn(this.manifest.tables, x)) throw new EmberError("BadRequest", `The shard has no table ${JSON.stringify(x)}`);
       return planUpgrade(this.driver, this.manifest, { shard: this.shardName() }, tables);
@@ -1232,6 +1247,7 @@ class EngineImpl implements Engine {
       return some;
     },
     step: (o) => {
+      if (this.roots) throw new Error("Root ranges cannot upgrade");
       this.ensureMigrated();
       const p = upgradeStep(this.driver, this.manifest, { ...o, shard: this.shardName(), kinds: this.kinds });
       // A copy that is made, or has the table's name, or is gone: `mirrored` and how the table is stored.
@@ -2059,6 +2075,7 @@ class EngineImpl implements Engine {
     const rowValues = (t: ReturnType<EngineImpl["table"]>, doc: Doc, before?: { doc: Doc; stored: (column: string) => SqlValue | undefined }): Array<[string, SqlValue]> => {
       const cols = encodeFields(t.layout, doc);
       const out: Array<[string, SqlValue]> = Object.entries(cols);
+      if (this.roots && !before) out.unshift(["_token", groupToken(doc._id)]);
       for (const i of t.keyIndexes) {
         // An insert sets every key column (NULL: a sparse index without the document): the INSERT's columns are fixed.
         const key = before ? keyChanged(t, before.doc, doc, i, before.stored) : storedKeyOf(i, doc);

@@ -7,7 +7,9 @@
 //
 //   FORMATS=compact4,classicNative bun run bench:storage   writes evidence/storage-native.{json,md} (#225)
 //
-//   FORMATS=compact4,classicNative,classicToken bun run bench:storage   writes evidence/storage-token.{json,md} (#225)
+//   FORMATS=compact4,classicNative,classicToken bun run bench:storage   writes evidence/storage-roots.{json,md} (#225)
+//
+//   Add classicGuard to that comparison to isolate range SQL refusal (evidence/storage-guard.{json,md}).
 //
 // Environment: ROWS=50000 RUNS=5 SEED=251 FORMATS=compact4,compact4tied,upgraded,upgradedtied,compact3,compact2,imported,importedtied,classic,classicNative. Run it alone, under the heavy lock (AGENTS.md).
 // The bytes are deterministic: two runs that differ in them are an error. The times are a median over RUNS, each with
@@ -15,7 +17,9 @@
 
 import { createEngine, DocSetHash, indexOfKeyColumn, makeConvexId, mutationGeneric, queryGeneric, seededRandom, type Engine } from "@freecorps/ember-server";
 import { createNodeSqliteDriver, type NodeSqliteDriver } from "@freecorps/ember-server/testing";
-import { bindRootTokens, verifyRootTokens } from "./storage-token.ts";
+import { RANGE_ENGINE } from "../../packages/server/src/range-sql.ts";
+import { rootRangeEngine } from "../../packages/server/src/range-storage.ts";
+import { verifyRootTokens } from "./storage-token.ts";
 import { percentile, spread } from "./stats.ts";
 import { ORG, storageData, storageSchema, TABLE } from "./storage-shape.ts";
 
@@ -41,7 +45,8 @@ export const FORMATS = {
   classic: "classic with Convex ids (older imports)",
   /** The full logical keys of #225 with the same native ids and insert path as compact4. No range metadata. */
   classicNative: "classic with native ids",
-  /** Local prototype only. Excluded from the default survey. */
+  classicGuard: "classic with native ids and range SQL refusal",
+  /** Internal root engine only. Excluded from the default survey. */
   classicToken: "classic with native ids and an indexed root token",
 } as const;
 export type Format = keyof typeof FORMATS;
@@ -160,9 +165,12 @@ export function sizeOf(driver: NodeSqliteDriver, table: string): StorageSize {
 }
 
 function open(format: Format, now: number, driver = createNodeSqliteDriver()): { engine: Engine; driver: NodeSqliteDriver } {
+  const common = { schema: storageSchema, driver, now: () => now, random: seededRandom(1) };
+  if (format === "classicToken") return { engine: rootRangeEngine(common, `org:${ORG}`, "create"), driver };
   const engine = createEngine({
-    schema: storageSchema, driver, now: () => now, random: seededRandom(1),
-    tableStorage: format === "classicNative" || format === "classicToken" ? "classic" : "compact",
+    ...common,
+    ...(format === "classicGuard" ? { [RANGE_ENGINE]: true as const } : {}),
+    tableStorage: format === "classicNative" || format === "classicGuard" ? "classic" : "compact",
     compactFormat: format === "compact2" ? 2 : format === "compact3" || format === "classic" ? 3 : 4,
     shardName: () => (format.endsWith("tied") ? null : `org:${ORG}`),
   });
@@ -189,7 +197,7 @@ function upgrade(engine: Engine, driver: NodeSqliteDriver): Upgrade {
 }
 
 /** One format, from an empty database: load, size, then the timed reads and writes. */
-export function runStorage(format: Format, o: { rows: number; seed: number; samples?: number; tokenComparison?: boolean }): StorageRun {
+export function runStorage(format: Format, o: { rows: number; seed: number; samples?: number }): StorageRun {
   const data = storageData(o.rows, o.seed);
   const docs: Row[] = [];
   for (const r of data.rows({ tables: ["entries"], check: true })) docs.push(r.doc as Row);
@@ -209,7 +217,6 @@ export function runStorage(format: Format, o: { rows: number; seed: number; samp
       engine.importer.begin({ foreignIds: { convex: { "10001": TABLE } }, tables: [TABLE] });
     }
     const indexed = format === "classicToken";
-    const unbind = indexed || o.tokenComparison ? bindRootTokens(driver, indexed) : undefined;
     const t0 = performance.now();
     for (let i = 0; i < docs.length; i += BATCH) {
       const batch = docs.slice(i, i + BATCH);
@@ -220,13 +227,12 @@ export function runStorage(format: Format, o: { rows: number; seed: number; samp
         });
     }
     const insertUs = round(((performance.now() - t0) * 1000) / docs.length);
-    unbind?.();
     const before = indexed ? verifyRootTokens(driver, o.rows) : undefined;
     if (upgrades) ({ engine } = open(format, now, driver));
     const upgraded = upgrades ? upgrade(engine, driver) : undefined;
     const size = sizeOf(driver, TABLE);
     if (size.rows !== o.rows) throw new Error(`${format}: expected ${o.rows} rows, found ${size.rows}`);
-    if (indexed || format === "classicNative" || format === "compact4") {
+    if (indexed || format === "classicGuard" || format === "classicNative" || format === "compact4") {
       const trees = new Set(size.indexes.filter((i) => i.tree > 0).map((i) => i.name));
       for (const name of ["by_creation_time", `sqlite_autoindex_${TABLE}_1`, "by_org"]) {
         if (trees.has(name) !== (format !== "compact4")) throw new Error(`${format}: unexpected layout for ${name}`);
@@ -306,8 +312,11 @@ export interface StorageSummary {
 export function summarizeStorage(runs: readonly StorageRun[]): StorageSummary[] {
   const out: StorageSummary[] = [];
   const baseline = runs.find((r) => r.format === "compact4");
+  const classic = runs.find((r) => r.format === "classicNative");
   for (const r of runs) {
-    if (!baseline || (r.format !== "classicNative" && r.format !== "classicToken" && r.format !== "compact4")) continue;
+    if (classic && r.format === "classicGuard" && JSON.stringify(r.size) !== JSON.stringify(classic.size))
+      throw new Error("Range SQL refusal changed classic storage");
+    if (!baseline || (r.format !== "classicGuard" && r.format !== "classicNative" && r.format !== "classicToken" && r.format !== "compact4")) continue;
     if (r.hash !== baseline.hash || r.size.rows !== baseline.size.rows) throw new Error(`${r.format} and compact4 have different documents`);
     for (const op of OP_NAMES) {
       if (!(r.times[op].n > 0) || r.times[op].n !== baseline.times[op].n) throw new Error(`${r.format} and compact4 need matching ${op} samples`);

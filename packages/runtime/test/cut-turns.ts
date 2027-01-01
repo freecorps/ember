@@ -2,7 +2,9 @@
 // (turn-guard.test.ts) and the sweep of what an operator accepts (accept-sweep.ts) run the same ones.
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { expect } from "vitest";
-import { action, createEngine, defineApp, defineSchema, defineTable, docDigest, DocSetHash, DUE_DDL, dueArgs, internalMutation, makeConvexId, mutation, newImportKey, query, readLine, seededRandom, unsafeRef, v, type ColdGroup, type ReplicaTableSpec } from "@freecorps/ember-server";
+import { action, createEngine, defineApp, defineSchema, defineShard, defineTable, docDigest, DocSetHash, DUE_DDL, dueArgs, internalMutation, makeConvexId, mutation, newImportKey, query, readLine, seededRandom, unsafeRef, v, type ColdGroup, type ReplicaTableSpec } from "@freecorps/ember-server";
+import { rootRangeEngine } from "../../server/src/range-storage.ts";
+import { DoSqlDriver } from "../src/sql-driver.ts";
 import { ADMIN_MODULE } from "../src/admin-data.ts";
 import { getEmberConfig } from "../src/config.ts";
 import type { AcceptAnswer } from "../src/accept.ts";
@@ -409,6 +411,14 @@ export interface Turn {
   /** The version the shard is set up with (default: `v1`). */
   from?: EmberConfig;
 }
+// Runs on a fresh physical object, before any Shard boot. The independent-object sweep can
+// cut its creation from the first write, including the guard, unlike an already booted app.
+export function createRootTurn(_i: unknown, state: DurableObjectState) {
+  const schema = defineSchema({ shards: { org: defineShard({ key: v.string() }) },
+    tables: { roots: defineTable({ org: v.string() }).shard("org", "org") } });
+  rootRangeEngine({ driver: new DoSqlDriver(state.storage), schema }, "org:a", "create");
+}
+
 export const turns: Record<string, Turn> = {
   "a group of mutations": {
     setup: async (i, _s, shard) => {

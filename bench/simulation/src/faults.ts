@@ -40,6 +40,11 @@ export const FAULTS: Record<string, Fault> = {
     what: "a batch retries a refused mutation with a fresh random stream",
     planted: [{ file: "server/src/engine.ts", was: "if (this.rangeEngine && items.length > 1)", is: "if (false)" }],
   },
+  "stored-token": {
+    symptom: /routing: wrong stored root or token/,
+    what: "the engine writes a different root token to the index",
+    planted: [{ file: "server/src/engine.ts", was: '["_token", groupToken(doc._id)]', is: '["_token", groupToken(doc._id) ^ 1]' }],
+  },
   "hint-miss": {
     symptom: /routing: point read returned false absence/,
     what: "a stale placement hint returns absence without checking the locator",

@@ -4,7 +4,9 @@
 import { describe, expect, it } from "vitest";
 import { createNodeSqliteDriver } from "@freecorps/ember-server/testing";
 import { FORMATS, runStorage, sizeOf, summarizeStorage, type Format, type StorageRun } from "../storage.ts";
-import { bindRootTokens, verifyRootTokens } from "../storage-token.ts";
+import { rootRangeEngine, rootTokenIndex } from "../../../packages/server/src/range-storage.ts";
+import { mutationGeneric } from "@freecorps/ember-server";
+import { verifyRootTokens } from "../storage-token.ts";
 import { ORG, STORAGE_SEED, storageData, storageSchema, TABLE } from "../storage-shape.ts";
 
 const o = { rows: 2_000, seed: STORAGE_SEED, samples: 20 };
@@ -85,12 +87,20 @@ describe("storage benchmark", () => {
     expect(() => summarizeStorage([runs.compact4, { ...native, hash: runs.classic.hash }])).toThrow("different documents");
   });
 
+  it("the range SQL control must preserve classic storage and the supplied documents", () => {
+    const { compact4, classicNative, classicGuard, classicToken } = runs;
+    expect(classicGuard.size).toEqual(classicNative.size);
+    expect(summarizeStorage([compact4, classicNative, classicGuard, classicToken])).toHaveLength(4);
+    expect(() => summarizeStorage([compact4, { ...classicGuard, hash: "wrong" }])).toThrow("different documents");
+    expect(() => summarizeStorage([classicNative, { ...classicGuard, size: classicToken.size }])).toThrow("changed classic storage");
+  });
+
   it("the token fixture adds one physical index and preserves every document and index key", () => {
     const { compact4, classicNative, classicToken } = runs;
     expect(classicToken.indexedRoots).toEqual({ before: o.rows, after: o.rows });
     expect(classicToken.hash).toBe(classicNative.hash);
-    expect(classicToken.size.indexes.filter(i => i.name !== "by_token")).toEqual(classicNative.size.indexes);
-    expect(classicToken.size.indexes.find(i => i.name === "by_token")?.tree).toBeGreaterThan(0);
+    expect(classicToken.size.indexes.filter(i => i.name !== rootTokenIndex(TABLE))).toEqual(classicNative.size.indexes);
+    expect(classicToken.size.indexes.find(i => i.name === rootTokenIndex(TABLE))?.tree).toBeGreaterThan(0);
     expect(summarizeStorage([compact4, classicNative, classicToken])).toHaveLength(3);
     expect(() => summarizeStorage([compact4, { ...classicToken, hash: "wrong" }])).toThrow("different documents");
   });
@@ -98,15 +108,15 @@ describe("storage benchmark", () => {
   it("refuses a changed token, missing rows or a missing token index", () => {
     const driver = createNodeSqliteDriver();
     try {
-      driver.db.exec(`CREATE TABLE "${TABLE}" ("_id" TEXT UNIQUE, "v" INTEGER)`);
-      const unbind = bindRootTokens(driver, true);
-      driver.exec(`INSERT INTO "${TABLE}" ("_id", "v") VALUES (?, ?)`, "test", 1);
-      unbind();
+      const doc = [...storageData(50).rows({ tables: ["entries"], check: true })][0]!.doc;
+      const { _id, _creationTime, ...fields } = doc;
+      const e = rootRangeEngine({ schema: storageSchema, driver, now: () => Number(_creationTime) + 1000 }, `org:${ORG}`, "create");
+      e.runMutation(mutationGeneric({ handler: ctx => ctx.db.insert(TABLE, fields, { id: _id as never }) }), {});
       expect(verifyRootTokens(driver, 1)).toBe(1);
       expect(() => verifyRootTokens(driver, 2)).toThrow("Expected 2 indexed roots");
       driver.db.exec(`UPDATE "${TABLE}" SET "_token" = ("_token" + 1) % 65536`);
       expect(() => verifyRootTokens(driver, 1)).toThrow("Incorrect stored root token");
-      driver.db.exec(`DROP INDEX "${TABLE}__by_token"`);
+      driver.db.exec(`DROP INDEX "${rootTokenIndex(TABLE)}"`);
       expect(() => verifyRootTokens(driver, 1)).toThrow("Missing root token index");
     } finally {
       driver.close();
