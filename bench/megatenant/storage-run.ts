@@ -28,11 +28,14 @@ for (const f of formats) if (!Object.hasOwn(FORMATS, f)) fail(`FORMATS: ${JSON.s
 
 requireHeavyLock("storage");
 
+// Keep the native-id comparison separate from the full format survey.
+const nativePair = formats.length === 2 && formats.includes("classicNative") && formats.includes("compact4");
 const done: StorageRun[] = [];
 for (let i = 0; i < runs; i++)
   for (const f of formats) {
     const r = runStorage(f, { rows, seed });
     done.push(r);
+    if (nativePair) summarizeStorage(done); // Stop on the first inconsistent pair or repeat.
     console.log(`run ${i + 1}/${runs} ${f}: ${r.size.bytesPerDoc} B/doc, insert ${r.insertUs} µs/doc, get p50 ${r.times.get.p50} µs`);
   }
 const summary = summarizeStorage(done);
@@ -66,7 +69,9 @@ const md = [
   line("insert, per document (batches of 100)", (s) => cell(s.insertUs)),
   ...(Object.keys(OPS) as Op[]).map((op) => line(OPS[op], (s) => cell(s.p50[op]))),
   "",
-  "Imported tables are loaded through the importer, which reads each id first, and the others through mutations: compare inserts only between the compact formats. A page of 4 KiB holds whole rows only, so the table's bytes move in steps (rows of 1.4 to 2 KB all cost 2 KB); the line without the empty space does not.",
+  nativePair
+    ? "Both layouts use identical native ids and batched inserts. The classic layout includes full keys and the id index. This comparison excludes the range token index, routing and other range metadata."
+    : "Imported tables are loaded through the importer, which reads each id first, and the others through mutations: compare inserts only within the same loading path. A page of 4 KiB holds whole rows only, so the table's bytes move in steps (rows of 1.4 to 2 KB all cost 2 KB); the line without the empty space does not.",
   "",
   ...summary.flatMap((s) => {
     const u = s.upgrade;
@@ -81,6 +86,7 @@ const md = [
 ].join("\n");
 const evidence = join(import.meta.dirname, "evidence");
 mkdirSync(evidence, { recursive: true });
-writeFileSync(join(evidence, "storage.json"), JSON.stringify({ commit, dirty, date: new Date().toISOString(), node: process.version, sqlite: process.versions.sqlite, cpu: cpus()[0]?.model, options: { rows, runs, seed, formats }, summary, runs: done }, null, 2) + "\n");
-writeFileSync(join(evidence, "storage.md"), md);
+const file = nativePair ? "storage-native" : "storage";
+writeFileSync(join(evidence, `${file}.json`), JSON.stringify({ commit, dirty, date: new Date().toISOString(), node: process.version, sqlite: process.versions.sqlite, cpu: cpus()[0]?.model, options: { rows, runs, seed, formats }, summary, runs: done }, null, 2) + "\n");
+writeFileSync(join(evidence, `${file}.md`), md);
 console.log(md);
