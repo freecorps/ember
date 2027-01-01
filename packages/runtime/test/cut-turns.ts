@@ -2,7 +2,7 @@
 // (turn-guard.test.ts) and the sweep of what an operator accepts (accept-sweep.ts) run the same ones.
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { expect } from "vitest";
-import { action, createEngine, defineApp, defineSchema, defineShard, defineTable, docDigest, DocSetHash, DUE_DDL, dueArgs, internalMutation, makeConvexId, mutation, newImportKey, query, readLine, seededRandom, unsafeRef, v, type ColdGroup, type ReplicaTableSpec } from "@freecorps/ember-server";
+import { action, createEngine, defineApp, defineSchema, defineShard, defineTable, docDigest, DocSetHash, DUE_DDL, dueArgs, internalMutation, makeConvexId, makeIdMicros, mutationGeneric, mutation, newImportKey, query, readLine, seededRandom, unsafeRef, v, type ColdGroup, type GenericId, type ReplicaTableSpec } from "@freecorps/ember-server";
 import { rootRangeEngine } from "../../server/src/range-storage.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
 import { ADMIN_MODULE } from "../src/admin-data.ts";
@@ -415,8 +415,35 @@ export interface Turn {
 // cut its creation from the first write, including the guard, unlike an already booted app.
 export function createRootTurn(_i: unknown, state: DurableObjectState) {
   const schema = defineSchema({ shards: { org: defineShard({ key: v.string() }) },
-    tables: { roots: defineTable({ org: v.string() }).shard("org", "org") } });
+    tables: {
+      roots: defineTable({ org: v.string() }).shard("org", "org"),
+      children: defineTable({ org: v.string(), root: v.id("roots") }).shard("org", "org").within("roots", "root"),
+    } });
   rootRangeEngine({ driver: new DoSqlDriver(state.storage), schema }, "org:a", "create");
+}
+
+// A parent field, its index keys, the descendant tokens and their forwards are one change.
+export function groupTurn(mode: "create" | "open") {
+  const now = () => 1_800_000_000_000;
+  const schema = defineSchema({ shards: { org: defineShard({ key: v.string() }) }, tables: {
+    roots: defineTable({ org: v.string() }, { idPrefix: "root" }).shard("org", "org"),
+    items: defineTable({ org: v.string(), root: v.id("roots") }, { idPrefix: "item" }).shard("org", "org").within("roots", "root"),
+    parts: defineTable({ org: v.string(), item: v.id("items") }).shard("org", "org").within("items", "item"),
+  } });
+  const a = makeIdMicros("root", now() * 1000, () => 0.25) as GenericId<"roots">;
+  const b = makeIdMicros("root", now() * 1000, () => 0.5) as GenericId<"roots">;
+  const item = makeIdMicros("item", now() * 1000, () => 0.75) as GenericId<"items">;
+  return (_i: unknown, state: DurableObjectState) => {
+    const e = rootRangeEngine({ driver: new DoSqlDriver(state.storage), schema, now, random: () => 0.5 }, "org:a", mode);
+    e.runMutation(mutationGeneric({ handler: ({ db }) => {
+      if (mode === "open") return db.patch(item, { root: b });
+      db.insert("roots", { org: "a" }, { id: a });
+      db.insert("roots", { org: "a" }, { id: b });
+      db.insert("items", { org: "a", root: a }, { id: item });
+      db.insert("parts", { org: "a", item });
+      db.delete(a);
+    } }), {});
+  };
 }
 
 export const turns: Record<string, Turn> = {

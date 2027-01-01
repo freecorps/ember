@@ -40,6 +40,16 @@ export const FAULTS: Record<string, Fault> = {
     what: "a batch retries a refused mutation with a fresh random stream",
     planted: [{ file: "server/src/engine.ts", was: "if (this.rangeEngine && items.length > 1)", is: "if (false)" }],
   },
+  "leave-descendant": {
+    symptom: /routing: wrong stored group or forward/,
+    what: "a reattached parent leaves its descendants at the old token",
+    planted: [{ file: "server/src/range-groups.ts", was: "if (row._token === token) continue;", is: "continue;" }],
+  },
+  "lost-delete": {
+    symptom: /routing: wrong stored group or forward/,
+    what: "a forwarded deletion leaves a live placement",
+    planted: [{ file: "server/src/range-groups.ts", was: "SET deleted = 1 WHERE", is: "SET deleted = 0 WHERE" }],
+  },
   "stored-token": {
     symptom: /routing: wrong stored root or token/,
     what: "the engine writes a different root token to the index",

@@ -101,7 +101,8 @@ the read's single directory refresh and restarts at the locator. The locator can
 return one forwarding token. An empty lookup at a forwarded owner needs durable evidence of deletion.
 Without that evidence, or on a second forward, fail the read. A timeout does not authorize replay.
 Only the receiver can establish these facts inside guarded admission. Static tests supply those
-observations. Durable forwarding entries, tombstones and a live #248 candidate source remain open.
+observations. The single-owner path below stores local forwards and deletion evidence. Remote
+reservations, cross-owner proof and a live #248 candidate source remain open.
 
 Keep up to 32 positive hints per immutable map, keyed by physical table, exact id and initial token.
 Skip caching when table and id together exceed 256 UTF-16 units. Replacing the map discards access
@@ -126,13 +127,34 @@ against format 4 with the storage fixture before accepting it. Encoding a range 
 change existing ids, lose precision or bound the lifetime number of moves.
 
 The full-key cost is accepted only for the opt-in preview. See the [engine measurements and SQL control](../PERFORMANCE.md#indexed-roots-in-the-engine-225-local).
-The internal storage path currently covers a fresh database with one owner and root tables of a single
+The internal storage path currently covers a fresh database with one full-space owner and tables of a single
 tenant kind. Creation commits the classic schema, indexed integer tokens and a versioned storage marker
 in one transaction. Ordinary engines reject this marker. Reopening checks the logical shard, schema
 version, exact table definitions and token indexes before migration. A mismatch stops the open.
 Never recreate the database on a lookup failure. The engine binds the root token in the document insert
-and keeps it through patch and replace. It refuses imports, upgrades, private SQL, replicas, retention
-and child tables. This path has no public activation or conversion of existing data.
+and keeps it through patch and replace. It refuses imports, upgrades, private SQL, replicas and retention.
+This path has no public activation or conversion of existing data.
+
+**Groups on a single owner.** For a [child](within.md#3-what-splits-archives-and-imports-may-rely-on)
+the parent check reads the stored token, even if a higher ancestor is gone. A generated child id carries
+this token. An insert callback receives an id with provisional random bits before the parent is known.
+Keep that id or a supplied one exactly. When the initial locator differs from the assignment, store
+the assigned token in `_ember_range_forwards` under the physical table and exact id. The locator
+is recoverable from the id. A forwarded delete keeps this assignment and marks it deleted. Returning
+to the initial locator clears the exception. Stale hints must fall back to that locator. Contradictory
+evidence or a forward that no longer resolves cannot prove absence.
+
+A patch or replacement that gives an orphan a new parent, or an insert that brings a parent back,
+updates the affected subtree and its forwards in the write's savepoint. An unchanged token needs no
+further descent. Walk the non-sparse parent index in pages of 64 ids and tokens, reading just the last
+key of each full page to resume. The token does not participate in that key. Charge the reads and
+writes against the transaction limits. Roll back the change if the group cannot fit. Descendant
+placement alone produces no document changes or triggers. Reject a write from a getter during an
+edit before it can invalidate the row being edited. A builder may still write before it returns its fields.
+
+This representation requires the original locator and the assigned token to be on the same owner.
+It must not be used to split those records apart. The #226 transfer and #230 decisions must account
+for both before activation. The root-only measurements exclude these extra reads and writes.
 
 ### Keeping a mutation on its first route
 

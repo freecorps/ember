@@ -13,3 +13,23 @@ export function writeRoot(driver: SqlDriver, time: number, key: string, n: numbe
     else ctx.db.patch(id, { n });
   } }), {});
 }
+
+const grouped = defineSchema({ shards: { org: defineShard({ key: v.string() }) }, tables: {
+  roots: defineTable({ org: v.string() }, { idPrefix: "root" }).shard("org", "org"),
+  items: defineTable({ org: v.string(), root: v.id("roots") }, { idPrefix: "item" }).shard("org", "org").within("roots", "root"),
+  parts: defineTable({ org: v.string(), item: v.id("items") }).shard("org", "org").within("items", "item"),
+} });
+
+export function writeGroup(driver: SqlDriver, time: number, ids: [string, string, string], step: "create" | "attach" | "delete") {
+  const engine = rootRangeEngine({ schema: grouped, driver, now: () => time, random: () => 0.5 }, "org:a", step === "create" ? "create" : "open");
+  const [a, b, item] = ids as [GenericId<"roots">, GenericId<"roots">, GenericId<"items">];
+  engine.runMutation(mutationGeneric({ handler: ({ db }) => {
+    if (step === "attach") return db.patch(item, { root: b });
+    if (step === "delete") return db.delete(item);
+    db.insert("roots", { org: "a" }, { id: a });
+    db.insert("roots", { org: "a" }, { id: b });
+    db.insert("items", { org: "a", root: a }, { id: item });
+    db.insert("parts", { org: "a", item });
+    db.delete(a);
+  } }), {});
+}

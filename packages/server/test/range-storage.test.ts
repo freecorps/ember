@@ -95,10 +95,18 @@ test("an intact token index cannot hide a missing application column on reopen",
   expect(open).toThrow(/incompatible/);
 });
 
-test("a child cannot silently use its own id as the group root", () => {
+test("a child requires the locator store on reopen", () => {
   const { options, driver } = fixture();
   const child = defineTable({ org: v.string(), note: v.id("notes") }).shard("org", "org").within("notes", "note");
   const nested = defineSchema({ shards, tables: { notes, child } });
-  expect(() => rootRangeEngine({ ...options, schema: nested }, shard, "create")).toThrow(/Unsupported range root/);
-  expect(driver.exec("SELECT name FROM sqlite_master").rows).toEqual([]);
+  const config = { ...options, schema: nested };
+  const id = tx(rootRangeEngine(config, shard, "create"), db => {
+    const note = db.insert("notes", { org: "a", n: 1 });
+    const child = db.insert("child", { org: "a", note });
+    expect(driver.exec("SELECT _token FROM child").rows).toEqual([{ _token: groupToken(note) }]);
+    return child;
+  });
+  expect(id).toBeTruthy();
+  driver.exec("DROP TABLE _ember_range_forwards");
+  expect(() => rootRangeEngine(config, shard, "open")).toThrow(/incompatible/);
 });
