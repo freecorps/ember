@@ -1,0 +1,173 @@
+// Real DO SQLite, with the directory and owner reached through test callbacks. No application RPC.
+import { env, runInDurableObject } from "cloudflare:test";
+import { expect, it } from "vitest";
+import { type RangeAnswer, RangeRouter, rangeDirectoryName, rangeOwnerName, readRangeMap, runOnRange } from "../src/ranges.ts";
+import { DoSqlDriver } from "../src/sql-driver.ts";
+import { isValidShardName } from "../src/shard-name.ts";
+import type { RangeMap, RangeRoute } from "@freecorps/ember-server";
+
+const shard = "org:west:x";
+const entries = Array.from({ length: 4 }, (_, i) => ({ lo: i * 16384, hi: (i + 1) * 16384, owner: i + 1, epoch: 1 }));
+const map: RangeMap = { shard, generation: 1, version: 1, entries };
+const token = 32768;
+const route = { shard, generation: 1, version: 1, ...entries[2]!, token };
+const binding = { ...entries[2]!, shard, generation: 1, state: "serving" };
+const input = JSON.stringify({ identity: "a", mid: "m", time: 14, seed: 47 });
+const box = (name: string) => env.NO_SYNC_BOX.get(env.NO_SYNC_BOX.idFromName(name));
+function inside<T>(name: string, fn: (db: DoSqlDriver, own: string | undefined) => T) {
+  return runInDurableObject(box(name), (_i, s) => fn(new DoSqlDriver(s.storage), s.id.name));
+}
+function fixture(db: DoSqlDriver, head: unknown, rows: readonly unknown[] = []) {
+  db.transaction(() => {
+    db.exec("CREATE TABLE IF NOT EXISTS _ember_rt_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT");
+    db.exec("DELETE FROM _ember_rt_meta");
+    if (head) db.exec("INSERT INTO _ember_rt_meta VALUES (?, ?)", rows.length ? "range:head" : "range:binding", JSON.stringify(head));
+    rows.forEach((entry, i) => db.exec("INSERT INTO _ember_rt_meta VALUES (?, ?)", "range:entry:" + String(i).padStart(5, "0"), JSON.stringify(entry)));
+  });
+}
+
+it("separates logical names from the catalog, directories, generations and owners", () => {
+  const names = new Set<string>();
+  for (const s of [shard, "org:west", "org:west:1:2", "org:a\0b", 'org:"', "org:🌲"]) {
+    names.add(rangeDirectoryName(s));
+    for (const generation of [1, 2]) for (const owner of [1, 2]) names.add(rangeOwnerName({ shard: s, generation, owner }));
+  }
+  expect(names.size).toBe(30);
+  for (const name of names) {
+    expect(isValidShardName(name)).toBe(false);
+    expect(name.startsWith("_dir:")).toBe(false);
+  }
+  for (const s of ["_dir:root", "_range:x", "auth:user", "global:main", "org:\ud800"]) expect(() => rangeDirectoryName(s)).toThrow();
+});
+
+it("reads the complete directory or fails without creating a replacement", async () => {
+  await inside(rangeDirectoryName(shard), (db, name) => {
+    fixture(db, null);
+    const writes = db.rowsWritten;
+    expect(() => readRangeMap(db, name, shard)).toThrow(/Missing/);
+    expect(db.rowsWritten).toBe(writes);
+    fixture(db, { shard, generation: 1, version: 1 }, entries);
+    expect(readRangeMap(db, name, shard)).toEqual(map);
+    expect(() => readRangeMap(db, name, "org:other")).toThrow(/Wrong/);
+    db.transaction(() => db.exec("DELETE FROM _ember_rt_meta WHERE k = 'range:entry:00001'"));
+    expect(() => readRangeMap(db, name, shard)).toThrow(/entry/);
+    fixture(db, { shard: "org:other", generation: 1, version: 1 }, entries);
+    expect(() => readRangeMap(db, name, shard)).toThrow(/identity/);
+  });
+});
+
+it("rejects stale, foreign and fenced calls before any effect, including a dedup lookup", async () => {
+  await inside(rangeOwnerName(route), (db, name) => {
+    const unexpected = () => { throw new Error("reached the handler"); };
+    const wrong = { ok: false, code: "WrongRange" };
+    for (const state of ["staging", "fenced", "retired", null]) {
+      fixture(db, state && { ...binding, state });
+      expect(runOnRange(db, name, route, unexpected)).toEqual(wrong);
+    }
+    for (const patch of [{ shard: "org:b" }, { generation: 2 }, { owner: 4 }]) {
+      fixture(db, { ...binding, ...patch });
+      expect(runOnRange(db, name, route, unexpected)).toEqual(wrong);
+    }
+    fixture(db, binding);
+    const writes = db.rowsWritten;
+    for (const patch of [{ epoch: 2 }, { generation: 2 }, { owner: 4 }, { shard: "org:b" }, { token: token - 1 }, { hi: token + 1 }])
+      expect(runOnRange(db, name, { ...route, ...patch }, unexpected)).toEqual(wrong);
+    expect(runOnRange(db, undefined, route, unexpected)).toEqual(wrong);
+    expect(db.rowsWritten).toBe(writes);
+    expect(() => runOnRange(db, name, route, () => {
+      db.exec("DELETE FROM _ember_rt_meta");
+      return Promise.resolve();
+    })).toThrow(/Promise/);
+    expect(runOnRange(db, name, route, () => db.depth)).toEqual({ ok: true, value: 1 });
+  });
+});
+
+it("routes warm calls directly and refreshes only after an explicit refusal, preserving the operation", async () => {
+  const directory = rangeDirectoryName(shard);
+  const old = rangeOwnerName(route);
+  const next = rangeOwnerName({ ...route, owner: 9 });
+  await inside(directory, (db) => fixture(db, { shard, generation: 1, version: 1 }, entries));
+  await inside(old, (db) => fixture(db, binding));
+  const calls: string[] = [];
+  const router = new RangeRouter((name, s) => {
+    calls.push(name);
+    return inside(name, (db, own) => readRangeMap(db, own, s));
+  }, () => 0);
+  const send = (name: string, ask: RangeRoute, op: string) => {
+    expect(op).toBe(input);
+    calls.push(name);
+    return inside(name, (db, own) => runOnRange(db, own, ask, () => ask.owner));
+  };
+  const call = () => router.call(shard, token, input, send);
+  expect(await call()).toEqual({ ok: true, value: 3 });
+  expect(await call()).toEqual({ ok: true, value: 3 });
+  expect(calls.splice(0)).toEqual([directory, old, old]);
+  await inside(old, (db) => fixture(db, { ...binding, state: "fenced" }));
+  await inside(next, (db) => fixture(db, { ...binding, owner: 9, epoch: 2 }));
+  await inside(directory, (db) => fixture(db, { shard, generation: 1, version: 2 },
+    entries.map((e) => e.owner === 3 ? { ...e, owner: 9, epoch: 2 } : e)));
+  expect(await call()).toEqual({ ok: true, value: 9 });
+  expect(calls.splice(0)).toEqual([old, directory, next]);
+  expect(await call()).toEqual({ ok: true, value: 9 });
+  expect(calls).toEqual([next]);
+});
+
+it("stops after a second refusal and never replays a lost answer", async () => {
+  let loads = 0, sends = 0;
+  const router = new RangeRouter(async () => { loads++; return map; }, () => 0);
+  const refuse = async (): Promise<RangeAnswer<never>> => { sends++; return { ok: false, code: "WrongRange" }; };
+  expect(await router.call(shard, token, input, refuse)).toEqual({ ok: false, code: "WrongRange" });
+  expect([loads, sends]).toEqual([2, 2]);
+  await expect(router.call(shard, token, input, async () => { sends++; throw new Error("lost"); })).rejects.toThrow("lost");
+  expect([loads, sends]).toEqual([2, 3]);
+});
+
+it("does not interpret an application answer as a refusal or fall back when refresh fails", async () => {
+  let loads = 0, sends = 0;
+  const router = new RangeRouter(async () => {
+    if (++loads > 1) throw new Error("directory unavailable");
+    return map;
+  }, () => 0);
+  const app = { ok: false, code: "WrongRange" };
+  expect(await router.call(shard, token, input, async () => ({ ok: true, value: app }))).toEqual({ ok: true, value: app });
+  const call = () => router.call(shard, token, input, async () => { sends++; return { ok: false, code: "WrongRange" }; });
+  await expect(call()).rejects.toThrow("directory unavailable");
+  await expect(call()).rejects.toThrow("directory unavailable");
+  expect([loads, sends]).toEqual([3, 1]);
+});
+
+it("refreshes when a stale map reaches a pristine object without even a metadata table", async () => {
+  const absent = { ...route, owner: 17 };
+  let loads = 0;
+  const router = new RangeRouter(async () => ++loads === 1
+    ? { ...map, entries: entries.map((e) => e.owner === 3 ? { ...e, owner: absent.owner } : e) }
+    : { ...map, version: 2 }, () => 0);
+  const owners: number[] = [];
+  await inside(rangeOwnerName(route), (db) => fixture(db, binding));
+  const result = await router.call(shard, token, input, (name, ask) => {
+    owners.push(ask.owner);
+    return inside(name, (db, own) => {
+      const answer = runOnRange(db, own, ask, () => ask.owner);
+      expect(db.rowsWritten).toBe(0);
+      return answer;
+    });
+  });
+  expect(result).toEqual({ ok: true, value: 3 });
+  expect(owners).toEqual([17, 3]);
+  expect(loads).toBe(2);
+});
+
+it("propagates stops even on reads, and does not reinterpret a handler's SQL error", async () => {
+  const stop = { code: "PartialWrite", message: "stopped after a partial write" };
+  await inside(rangeDirectoryName(shard), (db, name) => {
+    fixture(db, { shard, generation: 1, version: 1 }, entries);
+    db.readOnly = stop;
+    expect(() => readRangeMap(db, name, shard)).toThrow(stop.message);
+  });
+  await inside(rangeOwnerName(route), (db, name) => {
+    fixture(db, binding);
+    expect(() => runOnRange(db, name, route, () => { throw new Error("no such table: _ember_rt_meta"); })).toThrow(/no such table/);
+    db.readOnly = { code: "RuntimeSchemaTooNew", message: "newer runtime" };
+    expect(() => runOnRange(db, name, route, () => 1)).toThrow("newer runtime");
+  });
+});
