@@ -156,7 +156,7 @@ export default defineSchema({
   asks for the value; `npx ember env set APP_URL https://app.example.com --var --env prod` is a plain one. Setting a value changes a deployed backend: ask the user.
 - **The address of the backend.** In `ember dev` Better Auth takes itself to be at `http://127.0.0.1:8787`, whatever the page's
   address is. So build links from `page` as here, not from the `url` that callbacks get, and set `redirectURI` for each provider.
-  Or put `EMBER_AUTH_URL=http://localhost:5173` in `.dev.vars` (CLI after 0.13.5): both then have the page's address by themselves.
+  Or put `EMBER_AUTH_URL=http://localhost:5173` in `.dev.vars` (CLI 0.14 and later): both then have the page's address by themselves.
   Deployed, set `"auth": { "url": "https://app.example.com" }` in `ember.json` to the address that the page's visitors use.
 - `ember dev` sends no real mail. The sender's domain has to be set up at Cloudflare before a deployed app can send.
 - **Better Auth may answer success when a mail failed.** So queue it in a mutation, as here, and never send with `fetch` in the callback.
