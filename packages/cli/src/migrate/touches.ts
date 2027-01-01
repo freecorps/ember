@@ -6399,7 +6399,7 @@ const GLOBALS = /\/node_modules\/(@types\/(node|bun)|bun-types|undici-types|@clo
 const VALUE = ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.BigIntLike | ts.TypeFlags.ESSymbolLike | ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void | ts.TypeFlags.Never;
 /** What cannot be changed: a text, a number, an id. */
 /** Of the language, or of what runs it: `console` and `Buffer` are declared by `@types/node` and the like. */
-const isLanguages = (a: Analysis, d: ts.Node | undefined): boolean => {
+export const isLanguages = (a: Analysis, d: ts.Node | undefined): boolean => {
   const sf = d?.getSourceFile();
   return !!sf && (a.program.isSourceFileDefaultLibrary(sf) || GLOBALS.test(sf.fileName));
 };

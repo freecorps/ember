@@ -12,11 +12,12 @@
 // The other call is nothing to it only as long as it does not wait for this one: `p ??= f(); return await p;`, a `Map` of calls under
 // way, a lock, a list of them. Then who made the other call goes on sooner as well. So a call is left out only where nothing can wait
 // for another: the helper does no more than `await f()` or `return f()` and what the language has (`isOnlyFor`), and the Promise of
-// the call that gives the function is awaited, or returned, where it is made, and so on all the way up (`isSpent`). Everywhere else
+// the call that gives the function is awaited, or returned, where it is made, and so on all the way up (`isSpent`), by functions that
+// do nothing else with one that they are given themselves. Everywhere else
 // every call of the helper counts, as for any function.
 import ts from "typescript";
 import { type Analysis, type FnNode, forEachDirect, isFnNode, outerOf, paramsOf, skipOuter } from "./analyze.ts";
-import { isInert } from "./touches.ts";
+import { isInert, isLanguages } from "./touches.ts";
 
 /** A run of `fn`; with `param`, one that has the function `is` by it. The same object each time, so it can be a key. */
 export interface Frame {
@@ -121,12 +122,9 @@ export class Frames {
       if (ts.isAwaitExpression(n)) is = spend(n.expression);
       else if (ts.isReturnStatement(n) && n.expression) is = spend(n.expression) || !isPromise(n.expression);
       else if (ts.isCallExpression(n) || ts.isNewExpression(n)) is = spent.has(n) || isInert(this.a, n);
-      else is = !(ts.isForOfStatement(n) && n.awaitModifier);
+      else is = !(isFnNode(n) || ts.isClassLike(n) || (ts.isForOfStatement(n) && n.awaitModifier));
     });
     return is;
-  }
-  private isLanguages(d: ts.Node | undefined): boolean {
-    return !!d && this.a.program.isSourceFileDefaultLibrary(d.getSourceFile());
   }
 
   private readonly spent = new Map<ts.Node, boolean>();
@@ -156,11 +154,30 @@ export class Frames {
       return n;
     })(x.parent);
     if (!home || !(ts.isAwaitExpression(x.parent) || ts.isReturnStatement(x.parent) || home.body === x)) return false;
+    if (this.usesGiven(home, c)) return false;
     return !this.isLost(home) && this.callsOf(home).every((y) => this.isSpent(y) || (this.isHandler(home) && !this.isCalleeOf(y, home)));
+  }
+  /** Whether `home` does something else with a function that it is given than give it to `c`: `done()` after it may be what another call waits for. (Not one of its `ctx`.) */
+  private usesGiven(home: FnNode, c: ts.CallExpression): boolean {
+    const { a } = this;
+    const isOwn = (e: ts.Expression): boolean => {
+      const x = skipOuter(e);
+      if (ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x)) return isOwn(x.expression);
+      let d: ts.Node | undefined = ts.isIdentifier(x) ? a.declOf(x) : undefined;
+      while (d && (ts.isBindingElement(d) || ts.isObjectBindingPattern(d) || ts.isArrayBindingPattern(d))) d = d.parent;
+      return !!d && ts.isParameter(d) && d.parent === home;
+    };
+    const isUse = (e: ts.Expression): boolean => {
+      const at = outerOf(e);
+      if (at.parent === c || a.ctxPath(e) || !isOwn(e) || (ts.isPropertyAccessExpression(e) && isLanguages(a, a.declOf(e.name)))) return false;
+      return a.checker.getTypeAtLocation(e).getCallSignatures().length > 0;
+    };
+    const visit = (n: ts.Node): boolean => ((ts.isIdentifier(n) || ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) && isUse(n)) || !!ts.forEachChild(n, visit);
+    return visit(home.body!);
   }
   private isAll(c: ts.CallExpression): boolean {
     const callee = skipOuter(c.expression);
-    return ts.isPropertyAccessExpression(callee) && (callee.name.text === "all" || callee.name.text === "allSettled") && callee.expression.getText() === "Promise" && this.isLanguages(this.a.declOf(callee.name));
+    return ts.isPropertyAccessExpression(callee) && (callee.name.text === "all" || callee.name.text === "allSettled") && callee.expression.getText() === "Promise" && isLanguages(this.a, this.a.declOf(callee.name));
   }
   private readonly gives = new Map<ts.ParameterDeclaration, ByGiven>();
   private byGiven(fn: FnNode, param: ts.ParameterDeclaration): ByGiven {

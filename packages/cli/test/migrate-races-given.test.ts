@@ -24,8 +24,10 @@ const SENT = (sign = "share$", send = sign, more = "") => `${more} const sign = 
 /** The same, where `sign` keeps the Promise and `send` waits for it. */
 const KEPT = (keep: string, wait: string, more: string) => `${more} const sign = async () => { ${keep} }; const send = async () => { await run$(async () => ""); ${wait} return plan.at; }; ${SLOW}`;
 const HASHED = `run$(async () => await hash$("a"))`;
-/** `send` waits for a gate that `share` opens, by what `sign` gives it. */
-const OPENS = (share: string) => `let open!: () => void; const gate = new Promise<void>((r) => { open = r; }); const sign = async () => await ${share}(async () => await hash$("a"), () => open()); const send = async () => { await ${share}(async () => "", () => {}); await gate; return plan.at; }; ${SLOW}`;
+/** `send` waits for a gate that `sign` opens after its hash. */
+const OPENED = (sign: string, share = "share$") => `let open!: () => void; const gate = new Promise<void>((r) => { open = r; }); const sign = async () => { ${sign} }; const send = async () => { await ${share}(async () => "", () => {}); await gate; return plan.at; }; ${SLOW}`;
+/** The same, where `share` opens it, by what `sign` gives it. */
+const OPENS = (share: string) => OPENED(`return await ${share}(async () => await hash$("a"), () => open());`, share);
 /** `share` knows of a hash that was started before. */
 const FIRST = (body: string) => `const first = async () => await hash$("b"); let p: Promise<string> | undefined; const share = async (f: Work) => { ${body} }; p = first(); const sign = async () => await share(async () => await hash$("a")); const send = async () => { await share(async () => ""); return plan.at; }; ${SLOW}`;
 type Row = readonly [what: string, helpers: string, body: string];
@@ -42,6 +44,7 @@ const NONE: readonly Row[] = [
   ["another function, of a helper that says how long it took", `const run$ = async (name: string, f: Work) => { const from = Date.now(); try { return await f(); } catch (e) { throw new Error(name.trim(), { cause: e }); } finally { console.log(name, (Date.now() - from).toFixed()); } };`, `const mine = await run$("a", ${READS}); const other = await Promise.all([run$("b", ${OTHER}), late(plan)]); return [mine, other[0]];`],
   ["another function, of a helper that gives its Promise back", `const run$ = async (f: Work) => { return f(); };`, SENT("run$")],
   ["another function, of a helper that only calls it", `const run$ = (f: Work) => f();`, SENT("run$")],
+  ["another function, where who has this call is given a text and a function that it gives on", `${RUN} const by$ = async (name: string, f: Work) => { const x = await run$(f); return name.trim() + x; };`, `const mine = await by$("a ", ${READS}); const other = await Promise.all([run$(${OTHER}), late(plan)]); return [mine, other[0]];`],
   ["another function, in a list that is awaited", RUN, `const mine = await Promise.all([1].map(async () => await run$(${READS}))); const other = await Promise.all([run$(${OTHER}), late(plan)]); return [mine, other[0]];`],
 ];
 const ITEM: ReadonlyArray<readonly [...Row, late: string]> = [
@@ -75,7 +78,11 @@ const ITEM: ReadonlyArray<readonly [...Row, late: string]> = [
   ["another function, of a helper that calls what it is given after a second helper", `${RUN} const share$ = async (f: Work, done: () => void) => { const x = await run$(f); done(); return x; };`, OPENS("share$"), "gate"],
   ["another function, of a helper that gives the language what to call after it", `const share$ = async (f: Work, done: () => void) => { const x = await f(); queueMicrotask(done); return x; };`, OPENS("share$"), "gate"],
   ["another function, of a helper that waits for another Promise as well", ``, FIRST("if (p) await p; const x = await f(); return x;"), "plan.at"],
+  ["another function, of a helper that waits for another Promise, and then for a second helper", RUN, FIRST("if (p) await p; const x = await run$(f); return x;"), "plan.at"],
   ["another function, of a helper that may give another Promise back", ``, FIRST("if (!f.length && p) { await f(); return p; } return await f();"), "plan.at"],
+  ["another function, of a helper that gives back what calls it", `const share$ = async (f: Work, done: () => void) => { const x = await f(); return { x, done: () => done() }; };`, OPENED(`const r = await share$(async () => await hash$("a"), () => open()); r.done(); return r.x;`), "gate"],
+  ["another function, where who has this call is given what it calls after it", `const share$ = async (f: Work, _: () => void) => await f(); const by$ = async (done: () => void) => { const x = await share$(async () => await hash$("a"), () => {}); done(); return x; };`, OPENED(`return await by$(() => open());`), "gate"],
+  ["another function, where who has this call is given that in an object", `const share$ = async (f: Work, _: () => void) => await f(); const by$ = async ({ done }: { done: () => void }) => { const x = await share$(async () => await hash$("a"), () => {}); done(); return x; };`, OPENED(`return await by$({ done: () => open() });`), "done();"],
   ["another function, of a helper that goes over another Promise", ``, FIRST("if (p) for await (const at of [p]) at.trim(); const x = await f(); return x;"), "plan.at"],
   ["another function, of a helper that calls what it is given by a template", `const share$ = async (f: Work, done: (at?: unknown) => void) => { const x = await f(); done\`\`; return x; };`, OPENS("share$"), "done``;"],
   ["another function, where who has this call goes by a `Map`", RUN, KEPT(`p = ALL.get("a")!(); return await p;`, `await p;`, `let p: Promise<string> | undefined; const ALL = new Map([["a", async () => await ${HASHED}]]);`), "p"],
