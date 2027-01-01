@@ -15,6 +15,16 @@ const client = "client/src/client.ts";
 const shard = "runtime/src/shard.ts";
 
 export const FAULTS: Record<string, Fault> = {
+  "child-token": {
+    symptom: /routing: child locator differs from assigned parent token/,
+    what: "a child encodes the wrong low bit of the assigned parent token",
+    planted: [{ file: "server/src/range-ids.ts", was: "(token & 1) << 4", is: "((token ^ 1) & 1) << 4" }],
+  },
+  "root-outside": {
+    symptom: /routing: wrong root candidate/,
+    what: "a root accepts the first candidate even outside the request's owner",
+    planted: [{ file: "server/src/range-ids.ts", was: "lo <= token && token < hi", is: "true" }],
+  },
   "skip-owner": {
     symptom: /routing: stale range entered the handler/,
     what: "an object serves a stale route without checking its durable binding",

@@ -92,9 +92,10 @@ test.each([[0, "range boundary change"], [1, "range epoch change"]] as const)("s
   expect(o.violation).toBeNull();
   expect(o.counts).toMatchObject({ "range cold": 1, "range warm": 5, "range stale": 1, [change]: 1 });
   expect(o.log.filter((line) => line.includes("range stale "))).toHaveLength(2);
+  expect(o.counts[seed === 0 ? "root placed" : "root budget exhausted"]).toBe(1);
 });
 
-test.each([["skip-owner", 0], ["skip-epoch", 1], ["change-retry", 0]] as const)("seeded routing control %s", async (name, seed) => {
+test.each([["child-token", 0], ["root-outside", 1], ["skip-owner", 0], ["skip-epoch", 1], ["change-retry", 0]] as const)("seeded routing control %s", async (name, seed) => {
   const fault = FAULTS[name]!;
   const broken = programsOf(await buildCode(fault.planted));
   const witness = await simulate(seed, broken, true);
@@ -110,4 +111,13 @@ test.each([
 ] as const)("the transport records %s independently of the runtime", async (was, is, symptom) => {
   const broken = programsOf(await buildCode([{ file: "runtime/src/ranges.ts", was, is }]));
   expect((await simulate(0, broken)).violation).toMatch(symptom);
+});
+
+test("the probe catches an unreported extra random draw after finding a root", async () => {
+  const broken = programsOf(await buildCode([{
+    file: "server/src/range-ids.ts",
+    was: "return { id, token, draws };",
+    is: "{ random(); return { id, token, draws }; }",
+  }]));
+  expect((await simulate(0, broken)).violation).toMatch(/wrong root candidate/);
 });
