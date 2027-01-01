@@ -285,6 +285,31 @@ describe("a mutation discarded before the turn's frame goes out", () => {
 });
 
 describe("acks (feature \"ack\")", () => {
+  it("keeps the outcome when a send on the previous socket can still arrive (#1210)", async () => {
+    const server = messagesServer({ batch: true, ack: true, query: true });
+    const client = makeClient(server);
+    try {
+      client.subscribe(list, { channel: "x" }, {}, () => {});
+      await until(() => client.connectionState().shards[SHARD] === "open");
+      const old = server.open()[0]!;
+      old.hold();
+      const first = client.mutation(send, { channel: "x", body: "first" });
+      await until(() => msgs(old, "mut").length === 1);
+      old.drop();
+      await first;
+      const next = server.open()[0]!;
+      expect(next).not.toBe(old);
+      expect(msgs(next, "mut")[0]).toEqual(msgs(old, "mut")[0]);
+      await client.mutation(send, { channel: "x", body: "second" });
+      // Flush the ordinary mutation's ack as a positive control.
+      await until(() => !!(client as unknown as { conns: Map<string, { acks?: unknown[] }> }).conns.get(SHARD)?.acks?.length);
+      await client.query(unsafeRef("messages:count"), {}, { transport: "socket" });
+      expect(msgs(next, "ack").flatMap((m) => (m as Extract<ClientMessage, { t: "ack" }>).mids)).toEqual([(msgs(next, "mut")[1] as Extract<ClientMessage, { t: "mut" }>).mid]);
+    } finally {
+      client.close();
+    }
+  });
+
   it("are coalesced and ride with the next frame going out", async () => {
     const server = messagesServer({ batch: true, ack: true, query: true });
     const client = makeClient(server);
