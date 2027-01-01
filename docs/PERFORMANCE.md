@@ -352,6 +352,39 @@ At this fixture's measured density, 1B rows would take at least 743 perfectly ba
 strictly below 5 GB, versus 227 at the compact density. For a strict limit the minimum is `floor(1,000,000,000 × measured bytes per row / 5,000,000,000) + 1`. A 1,024-way split would average 3.62 GB of classic data per range
 before other state. These are projections. The full workload and maximum range size remain [unmeasured](https://github.com/freecorps/ember/issues/283#issuecomment-8284621227).
 
+### Full keys with an indexed root token (#225, local)
+
+Heitor accepted the full-key cost above **only for the opt-in preview**. To isolate the token index, we
+repeated the comparison with a third layout. All three use the same synthetic documents and supplied ids.
+The local SQLite adapter wraps all three insert paths during loading. For the third, it computes
+`groupToken(id)` and binds a 16-bit integer in the same INSERT. An additional SQLite B-tree indexes
+that column. The adapter is removed before the read and patch timings. This measures the root-only
+prototype, including the adapter's binding work. It excludes id generation, child placement, forwarding,
+movement and RPCs. Repeat with the integrated write path before drawing conclusions about deployed costs.
+
+On 2027-01-01 at `8f3c3a1a66` (base `6bd32a68a`), Apple M3, Node 24.22.1, SQLite 3.54.1 in memory.
+Under the heavy lock, run `cd bench/megatenant && ROWS=50000 RUNS=5 SEED=251 FORMATS=compact4,classicNative,classicToken bun run bench:storage`.
+Five interleaved rounds per layout. Each loaded 50,000 entries in batches of 100, then measured 2,000 calls
+per operation (500 for each pagination case) after 10% warm-up. All 15 full readbacks matched by count
+and `DocSetHash`. Each token scan checked all 50,000 rows through the index before and after patches.
+[Raw rounds and p99s](../bench/megatenant/evidence/storage-token.json) · [All timings and index sizes](../bench/megatenant/evidence/storage-token.md).
+
+| Per document or call | Format 4 | Full keys | Full keys and token index |
+|---|---:|---:|---:|
+| Allocated bytes | 1,133.7 | 3,711.5 | 3,723.4 |
+| Row payload, bytes | 603.4 | 1,670.3 | 1,673.8 |
+| Insert, median µs/doc (min–max) | 26.6 (25.6–27.6) | 44.8 (44.0–47.0) | 46.3 (46.1–47.2) |
+| Get, median p50 µs (min–max) | 6.5 (6.0–6.6) | 6.8 (6.3–6.9) | 6.7 (6.5–6.8) |
+| Patch, median p50 µs (min–max) | 29.7 (29.0–31.4) | 35.8 (34.7–37.9) | 35.6 (35.1–37.7) |
+
+The token index added **11.96 allocated bytes per document** (0.32%, from unrounded totals).
+The integer increased row payload by 3.5 bytes on average, fitting in previously unused table space.
+Median insert time rose 3.3% versus full keys alone. Patch times overlapped, and those patches leave
+the token unchanged. Against format 4, the indexed layout used **3.28× the space** with 74% higher
+insert time and 20% higher patch time. At this density, 1B documents would require at least 745 perfectly
+balanced ranges to stay strictly below 5 GB each. At 1,024 ranges the projected mean is 3.64 GB before
+other state. Skew and the actual maximum remain [unmeasured](https://github.com/freecorps/ember/issues/283#issuecomment-8284621227).
+
 ### Generating a root id in its assigned range (#225, local)
 
 A root id must hash into the interval that owns the mutation. The [preview allocator](design/ranges.md#ids-groups-and-storage)

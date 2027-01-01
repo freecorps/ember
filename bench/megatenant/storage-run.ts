@@ -23,27 +23,33 @@ function int(k: string, d: number): number {
 const rows = int("ROWS", STORAGE_ROWS);
 const runs = int("RUNS", 5);
 const seed = int("SEED", STORAGE_SEED);
-const formats = (process.env.FORMATS || Object.keys(FORMATS).join(",")).split(",").map((s) => s.trim()) as Format[];
+const formats = (process.env.FORMATS || Object.keys(FORMATS).filter(f => f !== "classicToken").join(",")).split(",").map((s) => s.trim()) as Format[];
 for (const f of formats) if (!Object.hasOwn(FORMATS, f)) fail(`FORMATS: ${JSON.stringify(f)} is not one of ${Object.keys(FORMATS).join(", ")}`);
 
 requireHeavyLock("storage");
 
 // Keep the native-id comparison separate from the full format survey.
 const nativePair = formats.length === 2 && formats.includes("classicNative") && formats.includes("compact4");
-const done: StorageRun[] = [];
-for (let i = 0; i < runs; i++)
-  for (const f of formats) {
-    const r = runStorage(f, { rows, seed });
-    done.push(r);
-    if (nativePair) summarizeStorage(done); // Stop on the first inconsistent pair or repeat.
-    console.log(`run ${i + 1}/${runs} ${f}: ${r.size.bytesPerDoc} B/doc, insert ${r.insertUs} µs/doc, get p50 ${r.times.get.p50} µs`);
-  }
-const summary = summarizeStorage(done);
-
+const tokenComparison = formats.includes("classicToken");
+if (tokenComparison && (formats.length !== 3 || !formats.includes("compact4") || !formats.includes("classicNative")))
+  fail("Token measurement requires compact4,classicNative,classicToken");
 const git = (...a: string[]) => execFileSync("git", a, { cwd: import.meta.dirname, encoding: "utf8" }).trim();
 const commit = git("rev-parse", "HEAD");
 const root = git("rev-parse", "--show-toplevel");
-const dirty = execFileSync("git", ["status", "--porcelain", "--", "packages", "bench", ":(exclude)bench/megatenant/evidence"], { cwd: root, encoding: "utf8" }).split("\n").filter(Boolean).map((l) => l.slice(3));
+const changes = () => execFileSync("git", ["status", "--porcelain", "--", "packages", "bench", ":(exclude)bench/megatenant/evidence"], { cwd: root, encoding: "utf8" }).split("\n").filter(Boolean).map((l) => l.slice(3));
+if (tokenComparison && changes().length) fail("Commit changes before measuring token storage");
+const done: StorageRun[] = [];
+for (let i = 0; i < runs; i++)
+  for (const f of formats) {
+    const r = runStorage(f, { rows, seed, tokenComparison });
+    done.push(r);
+    if (nativePair || tokenComparison) summarizeStorage(done); // Stop on the first inconsistent pair or repeat.
+    console.log(`run ${i + 1}/${runs} ${f}: ${r.size.bytesPerDoc} B/doc, insert ${r.insertUs} µs/doc, get p50 ${r.times.get.p50} µs`);
+  }
+const summary = summarizeStorage(done);
+const dirty = changes();
+if (tokenComparison && (dirty.length || git("rev-parse", "HEAD") !== commit))
+  fail("Checkout changed during token storage measurement");
 
 const n = (x: number) => x.toLocaleString("en-US");
 const cell = (s: ReturnType<typeof spread>) => (s ? `${s.median} (${s.min}–${s.max})` : "–");
@@ -69,15 +75,19 @@ const md = [
   line("insert, per document (batches of 100)", (s) => cell(s.insertUs)),
   ...(Object.keys(OPS) as Op[]).map((op) => line(OPS[op], (s) => cell(s.p50[op]))),
   "",
-  nativePair
-    ? "Both layouts use identical native ids and batched inserts. The classic layout includes full keys and the id index. This comparison excludes the range token index, routing and other range metadata."
-    : "Imported tables are loaded through the importer, which reads each id first, and the others through mutations: compare inserts only within the same loading path. A page of 4 KiB holds whole rows only, so the table's bytes move in steps (rows of 1.4 to 2 KB all cost 2 KB); the line without the empty space does not.",
+  tokenComparison
+    ? "All layouts use identical supplied native ids and batched inserts. The local adapter binds a stored integer root token for classicToken. An extra SQLite index covers that column. Every token is checked through the index before and after patches. Routing, child placement, forwarding and other runtime metadata are excluded."
+    : nativePair
+      ? "Both layouts use identical native ids and batched inserts. The classic layout includes full keys and the id index. This comparison excludes the range token index, routing and other range metadata."
+      : "Imported tables are loaded through the importer, which reads each id first, and the others through mutations: compare inserts only within the same loading path. A page of 4 KiB holds whole rows only, so the table's bytes move in steps (rows of 1.4 to 2 KB all cost 2 KB); the line without the empty space does not.",
   "",
   ...summary.flatMap((s) => {
     const u = s.upgrade;
     return u ? [`**The upgrade: ${FORMATS[s.format]}.** ${u.us} µs per document over ${u.steps} steps, the longest ${u.stepMs} ms; ${u.writes} rows written per document; the database took ${u.peak}× its bytes at the most. What \`--dry-run\` said of the bytes: ${u.estimate.before}× the real ones before, ${u.estimate.after}× after.`, ""] : [];
   }),
-  "Bytes per document of each index, as B-tree + column in the row:",
+  tokenComparison
+    ? "Bytes per document for each index, as B-tree + duplicated encoded key. The integer token is counted in the table payload. Zero in the second term means there is no separate encoded key."
+    : "Bytes per document of each index, as B-tree + column in the row:",
   "",
   `| index | ${summary.map((s) => s.format).join(" | ")} |`,
   `|---|${summary.map(() => "---|").join("")}`,
@@ -86,7 +96,7 @@ const md = [
 ].join("\n");
 const evidence = join(import.meta.dirname, "evidence");
 mkdirSync(evidence, { recursive: true });
-const file = nativePair ? "storage-native" : "storage";
+const file = tokenComparison ? "storage-token" : nativePair ? "storage-native" : "storage";
 writeFileSync(join(evidence, `${file}.json`), JSON.stringify({ commit, dirty, date: new Date().toISOString(), node: process.version, sqlite: process.versions.sqlite, cpu: cpus()[0]?.model, options: { rows, runs, seed, formats }, summary, runs: done }, null, 2) + "\n");
 writeFileSync(join(evidence, `${file}.md`), md);
 console.log(md);
