@@ -83,7 +83,7 @@ test("eviction leaves an in-flight answer unable to repopulate the cache", async
   await cache.get("org:b");
   const current = await cache.get(shard);
   old.release(map());
-  await pending;
+  expect(await pending).toBe(current);
   expect(await cache.get(shard)).toBe(current);
   expect(n).toBe(3);
 });
@@ -110,9 +110,43 @@ test("an oversized map cannot evict the warm tenants that fit", async () => {
       { lo: 0, hi: 1024, owner: 1, epoch: 1 },
       { lo: 1024, hi: 65536, owner: 2, epoch: 1 },
     ] };
-  }, () => 0, { tenants: 2, bytes: 300 });
+  }, () => 0, { tenants: 1, bytes: 300 });
   await cache.get(shard);
   await cache.get("org:b");
   await cache.get(shard);
   expect(reads).toEqual([shard, "org:b"]);
+});
+
+test("WrongRange after a restore cannot join a refresh dispatched before the restore", async () => {
+  const old = held();
+  const started = held();
+  let n = 0;
+  const cache = new RangeCache(async () => {
+    if (++n > 1) return map(shard, 1, 2);
+    started.release(map());
+    return old.promise;
+  }, () => 0);
+  const before = cache.refresh(shard);
+  await started.promise;
+  const after = cache.refresh(shard);
+  old.release(map());
+  expect((await after).map.generation).toBe(2);
+  expect((await before).map.generation).toBe(2);
+  expect((await cache.get(shard)).map.generation).toBe(2);
+  expect(n).toBe(2);
+});
+
+test("invalidated fills have no right to resurrect evicted tenants", async () => {
+  const heldReads = Array.from({ length: 10 }, held);
+  const cache = new RangeCache((s) => {
+    const i = Number(s.slice(4));
+    return heldReads[i]?.promise ?? Promise.resolve(map(s));
+  }, () => 0, { tenants: 1, bytes: 300 });
+  const pending = heldReads.map((_, i) => cache.get("org:" + i));
+  const resident = await cache.get("org:next");
+  for (const [i, read] of heldReads.entries()) {
+    read.release(map("org:" + i));
+    await expect(pending[i]).rejects.toThrow("superseded");
+  }
+  expect(await cache.get("org:next")).toBe(resident);
 });

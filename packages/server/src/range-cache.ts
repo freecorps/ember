@@ -5,14 +5,13 @@ import { RangeTable, type RangeMap } from "./range-map.ts";
 interface Fill {
   fresh: boolean;
   result: Promise<RangeTable>;
-  replacedBy?: Promise<RangeTable>;
+  dispatched: boolean;
 }
 
 interface Entry {
-  table?: RangeTable;
+  table: RangeTable;
   until: number;
   bytes: number;
-  pending?: Fill;
 }
 
 const DEFAULT = { tenants: 256, bytes: 8 * 1024 * 1024 };
@@ -20,6 +19,8 @@ const TTL = 5 * 60 * 1000;
 
 export class RangeCache {
   private readonly lru = new Map<string, Entry>();
+  // A pending RPC holds no reference to the cached table. Eviction can release it immediately.
+  private readonly pending = new Map<string, Fill>();
   private bytes = 0;
 
   constructor(
@@ -42,47 +43,59 @@ export class RangeCache {
   }
 
   private read(shard: string, fresh: boolean): Promise<RangeTable> {
-    const entry: Entry = this.lru.get(shard) ?? { until: 0, bytes: 0 };
-    this.lru.delete(shard);
-    this.lru.set(shard, entry);
-    this.trim();
-    if (entry.pending && (!fresh || entry.pending.fresh)) return entry.pending.result;
-    if (!fresh && entry.table && this.now() < entry.until) return Promise.resolve(entry.table);
-
-    entry.until = -Infinity;
-    // Start loading after publishing the fill, even with a synchronous throw or a reentrant loader.
-    const fill: Fill = { fresh, result: Promise.resolve().then(() => this.fill(shard, entry, fill)) };
-    if (entry.pending) entry.pending.replacedBy = fill.result;
-    entry.pending = fill;
+    const prior = this.pending.get(shard);
+    // Only observations dispatched after a WrongRange can serve that retry. Refreshes in the
+    // same turn can share the upcoming read. A later refusal needs its own observation.
+    if (prior && (!fresh || (prior.fresh && !prior.dispatched))) return prior.result;
+    const hit = this.lru.get(shard);
+    if (hit && !fresh && this.now() < hit.until) {
+      this.lru.delete(shard);
+      this.lru.set(shard, hit);
+      return Promise.resolve(hit.table);
+    }
+    if (hit) hit.until = -Infinity;
+    const fill: Fill = { fresh, dispatched: false, result: Promise.resolve().then(() => this.fill(shard, fill)) };
+    this.pending.delete(shard);
+    this.pending.set(shard, fill);
+    if (this.pending.size > this.limit.tenants) this.pending.delete(this.pending.keys().next().value!);
     return fill.result;
   }
 
-  private async fill(shard: string, entry: Entry, fill: Fill): Promise<RangeTable> {
+  private async fill(shard: string, fill: Fill): Promise<RangeTable> {
+    fill.dispatched = true;
+    let input: RangeMap;
     try {
-      const input = await this.load(shard);
-      if (fill.replacedBy) return fill.replacedBy;
-      const table = new RangeTable(shard, input);
-      if (entry.table) checkSuccessor(entry.table.map, table.map);
-      // Eviction, including eviction while the RPC was in flight, severs the right to populate.
-      if (this.lru.get(shard) === entry) {
-        this.bytes -= entry.bytes;
-        entry.table = table;
-        entry.until = this.now() + TTL;
-        // Estimated retained bytes including the cuts array. No arbitrary fields survive validation.
-        entry.bytes = 128 + shard.length * 2 + table.map.entries.length * 128;
-        if (entry.bytes > this.limit.bytes) this.lru.delete(shard);
-        else {
-          this.bytes += entry.bytes;
-          this.trim();
-        }
-      }
-      return table;
+      input = await this.load(shard);
     } catch (error) {
-      if (fill.replacedBy) return fill.replacedBy;
+      if (this.pending.get(shard) !== fill) return this.replacement(shard);
+      this.pending.delete(shard);
       throw error;
-    } finally {
-      if (entry.pending === fill) delete entry.pending;
     }
+    if (this.pending.get(shard) !== fill) return this.replacement(shard);
+    this.pending.delete(shard);
+    const table = new RangeTable(shard, input);
+    const old = this.lru.get(shard);
+    if (old) {
+      checkSuccessor(old.table.map, table.map);
+      this.lru.delete(shard);
+      this.bytes -= old.bytes;
+    }
+    // Estimated retained bytes including the cuts array. No arbitrary fields survive validation.
+    const bytes = 128 + shard.length * 2 + table.map.entries.length * 128;
+    if (bytes <= this.limit.bytes) {
+      this.lru.set(shard, { table, until: this.now() + TTL, bytes });
+      this.bytes += bytes;
+      this.trim();
+    }
+    return table;
+  }
+
+  private replacement(shard: string): RangeTable | Promise<RangeTable> {
+    const current = this.pending.get(shard);
+    if (current) return current.result;
+    const hit = this.lru.get(shard);
+    if (hit && this.now() < hit.until) return hit.table;
+    throw new Error("Range map fill superseded");
   }
 
   private trim(): void {
