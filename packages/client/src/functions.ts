@@ -9,7 +9,6 @@ export {
   FUNCTION_SHARD,
   getFunctionName,
   getFunctionShard,
-  makeFunctionReference,
   routeShard,
   toResult,
   unsafeRef,
