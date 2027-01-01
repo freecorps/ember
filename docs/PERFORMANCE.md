@@ -352,6 +352,38 @@ At this fixture's measured density, 1B rows would take at least 743 perfectly ba
 strictly below 5 GB, versus 227 at the compact density. For a strict limit the minimum is `floor(1,000,000,000 × measured bytes per row / 5,000,000,000) + 1`. A 1,024-way split would average 3.62 GB of classic data per range
 before other state. These are projections. The full workload and maximum range size remain [unmeasured](https://github.com/freecorps/ember/issues/283#issuecomment-8284621227).
 
+### Generating a root id in its assigned range (#225, local)
+
+A root id must hash into the interval that owns the mutation. The [preview allocator](design/ranges.md#ids-groups-and-storage)
+draws native ids until one fits. With 1,024 equal intervals, the median request drew 710 candidates.
+A skewed map raised the p99 to 8,098 candidates. This is work inside a synchronous handler for **each** new root.
+
+| Owners | Width ratio | Draws p50 | Draws p99 | Time p50 (µs) | Time p99 (µs) | Most draws |
+|---:|:---:|---:|---:|---:|---:|---:|
+| 1 | equal | 1 | 1 | 0.67 | 0.79 | 1 |
+| 4 | equal | 3 | 16 | 2.00 | 11.17 | 33 |
+| 4 | 1:3 | 3 | 31 | 2.04 | 20.79 | 68 |
+| 64 | equal | 45 | 294 | 30.08 | 197.63 | 513 |
+| 64 | 1:3 | 48 | 501 | 31.63 | 334.21 | 1,050 |
+| 1,024 | equal | 710 | 4,932 | 472.42 | 3,240.21 | 9,122 |
+| 1,024 | 1:3 | 781 | 8,098 | 519.13 | 5,434.33 | 20,899 |
+
+On 2027-01-01, Apple M3, Node 24.22.1, `0ee797a91` with allocator unchanged from `3c523ffd3`.
+Run `cd bench/megatenant && bun run bench:roots` under the heavy lock. [Per-round evidence](../bench/megatenant/evidence/roots.json)
+covers powers of two from 1 through 1,024. Each pair of adjacent owners divides its space equally or 1:3.
+Requests rotate evenly across owners so narrow intervals receive as many requests as wide ones. A workload
+uniform over tokens would hit narrow owners less often. Each shape gets the same seeds and times.
+After a 2,048-request warm-up, three rounds of 2,048 per shape, reversing shape order in round two.
+Percentiles are medians of nearest ranks across rounds. The maximum covers all three. The timer surrounds
+only `drawRangeRoot`, excluding PRNG setup, verification, database work and RPCs. All 129,024 requests
+returned an id with the expected time, prefix and hash in the selected interval.
+
+**Separate stress case.** With only token zero available, 72 of 128 requests exhausted the experimental
+32,768-draw limit. The p99 was 22.34 ms with failed attempts included. Under independent uniform draws
+the probability of exhausting this limit is approximately `(1 − 1/65536)^32768 ≈ 61%` for that interval.
+Replaying a failed request with the same inputs repeats the failure. The preview still needs a way to
+handle very narrow owners before activation. This experiment sets no production budget or minimum width.
+
 ## The large tenant before and after Hyperscale 1 (#251, local)
 
 The scale harness (#233) on v0.12.4 (`78d7bdab8`) and on `69808439e`, which has key format 4 (#212 to #214), `.within()` (#224) and the archive (#222). AMD Ryzen 7 9800X3D in WSL, SQLite on disk, two runs of each in turn, all valid; both values are given. Not to be compared with the baseline above, which is of another machine. No table here has `.retain()`.
