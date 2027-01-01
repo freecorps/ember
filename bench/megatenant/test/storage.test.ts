@@ -82,9 +82,16 @@ describe("storage benchmark", () => {
     expect(native.size.indexes.find((i) => i.name === `sqlite_autoindex_${TABLE}_1`)?.tree).toBeGreaterThan(0);
     expect(summarizeStorage([runs.compact4, native])).toHaveLength(2);
     expect(() => summarizeStorage([runs.compact4, { ...native, hash: runs.classic.hash }])).toThrow("different documents");
-    const times = { ...native.times, get: { ...native.times.get, n: 0 } };
-    expect(() => summarizeStorage([runs.compact4, { ...native, times }])).toThrow("get samples");
-    expect(() => summarizeStorage([runs.compact4, native, { ...runs.compact4, times }])).toThrow("get samples");
+  });
+
+  it("requires positive sample counts and matching counts on both layouts and repeats", () => {
+    const { compact4, classicNative } = runs;
+    const withGets = (run: StorageRun, n: number) => ({ ...run, times: { ...run.times, get: { ...run.times.get, n } } });
+    const extra = compact4.times.get.n + 1;
+    expect(() => summarizeStorage([withGets(compact4, 0), withGets(classicNative, 0)])).toThrow("get samples");
+    expect(() => summarizeStorage([compact4, withGets(classicNative, 0)])).toThrow("get samples");
+    expect(() => summarizeStorage([compact4, withGets(classicNative, extra)])).toThrow("get samples");
+    expect(() => summarizeStorage([compact4, classicNative, withGets(compact4, extra)])).toThrow("get samples");
   });
 
   it("only classic storage has an index of ids and one of creation times", () => {
