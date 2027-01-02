@@ -1043,8 +1043,14 @@ async function checkSharedRpc(world: World, rt: RangeRuntime, first: CreationJou
     const got = await full.json(), absent = await empty.json();
     if (full.status !== 200 || empty.status !== 200 || got.ok !== true || got.value !== 3 ||
         absent.ok !== true || absent.value !== null) throw new Error("wrong HTTP point answer");
+    const bounded = await post({ ...request, fn: "roots:bounded" });
+    const result = await bounded.json();
+    if (bounded.status !== 400 || bounded.headers.has("retry-after") || result.ok !== false ||
+        result.error?.kind !== "app" || result.error.code !== "WrongRange" || result.error.status !== 409 ||
+        result.error.message !== "Out of bounds" || result.error.data?.$int64 !== "3")
+      throw new Error("HTTP lost application error");
     const after = client.metrics().query;
-    if (after.hits !== 6 || after.calls !== 10 || after.ownerCalls !== 10 || after.loads !== 2 || after.refreshes !== 0 ||
+    if (after.hits !== 6 || after.calls !== 11 || after.ownerCalls !== 11 || after.loads !== 2 || after.refreshes !== 0 ||
         loads !== after.loads || Number(calls) !== after.ownerCalls || data.dirty || directory.dirty)
       throw new Error("wrong HTTP point traffic");
     world.count("range HTTP query");

@@ -10,7 +10,7 @@ import { rangeMutationPlan } from "../../../packages/runtime/src/range-placement
 import { rangeRootMutation, rangeStaticMutations } from "../../../packages/runtime/src/range-mutation.ts";
 import { rangeRootQuery } from "../../../packages/runtime/src/range-query.ts";
 import { rangeDispatch } from "../../../packages/runtime/src/range-dispatch.ts";
-import { schema as ownerSchema, publishedSchema, groupApp, groupEngine, readItem, editItem, checkPoint, probeGroup, writeGroup, writeRoot, getRoot, byClaim, byArgument, bump, increment, patchRoot } from "./range-storage.ts";
+import { schema as ownerSchema, publishedSchema, groupApp, groupEngine, readItem, editItem, checkPoint, probeGroup, writeGroup, writeRoot, getRoot, byClaim, byArgument, bounded, bump, increment, patchRoot } from "./range-storage.ts";
 import { locate } from "./range-arguments.ts";
 import { checkRangeSql } from "./range-sql.ts";
 import { functions, schema } from "./app.ts";
@@ -31,7 +31,7 @@ const patchActivation = (activation: FrozenRange | "fresh") => rangeDispatch(act
 const txnActivation = (pin: FrozenRange) => rangeDispatch(pin, schema, "app:txn", functions.app.txn.args);
 const reader = (pin?: CreationJournal) => rangeRootQuery({ schema: pin ? publishedSchema : ownerSchema, functions: { "roots:get": getRoot } }, "roots:get", pin);
 const ownerApp = { schema: publishedSchema, functions: {
-  "roots:byClaim": byClaim, "roots:byArgument": byArgument,
+  "roots:byClaim": byClaim, "roots:byArgument": byArgument, "roots:bounded": bounded,
   "roots:get": getRoot, "roots:bump": bump, "items:get": readItem, "items:edit": editItem(false),
 } };
 const changedApp = { schema: publishedSchema, functions: { ...ownerApp.functions, "items:edit": editItem(true) } };
@@ -39,7 +39,7 @@ const writer = (pin: CreationJournal, changed = false) =>
   rangeRootMutation(rangeMutationPlan(changed ? changedApp : ownerApp), "roots:bump", pin);
 const rpc = (pin: CreationJournal | readonly CreationJournal[], auth: Parameters<typeof rangeRpc>[4], now: () => number, changed = false,
   admitShard?: import("@freecorps/ember-server").AdmitShard) =>
-  rangeRpc({ ...(changed ? changedApp : ownerApp), ...(admitShard && { app: { admitShard } }) }, pin, "sim-v1", { queries: ["roots:get", "items:get", "roots:byClaim", "roots:byArgument"], mutations: ["roots:bump", "items:edit"] }, auth, now);
+  rangeRpc({ ...(changed ? changedApp : ownerApp), ...(admitShard && { app: { admitShard } }) }, pin, "sim-v1", { queries: ["roots:get", "items:get", "roots:byClaim", "roots:byArgument", "roots:bounded"], mutations: ["roots:bump", "items:edit"] }, auth, now);
 const fixed = (map: Parameters<typeof rangeStaticMutations>[1], clock: () => number) => {
   const fn = "roots:increment";
   const installed = rangeStaticMutations(rangeMutationPlan({ schema: ownerSchema, functions: { [fn]: increment } }), map, clock);

@@ -202,6 +202,18 @@ export const FAULTS: Record<string, Fault> = {
     what: "omit attempted mutation deliveries from the Worker snapshot",
     planted: [{ file: "runtime/src/range-rpc.ts", was: "mutationOwners++;", is: "" }],
   },
+  "range-http-retry": {
+    symptom: /routing: HTTP lost application error/,
+    what: "refresh on an application error named WrongRange",
+    planted: [{ file: "runtime/src/range-rpc.ts", was: "throw new RangeAppError(reply.error);",
+      is: 'if (reply.error.code === "WrongRange") return { ok: false, code: "WrongRange" }; throw new RangeAppError(reply.error);' }],
+  },
+  "range-http-payload": {
+    symptom: /routing: HTTP lost application error/,
+    what: "discard the payload of an application error on the Worker",
+    planted: [{ file: "runtime/src/range-query.ts", was: "super(error.code, error.message, error.data, error.status);",
+      is: "super(error.code, error.message, undefined, error.status);" }],
+  },
   "range-http-owner": {
     symptom: /routing: HTTP lost owner refusal/,
     what: "report a policy refusal as an invalid credential across the owner RPC",

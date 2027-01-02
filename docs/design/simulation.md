@@ -177,6 +177,8 @@ or unconfirmed result fails the run.
 | `range-metrics-join` | Count a pending caller as a resident hit (seed 0) |
 | `range-metrics-refresh` | Credit a stale route as a hit (seed 0) |
 | `range-metrics-owner` | Omit attempted mutation RPCs from the Worker snapshot (seed 0) |
+| `range-http-retry` | Refresh on an application error named WrongRange (seed 0) |
+| `range-http-payload` | Lose the tagged int64 payload of the query error (seed 0) |
 | `range-http-owner` | Change an owner policy refusal into a credential refusal (seed 0) |
 | `range-http-scalar` | Coerce a non-scalar argument on a named HTTP query (seed 0) |
 | `range-http-tenant` | Drop the explicit logical name on a POST that conflicts with the verified claim (seed 0) |
@@ -452,9 +454,12 @@ directory load before counting one `range derived query`.
 Send both POST forms through the private HTTP adapter. Refuse a conflicting
 explicit name, an injected generation and a non-scalar routing argument.
 Require 403 when only the owner refuses. Read the populated tenant by
-claim and the empty tenant by argument. Count one `range HTTP query` only
-after checking both answers, two more cache hits, three owner deliveries
-including the refusal, no refresh or extra directory load and clean disks.
+claim and the empty tenant by argument. Read the populated row again
+with a handler that throws an application error named `WrongRange`.
+Require HTTP 400 with the app code, message, status and tagged int64 data.
+Count one `range HTTP query` only after checking both successful answers,
+two more cache hits, four owner deliveries including the policy refusal
+and app error, no refresh or extra directory load and clean disks.
 
 Use another cold router for a child whose locator differs from the
 parent token by one bit. Start with a miss, commit two edits across
