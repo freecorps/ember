@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { frozenRangeMarker, frozenRangePrior, verifyRangeHistory, verifyRangeRestart } from "../src/range-history.ts";
-import { rangeRetryKey } from "../src/range-retry.ts";
+import { rangeRetry, rangeRetryKey } from "../src/range-retry.ts";
 
 const pin = { shard: "org:a", generation: 2, activation: "00000000-0000-4000-8000-000000000001",
   sealer: "00000000-0000-4000-8000-000000000003",
@@ -69,4 +69,30 @@ it("binds even a miss to one activation, lookup tuple and initial token", () => 
   expect(check("fresh")).toBeNull();
   expect(verifyRangeHistory("fresh", route, request, null)).toBeNull();
   expect(verifyRangeHistory("fresh", route, request, "fresh")).toBe("fresh");
+});
+
+it("allows an invalid invocation only to replay an uncontested frozen hit", () => {
+  const error = '{"ok":false,"error":{"code":"ValidationError","message":"missing field"}}';
+  const other = { ...pin, activation: pin.epoch };
+  const answer = { ...key, marker, result: error };
+  const success = { ...answer, result: hit };
+  const replies = [null, "fresh", answer, { ...answer, result: null }, success,
+    { ...answer, token: 124 }, { ...answer, key: key.key + " " }, { ...answer, marker: frozenRangeMarker(other) }] as const;
+  let cases = 0;
+  for (const activation of [pin, "fresh"] as const) {
+    for (const reply of replies) {
+      const prior = verifyRangeHistory(activation, route, request, reply, "replayOnly");
+      const expected = activation === pin && (reply === answer || reply === success) ? reply : null;
+      expect(prior).toEqual(expected);
+      for (const stored of [null, { ...key, result: hit }]) {
+        // The receiver stops before the turn on uncertainty. Even a conflicting live
+        // row cannot make that refusal a replay or a permission to execute.
+        const decision = prior ? rangeRetry(key, stored, prior, () => { throw new Error("placement consulted"); })
+          : { kind: "refuse" };
+        expect(decision).toEqual(expected && !stored ? { kind: "replay", result: expected.result } : { kind: "refuse" });
+        cases++;
+      }
+    }
+  }
+  expect(cases).toBe(32);
 });

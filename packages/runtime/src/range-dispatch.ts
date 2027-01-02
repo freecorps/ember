@@ -1,9 +1,10 @@
 // Internal static dispatch after logical authorization. The deployment supplies
 // the frozen placement rule on each side. Never use an id hint for a mutation.
-import { frozenRangeMarker, rangeArguments, verifyRangeHistory, type FrozenRange, type FrozenReply, type RangeRoute } from "@freecorps/ember-server";
+import { frozenRangeMarker, mutationHome, rangeArguments, verifyRangeHistory, type FrozenRange, type FrozenReply, type RangeRoute } from "@freecorps/ember-server";
 import { directRangeMutation } from "./range-outcomes.ts";
 import type { RangeAnswer, RangeRouter } from "./ranges.ts";
 import type { DoSqlDriver } from "./sql-driver.ts";
+import { isPlainObject } from "./protocol.ts";
 import { parse } from "./wire.ts";
 
 export type RangeInvocation = Readonly<{
@@ -31,21 +32,26 @@ export function rangeDispatch(activation: "fresh" | FrozenRange, ...definition: 
       throw new Error("Invalid range invocation");
     const args = parse(request.args);
     const placement = locate(args, request);
-    if (!placement.ok || placement.token === null) throw new Error("Invalid range mutation arguments");
-    return { args, point: placement.point, token: placement.token };
+    if (placement.ok && placement.token !== null)
+      return { args, point: placement.point, token: placement.token, mode: "normal" } as const;
+    // A socket can have a stored rejection for a well-formed frame whose
+    // arguments failed validation. Never select an id from a partial match.
+    if (source === "fresh" || !isPlainObject(args)) throw new Error("Invalid range mutation arguments");
+    const token = mutationHome(request.shard, request.identity, request.clientId, request.mid);
+    return { args, point: null, token, mode: "replayOnly" } as const;
   };
 
   return {
     async dispatch(router: RangeRouter, input: RangeInvocation, send: Send, lookup?: Lookup): Promise<Answer> {
       // Snapshot before awaiting even a warm cache. Every field is a primitive.
       const request = Object.freeze({ ...input });
-      const { token } = decode(request);
+      const { token, mode } = decode(request);
       // A frozen set cannot gain a result. Keep this evidence through a map refresh.
       let history: "fresh" | FrozenReply = "fresh";
       if (source !== "fresh") {
         if (!lookup || source.shard !== request.shard || source.generation !== request.generation) return refuse;
         const reply = await lookup(source, token, request);
-        const verified = verifyRangeHistory(source, { shard: request.shard, generation: request.generation, token }, request, reply);
+        const verified = verifyRangeHistory(source, { shard: request.shard, generation: request.generation, token }, request, reply, mode);
         if (!verified || verified === "fresh") return refuse;
         history = Object.freeze(verified);
       }
@@ -61,8 +67,8 @@ export function rangeDispatch(activation: "fresh" | FrozenRange, ...definition: 
       // The receiver has its own decoded copy. A mismatch is final, never a reason to reroute.
       const request = { ...input }, route = { ...target };
       if (route.shard !== request.shard || route.generation !== request.generation) return refuse;
-      const { args, point, token } = decode(request);
-      const prior = verifyRangeHistory(source, { ...route, token }, request, history);
+      const { args, point, token, mode } = decode(request);
+      const prior = verifyRangeHistory(source, { ...route, token }, request, history, mode);
       if (!prior) return refuse;
       return directRangeMutation(db, name, route, { ...request, token }, prior, {
         local: () => turn.local(point),

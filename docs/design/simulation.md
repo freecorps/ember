@@ -139,6 +139,9 @@ A missing witness, worker failure or unconfirmed result fails the run.
 | `range-foreign-source` | Accept a reply from another physical object (seed 0) |
 | `range-skip-ring` | Miss an unspilled socket result (seed 0) |
 | `range-skip-flagged` | Skip a flagged socket failure still in the ring (seed 0) |
+| `range-route-invalid` | Forward invalid arguments on a frozen miss (seed 0) |
+| `range-run-invalid` | Permit placement of invalid arguments on a frozen miss at the owner (seed 0) |
+| `range-rejection-home` | Omit the encoded mid when locating a rejection (seed 0) |
 | `range-forward-foreign` | Forward a miss from another activation (seed 0) |
 | `range-accept-foreign` | Trust that miss at the owner (seed 0) |
 | `range-late-copy` | Read a caller's changed mid after waiting for a map (seed 0) |
@@ -372,6 +375,12 @@ one lookup, two map loads, two sends, the original bytes and an unchanged disk. 
 miss for a new mid and a different activation at the second receiver. Require
 a final refusal without placement, writes or another send.
 
+On the same seeds, add an undeclared field alongside a valid id. Compute the
+mutation home independently from the retry identity. A missing reply, verified
+miss or wrong marker, token or key must stop at either end. Replay an old
+validation error through one stale epoch with a single history lookup and two
+owner sends. Neither placement nor execution may run, and the disk stays clean.
+
 Every sixteenth seed also runs a mutation on a separate range engine and simulated disk
 (`range-sql.ts`). Seeds 0, 16 and 32 try `ctx.db.sql`, `ctx.sql.exec` and `ctx.sql.transaction`
 respectively. Each group of three probes repeats those operations in one of three settings. First the
@@ -380,7 +389,7 @@ item catches it on a random branch that a second attempt would skip. The last ca
 sibling item succeeds. The host checks the operation, `SplitSql` and zero committed rows directly on disk.
 This probe covers engine refusal independently of the public routing path.
 
-The seven dispatches and five point reads are counted separately from the application's history. They exercise the internal dispatch
+The dispatch probes and five point reads are counted separately from the application's history. They exercise the internal dispatch
 and admission path with synthetic metadata. They do not cover a production RPC, publication during a call,
 moving data, cross-range serializability or latency. The unchanged application suite with four forced ranges
 still depends on the public opt-in and its coordinators.

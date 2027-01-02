@@ -656,6 +656,63 @@ async function checkDispatch(world: World, rt: RangeRuntime, entries: RangeEntry
           disk.dirty || value() !== 2) throw new Error("wrong activated replay");
     }
     world.count("range activated replay");
+    await checkInvalidReplay(world, rt, entries, pin, hit.marker, original);
+  } finally {
+    disk.close();
+  }
+}
+
+// A valid id followed by an undeclared field cannot select a row. Deliver an
+// old socket error to the identity's home, even when its cached epoch is stale.
+async function checkInvalidReplay(world: World, rt: RangeRuntime, entries: RangeEntry[], pin: FrozenRange,
+  marker: string, original: Invocation) {
+  const mid = JSON.stringify("bad:" + world.seed);
+  const op = { ...original, mid, args: JSON.stringify({ ...JSON.parse(original.args), extra: true }) };
+  const token = stableHash(`5:org:a1:a3:tab${mid.length}:${mid}`) >>> 16;
+  const entry = entries.find(e => e.lo <= token && token < e.hi)!;
+  const current = { ...entry, epoch: entry.epoch + 1 };
+  const route = { shard: op.shard, generation: 1, version: 2, ...current, token };
+  const name = rt.rangeOwnerName(route);
+  const result = JSON.stringify({ ok: false, error: { code: "ValidationError", message: "extra field " + world.seed } });
+  const hit = { marker, key: JSON.stringify([op.shard, 1, "a", "tab", mid]), token, result };
+  const miss = { ...hit, result: null };
+  const worker = rt.patchActivation(pin), owner = rt.patchActivation({ ...pin });
+  const disk = new Disk();
+  try {
+    const db = new rt.DoSqlDriver({ sql: disk, transactionSync: disk.transactionSync.bind(disk) });
+    disk.exec("CREATE TABLE _ember_rt_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT");
+    disk.exec("INSERT INTO _ember_rt_meta VALUES ('range:binding', ?)", JSON.stringify({ ...route, state: "serving" }));
+    rt.stageRangeOutcomes(db, world.now);
+    disk.flush();
+    const unexpected = (): never => { throw new Error("invalid arguments reached placement or execution"); };
+    const receive = (ask: RangeRoute, request: Invocation, prior: FrozenReply | "fresh" | null) =>
+      owner.receive(db, name, ask, request, prior, { local: unexpected, apply: unexpected }, () => world.now);
+    let loads = 0, sends = 0, lookups = 0;
+    const router = new rt.RangeRouter(async () => ({ shard: op.shard, generation: 1, version: ++loads,
+      entries: loads === 1 ? entries : entries.map(e => e === entry ? current : e) }), () => world.now);
+    for (const prior of [miss, null, { ...hit, marker: marker + " " }, { ...hit, token: token ^ 1 }, { ...hit, key: hit.key + " " }]) {
+      const blocked = await worker.dispatch(router, op, async () => {
+        throw new Error("forwarded invalid invocation without a hit");
+      }, async () => prior);
+      if (!blocked.ok || blocked.value !== null || loads) throw new Error("routed unverified rejection");
+      const direct = receive(route, op, prior);
+      if (!direct.ok || direct.value !== null || disk.dirty) throw new Error("accepted unverified rejection");
+    }
+    const reply = await worker.dispatch(router, op, async (target, ask, request, proof) => {
+      sends++;
+      if (target !== name || ask.token !== token || request.args !== op.args || request.mid !== mid)
+        throw new Error("changed invalid invocation");
+      const response = receive(ask, request, proof);
+      if (sends === 1 && (response.ok || response.code !== "WrongRange")) throw new Error("replayed stale rejection");
+      return response;
+    }, async (_source, home) => {
+      lookups++;
+      if (home !== token) throw new Error("wrong rejection home");
+      return hit;
+    });
+    if (!reply.ok || reply.value !== result || loads !== 2 || sends !== 2 || lookups !== 1 || disk.dirty)
+      throw new Error("lost frozen rejection");
+    world.count("range invalid replay");
   } finally {
     disk.close();
   }
