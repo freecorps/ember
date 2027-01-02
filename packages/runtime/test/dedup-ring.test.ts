@@ -1,10 +1,15 @@
 // Mutation outcomes in the change-log ring (feature "ack"): a socket mutation's outcome rides in its commit's ring
 // row, so retries are deduped with no dedup row; the client's ack lets the shard forget it, and only outcomes never
 // acknowledged move to the dedup generation tables when their slot is reused (test worker: changeLogVersions = 5).
-import { evictDurableObject, runInDurableObject } from "cloudflare:test";
+import { rangeRetryKey, type RangePrior } from "@freecorps/ember-server";
+import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import type { ServerMessage } from "../src/protocol.ts";
-import type { Shard } from "../src/shard.ts";
+import { DEDUP_RETENTION_MS, type Shard } from "../src/shard.ts";
+import { directRangeMutation } from "../src/range-outcomes.ts";
+import { rangeOwnerName } from "../src/ranges.ts";
+import { DoSqlDriver } from "../src/sql-driver.ts";
+import { effect, fixture, route as binding } from "./range-retention.ts";
 import { api, connect, hello, is, shardStub, type Client } from "./helpers.ts";
 
 type Mres = Extract<ServerMessage, { t: "mres" }>;
@@ -378,5 +383,81 @@ describe("outcomes with no effect (nothing written, or an error)", () => {
     expect(after.longest).toBeLessThan(20 * 2_200 * 7 + 40_000);
     expect(after.waiting).toBe(16);
     c.close();
+  });
+});
+
+// A fixture enforces quiescence by sending no more traffic. No production
+// freeze, boot interlock or authenticated transport is installed here.
+it("replays pre-upgrade outcomes from the old ring and both generations on a static owner", async () => {
+  const shard = "chat:frozen-history", clientId = "phone";
+  const stub = shardStub(shard);
+  const client = await connect(shard);
+  await hello(client, clientId, undefined, ["ack"]);
+  const previous = await mutate(client, "1", "previous");
+  await commits(shard, RING);
+  type Source = {
+    rotateDedup(now: number): boolean;
+    dedupLookup(identity: string, client: string, mid: string): string | null;
+    driver: DoSqlDriver;
+  };
+  const source = (instance: Shard) => instance as unknown as Source;
+  expect(await runInDurableObject(stub, (i: Shard) =>
+    source(i).rotateDedup(Date.now() + DEDUP_RETENTION_MS + 1))).toBe(true);
+  const current = await mutate(client, "2", "current");
+  await commits(shard, RING);
+  const ring = await mutate(client, "3", "ring");
+  client.close();
+  await evictDurableObject(stub);
+  await stub.warm(shard);
+
+  const route = { ...binding, shard };
+  const who = (mid: string) => ({ identity: "anon", clientId, mid: JSON.stringify(mid), token: route.token });
+  const history = await runInDurableObject(stub, (i: Shard) => {
+    const old = source(i), db = old.driver;
+    const before = [db.rowsWritten, db.guardRows.rowsWritten];
+    expect(db.exec("SELECT mid FROM _ember_dedup_1").rows).toEqual([{ mid: who("1").mid }]);
+    expect(db.exec("SELECT mid FROM _ember_dedup_2").rows).toEqual([{ mid: who("2").mid }]);
+    const entries = db.exec("SELECT dedup FROM _ember_changes WHERE dedup IS NOT NULL").rows;
+    expect(entries).toHaveLength(1);
+    expect(JSON.parse(String(entries[0]!.dedup))).toEqual([["anon", clientId, who("3").mid, expect.any(String)]]);
+    const read = (mid: string) => old.dedupLookup("anon", clientId, mid);
+    expect(read("1")).toBeNull(); // Numeric mid 1 differs from string mid "1".
+    expect(old.dedupLookup("anon", "other", who("1").mid)).toBeNull();
+    expect(old.dedupLookup("other", clientId, who("3").mid)).toBeNull();
+    const result = ["1", "2", "3", "4"].map(mid => read(who(mid).mid));
+    expect([db.rowsWritten, db.guardRows.rowsWritten]).toEqual(before);
+    return result;
+  });
+
+  const name = rangeOwnerName(route);
+  const target = env.NO_SYNC_BOX.get(env.NO_SYNC_BOX.idFromName(name));
+  await runInDurableObject(target, (_i, state) => {
+    const db = new DoSqlDriver(state.storage);
+    fixture(db, route);
+    const unexpected = (): never => { throw new Error("Unexpected placement check or effect"); };
+    const turn = (mid: string, prior: RangePrior, execute = false) =>
+      directRangeMutation(db, state.id.name, route, who(mid), prior,
+        execute ? { local: () => true, apply: () => effect(db) } : { local: unexpected, apply: unexpected }, () => 0);
+    const writes = () => [db.rowsWritten, db.guardRows.rowsWritten];
+    const before = writes();
+    for (const [i, answer] of [previous, current, ring].entries()) {
+      const mid = String(i + 1), result = history[i];
+      if (!answer.ok || !result) throw new Error("Missing pre-upgrade success");
+      expect({ t: "mres", mid, ...JSON.parse(result) }).toEqual(answer);
+      const prior = { ...rangeRetryKey(route, who(mid)), result };
+      expect(turn(mid, prior)).toEqual({ ok: true, value: result });
+      expect(turn("4", prior)).toEqual({ ok: true, value: null });
+    }
+    expect(turn("4", null)).toEqual({ ok: true, value: null });
+    expect(writes()).toEqual(before);
+    const result = history[3];
+    if (result !== null) throw new Error("Expected a verified legacy miss");
+    const miss = { ...rangeRetryKey(route, who("4")), result };
+    const first = turn("4", miss, true);
+    expect(first).toEqual({ ok: true, value: '{"version":1}' });
+    const committed = writes();
+    expect(turn("4", miss)).toEqual(first);
+    expect(writes()).toEqual(committed);
+    expect(db.exec("SELECT n FROM effects").rows).toEqual([{ n: 1 }]);
   });
 });
