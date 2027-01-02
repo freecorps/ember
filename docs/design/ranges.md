@@ -983,11 +983,30 @@ shape, including metadata or a new function. Restore the previous definitions
 and retry with the original request. Never rewrite a mismatched binding or
 infer a missing digest from the current deployment. Earlier unpinned test
 owners cannot reopen. No ordinary data uses this binding. This digest can
-detect a change but cannot reconstruct the old definitions. A deployment
-preflight, retention of earlier rules for upgrades and any migration remain
-open. The [workerd case](../../packages/runtime/test/range-provision.test.ts)
+detect a change but cannot reconstruct the old definitions. The [workerd case](../../packages/runtime/test/range-provision.test.ts)
 reverses child and parent ids, checks the changed token and verifies replay
 after rolling back the definitions.
+
+#### Checking a candidate installation
+
+Before directing traffic to a new private `single-v1` build, check each
+role locally against one trusted publication. The [candidate](../../packages/runtime/src/range-rpc.ts)
+uses the same immutable placement plan as its handlers. Both checks verify
+the physical id, optional name and transaction guard just as on boot. A
+directory check requires the original published journal, header and sole
+entry. In one read transaction the [owner check](../../packages/runtime/src/range-owner.ts)
+requires the serving copy and placement digest, reopens the original
+layout without repairs and inspects both generations of retained results
+on the owner clock. It never rotates a table or invokes an application
+handler. The workerd tests inspect SQL writes on success and refusal.
+
+A failed check stops rollout. Correct the candidate definitions or recover
+the original store before checking again. Do not restamp storage. A pass
+only describes one role at the time of inspection. It cannot certify the
+contents of individual rows, cover other objects or replace later admission.
+This is a local diagnostic. There is no peer method, CLI deployment gate,
+fleet inventory or permission to activate a tenant. Earlier definitions
+and a migration plan are still needed for incompatible upgrades.
 
 ### Frozen history during an upgrade pause
 

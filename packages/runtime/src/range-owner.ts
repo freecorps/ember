@@ -84,6 +84,19 @@ export function checkPublishedOwner(db: DoSqlDriver, pin: CreationJournal, place
   if (placement !== null && local.placement !== placement) throw new Error("Wrong published mutation placement");
 }
 
+/** Read the original serving copy as a candidate deployment would. No stage,
+ * activation, result rotation or migration is allowed during this check. */
+export function preflightRangeOwner(db: DoSqlDriver, name: string, pin: CreationJournal,
+  plan: ReturnType<typeof rangeMutationPlan>, now: number) {
+  if (name !== rangeOwnerName({ shard: pin.shard, generation: 1, owner: 1 }) ||
+      pin.schema !== plan.config.schema.manifest.version) throw new Error("Wrong initial owner or schema");
+  db.transaction(() => {
+    checkPublishedOwner(db, pin, plan.placement);
+    prepareRootStorage(db, plan.config.schema, pin.shard, "open");
+    inspectRangeOutcomes(db, now);
+  });
+}
+
 /** Repeated stage returns the original copy even after activation. Only a matching
  * activation changes admission. A lost owner cannot be activated by an old reply. */
 export function initialOwnerTurn(db: DoSqlDriver, name: string | undefined, app: Parameters<typeof rangeMutationPlan>[0],
