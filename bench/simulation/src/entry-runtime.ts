@@ -1,7 +1,7 @@
 // What an isolate of the runtime holds (build.ts makes one file of it).
 import { DirBucket } from "../../../packages/runtime/src/directory.ts";
 import { readCatalogPreparation, prepareCatalog, enableCatalog, catalogPermit } from "../../../packages/runtime/src/range-enrollment.ts";
-import { verifyRangeRestart, type CreationJournal, type FrozenRange, resumeCatalogIssue, advanceCatalogIssue, catalogIssueTarget, catalogClaim, catalogIdentity, readCatalogRecords, ordinaryCatalogWrite } from "@freecorps/ember-server";
+import { defineApp, verifyRangeRestart, type CreationJournal, type FrozenRange, resumeCatalogIssue, advanceCatalogIssue, catalogIssueTarget, catalogClaim, catalogIdentity, readCatalogRecords, ordinaryCatalogWrite } from "@freecorps/ember-server";
 import { createEmberWorker } from "@freecorps/ember-runtime";
 import { confirmSealedRange, sealRangeTurn, readSealedRange } from "../../../packages/runtime/src/range-history.ts";
 import { inspectRangeDeployment, rangeBoot } from "../../../packages/runtime/src/range-object.ts";
@@ -49,7 +49,8 @@ const fixedAuth: Parameters<typeof fixedRangeRpc>[4] = {
   verifier: { async verify(subject) { return { subject }; } }, async admit() { return true; },
 };
 const groupRpc = (map: Parameters<typeof fixedRangeRpc>[1], now: () => number) =>
-  fixedRangeRpc(groupApp, map, "fixed-sim", { queries: ["items:parent"], mutations: ["items:attach", "items:touch"] },
+  fixedRangeRpc({ ...groupApp, app: defineApp({ origins: ["https://page.test"] }) }, map, "fixed-sim",
+    { queries: ["items:parent", "items:count"], mutations: ["items:attach", "items:touch"] },
     fixedAuth, now, "groups");
 const fixedRpc = (map: Parameters<typeof fixedRangeRpc>[1], now: () => number) =>
   fixedRangeRpc({ schema: ownerSchema, functions: { "roots:get": getRoot, "roots:increment": increment } },

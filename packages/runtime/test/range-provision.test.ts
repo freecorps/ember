@@ -639,7 +639,7 @@ async function rpcCalls(pin: CreationJournal) {
   // from its new parent. Require the stored parent id in the error.
   for (const [fn, fields] of [["replies:locked", { id: reply }], ["notes:reply", { note: next, id: reply }]] as const) {
     const beforeError = cold.metrics().query;
-    const response = await cold.fetchQuery(new Request("https://app.test/api/query", {
+    const response = await cold.fetch(new Request("https://app.test/api/query", {
       method: "POST", headers: { authorization: "Bearer " + current }, body: JSON.stringify({ fn, args: fields }),
     }), { SHARD: env.SHARD }, createExecutionContext());
     expect(response.status, fn).toBe(400);
@@ -764,7 +764,7 @@ async function rpcCalls(pin: CreationJournal) {
   const argsById = { id: next };
   const envelope = { fn: read.fn, args: argsById };
   const requestQuery = (body: unknown, path = endpoint, token = current, ip = allowedIp) =>
-    guarded.fetchQuery(new Request("https://app.test" + path, { method: "POST",
+    guarded.fetch(new Request("https://app.test" + path, { method: "POST",
       headers: { "cf-connecting-ip": ip, ...(token && { authorization: "Bearer " + token }) },
       body: JSON.stringify(body) }), { SHARD: env.SHARD, region: "west" }, createExecutionContext());
   const rejected = async (res: Promise<Response> | Response, status: number, code: string) => {
@@ -780,7 +780,7 @@ async function rpcCalls(pin: CreationJournal) {
     }
   };
   const prior = guarded.metrics();
-  const raw = (suffix: string, body?: string) => guarded.fetchQuery(new Request("https://app.test" + endpoint + suffix, {
+  const raw = (suffix: string, body?: string) => guarded.fetch(new Request("https://app.test" + endpoint + suffix, {
     method: body === undefined ? "GET" : "POST", headers: { authorization: "Bearer " + current, "x-ember-shard": shard },
     ...(body !== undefined && { body }),
   }), { SHARD: env.SHARD }, createExecutionContext());
@@ -798,7 +798,8 @@ async function rpcCalls(pin: CreationJournal) {
   await rejected(requestQuery({ ...envelope, shard: "org:other" }), 400, "WrongShard");
   await rejected(requestQuery({ ...envelope, shard: "org:other" }, endpoint, "org:reader:other"), 400, "bad_shard");
   await rejected(requestQuery(envelope, endpoint + "/batch"), 404, "not_found");
-  await rejected(requestQuery(envelope, "/api/mutation"), 404, "not_found");
+  await rejected(requestQuery(envelope, "/api/action"), 404, "not_found");
+  await rejected(requestQuery(envelope, "/api/mutation"), 400, "bad_request");
   await rejected(requestQuery("x".repeat(1 << 20)), 413, "too_large");
   await rejected(requestQuery(envelope, endpoint, ""), 401, "unauthenticated");
   await rejected(requestQuery(envelope, endpoint, "denied"), 401, "unauthenticated");
@@ -889,7 +890,7 @@ async function rpcCalls(pin: CreationJournal) {
 
   const write = { fn: edit.fn, args: argsById, shard };
   const postWrite = (body: object, token = current, ip = allowedIp) =>
-    guarded.fetchMutation(new Request("https://app.test/api/mutation", { method: "POST",
+    guarded.fetch(new Request("https://app.test/api/mutation", { method: "POST",
       headers: { "cf-connecting-ip": ip, authorization: "Bearer " + token },
       body: JSON.stringify(body) }), { SHARD: env.SHARD, region: "west" }, createExecutionContext());
   const beforePost = [loads, calls];

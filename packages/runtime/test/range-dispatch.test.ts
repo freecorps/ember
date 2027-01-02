@@ -95,6 +95,70 @@ it("keeps a private activation and refuses lost or substituted history before ro
   })).toEqual(no);
 });
 
+it("handles origin preflight before authentication and keeps unsupported routes private", async () => {
+  const { app, map, now } = restartApp();
+  const origin = "https://page.test", other = "https://other.test";
+  let checks = 0;
+  const setup = (listed: boolean) => fixedRangeRpc({ ...app, ...(listed && { app: defineApp({ origins: [origin] }) }) },
+    map, "v1", { queries: ["messages:get"], mutations: ["messages:edit"] }, {
+      verifier: { async verify(token) {
+        checks++;
+        if (token === "down") throw new Error("verifier offline");
+        return null;
+      } },
+      async admit() { throw new Error("unexpected admission"); },
+    }, now).worker(() => { throw new Error("unexpected lookup"); });
+  const worker = setup(true);
+  const send = (path: string, page = origin, method = "OPTIONS", target = worker) =>
+    target.fetch(new Request("https://app.test" + path, {
+      method, headers: method === "OPTIONS"
+        ? { origin: page, "access-control-request-method": "POST", "access-control-request-headers": "authorization,content-type" }
+        : { origin: page, authorization: "Bearer refused" },
+      ...(method === "POST" && { body: stringify({ fn: "messages:get" }) }),
+    }), { SHARD: env.SHARD }, createExecutionContext());
+  for (const path of ["/api/query", "/api/query/batch", "/api/mutation/messages%3Aedit"]) {
+    const preflight = await send(path);
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers.get("access-control-allow-origin")).toBe(origin);
+    expect(preflight.headers.get("access-control-allow-headers")).toContain("authorization");
+    expect(preflight.headers.has("access-control-allow-credentials")).toBe(false);
+    const unlisted = await send(path, other);
+    expect(unlisted.status).toBe(204);
+    expect(unlisted.headers.get("vary")).toBe("Origin");
+    expect(unlisted.headers.has("access-control-allow-origin")).toBe(false);
+  }
+  for (const path of ["/api/action", "/api/_ember/info", "/api/queryx", "/api/mutation/", "/api/auth/session"]) {
+    const missing = await send(path);
+    expect(missing.status).toBe(404);
+    expect(missing.headers.has("access-control-allow-origin")).toBe(false);
+  }
+  const off = await send("/api/query", origin, "OPTIONS", setup(false));
+  expect(off.status).toBe(405);
+  expect(off.headers.has("vary")).toBe(false);
+  const batch = await send("/api/query/batch", origin, "POST");
+  expect(batch.status).toBe(404);
+  expect(batch.headers.get("access-control-allow-origin")).toBe(origin);
+  expect(checks).toBe(0);
+  for (const page of [origin, other]) {
+    const refused = await send("/api/query", page, "POST");
+    expect(refused.status).toBe(401);
+    expect(refused.headers.get("access-control-allow-origin")).toBe(page === origin ? page : null);
+    expect(refused.headers.get("vary")).toBe("Origin");
+    expect(refused.headers.has("access-control-allow-credentials")).toBe(false);
+  }
+  expect(checks).toBe(2);
+  const unavailable = await worker.fetch(new Request("https://app.test/api/mutation/messages%3Aedit", {
+    method: "POST", headers: { origin, authorization: "Bearer down", "x-ember-shard": map.shard }, body: "{}",
+  }), { SHARD: env.SHARD }, createExecutionContext());
+  expect(unavailable.status).toBe(503);
+  expect(unavailable.headers.get("access-control-allow-origin")).toBe(origin);
+  expect(unavailable.headers.get("access-control-expose-headers")).toBe("retry-after");
+  expect(unavailable.headers.get("retry-after")).toBe("1");
+  expect(unavailable.headers.get("cache-control")).toBe("no-store");
+  expect(checks).toBe(3);
+  expect(worker.metrics()).toMatchObject({ query: { calls: 0 }, mutation: { calls: 0 } });
+});
+
 it("runs the app's message mutations through a directory and four bound owners, including replay after deletion", async () => {
   const { deployment, app, map, channel, time, now } = restartApp();
   const { shard, generation, entries, version } = map;
@@ -159,7 +223,7 @@ it("runs the app's message mutations through a directory and four bound owners, 
     expect(await client.mutation({ ...call, fn: "messages:edit", mid: "edit" + mid, args: stringify({ id, body }) }, actor))
       .toEqual({ ok: true, value: "null" });
     expect(await read()).toEqual({ ok: true, value: stringify(body) });
-    const postQuery = () => http.fetchQuery(new Request("https://app.test/api/query", {
+    const postQuery = () => http.fetch(new Request("https://app.test/api/query", {
       method: "POST", headers: { authorization: "Bearer " + actor },
       body: stringify({ shard, fn: query.fn, args: { id } }),
     }), { SHARD: env.SHARD }, createExecutionContext());
@@ -169,7 +233,7 @@ it("runs the app's message mutations through a directory and four bound owners, 
       state.storage.sql.exec("SELECT _id, _token, channel, body, author FROM messages").toArray());
     expect(await rows()).toEqual([{ _id: id, _token: groupToken(id), channel, body, author: actor }]);
     const edited = body + " over HTTP";
-    const response = await http.fetchMutation(new Request("https://app.test/api/mutation/messages%3Aedit", {
+    const response = await http.fetch(new Request("https://app.test/api/mutation/messages%3Aedit", {
       method: "POST", headers: { authorization: "Bearer " + actor, "x-ember-shard": shard },
       body: stringify({ id, body: edited }),
     }), { SHARD: env.SHARD }, createExecutionContext());
@@ -414,7 +478,7 @@ it("routes fixed groups by the child's original locator and checks placement onl
   });
   expect(await read(id)).toEqual({ ok: true, value: stringify(ids[0]) });
   expect(path.splice(0)).toEqual([name, name]);
-  const refusedPost = await client.fetchMutation(new Request("https://app.test/api/mutation", {
+  const refusedPost = await client.fetch(new Request("https://app.test/api/mutation", {
     method: "POST", headers: { authorization: "Bearer " + actor },
     body: stringify({ fn: "replies:attach", shard, args: { id, note: ids[1] } }),
   }), { SHARD: env.SHARD }, createExecutionContext());
