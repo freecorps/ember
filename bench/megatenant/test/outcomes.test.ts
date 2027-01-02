@@ -21,6 +21,7 @@ it("checks both retained weeks and retries an expired mid in real DO SQLite", as
     expect(result.replay).toMatchObject({ calls: 602, written: 0, guardWrites: 0 });
     expect(result.rotate.calls).toBe(1);
     if (path === "range") {
+      expect(result.replay.statements).toBe(3 * 602);
       expect(result.inspect).toMatchObject({ calls: 602, statements: 602, written: 0 });
       expect(result.idle?.calls).toBe(1);
     } else expect(result.idle).toBeNull();

@@ -2,10 +2,21 @@ import { build } from "esbuild";
 import { convertV4MiniflareOptions, Miniflare } from "miniflare";
 import { checkStats, verify, type Audit, type Config, type Phase, type Stats } from "./outcomes/check.ts";
 
-export async function outcomeBundle() {
+export async function outcomeBundle(pinnedLookup?: string) {
+  let replaced = 0;
   const result = await build({ absWorkingDir: import.meta.dirname, entryPoints: ["outcomes/worker.ts"],
+    plugins: pinnedLookup === undefined ? [] : [{
+      name: "pinned-lookup",
+      setup(plugin) {
+        plugin.onLoad({ filter: /\/packages\/runtime\/src\/range-outcomes\.ts$/ }, () => {
+          replaced++;
+          return { contents: pinnedLookup, loader: "ts" };
+        });
+      },
+    }],
     bundle: true, write: false, format: "esm", target: "es2022", minify: true, platform: "neutral",
     conditions: ["@freecorps/ember-source", "workerd", "worker"], external: ["cloudflare:*", "node:*"] });
+  if (pinnedLookup !== undefined && replaced !== 1) throw new Error("Missing or repeated lookup substitution");
   return result.outputFiles[0]!.text;
 }
 

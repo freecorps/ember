@@ -200,6 +200,24 @@ it.each(["missing", "extra", "schema", "duplicate"] as const)("refuses %s storag
   }, target);
 });
 
+it("reads both live generations in one statement even when the hit is in the older table", async () => {
+  const at = { ...route, shard: route.shard + ":lookup" };
+  const target = rangeOwnerName(at);
+  await turn(db => {
+    fixture(db, at);
+    const call = (mid: string, now: number) => direct(db, target, at, mid, now, () => effect(db));
+    const first = call("1", 0);
+    const second = call("2", week);
+    const writes = db.rowsWritten;
+    const reads = db.counters.select[0];
+    expect(call("1", week)).toEqual(first);
+    expect(call("2", week)).toEqual(second);
+    // Per delivery, read the binding, the exact schema and both results.
+    expect(db.counters.select[0] - reads).toBe(6);
+    expect(db.rowsWritten).toBe(writes);
+  }, target);
+});
+
 it("refuses an unexpected trigger that could suppress the result after an effect", async () => {
   const at = { ...route, shard: route.shard + ":trigger" };
   const target = rangeOwnerName(at);
