@@ -501,6 +501,27 @@ mixed phase combines reads and writes and cannot isolate patch cost. Keep cost p
 open before public activation. This adds no coverage of live movement, multi-tenant
 cache pressure or the public transport.
 
+#### Registered query and retained patch on the same cache
+
+A separate [correctness test](../bench/megatenant/test/points.test.ts) routes the registered
+query from its tagged arguments through the [one-shot dispatcher](design/ranges.md#one-shot-native-root-queries).
+The earlier timing trials above supply the read token in the fixture. Their times do not cover
+the new query path, which checks the storage layout on every admitted read.
+
+On 2027-01-02 one local Miniflare run (seed 225000, four fixed ranges) served **4,093 of 4,096**
+initial operations with one owner RPC and no directory call (99.93%). The first query loaded
+the map. Halfway through, the fixture advanced one owner's epoch immediately before a query
+and again before the patch of the same document. The query used epochs 1 and 2, then the
+patch used 2 and 3, with matching map versions. Each stale call got one refusal, one directory
+read and one successful retry. All 2,048 patch replays needed one owner call each.
+
+The Worker and recipients agreed on 6,146 owner calls and three directory reads. Setup, four
+control calls and final audits are separate. The test checked 2,048 query handler executions,
+all original and replayed answers, zero application and guard writes on queries, refusals and
+replay, and all 1,024 final rows. Run `cd bench/megatenant && bunx vitest run test/points.test.ts`.
+The fixture supplies one verified user. Public transport, real authentication, competing tenants,
+live moves and performance parity remain open.
+
 ### Direct mutation results on a static owner (#225, local)
 
 The [internal adapter](design/ranges.md#direct-outcome-retention-experiment) missed parity

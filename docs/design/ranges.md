@@ -631,8 +631,10 @@ Stop on generation change.
 Inside that guarded turn reopen the matching interval with a read-only driver. Run the
 application query, including its shard check, even when the document is absent. Its handler
 can return an application-specific answer. A nonlocal read still aborts the query. The
-four-owner workerd fixture counts callback sends and database writes. The per-call cost of
-verifying the layout is unmeasured. Public transport, subscriptions and movement remain open.
+four-owner workerd fixture counts callback sends and database writes. A separate
+[local RPC test](../PERFORMANCE.md#registered-query-and-retained-patch-on-the-same-cache)
+shares one router with retained patches across two successive epoch changes. The per-call
+cost of verifying the layout is unmeasured. Public transport, subscriptions and movement remain open.
 
 ### Keeping a mutation on its first route
 

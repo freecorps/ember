@@ -1,12 +1,13 @@
 // Local fixture only. No public routes, deployment bindings or singleton namespaces.
 import { DurableObject } from "cloudflare:workers";
-import { createEngine, defineSchema, defineShard, defineTable, makeIdMicros, mutationGeneric, queryGeneric,
+import { createEngine, defineSchema, defineShard, defineTable, fromAuth, makeIdMicros, mutationGeneric, queryGeneric,
   seededRandom, v, type Engine, type GenericId, type RangeEntry, type RangeRoute } from "@freecorps/ember-server";
 import { groupToken } from "../../../packages/server/src/groups.ts";
 import { rootRangeEngine } from "../../../packages/server/src/range-storage.ts";
 import { RangeRouter, rangeDirectoryName, rangeOwnerName, readRangeMap, runOnRange } from "../../../packages/runtime/src/ranges.ts";
 import { DoSqlDriver } from "../../../packages/runtime/src/sql-driver.ts";
 import { rangeDispatch, type RangeInvocation } from "../../../packages/runtime/src/range-dispatch.ts";
+import { rangeRootQuery, type RangeQueryRequest } from "../../../packages/runtime/src/range-query.ts";
 import { stageRangeOutcomes } from "../../../packages/runtime/src/range-outcomes.ts";
 import { parse, stringify } from "../../../packages/runtime/src/wire.ts";
 import { OrdinaryOutcomes } from "../outcomes/ordinary.ts";
@@ -26,6 +27,22 @@ const patch = mutationGeneric({ args: { id: v.id("notes") }, handler: ({ db }, {
   return { _id: id, n };
 } });
 
+// The fixture supplies the verified user separately on each side of the RPC.
+const reader = () => ({ subject: "user", claims: { org: "a" } });
+const readName = "notes:read";
+function queryDispatcher(onRun: () => void) {
+  const read = queryGeneric({
+    shard: { org: fromAuth("org") }, args: { id: v.id("notes") },
+    handler: (ctx, { id }) => {
+      onRun();
+      const row = ctx.db.get(id)!;
+      return { id: row._id, n: row.n, at: ctx.now, user: ctx.auth.getUserIdentity()?.subject };
+    },
+  });
+  return rangeRootQuery({ schema, functions: { notes: { read } } }, readName);
+}
+const querySender = queryDispatcher(() => { throw new Error("Ran query on Worker"); });
+
 const fn = "notes:patch";
 const sender = rangeDispatch("fresh", schema, fn, patch.args);
 const receiver = rangeDispatch("fresh", schema, fn, patch.args);
@@ -35,6 +52,11 @@ export class PointOwner extends DurableObject<Env> {
   private engine?: Engine;
   private ordinary = new OrdinaryOutcomes(this.driver);
   private received = counts();
+  private dispatchedGets = 0;
+  private queryReceiver = queryDispatcher(() => {
+    this.received.gets++;
+    this.dispatchedGets++;
+  });
   private reads = 0;
   private published = false;
 
@@ -90,6 +112,15 @@ export class PointOwner extends DurableObject<Env> {
     if (!result.ok) this.received.refused++;
     return result;
   }
+  query(route: RangeRoute, request: RangeQueryRequest) {
+    const db = this.driver;
+    const writes = db.rowsWritten, guard = db.guardRows.rowsWritten, before = this.dispatchedGets;
+    const answer = this.queryReceiver.receive(db, this.ctx.id.name, route, request, reader());
+    checkReadOnly(db.rowsWritten - writes, db.guardRows.rowsWritten - guard);
+    if (this.dispatchedGets - before !== Number(answer.ok)) throw new Error("Unexpected query execution count");
+    if (!answer.ok) this.received.refused++;
+    return answer;
+  }
   mutate(route: RangeRoute | null, request: RangeInvocation) {
     const engine = this.engine, db = this.driver;
     if (!engine) throw new Error("Owner restarted");
@@ -117,7 +148,7 @@ export class PointOwner extends DurableObject<Env> {
       if (row._id !== id) throw new Error("Wrong document");
       return Number(row.n);
     });
-    return { received: this.received, values };
+    return { received: this.received, dispatchedGets: this.dispatchedGets, values };
   }
   directoryReads() {
     if (!this.published) throw new Error("Directory restarted");
@@ -125,7 +156,10 @@ export class PointOwner extends DurableObject<Env> {
   }
 }
 
-function workload(env: Env, { seed, operations, ranges, retained = false }: Config) {
+function workload(env: Env, { seed, operations, ranges, retained = false, dispatchQueries = false }: Config) {
+  if (dispatchQueries && (!ranges || !retained)) throw new Error("Dispatched queries require retained range patches");
+  const changes = !ranges ? 0 : dispatchQueries ? 2 : 1;
+  let version = 1, controlRPCs = 0;
   const random = seededRandom(seed);
   const ids = Array.from({ length: 1024 }, (_, i) => makeIdMicros("note", now() * 1000 - i, random) as Id);
   const expected = new Map(ids.map(id => [id as string, 0]));
@@ -148,6 +182,32 @@ function workload(env: Env, { seed, operations, ranges, retained = false }: Conf
     return stub(name).directory();
   }, Date.now);
 
+  // Both epoch changes keep the same owner. The patch must start on the
+  // query's refreshed map, even though epoch 1 would also get a refusal.
+  function checkRefresh(index: number, route: RangeRoute, accepted: boolean) {
+    const step = index - operations / 2;
+    if (step !== 0 && step !== 1) return;
+    const expected = 1 + step + Number(accepted);
+    if (route.epoch !== expected || route.version !== expected)
+      throw new Error(`Unexpected map or epoch at ${index}, expected ${expected}`);
+  }
+
+  async function dispatchedGet(index: number, id: Id, n: number) {
+    const owner = owners[bucket(id)]!;
+    const request = { shard, generation, fn: readName, args: stringify({ id }), time: now() + index };
+    const result = await querySender.dispatch(router, request, reader(), async (name, route, input) => {
+      if (route.token !== groupToken(id) || input.args !== request.args) throw new Error("Changed query");
+      path.push(name);
+      const answer = await stub(name).query(route, input);
+      checkRefresh(index, route, answer.ok);
+      if (!answer.ok) owner.sent.refused++;
+      else owner.sent.gets++;
+      return answer;
+    });
+    if (!result.ok || result.value !== stringify({ id, n, at: request.time, user: "user" }))
+      throw new Error(`Wrong query response at ${index}`);
+  }
+
   async function retainedPatch(index: number, id: Id, n: number, replay: boolean) {
     const owner = owners[bucket(id)]!;
     const request = { shard, generation, fn, args: stringify({ id }), identity: "user", clientId: "tab",
@@ -157,6 +217,7 @@ function workload(env: Env, { seed, operations, ranges, retained = false }: Conf
         throw new Error("Changed patch");
       path.push(name);
       const answer = await stub(name).mutate(route, input);
+      if (dispatchQueries && route && !replay) checkRefresh(index, route, answer.ok);
       if (!answer.ok) owner.sent.refused++;
       else if (replay) owner.sent.replays++;
       else owner.sent.patches++;
@@ -181,15 +242,19 @@ function workload(env: Env, { seed, operations, ranges, retained = false }: Conf
         const id = ids[Math.floor(completed / 2) % ids.length]!;
         const write = completed % 2 === 1;
         const i = bucket(id), owner = owners[i]!;
-        const stale = !!ranges && completed === operations / 2 + 1;
+        const stale = !!ranges && (completed === operations / 2 + 1 || (dispatchQueries && completed === operations / 2));
         if (stale) {
-          entries[i] = { ...entries[i]!, epoch: 2 };
+          const entry = entries[i]!;
+          entries[i] = { ...entry, epoch: entry.epoch + 1 };
           await stub(owner.name).bind(entries[i]!);
-          await stub(directory).publish(entries, 2);
+          controlRPCs++;
+          await stub(directory).publish(entries, ++version);
+          controlRPCs++;
         }
         path.length = 0;
         const n = expected.get(id)! + Number(write);
-        if (write && retained) await retainedPatch(completed, id, n, false);
+        if (!write && dispatchQueries) await dispatchedGet(completed, id, n);
+        else if (write && retained) await retainedPatch(completed, id, n, false);
         else {
           const request = JSON.stringify({ id, write, index: completed });
           const send = async (name: string, route: RangeRoute | null, input: string) => {
@@ -228,9 +293,12 @@ function workload(env: Env, { seed, operations, ranges, retained = false }: Conf
     },
     async finish() {
       const received = counts();
+      let dispatchedGets = 0;
       for (const { name, ids, sent } of owners) {
         const audit = await stub(name).audit(ids);
         reconcile(sent, audit.received, ids, audit.values, expected);
+        if (audit.dispatchedGets !== (dispatchQueries ? sent.gets : 0)) throw new Error("Query dispatcher bypassed");
+        dispatchedGets += audit.dispatchedGets;
         received.gets += audit.received.gets;
         received.patches += audit.received.patches;
         received.refused += audit.received.refused;
@@ -238,12 +306,13 @@ function workload(env: Env, { seed, operations, ranges, retained = false }: Conf
       }
       const directoryRPCs = ranges ? await stub(directory).directoryReads() : 0;
       if (completed !== operations || received.gets !== operations / 2 || received.patches !== operations / 2 ||
-          received.refused !== Number(!!ranges) || directoryRPCs !== reads || reads !== (ranges ? 2 : 0) ||
+          controlRPCs !== 2 * changes || received.refused !== changes || directoryRPCs !== reads || reads !== (ranges ? changes + 1 : 0) ||
           replayed !== (retained ? operations / 2 : 0) || received.replays !== replayed ||
           direct !== operations - reads || direct < operations * 0.99) throw new Error("Invalid point RPC counts");
       const { replays, ...first } = received;
-      return { completed, ...first, ...(retained && { replays }), ownerRPCs: completed + received.refused + replays, directoryRPCs, direct,
-        verified: expected.size, setupRPCs: owners.length + Number(!!ranges), controlRPCs: ranges ? 2 : 0,
+      return { completed, ...first, ...(retained && { replays }), ...(dispatchQueries && { dispatchedGets }),
+        ownerRPCs: received.gets + received.patches + received.refused + replays, directoryRPCs, direct,
+        verified: expected.size, setupRPCs: owners.length + Number(!!ranges), controlRPCs,
         verificationRPCs: owners.length + Number(!!ranges) };
     },
   };

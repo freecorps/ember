@@ -3,7 +3,7 @@ import { convertV4MiniflareOptions, Miniflare } from "miniflare";
 import type { Config, Counts } from "./points/check.ts";
 
 type Result = Omit<Counts, "replays"> & {
-  replays?: number;
+  replays?: number; dispatchedGets?: number;
   completed: number; ownerRPCs: number; directoryRPCs: number; direct: number; verified: number;
   setupRPCs: number; controlRPCs: number; verificationRPCs: number;
 };
