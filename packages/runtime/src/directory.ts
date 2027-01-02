@@ -10,6 +10,10 @@
 // refusal of catalog §4.1 (W13): a caller that cannot recover maps it to `Unavailable` with `reason: "protocol"`.
 
 import { bucketOf, compareCodePoints, DIR_MAX_BUCKETS, DIR_PROTOCOL, DocSetHash, isDirBuckets, isDirIncarnation, negotiateDirProtocol, parseDirGen, parseDirLayout, REPLICATED_SOURCE, sameDirLayout, wellFormed, type DirGen, type DirLayout, type DirLayoutRecord } from "@freecorps/ember-server";
+import { catalogClaim, creationJournal, type CatalogScope, type CreationAck, type CreationJournal, type LegacyProbe } from "@freecorps/ember-server";
+import { canonicalId, DIR_MARKER } from "./directory-identity.ts";
+import { catalogRecords, insertCatalogCopies } from "./range-catalog.ts";
+import { catalogPermit } from "./range-enrollment.ts";
 import { guarded, type GuardedStorage, type SavedHalfway } from "@freecorps/ember-server/turn-guard";
 import { isValidShardName } from "./config.ts";
 import { alarmTime } from "./alarm-time.ts";
@@ -17,10 +21,9 @@ import { Admission, shedRecord, watchFire, watchStart, watchTouch, WATCH_PERIOD_
 
 /** The root's instance name, each bucket's (`b` decimal, unpadded), and each index bucket's (docs/design/routing.md §3.2). */
 export const DIR_ROOT = "_dir:root";
+export { canonicalId, DIR_MARKER };
 export const dirName = (b: number): string => `_dir:${b}`;
 const GIDX = "_dir:gidx:";
-/** `_ember_rt_meta.rt_schema` of a directory DO: non-numeric, so pre-bucket code refuses it before any DDL (§2.1). */
-export const DIR_MARKER = "dir";
 /** The namespaces of catalog §3; slice 1 serves `shards` (the catalog) and records occupancy for any of them. */
 export const DIR_NAMESPACES: ReadonlySet<string> = new Set(["shards", "gidx", "proj"]);
 const SHARDS = "shards";
@@ -900,6 +903,31 @@ export class DirBucket extends DirectoryObject {
     return out;
   }
 
+  /** Internal final turn only (#225). The caller supplies local deployment and
+   * catalog generation after admission and occupancy. Never accept either from
+   * the creator. No RPC or ordinary registration calls this turn. */
+  claimHeldRange(deployment: Omit<CatalogScope, "storage">, gen: number, request: CreationJournal,
+    probe: LegacyProbe | null): CreationAck | null {
+    const j = creationJournal(request);
+    const { plan, shard, schema, id } = j;
+    if (!isValidShardName(shard) || !Number.isSafeInteger(gen) || gen < 0) return null;
+    const granted = this.db.transaction(() => {
+      const permit = catalogPermit(this, deployment);
+      if (!permit || !this.rows("SELECT 1 FROM _ember_dir_kinds WHERE ns = ? AND grp = ?", SHARDS, permit.kind).length)
+        return false;
+      const pair = catalogRecords(this.db, shard);
+      if (!pair) return false;
+      const decision = catalogClaim(j, { local: permit, permit, probe, ...pair });
+      if (decision !== "insert") return decision === "replay";
+      const now = dirNow();
+      if (!this.upsert(shard, now, gen, "shard").inserted) throw new Error("Expected an unused range name");
+      insertCatalogCopies(this.db, j);
+      this.markAggregates(now);
+      return true;
+    });
+    return granted ? { ok: true, kind: "claimed", plan, shard, schema, id } : null;
+  }
+
   /** A failed re-registration that reached this code (DD9): recorded best-effort, a failure ignored. */
   private failureSeen(gen: number): void {
     try {
@@ -1237,13 +1265,6 @@ export class DirBucket extends DirectoryObject {
     });
     return "ok";
   }
-}
-
-/** A shard name's catalog identity (§2): `(kind, key)` of its `toWellFormed()` form. */
-export function canonicalId(shard: string): [string, string] {
-  const canon = wellFormed(shard);
-  const colon = canon.indexOf(":");
-  return [canon.slice(0, colon), canon.slice(colon + 1)];
 }
 
 const numOrNull = (v: SqlStorageValue | undefined): number | null => (v === null || v === undefined ? null : Number(v));

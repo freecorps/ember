@@ -4,7 +4,7 @@
 // it. The same sweep without the guard must fail. (The Auth object itself: packages/auth/test/cut.)
 import { env, runInDurableObject } from "cloudflare:test";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
-import { bucketOf, createEngine, defineSchema, defineTable, DIR_PROTOCOL, GIDX_SWEEP_MS, globalIndexesOf, mutation, v, type DirLayoutRecord } from "@freecorps/ember-server";
+import { bucketOf, createEngine, defineSchema, defineTable, DIR_PROTOCOL, GIDX_SWEEP_MS, globalIndexesOf, mutation, v, type CreationKey, type DirLayoutRecord } from "@freecorps/ember-server";
 import { alarmTime } from "../src/alarm-time.ts";
 import { setEmberConfig, type CronDef } from "../src/config.ts";
 import { DirBucket, DirRoot, openDirectory, type DirOccupied, type RootHost } from "../src/directory.ts";
@@ -14,7 +14,7 @@ import { Shard } from "../src/shard.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
 import { drainReplication, enqueueReplica, ensureReplicationTables, requestSnapshot } from "../src/index.ts";
 import { catalogPermit, enableCatalog, prepareCatalog } from "../src/range-enrollment.ts";
-import { createEnrollmentTurns, createOwnerTurns, createDirectoryTurns, createRootTurn, groupTurn } from "./cut-turns.ts";
+import { createCatalogTurn, createEnrollmentTurns, createOwnerTurns, createDirectoryTurns, createRootTurn, groupTurn } from "./cut-turns.ts";
 import { freshOf, rowsWrittenBy, sweepObject, type OwnTurn } from "./cut-objects.ts";
 import { config, outbox, type OutboxBoxInstance, type SyncAuthBoxInstance } from "./worker.ts";
 
@@ -95,8 +95,18 @@ const adoptBucket = async (s: DurableObjectState) => ok(await bucket(s, false).r
 
 const turns: Record<string, OwnTurn> = {
   "an adopted bucket prepares a range kind before enabling it": {
-    units: ["_ember_rt_meta", "_ember_rt_meta"], stub: box, setup: (_i, s) => adoptBucket(s),
+    units: ["_ember_rt_meta schema", "_ember_rt_meta"], stub: box, setup: (_i, s) => adoptBucket(s),
     run: (_i, s) => createEnrollmentTurns(bucket(s), deployment),
+  },
+  "a held range claim writes its registration, counters and both identities": {
+    units: ["_ember_dir_gen_counts _ember_dir_origin_counts _ember_dir_shards _ember_dir_stats _ember_range_claims _ember_range_reservations _ember_rt_meta"],
+    stub: box, setup: async (_i, s) => {
+      await adoptBucket(s);
+      const b = bucket(s);
+      createEnrollmentTurns(b, deployment);
+      b.db.transaction(() => b.db.sql.exec("DELETE FROM _ember_rt_meta WHERE k IN ('agg_due', 'agg_dirty')"));
+    },
+    run: (_i, s) => createCatalogTurn(bucket(s), deployment, B),
   },
   "a range owner stages its schema and binding before activation": {
     units: ["_ember_meta _ember_rt_meta schema", "_ember_rt_meta"], stub: box, run: createOwnerTurns,
@@ -392,6 +402,77 @@ describe("a turn that changes little or nothing pays for no guard", () => {
 });
 
 describe("range enrollment in an adopted bucket", () => {
+  it("commits one held claim, refuses conflicting or damaged records and replays without writes", async () => {
+    await runInDurableObject(box()(), async (_i, s) => {
+      await adoptBucket(s);
+      const b = bucket(s);
+      const scope = prepareCatalog(b, deployment);
+      const shard = Array.from({ length: 512 }, (_, i) => "org:x:\0" + i).find(name => bucketOf(name, REC.n) === b.b)!;
+      const key = { plan: "single-v1", shard, schema: deployment.schema, id: "00000000-0000-4000-8000-000000000001" } as const;
+      const rival = { ...key, id: "00000000-0000-4000-8000-000000000002" };
+      const existing = { ...key, shard: A };
+      // Claim precedes owner selection. Only the creation id exists at this point.
+      const request = (creator: CreationKey) => ({ ...creator, phase: "claim", copy: null } as const);
+      const probe = (creator: CreationKey) => ({ ...creator, scope, pristine: true } as const);
+      const claim = (target = b) => target.claimHeldRange(deployment, 2, request(key), probe(key));
+      expect(claim()).toBeNull();
+      expect(enableCatalog(b, deployment, scope)).toBe(true);
+      expect(b.claimHeldRange(deployment, 2, request(existing), probe(existing))).toBeNull();
+      // The name is still free. A different creator's probe cannot authorize a first insert.
+      expect(b.claimHeldRange(deployment, 2, request(key), probe(rival))).toBeNull();
+      expect(claim()).toEqual({ ...key, ok: true, kind: "claimed" });
+      expect(b.stats().shards).toBe(2);
+      for (const table of ["_ember_range_claims", "_ember_range_reservations"])
+        expect(s.storage.sql.exec(`SELECT hex(identity) AS v FROM ${table} WHERE kind = 'org' AND key = ?`, shard.slice(4)).one().v)
+          .toBe(("01" + key.id.replaceAll("-", "") + key.schema).toUpperCase());
+      expect(await rowsWrittenBy(s.storage, async () => {
+        const reopened = bucket(s);
+        expect(claim(reopened)).toEqual({ ...key, ok: true, kind: "claimed" });
+        // With the stored identity fixed, vary only the probe. Then use a valid
+        // request/probe pair for the same name and vary only the creation id.
+        expect(reopened.claimHeldRange(deployment, 2, request(key), probe(rival))).toBeNull();
+        expect(reopened.claimHeldRange(deployment, 2, request(rival), probe(rival))).toBeNull();
+      })).toBe(0);
+      // A different free name in this bucket is a first insert, not a replay.
+      const independent = { ...rival, shard: B };
+      expect(b.claimHeldRange(deployment, 2, request(independent), probe(independent)))
+        .toEqual({ ...independent, ok: true, kind: "claimed" });
+      expect(b.stats().shards).toBe(3);
+      for (const sql of ["DELETE FROM _ember_dir_kinds", "DELETE FROM _ember_dir_shards",
+        "UPDATE _ember_dir_shards SET malformed = 1", "DELETE FROM _ember_range_claims", "DELETE FROM _ember_range_reservations",
+        "UPDATE _ember_range_claims SET identity = x'00'", "UPDATE _ember_range_reservations SET identity = x'ff'"]) {
+        expect(() => s.storage.transactionSync(() => {
+          s.storage.sql.exec(sql);
+          expect(claim()).toBeNull();
+          throw new Error("rollback fixture");
+        })).toThrow("rollback fixture");
+      }
+    });
+  });
+
+  it("never recreates or adopts a leftover, missing or changed table", async () => {
+    await runInDurableObject(box()(), async (_i, s) => {
+      await adoptBucket(s);
+      const b = bucket(s);
+      expect(() => s.storage.transactionSync(() => {
+        s.storage.sql.exec("CREATE TABLE _ember_range_reservations (v INTEGER)");
+        expect(() => prepareCatalog(b, deployment)).toThrow();
+        expect(s.storage.sql.exec("SELECT name FROM sqlite_master WHERE name = '_ember_range_claims'").toArray()).toEqual([]);
+        throw new Error("rollback fixture");
+      })).toThrow("rollback fixture");
+      const pin = prepareCatalog(b, deployment);
+      for (const change of ["DROP TABLE _ember_range_claims", "ALTER TABLE _ember_range_reservations ADD COLUMN v INTEGER"]) {
+        expect(() => s.storage.transactionSync(() => {
+          s.storage.sql.exec(change);
+          expect(() => prepareCatalog(b, deployment)).toThrow(/catalog tables/);
+          expect(() => enableCatalog(b, deployment, pin)).toThrow(/catalog tables/);
+          expect(() => catalogPermit(b, deployment)).toThrow(/catalog tables/);
+          throw new Error("rollback fixture");
+        })).toThrow("rollback fixture");
+      }
+    });
+  });
+
   it("shares a storage lifetime across kinds but never their permissions", async () => {
     await runInDurableObject(box()(), async (_i, s) => {
       await adoptBucket(s);

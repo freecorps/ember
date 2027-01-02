@@ -15,6 +15,21 @@ const client = "client/src/client.ts";
 const shard = "runtime/src/shard.ts";
 
 export const FAULTS: Record<string, Fault> = {
+  "unheld-claim": {
+    symptom: /routing: grant without occupancy/,
+    what: "a registration proceeds without the held group",
+    planted: [{ file: "runtime/src/directory.ts", was: ' || !this.rows("SELECT 1 FROM _ember_dir_kinds WHERE ns = ? AND grp = ?", SHARDS, permit.kind).length', is: "" }],
+  },
+  "skip-reservation-write": {
+    symptom: /routing: wrong stored catalog copies/,
+    what: "the claim commits just the first identity",
+    planted: [{ file: "runtime/src/range-catalog.ts", was: "for (const table of tables)\n    db.sql.exec", is: "for (const table of tables.slice(0, 1))\n    db.sql.exec" }],
+  },
+  "skip-catalog-debt": {
+    symptom: /routing: wrong catalog accounting/,
+    what: "the bucket forgets the aggregate update on first creation",
+    planted: [{ file: "runtime/src/directory.ts", was: "insertCatalogCopies(this.db, j);\n      this.markAggregates(now);", is: "insertCatalogCopies(this.db, j);" }],
+  },
   "infer-registration": {
     symptom: /routing: inferred missing registration/,
     what: "a surviving claim substitutes for a missing registration",

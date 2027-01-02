@@ -109,6 +109,7 @@ test.each([[0, "ctx.db.sql"], [16, "ctx.sql.exec"], [32, "ctx.sql.transaction"]]
 test.each([[64, 0], [32, 1], [16, 2], [0, 3]])("seed %i loses creation step %i before flush", async (seed, cut) => {
   const outcome = await simulate(seed, programs);
   expect(outcome.violation).toBeNull();
+  expect(outcome.counts["range held claim"]).toBe(1);
   expect(outcome.counts["range catalog identity"]).toBe(1);
   expect(outcome.counts["range enrollment replay"]).toBe(1);
   expect(outcome.counts["range catalog replay"]).toBe(1);
@@ -123,6 +124,7 @@ test.each([[0, "range cold pair"], [128, "range cold gap"]] as const)("seed %i c
 });
 
 test.each([
+  ["unheld-claim", 0], ["skip-reservation-write", 0], ["skip-catalog-debt", 0],
   ["infer-registration", 0], ["malformed-registration", 0], ["ordinary-half", 0],
   ["skip-bucket-history", 0], ["partial-permit", 0], ["early-permit", 0], ["repin", 0], ["ignore-legacy", 0], ["stale-bucket", 0], ["missing-reservation", 0],
   ["serve-stage", 0], ["reuse-owner", 0],

@@ -115,6 +115,9 @@ time (a text that must be there exactly once, so a fault that no longer fits fai
 | `ignore-legacy` | Ignore existing SQLite state on the old physical shard (seed 0) |
 | `early-permit` | Admit a pending kind before activation (seed 0) |
 | `repin` | Let a delayed activation adopt the replacement storage UUID (seed 0) |
+| `unheld-claim` | Admit a claim after losing the held group (seed 0) |
+| `skip-reservation-write` | Commit the claim without its reservation (seed 0) |
+| `skip-catalog-debt` | Omit the aggregate update after registration (seed 0) |
 | `infer-registration` | Accept both identity copies without the registration (seed 0) |
 | `malformed-registration` | Ignore the registration's malformed flag (seed 0) |
 | `ordinary-half` | Let an ordinary writer replay without its reservation (seed 0) |
@@ -207,17 +210,20 @@ after activation. After publication, lose the owner entirely, restage from a del
 and check that the original activation cannot open this new copy.
 
 Before granting the claim, the host probes a third disk at the old logical name. Check that
-an empty database allows the first insertion and that even one table blocks it. Run the
-bucket decision on synthetic records for replay, a competing id, either missing record
-and a changed bucket storage UUID. Round-trip the server's encoded identity and a second
-copy assembled by the host through SQLite BLOBs in a fixture. Check both against an
-exact replay. Refuse a missing or malformed registration with both copies present, and
-an ordinary replay without its reservation. Only the exact replay yields the acknowledgement sent
-to the directory. A separate disk starts with synthetic adopted bucket metadata. Run the real
-guarded preparation and activation, discard the durable replies and lose one unflushed activation.
-Check read-only retries and use the resulting permit in the claim transaction. Attempt the old
-activation against fresh storage. On the first disk inject guard history missed at boot,
-then separately remove the activation record. Each case must stop. The issuer, durable per-name records and delivery over RPC are outside this probe.
+an empty database allows the first insertion and that even one table blocks it. A separate
+disk runs a real catalog bucket with synthetic adoption and occupancy. Prepare and enable
+the kind, lose one unflushed activation and discard the durable replies. Check read-only
+retries. A claim without occupancy must fail. Lose a claim before flush, check all six tables
+for surviving rows, retry and flush. Read both stored BLOBs against bytes computed by the
+host, then check the registration, counters and aggregate debt. Discard the reply. Only a
+read-only replay supplies the acknowledgement sent to the directory.
+
+Remove or damage one stored record at a time and retry the claim. The turn must refuse.
+Separately probe the rules for a competing id, either missing record, a changed bucket
+storage UUID, a malformed registration and ordinary replay without its reservation.
+Attempt the old activation against fresh storage. Inject guard history missed at boot,
+then separately remove the activation record. Each case must stop. The issuer, ordinary
+writer integration, occupancy traffic and delivery over RPC are outside this probe.
 
 Another probe every sixteenth seed uses one interval of the seeded four-owner map. The host
 selects one native root id inside that interval and one outside. A mutation patches the local row,
