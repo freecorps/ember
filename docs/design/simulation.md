@@ -177,6 +177,8 @@ or unconfirmed result fails the run.
 | `range-metrics-join` | Count a pending caller as a resident hit (seed 0) |
 | `range-metrics-refresh` | Credit a stale route as a hit (seed 0) |
 | `range-metrics-owner` | Omit attempted mutation RPCs from the Worker snapshot (seed 0) |
+| `range-query-claim` | Derive a query tenant from the credential text instead of its verified claim (seed 0) |
+| `range-query-override` | Silently replace a conflicting explicit tenant with the derived one (seed 0) |
 | `range-worker-fill` | Start another directory read during a cold fill (seed 0) |
 | `range-worker-duplicate` | Accept a duplicate name in the Worker installation (seed 0) |
 | `range-worker-tenant` | Use the first tenant's publication for every directory (seed 0) |
@@ -425,6 +427,14 @@ Compare [Worker counters](ranges.md#counting-private-worker-calls) with
 the transport. The shared trace has one pending join and one usable
 hit. The earlier expiry trace sends six mutations to the owner, with
 only one usable replay. The Worker denials add no routed calls.
+
+On the same two warm maps, use credentials whose strings name the opposite
+tenant to the verified claim. Refuse explicit conflicts with both a claim
+and a supplied argument without sending. Omit the name on three concurrent
+queries of the same id. For the same credential require the populated answer
+by claim and the empty answer by argument. Change the credential and require
+absence by claim. Check three additional hits and owner calls with no new
+directory load before counting one `range derived query`.
 
 Use another cold router for a child whose locator differs from the
 parent token by one bit. Start with a miss, commit two edits across
@@ -679,7 +689,7 @@ coverage, run link and failing seeds in one monthly comment on #254 (`scripts/si
 or a rerun cannot replace a failed night. Every part must report one cold call, five warm calls, one stale
 call and one sparse cut check per seed in aggregate and exercise both changes. Per 40,000 seeds, each part must also
 report exactly 2,500 of each of the following checks — narrow root draws, frozen history, registered patches,
-fixed RPC, concurrent refreshes and local deployment checks. Each part must also report
+fixed RPC, concurrent refreshes, derived query traces and local deployment checks. Each part must also report
 exactly 1,250 each of static group checks, static group RPC checks, fixed deployment checks
 and deployment inspections. Application operations and events must each
 total at least the number of seeds in each part. Incomplete or repeated parts cannot qualify. Thirty

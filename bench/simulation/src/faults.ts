@@ -202,6 +202,17 @@ export const FAULTS: Record<string, Fault> = {
     what: "omit attempted mutation deliveries from the Worker snapshot",
     planted: [{ file: "runtime/src/range-rpc.ts", was: "mutationOwners++;", is: "" }],
   },
+  "range-query-claim": {
+    symptom: /routing: derived query disagreed with verified binding/,
+    what: "use the credential string instead of the verified tenant claim",
+    planted: [{ file: "runtime/src/range-rpc.ts", was: "claimShardOf(access.shard, identity)", is: 'access.shard?.fromClaim === undefined ? undefined : access.shard.kind + ":" + credential' }],
+  },
+  "range-query-override": {
+    symptom: /routing: overrode conflicting query shard/,
+    what: "replace an explicitly named shard with the function's derived shard",
+    planted: [{ file: "runtime/src/range-rpc.ts", was: "let shard = named;",
+      is: 'let shard = side === "worker" && kind === "query" && access.shard ? undefined : named;' }],
+  },
   "range-worker-fill": {
     symptom: /routing: wrong shared cache trace/,
     what: "dispatch another directory read instead of joining a cold fill",
