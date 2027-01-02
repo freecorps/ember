@@ -1,10 +1,11 @@
-import { env, runInDurableObject } from "cloudflare:test";
+import { createExecutionContext, env, runInDurableObject } from "cloudflare:test";
 import { expect, it } from "vitest";
 import { bucketOf, defineSchema, defineShard, defineTable, DIR_PROTOCOL, fromAuth, makeIdMicros, mutationGeneric, mutationHome, queryGeneric, seededRandom, v,
-  type CatalogScope, type CreationJournal, type GenericId, type Identity, type RangeRoute } from "@freecorps/ember-server";
+  type AdmitShard, type CatalogScope, type CreationJournal, type GenericId, type Identity, type RangeRoute } from "@freecorps/ember-server";
 import { groupToken } from "../../server/src/groups.ts";
 import { initialLocator } from "../../server/src/range-ids.ts";
 import { input, probes } from "./worker.ts";
+import { AdmissionLimited } from "../src/organizations.ts";
 import { codeVersionOf } from "../src/behind.ts";
 import { inspectRangeDeployment, rangeBoot } from "../src/range-object.ts";
 import { rangeRpc, type RangeDelivery, type RangePeer } from "../src/range-rpc.ts";
@@ -426,7 +427,9 @@ async function rpcCalls(pin: CreationJournal) {
   const verified: [string, ...unknown[]][] = [];
   const current = "org:reader:first", renewed = "org:reader:first:refresh";
   let refuse = "";
-  const deploy = (local: CreationJournal, side: string, code = version) => rangeRpc(app, local, code, allowed, {
+  let admitShard: AdmitShard | undefined;
+  const deploy = (local: CreationJournal, side: string, code = version) => rangeRpc(
+    admitShard ? { ...app, app: { admitShard } } : app, local, code, allowed, {
     verifier: {
       async verify(token, opts) {
         verified.push([side, opts?.sensitive, opts?.client, !!opts?.waitUntil, opts?.renewal]);
@@ -645,6 +648,49 @@ async function rpcCalls(pin: CreationJournal) {
   change = call => ({ ...call, credential: "org:reader:other" });
   await expect(inferred.query(implicit, current)).rejects.toThrow("runs in the shard");
   change = call => call;
+
+  // The app judges the Worker request once, even on replay. The owner
+  // repeats its own admission without asking about an invented client.
+  const http = (ip?: string) => ({
+    request: new Request("https://app.test/api/query", { headers: ip ? { "cf-connecting-ip": ip } : {} }),
+    env: { SHARD: env.SHARD, region: "west", EMBER_REPLICAS_LAYOUT: "pull" },
+    ctx: createExecutionContext(),
+  });
+  const seen: (string | null)[] = [];
+  const allowedIp = "2001:db8:1:2::3";
+  const failure = new Error("app unavailable");
+  admitShard = async (who, r) => {
+    seen.push(r.ip);
+    expect(who?.claims?.org).toBe("first");
+    if (who?.claims) who.claims.org = "other";
+    expect([r.via, r.shard, r.kind, r.key, r.env.region, "EMBER_REPLICAS_LAYOUT" in r.env])
+      .toEqual(["http", shard, "org", "first", "west", false]);
+    if (r.ip === "192.0.2.1") throw failure;
+    if (r.ip === "192.0.2.2") return r.organizationExists("first", { limit: () => false });
+    if (!r.ip) expect(r.ipKey).toBe("unknown");
+    return r.ip === allowedIp && r.ipKey === "2001:db8:1:2::/64";
+  };
+  await install(home);
+  const guarded = deploy(pin, "worker").worker(connect);
+  const traffic = [loads, calls];
+  await expect(guarded.query(implicit, current)).rejects.toThrow("Missing range admission context");
+  await expect(guarded.query(read, "org:reader:other", http())).rejects.toThrow("runs in the shard");
+  expect(seen).toEqual([]);
+  await expect(guarded.query(implicit, current, http())).rejects.toMatchObject({ code: "shard_refused" });
+  await expect(guarded.query(implicit, current, http("192.0.2.1"))).rejects.toBe(failure);
+  await expect(guarded.query(implicit, current, http("192.0.2.2"))).rejects.toBeInstanceOf(AdmissionLimited);
+  expect([loads, calls]).toEqual(traffic);
+  verified.length = 0;
+  const request = http(allowedIp);
+  const reading = guarded.query(implicit, current, request);
+  request.request.headers.set("cf-connecting-ip", "192.0.2.3");
+  expect(await reading).toEqual(answer(1));
+  expect(verified).toEqual([["worker", undefined, allowedIp, true, undefined], ["object", undefined, undefined, true, undefined]]);
+  await expect(guarded.mutation(edit, renewed, http())).rejects.toMatchObject({ code: "shard_refused" });
+  expect(await guarded.mutation(edit, renewed, http(allowedIp))).toEqual(answer(1));
+  expect(seen).toEqual([null, "192.0.2.1", "192.0.2.2", allowedIp, null, allowedIp]);
+  expect(guarded.metrics().query).toMatchObject({ calls: 1, loads: 1, ownerCalls: 1 });
+  expect(guarded.metrics().mutation).toMatchObject({ calls: 1, hits: 1, ownerCalls: 1 });
 }
 
 // Only the catalog acknowledgement is synthetic. Install each real directory

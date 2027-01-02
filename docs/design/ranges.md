@@ -266,6 +266,24 @@ a refresh and require it again at the receiver, which independently verifies
 the credential and binding. A mutation still requires its original logical
 name, so a later change of organization cannot redirect a duplicate.
 
+When the installed app declares `admitShard`, each private Worker query
+and mutation requires a trusted HTTP request, environment and execution
+context. Capture the address and origin before awaiting verification. Supply
+the same address to verification and to [app admission](../../packages/runtime/src/organizations.ts).
+After verifying the logical binding and peer policy, ask the app once
+with an isolated identity, the logical name and the ordinary HTTP inputs.
+Require exactly `true` and check expiry again. A refusal (`shard_refused`),
+organization lookup limit or thrown error stops the attempt before the
+map cache. Preserve the limit and thrown error for the eventual HTTP adapter.
+The app can itself make an organization lookup. Count that separately.
+
+A route refresh is part of the same attempt. A caller retry, including a
+retained mutation, must pass app admission again. Never forward the request
+context to an owner or repeat the app hook there. The owner still checks
+credentials, binding and its own policy independently. Keep the trusted
+Worker installation scoped to one environment, as for ordinary organization
+lookup caching. The build version must change with the app hook.
+
 The [local fixture](../../packages/runtime/test/range-provision.test.ts)
 installs the peers after provisioning and uses real workerd stubs with
 synthetic credentials. One directory lookup serves five owner calls
@@ -275,7 +293,7 @@ at the owner. Only the test Worker binds the object class. Use only
 repeatable verifiers that return the same identity across a delivery.
 A checker that consumes an API key use on each verification could charge
 twice. Production needs a way to account for such uses, handle identities
-with a fresh expiry on each lookup, integrate app admission and live
+with a fresh expiry on each lookup, connect HTTP error reporting and live
 revocation, distribute publications and handle deployment retries.
 Public routing remains open. This trace gives no fleet cache hit rate or
 cost for a verifier that needs another object.
