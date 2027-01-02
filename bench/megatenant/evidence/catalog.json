@@ -1,0 +1,171 @@
+{
+  "commit": "acc7a1461104c2354e8a046cfce5c5299cefdbb2",
+  "started": "2027-01-02T01:19:22.871Z",
+  "node": "v24.22.1",
+  "sqlite": "3.54.1",
+  "cpu": "Apple M3",
+  "platform": "darwin",
+  "arch": "arm64",
+  "release": "27.2.0",
+  "runs": [
+    {
+      "layout": "ordinary",
+      "seed": 225000,
+      "rows": 100000,
+      "verified": 100000,
+      "paired": 0,
+      "pageSize": 4096,
+      "trees": {
+        "_ember_dir_schemas": 4096,
+        "_ember_dir_shards": 8368128,
+        "_ember_dir_shards_size": 4521984,
+        "sqlite_autoindex__ember_dir_schemas_1": 4096,
+        "sqlite_schema": 4096
+      },
+      "bytes": 12902400,
+      "bytesPerName": 129.024
+    },
+    {
+      "layout": "text",
+      "seed": 225000,
+      "rows": 100000,
+      "verified": 100000,
+      "paired": 100000,
+      "pageSize": 4096,
+      "trees": {
+        "_ember_dir_schemas": 4096,
+        "_ember_dir_shards": 22245376,
+        "_ember_dir_shards_size": 4521984,
+        "reservations": 17240064,
+        "sqlite_autoindex__ember_dir_schemas_1": 4096,
+        "sqlite_schema": 4096
+      },
+      "bytes": 44019712,
+      "bytesPerName": 440.19712
+    },
+    {
+      "layout": "compact",
+      "seed": 225000,
+      "rows": 100000,
+      "verified": 100000,
+      "paired": 100000,
+      "pageSize": 4096,
+      "trees": {
+        "_ember_dir_schemas": 4096,
+        "_ember_dir_shards": 10682368,
+        "_ember_dir_shards_size": 4521984,
+        "reservations": 6189056,
+        "sqlite_autoindex__ember_dir_schemas_1": 4096,
+        "sqlite_schema": 4096
+      },
+      "bytes": 21405696,
+      "bytesPerName": 214.05696
+    },
+    {
+      "layout": "text",
+      "seed": 225001,
+      "rows": 100000,
+      "verified": 100000,
+      "paired": 100000,
+      "pageSize": 4096,
+      "trees": {
+        "_ember_dir_schemas": 4096,
+        "_ember_dir_shards": 22253568,
+        "_ember_dir_shards_size": 4472832,
+        "reservations": 17219584,
+        "sqlite_autoindex__ember_dir_schemas_1": 4096,
+        "sqlite_schema": 4096
+      },
+      "bytes": 43958272,
+      "bytesPerName": 439.58272
+    },
+    {
+      "layout": "compact",
+      "seed": 225001,
+      "rows": 100000,
+      "verified": 100000,
+      "paired": 100000,
+      "pageSize": 4096,
+      "trees": {
+        "_ember_dir_schemas": 4096,
+        "_ember_dir_shards": 10752000,
+        "_ember_dir_shards_size": 4472832,
+        "reservations": 6193152,
+        "sqlite_autoindex__ember_dir_schemas_1": 4096,
+        "sqlite_schema": 4096
+      },
+      "bytes": 21430272,
+      "bytesPerName": 214.30272
+    },
+    {
+      "layout": "ordinary",
+      "seed": 225001,
+      "rows": 100000,
+      "verified": 100000,
+      "paired": 0,
+      "pageSize": 4096,
+      "trees": {
+        "_ember_dir_schemas": 4096,
+        "_ember_dir_shards": 8351744,
+        "_ember_dir_shards_size": 4472832,
+        "sqlite_autoindex__ember_dir_schemas_1": 4096,
+        "sqlite_schema": 4096
+      },
+      "bytes": 12836864,
+      "bytesPerName": 128.36864
+    },
+    {
+      "layout": "compact",
+      "seed": 225002,
+      "rows": 100000,
+      "verified": 100000,
+      "paired": 100000,
+      "pageSize": 4096,
+      "trees": {
+        "_ember_dir_schemas": 4096,
+        "_ember_dir_shards": 10776576,
+        "_ember_dir_shards_size": 4476928,
+        "reservations": 6225920,
+        "sqlite_autoindex__ember_dir_schemas_1": 4096,
+        "sqlite_schema": 4096
+      },
+      "bytes": 21491712,
+      "bytesPerName": 214.91712
+    },
+    {
+      "layout": "ordinary",
+      "seed": 225002,
+      "rows": 100000,
+      "verified": 100000,
+      "paired": 0,
+      "pageSize": 4096,
+      "trees": {
+        "_ember_dir_schemas": 4096,
+        "_ember_dir_shards": 8327168,
+        "_ember_dir_shards_size": 4476928,
+        "sqlite_autoindex__ember_dir_schemas_1": 4096,
+        "sqlite_schema": 4096
+      },
+      "bytes": 12816384,
+      "bytesPerName": 128.16384
+    },
+    {
+      "layout": "text",
+      "seed": 225002,
+      "rows": 100000,
+      "verified": 100000,
+      "paired": 100000,
+      "pageSize": 4096,
+      "trees": {
+        "_ember_dir_schemas": 4096,
+        "_ember_dir_shards": 22257664,
+        "_ember_dir_shards_size": 4476928,
+        "reservations": 17215488,
+        "sqlite_autoindex__ember_dir_schemas_1": 4096,
+        "sqlite_schema": 4096
+      },
+      "bytes": 43962368,
+      "bytesPerName": 439.62368
+    }
+  ]
+}

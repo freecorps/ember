@@ -462,6 +462,45 @@ storage layout, admission and routing. It does not isolate any one cost or measu
 This exercises internal direct routing on a hot tenant. Public opt-in, auth, socket forwarding,
 foreign ids, multi-tenant eviction, online movement and the forced runtime suite remain unproven.
 
+### Catalog reservations for split tenants (#225, local)
+
+A separate [reservation](design/ranges.md#when-the-catalog-can-admit-a-first-creation)
+protects the name if the registration row disappears. In the compact prototype the median
+cost rose by **85.93 bytes per logical name** (+67%). Both prototypes fit below the
+[7 GB catalog alert](design/catalog.md#2-bucket-layout) in the 100M-name projection.
+At 1B names, text exceeds even 10 GB and compact leaves just 284 MB below the alert in
+the worst run, before other uses of the bucket.
+
+| Layout | Measured B/name | Projected MB/bucket, 100M names | Projected GB/bucket, 1B names |
+|---|---:|---:|---:|
+| Ordinary #218 | 128.37 (129.02) | 401 (403) | 4.01 (4.03) |
+| Text pair | 439.62 (440.20) | 1,374 (1,376) | 13.74 (13.76) |
+| Compact pair | 214.30 (214.92) | 670 (672) | 6.70 (6.72) |
+
+Each cell gives the median and maximum in parentheses. Projections multiply the unrounded
+bytes per name by the logical population divided evenly over 32 buckets, in decimal units.
+They exclude skew, reports in flight, other namespaces, per-bucket counters and recovery
+space. Neither population was loaded. A tenant with 1B documents still has one logical name.
+
+[All nine runs](../bench/megatenant/evidence/catalog.json) on 2027-01-02 UTC at
+`acc7a1461` (base `1fb167f3f`), Apple M3, Node 24.22.1, SQLite 3.54.1.
+Run `cd bench/megatenant && bun run bench:catalog` under the heavy lock. Each run uses a
+fresh in-memory database with 100,000 fully reported `org` registrations, 26-byte ULID keys,
+the size index and 32 schema versions. Three shuffled insertion orders (seeds 225000–225002),
+rotating the layout order. Every registration and reservation matched the generated input.
+The size index used the same bytes for a given seed. The sum of all B-tree sizes from
+`dbstat` matched the page count times page size, including the schema dictionary and SQLite
+metadata. These are storage measurements only. No RPC or write latency was measured.
+
+Both prototypes repeat the immutable creation identity on the registration and a separate
+reservation. Text stores the UUID, 64-character schema version and plan name. Compact uses
+16 UUID bytes, a reference to the initial version in the same dictionary as reports and an
+integer plan. Every report names a different version from the one at creation. Both compact
+copies depend on the same dictionary. The verifier has the original input and detects missing
+or reassigned entries. A deployed reader would need an independent integrity check.
+These experiments cover homogeneous buckets only. Preserving ordinary records in a mixed
+bucket, including the cost of extra nullable columns, needs separate evidence before adoption.
+
 ### Generating a root id in its assigned range (#225, local)
 
 A root id must hash into the interval that owns the mutation. The [preview allocator](design/ranges.md#ids-groups-and-storage)
