@@ -58,7 +58,7 @@ export interface RangeRuntime extends JournalRuntime {
   ) => Peer;
   groupRpc: RangeRuntime["fixedRpc"];
   groupEngine: typeof import("./range-storage.ts").groupEngine;
-  fixedRpc(map: RangeMap, clock: () => number): Omit<ReturnType<RangeRuntime["rpc"]>, "preflight"> & { stamp: string };
+  fixedRpc(map: RangeMap, clock: () => number): ReturnType<RangeRuntime["rpc"]> & { stamp: string };
   fixed(map: RangeMap, clock: () => number): { stamp: string; writer: RootWriter };
   writer(pin: CreationJournal, changed?: boolean): RootWriter;
   reader(pin: CreationJournal): RootQuery;
@@ -600,6 +600,33 @@ async function checkStaticGroupRpc(world: World, rt: RangeRuntime, entries: Rang
         disk.exec("SELECT _token FROM items").one()._token !== token || disk.exec("SELECT _token FROM parts").one()._token !== token ||
         forwards.length !== 2 || forwards.some(f => f.assigned !== token || f.deleted !== 0) || disk.dirty)
       throw new Error("wrong fixed reattachment");
+
+    // A candidate checks each disk locally, including the one with a retained result.
+    // The installation stamp and directory version alone cannot prove the epochs.
+    const inspect = (candidate: typeof peer, entry?: RangeEntry, refusal?: string) => {
+      const key = entry ? name(entry) : dir;
+      const sql = entry ? owners.get(key)! : directory;
+      const target = entry ? { shard: head.shard, generation: head.generation, owner: entry.owner } : head.shard;
+      world.note(`fixed preflight ${key} expect=${refusal ?? "pass"}`);
+      try {
+        candidate.preflight(localObject(key, sql), rangeNamespace, target);
+      } catch (e) {
+        if (refusal && (e as Error).message === refusal) return;
+        throw e;
+      } finally {
+        if (sql.dirty) throw new Error("fixed preflight wrote data");
+      }
+      if (refusal) throw new Error("fixed preflight missed stale " + (entry ? "owner" : "directory") + " epoch");
+    };
+    inspect(peer);
+    for (const entry of entries) inspect(peer, entry);
+    const changed = world.random("fixed preflight").pick(entries);
+    const candidate = rt.groupRpc({ ...map, entries: entries.map(entry =>
+      entry === changed ? { ...entry, epoch: entry.epoch + 1 } : entry) }, clock);
+    if (candidate.stamp !== peer.stamp) throw new Error("epoch changed fixed installation stamp");
+    inspect(candidate, undefined, "Stale fixed range directory");
+    inspect(candidate, changed, "Wrong fixed range owner");
+    world.count("range fixed preflight");
 
     // A retained outcome precedes placement. A new mid and a query must
     // prove placement even when their handlers would skip the child.

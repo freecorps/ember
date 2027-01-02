@@ -112,6 +112,7 @@ test.each([[0, "ctx.db.sql"], [16, "ctx.sql.exec"], [32, "ctx.sql.transaction"]]
   expect(o.counts["range stored group"] ?? 0).toBe(seed % 32 === 0 ? 1 : 0);
   expect(o.counts["range static group"] ?? 0).toBe(seed % 32 === 0 ? 1 : 0);
   expect(o.counts["range static group RPC"] ?? 0).toBe(seed % 32 === 0 ? 1 : 0);
+  expect(o.counts["range fixed preflight"] ?? 0).toBe(seed % 32 === 0 ? 1 : 0);
   expect(o.counts["range SQL " + op]).toBe(1);
 });
 
@@ -187,6 +188,7 @@ test.each([
   ["range-forward-foreign", 0], ["range-accept-foreign", 0],
   ["range-fixed-header", 0], ["range-fixed-directory", 0], ["range-fixed-read", 0],
   ["range-fixed-disk", 0], ["range-fixed-owner", 0], ["range-fixed-cuts", 0],
+  ["range-fixed-preflight-directory", 0], ["range-fixed-preflight-owner", 0],
   ["range-boot-name", 0], ["range-boot-guard", 0],
   ["range-refresh-join", 0], ["range-refresh-late", 0], ["range-refresh-revive", 0],
   ["range-metrics-join", 0], ["range-metrics-refresh", 0], ["range-metrics-owner", 0],
