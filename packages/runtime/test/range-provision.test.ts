@@ -1,5 +1,5 @@
 import { env, runInDurableObject } from "cloudflare:test";
-import { expect, it, vi } from "vitest";
+import { expect, it } from "vitest";
 import { bucketOf, defineSchema, defineShard, defineTable, DIR_PROTOCOL, fromAuth, makeIdMicros, mutationGeneric, mutationHome, queryGeneric, seededRandom, v,
   type CatalogScope, type CreationJournal, type GenericId, type Identity, type RangeRoute } from "@freecorps/ember-server";
 import { groupToken } from "../../server/src/groups.ts";
@@ -8,7 +8,8 @@ import { input, probes } from "./worker.ts";
 import { codeVersionOf } from "../src/behind.ts";
 import { rangeBoot } from "../src/range-object.ts";
 import { rangeRpc, type RangeDelivery, type RangePeer } from "../src/range-rpc.ts";
-import { checkedRangeName, rangeStub, type RangeNamespace, type RangeTarget } from "../src/stubs.ts";
+import { checkPreflight } from "./range-preflight.ts";
+import { checkedRangeName, rangeStub, type RangeNamespace } from "../src/stubs.ts";
 import { rangeRootMutation, type PublishedMutation } from "../src/range-mutation.ts";
 import { DirBucket, DirRoot, refuse } from "../src/directory.ts";
 import { enableCatalog, prepareCatalog } from "../src/range-enrollment.ts";
@@ -584,7 +585,7 @@ async function rpcCalls(pin: CreationJournal) {
   // the declared ids. A retry now reaches the parent's token.
   const old = app;
   app = installed(unused, true);
-  await turn(home, state => checkPreflight(state, deploy(pin, "object"), { shard, generation: 1, owner: 1 },
+  await turn(home, state => checkPreflight(state, env.RANGE_BOX, deploy(pin, "object"), { shard, generation: 1, owner: 1 },
     "Wrong published mutation placement"));
   const changed = deploy(pin, "worker").worker(connect);
   const queued = { ...edit, fn: "replies:attach", mid: "17", args: JSON.stringify({ id: reply, note: next, fail: false }) };
@@ -652,38 +653,24 @@ const at = 1_800_000_000_000;
 const sharedId = makeIdMicros(schema.manifest.tables.notes!.idPrefix, at * 1000, seededRandom(42));
 const peek = (shard: string) => ({ shard, generation: 1, time: at, fn: readFn, args: JSON.stringify({ id: sharedId }) });
 
-// Count on the object itself, including any guard writes by the candidate's private driver.
-function checkPreflight(state: DurableObjectState, candidate: ReturnType<typeof rangeRpc>, target: RangeTarget, error?: string) {
-  const exec = vi.spyOn(state.storage.sql, "exec");
-  try {
-    const check = () => candidate.preflight(state, env.RANGE_BOX, target);
-    if (error) expect(check).toThrow(error);
-    else expect(check()).toBeUndefined();
-    expect(exec).toHaveBeenCalled();
-    for (const result of exec.mock.results) if (result.type === "return") expect(result.value.rowsWritten).toBe(0);
-  } finally {
-    exec.mockRestore();
-  }
-}
-
 it("preflights the exact publication on each physical role without writing", async () => {
   const shard = "org:preflight", pin = await publish(shard);
   if (pin.phase !== "published") throw new Error("Missing publication");
   const owner = { shard, generation: 1, owner: 1 };
   const candidate = multiRpc(pin), other = multiRpc({ ...pin, copy: crypto.randomUUID() });
   await turn(rangeDirectoryName(shard), state => {
-    checkPreflight(state, candidate, shard);
-    checkPreflight(state, other, shard, "Unexpected range publication");
+    checkPreflight(state, env.RANGE_BOX, candidate, shard);
+    checkPreflight(state, env.RANGE_BOX, other, shard, "Unexpected range publication");
     expect(() => candidate.preflight(state, env.RANGE_BOX, owner)).toThrow("Wrong range object identity");
     state.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'range:head'");
-    checkPreflight(state, candidate, shard, "Inconsistent initial range map");
+    checkPreflight(state, env.RANGE_BOX, candidate, shard, "Inconsistent initial range map");
   });
   await turn(rangeOwnerName(owner), state => {
-    checkPreflight(state, candidate, owner);
-    checkPreflight(state, other, owner, "Wrong published range owner");
+    checkPreflight(state, env.RANGE_BOX, candidate, owner);
+    checkPreflight(state, env.RANGE_BOX, other, owner, "Wrong published range owner");
     expect(() => candidate.preflight(state, env.NO_SYNC_BOX, owner)).toThrow("Wrong range object identity");
     state.storage.sql.exec("DROP INDEX _ember_range_token_notes");
-    checkPreflight(state, candidate, owner, "Missing or incompatible range storage for notes");
+    checkPreflight(state, env.RANGE_BOX, candidate, owner, "Missing or incompatible range storage for notes");
   });
 });
 
@@ -695,7 +682,7 @@ it("refuses to repair a missing outcome generation during preflight", async () =
     const { name } = sql.exec("SELECT name FROM sqlite_master WHERE name GLOB '_ember_range_results_*' LIMIT 1").one();
     if (typeof name !== "string" || !/^_ember_range_results_[0-9]+$/.test(name)) throw new Error("Missing staged results");
     sql.exec("DROP TABLE " + name);
-    checkPreflight(state, candidate, owner, "Invalid outcome generations");
+    checkPreflight(state, env.RANGE_BOX, candidate, owner, "Invalid outcome generations");
   });
 });
 
@@ -786,7 +773,7 @@ it("stops before a new turn can clear evidence of a partial write on a range", a
     // Reproduce a stored open guard without leaving a deferred key violation at commit.
     sql.exec("INSERT INTO _ember_never(id) VALUES (1)");
     sql.exec("UPDATE _ember_guard SET open = 1 WHERE one = 1");
-    checkPreflight(state, multiRpc(pin), shard, "saved halfway");
+    checkPreflight(state, env.RANGE_BOX, multiRpc(pin), shard, "saved halfway");
     expect(() => multiRpc(pin).boot(state, env.RANGE_BOX, shard)).toThrow(/saved halfway/);
     expect(() => boot(state, env.RANGE_BOX)).toThrow(/saved halfway/);
     expect(sql.exec("SELECT open FROM _ember_guard WHERE one = 1").one().open).toBe(1);

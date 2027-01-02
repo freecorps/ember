@@ -1,8 +1,11 @@
 // Fresh test installations only. A directory can renew epochs, never
 // reassign a token or change which owner holds its retained outcomes.
-import { RangeTable, sha256Hex, type RangeMap, type RangeRoute } from "@freecorps/ember-server";
+import { prepareRootStorage, RangeTable, sha256Hex, type RangeMap, type RangeRoute } from "@freecorps/ember-server";
 import type { rangeMutationPlan } from "./range-placement.ts";
-import { rangeLogicalName, readRangeMap } from "./ranges.ts";
+import { rangeMetaDdl } from "./range-journal.ts";
+import { inspectRangeOutcomes } from "./range-outcomes.ts";
+import type { RangeTarget } from "./stubs.ts";
+import { rangeLogicalName, readRangeMap, runOnRange } from "./ranges.ts";
 import type { DoSqlDriver } from "./sql-driver.ts";
 
 export class FixedRanges {
@@ -50,6 +53,32 @@ export class FixedRanges {
     const expected = this.table.route(route.token);
     if (route.shard !== shard || route.generation !== generation || route.owner !== expected.owner ||
         route.lo !== expected.lo || route.hi !== expected.hi) throw new Error("Changed fixed range route");
+  }
+
+  // Unlike an ordinary cache fill, check the exact snapshot chosen for this rollout.
+  preflight(db: DoSqlDriver, name: string, target: RangeTarget) {
+    // Both roles read one record per key. A matching first row cannot prove uniqueness.
+    const ddl = db.exec("SELECT sql FROM sqlite_master WHERE name = '_ember_rt_meta'").rows[0]?.sql;
+    if (ddl !== rangeMetaDdl) throw new Error("Invalid fixed range metadata");
+    const expected = this.table.map;
+    if (typeof target === "string") {
+      const map = this.read(db, name);
+      if (map.version !== expected.version || map.entries.some((entry, i) => entry.epoch !== expected.entries[i]!.epoch))
+        throw new Error("Stale fixed range directory");
+      return;
+    }
+    this.get(target.shard, target.generation);
+    const entry = expected.entries.find(e => e.owner === target.owner);
+    if (!entry) throw new Error("Unknown range owner");
+    const route = this.table.route(entry.lo);
+    const result = runOnRange(db, name, route, () => {
+      checkFixedOwner(db, this);
+      prepareRootStorage(db, this.plan.config.schema, route.shard, "open", {
+        lo: route.lo, hi: route.hi, draws: 1, ...(this.mode === "groups" && { groups: true }),
+      });
+      inspectRangeOutcomes(db, this.clock());
+    });
+    if (!result.ok) throw new Error("Wrong fixed range owner");
   }
 
   read(db: DoSqlDriver, name: string | undefined) {

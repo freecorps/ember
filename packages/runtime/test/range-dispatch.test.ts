@@ -16,6 +16,7 @@ import { rangeDirectoryName, rangeOwnerName, RangeRouter } from "../src/ranges.t
 import { DoSqlDriver } from "../src/sql-driver.ts";
 import { parse, stringify } from "../src/wire.ts";
 import { evicted } from "./helpers.ts";
+import { checkPreflight } from "./range-preflight.ts";
 import { fixedMap, restartApp } from "./range-reboot-app.ts";
 
 const schema = defineSchema({ shards: { org: defineShard({ key: v.string() }) }, tables: {
@@ -181,14 +182,33 @@ it("runs the app's message mutations through a directory and four bound owners, 
   expect(cold.metrics().mutation).toMatchObject({ loads: 1, hits: 3, ownerCalls: 4, lastRanges: 4 });
   expect(cold.metrics().query).toMatchObject({ loads: 0, hits: 4, ownerCalls: 4 });
 
+  // Check retained stores after eviction. A version-only change is invisible to the installation stamp.
+  for (const target of deployment.targets()) {
+    const key = typeof target === "string" ? directory : rangeOwnerName(target);
+    await runInDurableObject(box(key), (_, state) => {
+      checkPreflight(state, env.RESTART_BOX, deployment, target);
+      if (typeof target !== "string") {
+        expect(() => deployment.preflight(state, env.NO_SYNC_BOX, target)).toThrow("Wrong range object identity");
+        return;
+      }
+      const db = new DoSqlDriver(state.storage);
+      db.transaction(() => db.exec("UPDATE _ember_rt_meta SET v = json_set(v, '$.version', ?) WHERE k = 'range:head'", version + 1));
+      checkPreflight(state, env.RESTART_BOX, deployment, target, "Stale fixed range directory");
+    });
+  }
+  expect(await worker().query(sent[0]!.query, actor)).toEqual({ ok: true, value: "null" });
+
   // Reboot with a different durable installation. Even a retained answer needs the original stamp.
   const { name, query, request } = sent[0]!;
   for (const target of [name, directory]) {
     const key = target === name ? "range:binding" : "range:head";
     const stamp = "0".repeat(64);
-    await runInDurableObject(box(target), (_, { storage }) => {
-      const db = new DoSqlDriver(storage);
+    await runInDurableObject(box(target), (_, state) => {
+      const db = new DoSqlDriver(state.storage);
       db.transaction(() => db.exec("UPDATE _ember_rt_meta SET v = json_set(v, '$.staticStamp', ?) WHERE k = ?", stamp, key));
+      const role = target === name ? { shard, generation, owner: entries[0]!.owner } : shard;
+      checkPreflight(state, env.RESTART_BOX, deployment, role,
+        target === name ? "Wrong fixed range installation" : "Wrong fixed directory installation");
     });
     await evicted(box(target));
     if (target === name) {
@@ -253,6 +273,37 @@ async function fixture(org: string, staticStamp?: string, groups?: SchemaDefinit
   return { shard, entries, names, ids, bind };
 }
 
+it("refuses a second header or binding hidden behind a matching first row", async () => {
+  const org = "duplicate-meta", map = fixedMap(org);
+  const candidate = fixedRangeRpc({ schema, functions: {} }, map, "v1", { queries: [], mutations: [] },
+    { verifier: { verify: unexpected }, admit: unexpected }, now);
+  const { names, shard } = await fixture(org, candidate.stamp);
+  for (const target of [shard, { shard, generation, owner: map.entries[0]!.owner }]) {
+    const directory = typeof target === "string";
+    const name = directory ? rangeDirectoryName(shard) : names[0]!;
+    const stub = env.NO_SYNC_BOX.get(env.NO_SYNC_BOX.idFromName(name));
+    await runInDurableObject(stub, (_, state) => {
+      const db = new DoSqlDriver(state.storage);
+      db.transaction(() => {
+        if (!directory) db.exec("ALTER TABLE _ember_rt_meta RENAME TO original");
+        db.exec("CREATE TABLE _ember_rt_meta (k TEXT, v TEXT NOT NULL) STRICT");
+        if (directory) {
+          db.exec("INSERT INTO _ember_rt_meta VALUES ('range:head', ?)",
+            JSON.stringify({ shard, generation, version: map.version, staticStamp: candidate.stamp }));
+          map.entries.forEach((e, i) =>
+            db.exec("INSERT INTO _ember_rt_meta VALUES (?, ?)", "range:entry:" + String(i).padStart(5, "0"), JSON.stringify(e)));
+          db.exec("INSERT INTO _ember_rt_meta SELECT k, json_set(v, '$.version', 2) FROM _ember_rt_meta WHERE k = 'range:head'");
+        } else {
+          db.exec("INSERT INTO _ember_rt_meta SELECT k, v FROM original");
+          db.exec("INSERT INTO _ember_rt_meta SELECT k, json_set(v, '$.state', 'fenced') FROM original");
+          db.exec("DROP TABLE original");
+        }
+      });
+      checkPreflight(state, env.NO_SYNC_BOX, candidate, target, "Invalid fixed range metadata");
+    });
+  }
+});
+
 it("routes fixed groups by the child's original locator and checks placement only on a fresh call", async () => {
   const org = "fixed-groups", actor = "reader";
   const grouped = defineSchema({ shards: { org: defineShard({ key: v.string() }) }, tables: {
@@ -314,6 +365,12 @@ it("routes fixed groups by the child's original locator and checks placement onl
   expect(client.metrics().query).toMatchObject({ loads: 0, hits: 4, ownerCalls: 4 });
   path.length = 0;
 
+  const inspect = (i: number, error?: string) => {
+    const stub = env.NO_SYNC_BOX.get(env.NO_SYNC_BOX.idFromName(names[i]!));
+    return runInDurableObject(stub, (_, state) =>
+      checkPreflight(state, env.NO_SYNC_BOX, owner, { shard, generation, owner: entries[i]!.owner }, error));
+  };
+  for (const i of entries.keys()) await inspect(i);
   const id = children[0]!, name = names[0]!;
   await expect(write("replies:attach", "remote", { id, note: ids[1] })).rejects.toThrow("nonlocal id");
   expect(await read(id)).toEqual({ ok: true, value: stringify(ids[0]) });
@@ -329,6 +386,7 @@ it("routes fixed groups by the child's original locator and checks placement onl
   entries[0]!.epoch++;
   version++;
   await inside(name, db => db.transaction(() => { bind(db, 0); }));
+  await inspect(0, "Wrong fixed range owner");
   expect(await attach()).toEqual(moved);
   expect(path.splice(0)).toEqual([name, rangeDirectoryName(shard), name]);
   await inside(name, db => db.transaction(() => {
@@ -349,6 +407,23 @@ it("routes fixed groups by the child's original locator and checks placement onl
     db.exec("UPDATE _ember_range_forwards SET assigned = ? WHERE id = ?", entries[0]!.hi, id);
   }));
   await refused("Nonlocal child placement");
+
+  // Independent damage on the other three owners, all with valid stamps and epochs.
+  await inside(names[1]!, db => db.transaction(() => {
+    db.exec("DROP TABLE _ember_range_forwards");
+  }));
+  await inspect(1, "Missing or incompatible range storage for _ember_range_forwards");
+  await inside(names[2]!, db => db.transaction(() => {
+    const marker = "range-groups-v1:" + JSON.stringify([shard, entries[1]!.lo, entries[1]!.hi]);
+    db.exec("UPDATE _ember_meta SET value = ? WHERE key = 'storage'", marker);
+  }));
+  await inspect(2, "Range storage does not match");
+  await inside(names[3]!, db => db.transaction(() => {
+    const table = db.exec("SELECT name FROM sqlite_master WHERE name GLOB '_ember_range_results_*' LIMIT 1").rows[0]?.name;
+    if (typeof table !== "string" || !/^_ember_range_results_[0-9]+$/.test(table)) throw new Error("Missing results");
+    db.exec("DROP TABLE " + table);
+  }));
+  await inspect(3, "Invalid outcome generations");
 });
 
 it("preserves the original patch across an epoch refusal, lost reply and later edits on four owners", async () => {

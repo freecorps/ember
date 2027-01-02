@@ -151,8 +151,9 @@ function readOnly(driver: SqlDriver): SqlDriver {
 
 /** @internal The owner binds its copy in the same outer transaction as creation.
  * A replay must prove it can reopen the original layout without even a repair. */
-export function prepareRootStorage(driver: SqlDriver, schema: CreateEngineOptions["schema"], shard: string, mode: "create" | "open") {
-  rootRangeEngine({ driver: mode === "create" ? driver : readOnly(driver), schema }, shard, mode);
+export function prepareRootStorage(driver: SqlDriver, schema: CreateEngineOptions["schema"], shard: string,
+  mode: "create" | "open", interval?: PointInterval) {
+  rootRangeEngine({ driver: mode === "create" ? driver : readOnly(driver), schema }, shard, mode, interval);
 }
 
 /** @internal After owner admission, reopen exactly the admitted interval. No creation,
