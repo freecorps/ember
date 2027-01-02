@@ -27,8 +27,8 @@ const patch = mutationGeneric({ args: { id: v.id("notes") }, handler: ({ db }, {
 } });
 
 const fn = "notes:patch";
-const sender = rangeDispatch(schema, fn, patch.args);
-const receiver = rangeDispatch(schema, fn, patch.args);
+const sender = rangeDispatch("fresh", schema, fn, patch.args);
+const receiver = rangeDispatch("fresh", schema, fn, patch.args);
 
 export class PointOwner extends DurableObject<Env> {
   private driver = new DoSqlDriver(this.ctx.storage);

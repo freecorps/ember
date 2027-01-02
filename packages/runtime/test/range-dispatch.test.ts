@@ -1,8 +1,8 @@
 // Real guarded patches, internal test transport. The application is not exposed over HTTP.
 import { env, runInDurableObject } from "cloudflare:test";
 import { expect, it } from "vitest";
-import { defineSchema, defineShard, defineTable, mutationGeneric, queryGeneric, seededRandom, v,
-  type GenericId, type RangeRoute } from "@freecorps/ember-server";
+import { frozenRangeMarker, rangeRetryKey, defineSchema, defineShard, defineTable, mutationGeneric, queryGeneric, seededRandom, v,
+  type FrozenReply, type GenericId, type RangeRoute } from "@freecorps/ember-server";
 import { groupToken } from "../../server/src/groups.ts";
 import { rootRangeEngine } from "../../server/src/range-storage.ts";
 import { rangeDispatch, type RangeInvocation } from "../src/range-dispatch.ts";
@@ -24,8 +24,8 @@ const patch = mutationGeneric({
   },
 });
 const fn = "notes:patch";
-const worker = rangeDispatch(schema, fn, patch.args);
-const receiver = rangeDispatch(schema, fn, patch.args);
+const worker = rangeDispatch("fresh", schema, fn, patch.args);
+const receiver = rangeDispatch("fresh", schema, fn, patch.args);
 const time = 1_800_000_000_000;
 const now = () => time;
 const shard = "org:dispatch";
@@ -49,7 +49,7 @@ it("validates the entire input before loading a map", async () => {
 
 it("starts an id-less invocation at its stable home and stops if a refresh changes generation", async () => {
   const shape = mutationGeneric({ args: {}, handler: () => null }).args;
-  const insert = rangeDispatch(schema, "notes:add", shape);
+  const insert = rangeDispatch("fresh", schema, "notes:add", shape);
   const request = { ...identity, shard: "org:a", fn: "notes:add", args: "{}", identity: "person", clientId: "web", mid: "42" };
   const entries = [{ lo: 0, hi: 65536, epoch: 1, owner: 1 }];
   let loads = 0;
@@ -61,6 +61,27 @@ it("starts an id-less invocation at its stable home and stops if a refresh chang
   })).rejects.toThrow("Range invocation changed during routing");
   expect(loads).toBe(2);
   expect(sends).toEqual([29164]); // Pinned home in docs/design/ranges.md.
+});
+
+it("keeps a private activation and refuses lost or substituted history before routing", async () => {
+  const pin = { shard, generation, activation: "00000000-0000-4000-8000-000000000001",
+    epoch: "00000000-0000-4000-8000-000000000002", schema: "a".repeat(64), version: 1, dedup: 1, previous: false, ringRows: 0 };
+  const insert = rangeDispatch(pin, schema, "notes:add", mutationGeneric({ args: {}, handler: () => null }).args);
+  const router = new RangeRouter(unexpected, now);
+  const request = { ...identity, fn: "notes:add", args: "{}" };
+  const no = { ok: true, value: null };
+  await expect(insert.dispatch(router, { ...request, args: "[]" }, unexpected, unexpected))
+    .rejects.toThrow("Invalid range mutation arguments");
+  pin.activation = pin.epoch;
+  expect(await insert.dispatch(router, request, unexpected)).toEqual(no);
+  expect(await insert.dispatch(router, { ...request, generation: 2 }, unexpected, unexpected)).toEqual(no);
+  await expect(insert.dispatch(router, request, unexpected, async () => {
+    throw new Error("Lost lookup");
+  })).rejects.toThrow("Lost lookup");
+  expect(await insert.dispatch(router, request, unexpected, async (source, token, op) => {
+    expect(source.activation).not.toBe(pin.activation);
+    return { ...rangeRetryKey({ ...source, token }, op), marker: frozenRangeMarker(pin), result: null };
+  })).toEqual(no);
 });
 
 it("preserves the original patch across an epoch refusal, lost reply and later edits on four owners", async () => {
@@ -87,11 +108,11 @@ it("preserves the original patch across an epoch refusal, lost reply and later e
     return { shard, generation, version, entries };
   }, now);
   let executions = 0;
-  const send = (name: string, route: RangeRoute, request: RangeInvocation, replay = false) => {
+  const send = (name: string, route: RangeRoute, request: RangeInvocation, history: "fresh" | FrozenReply, replay = false) => {
     path.push(name);
     return inside(name, (db, own) => {
       const writes = db.rowsWritten;
-      const reply = receiver.receive(db, own, route, request, "fresh", {
+      const reply = receiver.receive(db, own, route, request, history, {
         local: replay ? unexpected : point => point?.table === "notes" && groupToken(point.id) === route.token,
         apply: replay ? unexpected : (args, op) => {
           executions++;
@@ -114,9 +135,9 @@ it("preserves the original patch across an epoch refusal, lost reply and later e
       await inside(name, db => db.transaction(() => { bind(db, i); }));
     }
     const mutable = { ...original };
-    const lost = worker.dispatch(router, mutable, async (target, route, request) => {
+    const lost = worker.dispatch(router, mutable, async (target, route, request, history) => {
       expect(request).toEqual(original);
-      const answer = await send(target, route, request);
+      const answer = await send(target, route, request, history);
       if (!answer.ok) return answer;
       expect(answer).toEqual(first);
       throw new Error("Lost committed reply");
@@ -127,7 +148,7 @@ it("preserves the original patch across an epoch refusal, lost reply and later e
     expect(path.splice(0)).toEqual(i === 0 ? ["map", name] : i === 2 ? [name, "map", name] : [name]);
     expect(await worker.dispatch(router, { ...original, mid: "next" + i }, send))
       .toEqual({ ok: true, value: stringify({ id, n: 4n }) });
-    expect(await worker.dispatch(router, original, (n, route, request) => send(n, route, request, true))).toEqual(first);
+    expect(await worker.dispatch(router, original, (n, route, request, history) => send(n, route, request, history, true))).toEqual(first);
     expect(path.splice(0)).toEqual([name, name]);
   }
   expect(executions).toBe(8);

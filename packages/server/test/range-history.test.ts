@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { frozenRangeMarker, frozenRangePrior } from "../src/range-history.ts";
+import { frozenRangeMarker, frozenRangePrior, verifyRangeHistory } from "../src/range-history.ts";
 import { rangeRetryKey } from "../src/range-retry.ts";
 
 const pin = { shard: "org:a", generation: 2, activation: "00000000-0000-4000-8000-000000000001",
@@ -12,7 +12,7 @@ const hit = '{"ok":true,"value":{"$int64":"42"},"version":9}';
 
 it("requires the expected activation before returning an outcome for the exact request", () => {
   for (const result of [hit, '{"ok":false,"error":{"code":"Error","message":"failed"}}', null])
-    expect(frozenRangePrior(pin, marker, route, request, result ? [result] : [])).toEqual({ ...key, result });
+    expect(frozenRangePrior(pin, marker, route, request, result ? [result] : [])).toEqual({ ...key, result, marker });
   for (const change of [{ activation: pin.epoch }, { epoch: pin.activation }, { schema: "b".repeat(64) },
     { shard: "org:b" }, { generation: 3 }, { dedup: 3 }, { version: 10 }, { ringRows: 0 }])
     expect(() => frozenRangePrior({ ...pin, ...change }, marker, route, request, [])).toThrow("Wrong frozen");
@@ -31,4 +31,22 @@ it("refuses missing or invalid evidence, malformed answers and even identical du
     ['{"ok":true,"value":0,"version":10}'], ['{"ok":true,"value":{"$int64":"bad"},"version":1}'],
     ['{"ok":true,"value":0,"version":1,"error":{"code":"Error","message":"failed"}}']])
     expect(() => frozenRangePrior(pin, marker, route, request, matches)).toThrow();
+});
+
+it("binds even a miss to one activation, lookup tuple and initial token", () => {
+  const check = (reply: Parameters<typeof verifyRangeHistory>[3]) => verifyRangeHistory(pin, route, request, reply);
+  for (const result of [hit, null]) {
+    const reply = { ...key, result, marker };
+    expect(check(reply)).toEqual(reply);
+    for (const change of [{ marker: frozenRangeMarker({ ...pin, activation: pin.epoch }) },
+      { marker: frozenRangeMarker({ ...pin, schema: "b".repeat(64) }) }, { key: key.key + " " }, { token: 124 }])
+      expect(check({ ...reply, ...change })).toBeNull();
+    expect(verifyRangeHistory("fresh", route, request, reply)).toBeNull();
+    expect(verifyRangeHistory(pin, { ...route, generation: 3 }, request, reply)).toBeNull();
+    expect(() => check({ ...reply, result: "" })).toThrow("Invalid frozen outcome");
+  }
+  expect(check(null)).toBeNull();
+  expect(check("fresh")).toBeNull();
+  expect(verifyRangeHistory("fresh", route, request, null)).toBeNull();
+  expect(verifyRangeHistory("fresh", route, request, "fresh")).toBe("fresh");
 });

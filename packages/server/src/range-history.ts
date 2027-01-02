@@ -29,7 +29,11 @@ export function frozenRangePrior(pin: FrozenRange, marker: unknown, route: Param
   request: Parameters<typeof rangeRetryKey>[1], matches: Iterable<unknown>) {
   if (marker !== frozenRangeMarker(pin) || route.shard !== pin.shard || route.generation !== pin.generation)
     throw new Error("Wrong frozen range source");
-  const key = rangeRetryKey(route, request);
+  return checkedReply(pin, marker, rangeRetryKey(route, request), request, matches);
+}
+
+function checkedReply(pin: FrozenRange, marker: string, key: ReturnType<typeof rangeRetryKey>,
+  request: Parameters<typeof rangeRetryKey>[1], matches: Iterable<unknown>) {
   for (const field of [request.identity, request.clientId, request.mid])
     if (wellFormed(field) !== field) throw new Error("Invalid frozen lookup key");
   let result: string | null = null;
@@ -49,5 +53,21 @@ export function frozenRangePrior(pin: FrozenRange, marker: unknown, route: Param
     }
     result = match;
   }
-  return { ...key, result };
+  return { ...key, result, marker };
+}
+
+export type FrozenReply = Readonly<ReturnType<typeof frozenRangePrior>>;
+
+/** Both ends have their own trusted activation. The marker only binds a
+ * reply from a trusted transport, it cannot authenticate the sender. */
+export function verifyRangeHistory(activation: "fresh" | FrozenRange, route: Parameters<typeof rangeRetryKey>[0],
+  request: Parameters<typeof rangeRetryKey>[1], reply: "fresh" | FrozenReply | null) {
+  if (activation === "fresh") return reply === "fresh" ? "fresh" as const : null;
+  if (!reply || reply === "fresh") return null;
+  const { marker, key, token, result } = reply;
+  if (marker !== frozenRangeMarker(activation) || route.shard !== activation.shard ||
+      route.generation !== activation.generation || token !== route.token) return null;
+  const expected = rangeRetryKey(route, request);
+  if (key !== expected.key) return null;
+  return checkedReply(activation, marker, expected, request, result === null ? [] : [result]);
 }

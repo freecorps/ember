@@ -124,6 +124,8 @@ time (a text that must be there exactly once, so a fault that no longer fits fai
 | `range-foreign-source` | Accept a reply from another physical object (seed 0) |
 | `range-skip-ring` | Miss an unspilled socket result (seed 0) |
 | `range-skip-flagged` | Skip a flagged socket failure still in the ring (seed 0) |
+| `range-forward-foreign` | Forward a miss from another activation (seed 0) |
+| `range-accept-foreign` | Trust that miss at the owner (seed 0) |
 | `range-late-copy` | Read a caller's changed mid after waiting for a map (seed 0) |
 | `range-trust-token` | Accept the wrong token inside the right owner (seed 0) |
 | `range-other-generation` | Accept a patch from a different logical generation (seed 0) |
@@ -335,7 +337,16 @@ Neither may write. For a valid patch, change the caller's mid immediately after
 dispatch, discard the first turn before flush and lose the reply after the next
 flush. Reopen the driver on each call. A retry with placement unavailable must
 return the committed bytes without a new effect. Check the row outside the
-runtime bundle and require one directory load and three owner sends in total.
+runtime bundle and require one directory load and three owner sends for this patch.
+
+Then supply an independently constructed frozen hit for another mid on that root.
+A lost lookup or a miss from a different activation must stop before sending.
+Deliver the foreign miss directly to the owner and also try fresh, missing and
+wrong-token evidence. None may reach placement. Advance the owner epoch and
+replay the valid hit through a stale route. Require one lookup, two map loads,
+two sends, the original bytes and an unchanged disk. Repeat with a verified
+miss for a new mid and a different activation at the second receiver. Require
+a final refusal without placement, writes or another send.
 
 Every sixteenth seed also runs a mutation on a separate range engine and simulated disk
 (`range-sql.ts`). Seeds 0, 16 and 32 try `ctx.db.sql`, `ctx.sql.exec` and `ctx.sql.transaction`

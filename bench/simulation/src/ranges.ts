@@ -1,6 +1,6 @@
 // #225: exercise the real router and guarded admission between two static snapshots. No move
 // algorithm here. The transport is synchronous apart from the router's own awaits.
-import { RangeTable, type FrozenRange, type RangePrior, type PointProof, type PointSource, type RangePoint, type RangeEntry, type RangeMap, type RangeRoute, type SqlDriver } from "@freecorps/ember-server";
+import { RangeTable, type FrozenReply, type FrozenRange, type RangePrior, type PointProof, type PointSource, type RangePoint, type RangeEntry, type RangeMap, type RangeRoute, type SqlDriver } from "@freecorps/ember-server";
 import { stableHash } from "../../../packages/server/src/hash.ts";
 import { makeIdMicros } from "../../../packages/server/src/ids.ts";
 import type { RangeHistory } from "../../../packages/server/src/range-signals.ts";
@@ -18,10 +18,12 @@ type Send = (name: string, route: RangeRoute, input: string) => Promise<Reply>;
 // Only the bundle sees Worker types (entry-runtime.ts).
 export interface RangeRuntime extends JournalRuntime {
   patchRoot: typeof import("./range-storage.ts").patchRoot;
+  patchActivation(pin: FrozenRange): RangeRuntime["patchDispatch"];
   patchDispatch: {
     dispatch(router: InstanceType<RangeRuntime["RangeRouter"]>, input: Invocation,
-      send: (name: string, route: RangeRoute, request: Invocation) => Promise<Reply<string | null>>): Promise<Reply<string | null>>;
-    receive(db: SqlDriver, name: string, route: RangeRoute, request: Invocation, prior: RangePrior,
+      send: (name: string, route: RangeRoute, request: Invocation, history: FrozenReply | "fresh") => Promise<Reply<string | null>>,
+      lookup?: (pin: FrozenRange, token: number, request: Invocation) => Promise<FrozenReply | null>): Promise<Reply<string | null>>;
+    receive(db: SqlDriver, name: string, route: RangeRoute, request: Invocation, prior: FrozenReply | "fresh" | null,
       turn: { local(): boolean; apply(args: unknown, request: Invocation): string }, clock: () => number): Reply<string | null>;
   };
   checkPoint: typeof import("./range-storage.ts").checkPoint;
@@ -41,7 +43,7 @@ export interface RangeRuntime extends JournalRuntime {
   rangeOwnerName(entry: { shard: string; generation: number; owner: number }): string;
   readRangeMap(db: SqlDriver, name: string, shard: string): RangeMap;
   readFrozenRange(db: SqlDriver, name: string, pin: FrozenRange, route: RangeRoute,
-    request: { identity: string; clientId: string; mid: string }): { key: string; token: number; result: string | null };
+    request: { identity: string; clientId: string; mid: string }): FrozenReply;
   stageRangeOutcomes(db: SqlDriver, now: number): void;
   directRangeMutation(db: SqlDriver, name: string, route: RangeRoute,
     request: { identity: string; clientId: string; mid: string; token: number }, prior: RangePrior,
@@ -588,6 +590,57 @@ async function checkDispatch(world: World, rt: RangeRuntime, entries: RangeEntry
     if (!replay.ok || replay.value !== lost.value || disk.dirty || value() !== 2 || maps !== 1 || calls !== 3)
       throw new Error("wrong routed patch replay");
     world.count("range patch replay");
+
+    // The host supplies an independent history and an old activation's delayed
+    // miss. No call on this path can change the already committed patch.
+    const pin = { shard: head.shard, generation: 1, activation: "00000000-0000-4000-8000-000000000001",
+      epoch: "00000000-0000-4000-8000-000000000002", schema: "b".repeat(64), version: 8, dedup: 1, previous: false, ringRows: 1 };
+    const marker = (id: string) => JSON.stringify(["freeze-v1", head.shard, 1, id, pin.schema, pin.epoch, 8, 1, false, 1]);
+    const worker = rt.patchActivation(pin), receiver = rt.patchActivation({ ...pin });
+    const old = { ...original, mid: JSON.stringify("old:" + world.seed) };
+    const bytes = JSON.stringify({ ok: true, value: world.seed, version: 7 });
+    const hit = { marker: marker(pin.activation), key: JSON.stringify([head.shard, 1, "a", "tab", old.mid]), token, result: bytes };
+    const foreign = { ...hit, marker: marker(pin.epoch), result: null };
+    const unexpected = (): never => { throw new Error("unexpected upgrade effect"); };
+    const receive = (ask: RangeRoute, request: Invocation, reply: FrozenReply | "fresh" | null, owner = receiver) =>
+      owner.receive(driver(), name, ask, request, reply, { local: unexpected, apply: unexpected }, () => world.now);
+    for (const reply of [foreign, null]) {
+      const blocked = await worker.dispatch(router, old, async () => {
+        throw new Error("forwarded foreign miss");
+      }, async () => reply);
+      if (!blocked.ok || blocked.value !== null) throw new Error("accepted foreign lookup");
+    }
+    for (const reply of [foreign, "fresh", null, { ...hit, token: token ^ 1 }] as const) {
+      const answer = receive(route, old, reply);
+      if (!answer.ok || answer.value !== null || disk.dirty) throw new Error("trusted unbound reply");
+    }
+    const current = { ...entry, epoch: entry.epoch + 1 };
+    disk.exec("UPDATE _ember_rt_meta SET v = ? WHERE k = 'range:binding'",
+      JSON.stringify({ ...head, version: 2, ...current, state: "serving" }));
+    disk.flush();
+    // A refreshed route can also reach an owner with a different trusted pin.
+    // Even an authentic miss from the first activation must stop there.
+    const replacement = rt.patchActivation({ ...pin, activation: pin.epoch });
+    for (const changed of [false, true]) {
+      let lookups = 0, deliveries = 0, loads = 0;
+      const stale = new rt.RangeRouter(async () => ({ ...head, version: ++loads,
+        entries: loads === 1 ? entries : entries.map(e => e.owner === entry.owner ? current : e) }), () => world.now);
+      const op = changed ? { ...old, mid: JSON.stringify("new:" + world.seed) } : old;
+      const proof = changed ? { ...hit, key: JSON.stringify([head.shard, 1, "a", "tab", op.mid]), result: null } : hit;
+      const answer = await worker.dispatch(stale, op, async (to, ask, request, reply) => {
+        deliveries++;
+        if (to !== name || reply === "fresh" || reply.marker !== proof.marker || reply.result !== proof.result)
+          throw new Error("lost activation on refresh");
+        return receive(ask, request, reply, changed && deliveries === 2 ? replacement : receiver);
+      }, async (source, home, request) => {
+        lookups++;
+        if (source.activation !== pin.activation || home !== token || request.mid !== op.mid) throw new Error("changed history lookup");
+        return proof;
+      });
+      if (!answer.ok || answer.value !== (changed ? null : bytes) || lookups !== 1 || deliveries !== 2 || loads !== 2 ||
+          disk.dirty || value() !== 2) throw new Error("wrong activated replay");
+    }
+    world.count("range activated replay");
   } finally {
     disk.close();
   }

@@ -8,7 +8,9 @@ import type { ServerMessage } from "../src/protocol.ts";
 import { DEDUP_RETENTION_MS, type Shard } from "../src/shard.ts";
 import { readFrozenRange } from "../src/range-history.ts";
 import { directRangeMutation } from "../src/range-outcomes.ts";
-import { rangeOwnerName } from "../src/ranges.ts";
+import { functionsV1, schemaV1 } from "./app.ts";
+import { rangeDispatch } from "../src/range-dispatch.ts";
+import { RangeRouter, rangeOwnerName } from "../src/ranges.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
 import { effect, fixture, route as binding } from "./range-retention.ts";
 import { api, connect, hello, is, shardStub, type Client } from "./helpers.ts";
@@ -438,7 +440,7 @@ it("replays pre-upgrade outcomes from the old ring and both generations on a sta
     const result = ["1", "2", "3", "4"].map(mid => {
       const request = who(mid);
       const found = readFrozenRange(db, state.id.name, pin, route, request);
-      expect(found).toEqual({ ...rangeRetryKey(route, request), result: read(request.mid) });
+      expect(found).toEqual({ ...rangeRetryKey(route, request), result: read(request.mid), marker: frozenRangeMarker(pin) });
       return found;
     });
     let reads = 0;
@@ -481,4 +483,37 @@ it("replays pre-upgrade outcomes from the old ring and both generations on a sta
     expect(writes()).toEqual(committed);
     expect(db.exec("SELECT n FROM effects").rows).toEqual([{ n: 1 }]);
   });
+
+  // Route the actual old socket calls through an independent Worker and owner.
+  // An id-less call derives its own token, unlike the fixed-token checks above.
+  const fn = "messages:send";
+  const worker = rangeDispatch(pin, schemaV1, fn, functionsV1.messages.send.args);
+  const owner = rangeDispatch({ ...pin }, schemaV1, fn, functionsV1.messages.send.args);
+  const router = new RangeRouter(async () => ({ shard, generation: 1, version: 1,
+    entries: [{ lo: 0, hi: 65536, owner: 1, epoch: 1 }] }), () => 0);
+  const path: string[] = [];
+  let executed = 0;
+  const invoke = (mid: string, body: string) => worker.dispatch(router, {
+    shard, generation: 1, fn, identity: "anon", clientId, mid: JSON.stringify(mid),
+    args: JSON.stringify({ channel: "ring", body }), time: 0, seed: 0,
+  }, async (to, ask, request, reply) => {
+    path.push(to);
+    return runInDurableObject(target, (_i, state) => {
+      const db = new DoSqlDriver(state.storage);
+      return owner.receive(db, state.id.name, ask, request, reply, {
+        local: () => true, apply: () => { executed++; return effect(db); },
+      }, () => 0);
+    });
+  }, async (sourcePin, token, request) => {
+    path.push(sourcePin.shard);
+    return runInDurableObject(stub, (i: Shard, state) =>
+      readFrozenRange(source(i).driver, state.id.name, sourcePin, { shard, generation: 1, token }, request));
+  });
+  for (const [i, body] of ["previous", "current", "ring"].entries())
+    expect(await invoke(String(i + 1), body)).toEqual({ ok: true, value: history[i]!.result });
+  expect(executed).toBe(0);
+  for (let i = 0; i < 2; i++)
+    expect(await invoke("5", "new")).toEqual({ ok: true, value: '{"version":2}' });
+  expect(executed).toBe(1);
+  expect(path).toEqual(Array(5).fill([shard, name]).flat());
 });
