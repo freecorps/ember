@@ -4,6 +4,7 @@ import { checkPoint, writeGroup, writeRoot } from "./range-storage.ts";
 import { locate } from "./range-arguments.ts";
 import { checkRangeSql } from "./range-sql.ts";
 import { functions, schema } from "./app.ts";
+import { beginCreation, acknowledgeCreation } from "../../../packages/runtime/src/range-journal.ts";
 import { RangeRouter, rangeDirectoryName, rangeOwnerName, readRangeMap, runOnRange } from "../../../packages/runtime/src/ranges.ts";
 import * as signals from "../../../packages/server/src/range-signals.ts";
 import * as rangeIds from "../../../packages/server/src/range-ids.ts";
@@ -13,4 +14,4 @@ export { Shard } from "@freecorps/ember-runtime";
 export const worker = (config: object) => createEmberWorker({ schema, functions, ...config });
 
 // Bundle the internal #225 path in the same program so source mutations reach the code under test.
-export const ranges = { checkPoint, writeGroup, writeRoot, locate, signals, checkRangeSql, rangeIds, RangeRouter, rangeDirectoryName, rangeOwnerName, readRangeMap, runOnRange, DoSqlDriver };
+export const ranges = { beginCreation, acknowledgeCreation, checkPoint, writeGroup, writeRoot, locate, signals, checkRangeSql, rangeIds, RangeRouter, rangeDirectoryName, rangeOwnerName, readRangeMap, runOnRange, DoSqlDriver };

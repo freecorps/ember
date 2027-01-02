@@ -1,5 +1,6 @@
-// #225. Model of initial creation before runtime integration. Each transition is
+// #225. The production directory rule with symbolic catalog and owner. Each transition is
 // one durable turn. Messages can be delivered repeatedly, including after storage loss.
+import { advanceCreation, type CreationAck, type CreationJournal } from "@freecorps/ember-server";
 import { expect, it } from "vitest";
 
 type Claim = 1 | 2;
@@ -42,6 +43,24 @@ function resume(s: State) {
   else send(s, ["activate", d.id, d.chosen]);
 }
 
+const key = (id: Claim) => ({ plan: "single-v1", shard: "org:a", schema: "c".repeat(64), id: uuid(id) }) as const;
+const uuid = (n: number) => `00000000-0000-4000-8000-00000000000${n}`;
+
+// Encode the small state and apply the same decision as the guarded directory turn.
+// A conflicting reply leaves durable state alone.
+function acknowledge(s: State, ack: CreationAck) {
+  const d = s.directory;
+  if (!d) return;
+  const before: CreationJournal = d.chosen
+    ? { ...key(d.id), phase: d.published ? "published" : "activate", copy: uuid(d.chosen) }
+    : { ...key(d.id), phase: d.admitted ? "stage" : "claim", copy: null };
+  const next = advanceCreation(before, ack);
+  if (!next) return;
+  const chosen = next.copy === null ? 0 : next.copy === uuid(1) ? 1 : next.copy === uuid(2) ? 2 : null;
+  if (chosen === null || next.id !== before.id) throw new Error("Unexpected creation identity");
+  s.directory = { id: d.id, chosen, admitted: next.phase !== "claim", published: next.phase === "published" };
+}
+
 function deliver(s: State, [step, id, nonce]: Message, fault?: Fault) {
   const d = s.directory, o = s.owner;
   switch (step) {
@@ -51,7 +70,7 @@ function deliver(s: State, [step, id, nonce]: Message, fault?: Fault) {
       if (s.catalog === id || fault === "upsert") send(s, ["admit", id, 0]);
       break;
     case "admit":
-      if (d?.id === id) s.directory = { ...d, admitted: true };
+      acknowledge(s, { ...key(id), ok: true, kind: "claimed" });
       break;
     case "stage":
       if (o && o.id !== id) return;
@@ -68,8 +87,9 @@ function deliver(s: State, [step, id, nonce]: Message, fault?: Fault) {
       if (fault === "duplicate-stage" && nonce && d?.id === id && d.chosen === nonce &&
           !d.published && o?.serving && o.id === id && o.nonce === nonce)
         s.directory = { ...d, published: true };
-      if (nonce && d?.id === id && d.admitted && (!d.chosen || fault === "change-choice"))
+      else if (nonce && d?.id === id && d.admitted && fault === "change-choice")
         s.directory = { ...d, chosen: nonce };
+      else if (nonce) acknowledge(s, { ...key(id), ok: true, kind: "staged", copy: uuid(nonce) });
       break;
     case "activate":
       if (!nonce || o?.id !== id || (o.nonce !== nonce && fault !== "ignore-nonce")) return;
@@ -77,7 +97,7 @@ function deliver(s: State, [step, id, nonce]: Message, fault?: Fault) {
       send(s, ["publish", id, nonce]);
       break;
     case "publish":
-      if (nonce && d?.id === id && d.chosen === nonce) s.directory = { ...d, published: true };
+      if (nonce) acknowledge(s, { ...key(id), ok: true, kind: "activated", copy: uuid(nonce) });
       break;
   }
 }

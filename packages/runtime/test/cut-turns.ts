@@ -4,6 +4,8 @@ import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { expect } from "vitest";
 import { action, createEngine, defineApp, defineSchema, defineShard, defineTable, docDigest, DocSetHash, DUE_DDL, dueArgs, internalMutation, makeConvexId, makeIdMicros, mutationGeneric, mutation, newImportKey, query, readLine, seededRandom, unsafeRef, v, type ColdGroup, type GenericId, type ReplicaTableSpec } from "@freecorps/ember-server";
 import { rootRangeEngine } from "../../server/src/range-storage.ts";
+import { acknowledgeCreation, beginCreation } from "../src/range-journal.ts";
+import { rangeDirectoryName } from "../src/ranges.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
 import { ADMIN_MODULE } from "../src/admin-data.ts";
 import { getEmberConfig } from "../src/config.ts";
@@ -420,6 +422,19 @@ export function createRootTurn(_i: unknown, state: DurableObjectState) {
       children: defineTable({ org: v.string(), root: v.id("roots") }).shard("org", "org").within("roots", "root"),
     } });
   rootRangeEngine({ driver: new DoSqlDriver(state.storage), schema }, "org:a", "create");
+}
+
+// Begin, catalog admission, owner choice and publication are separate turns.
+// Only the last turn writes both map records as well as the journal.
+export function createDirectoryTurns(_i: unknown, state: DurableObjectState) {
+  const db = new DoSqlDriver(state.storage);
+  const shard = "org:a", name = rangeDirectoryName(shard);
+  const first = beginCreation(db, name, shard, "a".repeat(64), () => "00000000-0000-4000-8000-000000000001");
+  const key = { plan: first.plan, shard, schema: first.schema, id: first.id, ok: true } as const;
+  const copy = "00000000-0000-4000-8000-000000000002";
+  acknowledgeCreation(db, name, { ...key, kind: "claimed" });
+  acknowledgeCreation(db, name, { ...key, kind: "staged", copy });
+  acknowledgeCreation(db, name, { ...key, kind: "activated", copy });
 }
 
 // A parent field, its index keys, the descendant tokens and their forwards are one change.

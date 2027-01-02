@@ -5,6 +5,7 @@ import { stableHash } from "../../../packages/server/src/hash.ts";
 import { makeIdMicros } from "../../../packages/server/src/ids.ts";
 import type { RangeHistory } from "../../../packages/server/src/range-signals.ts";
 import type * as RangeIds from "../../../packages/server/src/range-ids.ts";
+import { checkCreation, type JournalRuntime } from "./range-creation.ts";
 import { Disk } from "./storage.ts";
 import type { World } from "./world.ts";
 
@@ -12,7 +13,7 @@ type Reply<T = string> = { ok: true; value: T } | { ok: false; code: "WrongRange
 type Send = (name: string, route: RangeRoute, input: string) => Promise<Reply>;
 
 // Only the bundle sees Worker types (entry-runtime.ts).
-export interface RangeRuntime {
+export interface RangeRuntime extends JournalRuntime {
   checkPoint: typeof import("./range-storage.ts").checkPoint;
   writeGroup: typeof import("./range-storage.ts").writeGroup;
   writeRoot: typeof import("./range-storage.ts").writeRoot;
@@ -295,6 +296,7 @@ export async function checkRanges(world: World, rt: RangeRuntime): Promise<strin
         disk.close();
       }
     }
+    if (world.seed % 16 === 0) checkCreation(world, rt);
     checkSignals(world, rt.signals, before);
     publish(before, 1);
     if (objects.size !== 5) throw new Error("range object names collided");

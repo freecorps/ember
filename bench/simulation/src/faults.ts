@@ -15,6 +15,17 @@ const client = "client/src/client.ts";
 const shard = "runtime/src/shard.ts";
 
 export const FAULTS: Record<string, Fault> = {
+  "skip-claim": {
+    symptom: /routing: staged before catalog admission/,
+    what: "an owner reply bypasses catalog admission",
+    planted: [{ file: "server/src/range-creation.ts", was: 'if (j.phase === "claim" || !uuid(ack.copy))', is: 'if (!uuid(ack.copy))' },
+      { file: "server/src/range-creation.ts", was: '&& j.phase === "stage"', is: '&& j.phase !== "published"' }],
+  },
+  "wrong-copy": {
+    symptom: /routing: activated another owner copy/,
+    what: "a different storage copy publishes the initial map",
+    planted: [{ file: "server/src/range-creation.ts", was: "if (j.copy !== ack.copy) return null;", is: "" }],
+  },
   "early-split": {
     symptom: /routing: premature rate split/,
     what: "four hot minutes suffice for a rate split",

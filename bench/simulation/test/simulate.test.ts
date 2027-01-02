@@ -106,6 +106,12 @@ test.each([[0, "ctx.db.sql"], [16, "ctx.sql.exec"], [32, "ctx.sql.transaction"]]
   expect(o.counts["range SQL " + op]).toBe(1);
 });
 
+test.each([[64, 0], [32, 1], [16, 2], [0, 3]])("seed %i loses creation step %i before flush", async (seed, cut) => {
+  const outcome = await simulate(seed, programs);
+  expect(outcome.violation).toBeNull();
+  expect(outcome.counts["range creation cut " + cut]).toBe(1);
+});
+
 test.each([[0, "range cold pair"], [128, "range cold gap"]] as const)("seed %i checks %s", async (seed, observation) => {
   const o = await simulate(seed, programs);
   expect(o.violation).toBeNull();
@@ -113,6 +119,7 @@ test.each([[0, "range cold pair"], [128, "range cold gap"]] as const)("seed %i c
 });
 
 test.each([
+  ["skip-claim", 0], ["wrong-copy", 0],
   ["early-split", 0], ["early-merge", 0],
   ["caught-sql", 0], ["deferred-sql", 48], ["replay-sql", 96],
   ["nonlocal-point", 0], ["leave-descendant", 0], ["lost-delete", 0],
