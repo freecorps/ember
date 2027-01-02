@@ -600,6 +600,21 @@ export const FAULTS: Record<string, Fault> = {
     what: "a cold claim leaves out its local occupancy record",
     planted: [{ file: "runtime/src/directory.ts", was: "this.holdKinds([kind], now);\n      if (!this.upsert", is: "if (!this.upsert" }],
   },
+  "inventory-occupancy": {
+    symptom: /routing: inventory accepted hidden hold/,
+    what: "ignore a bucket hold lost from the root's listing",
+    planted: [{ file: "runtime/src/range-inventory.ts", was: "page.held && !occupied.get(pin.kind)!.has(pin.bucket)", is: "false" }],
+  },
+  "inventory-root": {
+    symptom: /routing: inventory accepted replacement root/,
+    what: "read occupancy from another root lifetime",
+    planted: [{ file: "runtime/src/range-inventory.ts", was: "snapshot.id !== id || ", is: "" }],
+  },
+  "inventory-bucket-root": {
+    symptom: /routing: inventory accepted stale bucket root/,
+    what: "skip the bucket's remembered root on an empty page",
+    planted: [{ file: "runtime/src/range-inventory.ts", was: "page.root !== id || ", is: "" }],
+  },
   "inventory-missing": {
     symptom: /routing: inventory accepted missing tenant/,
     what: "finish the catalog check without finding every published tenant",

@@ -1,13 +1,17 @@
 // Read-only rollout diagnostic for single-v1 (#225). Keep creation and
 // catalog recovery stopped for the whole pass. No page grants admission.
 import { bucketOf, canEnableCatalog, compareCodePoints, sameDirLayout, validCatalogScope,
-  type CatalogScope, type CreationKey } from "@freecorps/ember-server";
+  type CatalogScope, type CreationKey, type DirLayoutRecord } from "@freecorps/ember-server";
 import type { RangePublications } from "./range-owner.ts";
 import { rangeLogicalName } from "./ranges.ts";
 
 export const inventoryLimit = 128;
 export type InventoryRow = CreationKey | { shard: string; plan: "ordinary" };
-export type InventoryPage = { scope: CatalogScope; after: string | null; rows: InventoryRow[] };
+export type InventoryRoot = {
+  id: string;
+  read(kind: string): Promise<{ id: string; record: DirLayoutRecord; kind: string; buckets: number[] }>;
+};
+export type InventoryPage = { root: string; held: boolean; scope: CatalogScope; after: string | null; rows: InventoryRow[] };
 export type ReadInventory = (scope: CatalogScope, after: string | null) => Promise<InventoryPage>;
 
 // A trusted inventory supplies every bucket, including empty ones. A bucket
@@ -32,11 +36,30 @@ function inventoryPins(input: readonly CatalogScope[], publications: RangePublic
     throw new Error("Incomplete range inventory buckets");
   for (const { pin } of publications.bindings())
     if (!kinds.has(pin.shard.split(":")[0]!)) throw new Error("Missing range inventory kind");
-  return pins;
+  return { pins, kinds: kinds.keys(), first };
 }
 
-export async function inspectRangeCatalog(publications: RangePublications, input: readonly CatalogScope[], read: ReadInventory) {
-  const pins = inventoryPins(input, publications);
+export async function inspectRangeCatalog(publications: RangePublications, input: readonly CatalogScope[],
+  read: ReadInventory, root: InventoryRoot) {
+  const { pins, kinds, first } = inventoryPins(input, publications);
+  const id = root.id;
+  if (typeof id !== "string" || !id) throw new Error("Missing range inventory root");
+  // The root may have committed a pair before a bucket crashed. Only the
+  // other direction hides a local hold from logical shard listing.
+  const occupied = new Map<string, Set<number>>();
+  for (const kind of kinds) {
+    const snapshot = await root.read(kind);
+    if (snapshot.id !== id || snapshot.kind !== kind || !sameDirLayout(first, snapshot.record) ||
+        !Array.isArray(snapshot.buckets) || snapshot.buckets.length > first.n)
+      throw new Error("Wrong range inventory root");
+    const buckets = new Set<number>();
+    for (const b of snapshot.buckets) {
+      if (!Number.isInteger(b) || b < 0 || b >= first.n || buckets.has(b))
+        throw new Error("Invalid range occupancy");
+      buckets.add(b);
+    }
+    occupied.set(kind, buckets);
+  }
   const pending = new Map<string, CreationKey>();
   for (const { pin } of publications.bindings()) pending.set(pin.shard, pin);
   const split = pending.size;
@@ -48,6 +71,10 @@ export async function inspectRangeCatalog(publications: RangePublications, input
       if (!canEnableCatalog(pin, pin, page.scope) || page.after !== after ||
           !Array.isArray(page.rows) || page.rows.length > inventoryLimit)
         throw new Error("Wrong range inventory page");
+      if (page.root !== id || typeof page.held !== "boolean" || ((after !== null || page.rows.length > 0) && !page.held))
+        throw new Error("Wrong range inventory bucket evidence");
+      if (page.held && !occupied.get(pin.kind)!.has(pin.bucket))
+        throw new Error("Missing range root occupancy");
       pages++;
       for (const row of page.rows) {
         const shard = rangeLogicalName(row.shard);

@@ -10,7 +10,7 @@ import { FixedInstallations, FixedRanges } from "./range-fixed.ts";
 import { parse } from "./wire.ts";
 import { CREDENTIAL_CONTROL, type EmberEnv, type EmberAuthHook, type EmberAuthVerifyOptions } from "./config.ts";
 import type { RangeInvocation } from "./range-dispatch.ts";
-import { inspectRangeCatalog, type ReadInventory } from "./range-inventory.ts";
+import { inspectRangeCatalog, type InventoryRoot, type ReadInventory } from "./range-inventory.ts";
 import { readPublishedRange } from "./range-journal.ts";
 import { rangeRootMutation, type PublishedMutation } from "./range-mutation.ts";
 import { rangeMutationPlan } from "./range-placement.ts";
@@ -77,7 +77,8 @@ export function rangeRpc(config: App, publication: CreationJournal | readonly Cr
   const plan = rangeMutationPlan(config);
   return {
     ...transport(plan, publications, codeVersion, allowed, auth, now, config.app),
-    inspectCatalog: (pins: readonly CatalogScope[], read: ReadInventory) => inspectRangeCatalog(publications, pins, read),
+    inspectCatalog: (pins: readonly CatalogScope[], read: ReadInventory, root: InventoryRoot) =>
+      inspectRangeCatalog(publications, pins, read, root),
   };
 }
 

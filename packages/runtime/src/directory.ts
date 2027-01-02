@@ -14,7 +14,7 @@ import { canEnableCatalog, catalogClaim, creationJournal, ordinaryCatalogWrite, 
 import { canonicalId, DIR_MARKER } from "./directory-identity.ts";
 import { catalogInventoryRows, catalogRecords, insertCatalogCopies } from "./range-catalog.ts";
 import { catalogPermit } from "./range-enrollment.ts";
-import { guarded, type GuardedStorage, type SavedHalfway } from "@freecorps/ember-server/turn-guard";
+import { GUARD_READ, guarded, isSavedHalfway, type GuardedStorage, type SavedHalfway } from "@freecorps/ember-server/turn-guard";
 import { isValidShardName } from "./config.ts";
 import { alarmTime } from "./alarm-time.ts";
 import { Admission, shedRecord, watchFire, watchStart, watchTouch, WATCH_PERIOD_MS, type AdmitClass, type ShedRow } from "./directory-recovery.ts";
@@ -959,9 +959,10 @@ export class DirBucket extends DirectoryObject {
       const scope = deployment && catalogPermit(this, deployment);
       if (!scope || !canEnableCatalog(scope, scope, pin)) throw new Error("Wrong range inventory scope");
       const rows = catalogInventoryRows(this.db, scope, after);
-      if (rows.length && !this.rows("SELECT 1 FROM _ember_dir_kinds WHERE ns = ? AND grp = ?", SHARDS, scope.kind).length)
-        throw new Error("Missing range inventory hold");
-      return { scope, after, rows };
+      const held = this.rows("SELECT 1 FROM _ember_dir_kinds WHERE ns = ? AND grp = ?", SHARDS, scope.kind).length > 0;
+      if (rows.length && !held) throw new Error("Missing range inventory hold");
+      // catalogPermit verified this identity in the same transaction.
+      return { scope, after, rows, held, root: this.meta("root_do_id")! };
     });
   }
 
@@ -2452,6 +2453,27 @@ export class DirRoot extends DirectoryObject {
       for (const [ns, grp] of a.pairs) this.insertPair(ns, grp, a.b);
     });
     return { ok: true, adopted: true, p: DIR_PROTOCOL, record: rec, dirDoId: this.dirDoId, state: this.state() };
+  }
+
+  /** Private first-enrollment diagnostic. A deciding read can initialize or
+   * recover a root. Inspection must instead refuse any uncertain history. */
+  rangeOccupancy(kind: string) {
+    return this.db.transaction(() => {
+      if (!this.persisted || this.db.savedHalfway || this.rows(GUARD_READ)[0]?.open !== null ||
+          isSavedHalfway(this.db.sql) || this.meta("rt_schema") !== DIR_MARKER || this.meta("dir_role") !== "root" ||
+          this.meta("boot_check") !== "done" || this.meta("dir_state") !== null ||
+          this.rows(`SELECT 1 FROM _ember_rt_meta WHERE k IN ('dir_mismatch','loss_since','loss_acked','reset_loss',
+            'evidence_loss','restores_lost','rebuild_owed') LIMIT 1`).length)
+        throw new Error("Uncertain range inventory root");
+      const record = this.record(), id = this.dirDoId;
+      if (!record || !id || !isValidShardName(kind + ":a")) throw new Error("Invalid range inventory root");
+      const buckets = this.rows("SELECT bucket FROM _ember_dir_occupancy WHERE ns = ? AND grp = ? ORDER BY bucket LIMIT ?",
+        SHARDS, kind, DIR_MAX_BUCKETS + 1).map(({ bucket }) => {
+          if (typeof bucket !== "number") throw new Error("Invalid range occupancy");
+          return bucket;
+        });
+      return { id, record, kind, buckets };
+    });
   }
 
   /**

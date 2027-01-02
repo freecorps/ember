@@ -36,8 +36,8 @@ function turn<T>(name: string, run: (s: DurableObjectState) => T | Promise<T>) {
     return runInDurableObject(box(name), (_i, s) => run(s));
   return runInDurableObject(env.NO_SYNC_BOX.get(env.NO_SYNC_BOX.idFromName(name)), (_i, s) => run(s));
 }
-function root<T>(run: (r: DirRoot) => Promise<T>, persisted = true) {
-  return turn("_dir:root", s => run(new DirRoot(s.storage, { kind: "root" }, persisted, {
+function root<T>(run: (r: DirRoot) => Promise<T>, persisted = true, name = "_dir:root") {
+  return turn(name, s => run(new DirRoot(s.storage, { kind: "root" }, persisted, {
     layout: () => null, gen: () => 0, local: false, registry: undefined, project: "test", env: "test",
     evidence: async () => ({ rootDoId: null, traces: false }), kinds: unused,
   })));
@@ -71,7 +71,8 @@ it("restarts after losing each committed reply and publishes only the selected s
       if (a.pairs.some(([, kind]) => kind === "org")) drop("root");
       return answer;
     }, [deployment])));
-  expect(await root(r => r.adopt({ record }), false)).toMatchObject({ ok: true });
+  const adopted = await root(r => r.adopt({ record }), false);
+  if (!adopted.ok) throw new Error("Missing root");
   const scope = await bucket(async c => {
     let i = 0;
     while (bucketOf("team:" + i, record.n) !== b) i++;
@@ -123,7 +124,7 @@ it("restarts after losing each committed reply and publishes only the selected s
   expect(await attempt(scope, { probe: unused, claim: unused, owner: unused })).toEqual({ answer, writes: 0 });
   await rpcCalls(answer.publication);
   await firstReads(answer.publication);
-  await bucket(c => checkInventory(c, scope, publication));
+  await bucket(c => checkInventory(c, scope, publication, adopted.dirDoId));
 });
 
 it("stops before creation on wrong scope and before a claim on legacy storage or a changed pin", async () => {
@@ -1262,7 +1263,7 @@ it("evicts only the least recently used directory map after 256 tenants", async 
 
 // One real adopted bucket with a published tenant. Other buckets supply
 // explicit empty pages so the caller has to visit them too.
-async function checkInventory(c: DirBucket, scope: CatalogScope, publication: CreationJournal) {
+async function checkInventory(c: DirBucket, scope: CatalogScope, publication: CreationJournal, id: string) {
   const { bucket: b, n } = scope;
   const pins = Array.from({ length: n }, (_, bucket) =>
     bucket === b ? scope : { ...scope, bucket, storage: crypto.randomUUID() });
@@ -1281,47 +1282,100 @@ async function checkInventory(c: DirBucket, scope: CatalogScope, publication: Cr
   const seen: [number, string | null][] = [];
   const read: ReadInventory = async (pin, after) => {
     seen.push([pin.bucket, after]);
-    return pin.bucket === b ? c.rangeInventory(pin, after) : { scope: pin, after, rows: [] };
+    return pin.bucket === b ? c.rangeInventory(pin, after) : { root: id, held: false, scope: pin, after, rows: [] };
   };
+  const authority = { id, read: (kind: string) => root(async r => r.rangeOccupancy(kind)) };
+  const inspect = (input: readonly CatalogScope[], page: ReadInventory, source = authority) =>
+    installed.inspectCatalog(input, page, source);
   const exec = vi.spyOn(c.db.sql, "exec");
   try {
-    await expect(installed.inspectCatalog(pins.slice(1), unused)).rejects.toThrow("Incomplete range inventory");
-    await expect(installed.inspectCatalog([...pins, scope], unused)).rejects.toThrow("Duplicate range inventory");
-    expect(await installed.inspectCatalog(pins, read)).toEqual({ split: 1, ordinary: 130, pages: n + 1 });
+    await expect(inspect(pins.slice(1), unused)).rejects.toThrow("Incomplete range inventory");
+    await expect(inspect([...pins, scope], unused)).rejects.toThrow("Duplicate range inventory");
+    expect(await inspect(pins, read)).toEqual({ split: 1, ordinary: 130, pages: n + 1 });
     expect(seen).toEqual(pins.flatMap(p => p.bucket === b ? [[b, null], [b, cursor]] : [[p.bucket, null]]));
     // The installed tenant matches, but another enrolled kind has a split
     // claim for a name the Worker never installed. Supply its pages explicitly.
     const extra = pins.map(pin => ({ ...pin, kind: "project" }));
     const orphan = { plan: "single-v1", shard: find("project:omitted"), schema: scope.schema, id: crypto.randomUUID() } as const;
     const both = [...pins, ...extra];
-    await expect(installed.inspectCatalog(extra, unused)).rejects.toThrow("Missing range inventory kind");
-    await expect(installed.inspectCatalog(both, async (pin, after) => pin.kind === "project"
-      ? { scope: pin, after, rows: pin.bucket === b ? [orphan] : [] }
-      : read(pin, after))).rejects.toThrow("Unexpected range catalog claim");
+    const project = { id, read: async (kind: string) => kind === "project"
+      ? { id, kind, record, buckets: [b] } : authority.read(kind) };
+    await expect(inspect(extra, unused)).rejects.toThrow("Missing range inventory kind");
+    await expect(inspect(both, async (pin, after) => pin.kind === "project"
+      ? { root: id, held: pin.bucket === b, scope: pin, after, rows: pin.bucket === b ? [orphan] : [] }
+      : read(pin, after), project)).rejects.toThrow("Unexpected range catalog claim");
     const stale = { ...scope, storage: crypto.randomUUID() };
-    await expect(installed.inspectCatalog([...extra, ...pins.map(pin => pin.bucket === b ? stale : pin)], unused))
+    await expect(inspect([...extra, ...pins.map(pin => pin.bucket === b ? stale : pin)], unused))
       .rejects.toThrow("Incompatible range inventory scope");
     expect(() => c.rangeInventory(stale, cursor)).toThrow("Wrong range inventory scope");
-    await expect(installed.inspectCatalog(pins, async (pin, after) =>
+    await expect(inspect(pins, async (pin, after) =>
       after ? { ...await read(pin, after), scope: stale } : read(pin, after))).rejects.toThrow("Wrong range inventory page");
-    await expect(installed.inspectCatalog(pins, async (pin, after) =>
+    await expect(inspect(pins, async (pin, after) =>
       after ? c.rangeInventory(pin, null) : read(pin, after))).rejects.toThrow("Wrong range inventory page");
-    await expect(installed.inspectCatalog(pins, async (pin, after) => {
+    await expect(inspect(pins, async (pin, after) => {
       const page = await read(pin, after);
       if (after) page.rows.reverse();
       return page;
     })).rejects.toThrow("Unexpected range inventory order");
-    await expect(multiRpc({ ...publication, id: crypto.randomUUID() }).inspectCatalog(pins, read))
+    await expect(multiRpc({ ...publication, id: crypto.randomUUID() }).inspectCatalog(pins, read, authority))
       .rejects.toThrow("Unexpected range catalog claim");
-    await expect(multiRpc([publication, { ...publication, shard: names[0]! }]).inspectCatalog(pins, read))
+    await expect(multiRpc([publication, { ...publication, shard: names[0]! }]).inspectCatalog(pins, read, authority))
       .rejects.toThrow("Missing range catalog claim");
+    await expect(inspect(pins, async (pin, after) => after
+      ? { ...await read(pin, after), rows: [], held: false } : read(pin, after))).rejects.toThrow("Wrong range inventory bucket evidence");
+    const current = await authority.read("org");
+    expect(current).toEqual({ id, kind: "org", record, buckets: [b] });
+    const empty = (b + 1) % n;
+    const snapshot = (change: Partial<typeof current>) => ({ id, read: async () => ({ ...current, ...change }) });
+    for (const change of [{ kind: "another" }, { id: crypto.randomUUID() }, { record: { ...record, n: 32 } }])
+      await expect(inspect(pins, unused, snapshot(change))).rejects.toThrow("Wrong range inventory root");
+    for (const buckets of [[b, b], [-1], [n], [0.5]])
+      await expect(inspect(pins, unused, snapshot({ buckets }))).rejects.toThrow("Invalid range occupancy");
+    expect(await inspect(pins, read, snapshot({ buckets: [b, empty] }))).toEqual({ split: 1, ordinary: 130, pages: n + 1 });
+    await expect(inspect(pins, async (pin, after) => pin.bucket === empty
+      ? { ...await read(pin, after), held: true } : read(pin, after))).rejects.toThrow("Missing range root occupancy");
+    await expect(inspect(pins, async (pin, after) => after
+      ? { ...await read(pin, after), root: "old" } : read(pin, after))).rejects.toThrow("Wrong range inventory bucket evidence");
     expect(exec).toHaveBeenCalled();
     for (const result of exec.mock.results) if (result.type === "return") expect(result.value.rowsWritten).toBe(0);
   } finally {
     exec.mockRestore();
   }
+  // Lose only the root entry. Inspection must neither repair it nor
+  // accept a local hold that readers can no longer discover.
+  await root(async r => r.db.transaction(() => r.db.sql.exec(
+    "DELETE FROM _ember_dir_occupancy WHERE ns = 'shards' AND grp = 'org'").toArray()));
+  await expect(inspect(pins, read)).rejects.toThrow("Missing range root occupancy");
+  expect((await authority.read("org")).buckets).toEqual([]);
+  expect(await root(async r => r.repair([{ b, pairs: [["shards", "org"]] }])))
+    .toEqual({ ok: true, missing: [["shards", "org", b]] });
+  expect(await inspect(pins, read)).toEqual({ split: 1, ordinary: 130, pages: n + 1 });
   // Commit the damage first. Inspecting it inside the write transaction
   // would only test the open guard.
   c.db.transaction(() => c.db.sql.exec("DELETE FROM _ember_range_reservations WHERE key = 'first'"));
-  await expect(installed.inspectCatalog(pins, read)).rejects.toThrow("Incomplete range inventory records");
+  await expect(inspect(pins, read)).rejects.toThrow("Incomplete range inventory records");
 }
+
+it("reads only a decided, clean, open inventory root and never runs its boot check", async () => {
+  await root(async r => {
+    expect(() => r.rangeOccupancy("org")).toThrow("Uncertain range inventory root");
+    expect(r.status()).toEqual({ root: "none" });
+    expect(await r.adopt({ record })).toMatchObject({ ok: true });
+    const exec = vi.spyOn(r.db.sql, "exec");
+    try {
+      expect(r.rangeOccupancy("org").buckets).toEqual([]);
+      expect(exec).toHaveBeenCalled();
+      for (const result of exec.mock.results) if (result.type === "return") expect(result.value.rowsWritten).toBe(0);
+    } finally {
+      exec.mockRestore();
+    }
+    for (const [key, value] of [["boot_check", "pending"], ["dir_state", "closed"], ["dir_mismatch", "{}"], ["reset_loss", "{}"],
+      ["evidence_loss", "{}"], ["loss_since", "1"], ["restores_lost", "1"], ["rebuild_owed", "1"]] as const) {
+      r.db.transaction(() => r.db.sql.exec("INSERT OR REPLACE INTO _ember_rt_meta (k, v) VALUES (?, ?)", key, value));
+      expect(() => r.rangeOccupancy("org"), key).toThrow("Uncertain range inventory root");
+      r.db.transaction(() => r.db.sql.exec("DELETE FROM _ember_rt_meta WHERE k = ?", key));
+      if (key === "boot_check") r.db.transaction(() => r.db.sql.exec("INSERT INTO _ember_rt_meta VALUES ('boot_check','done')"));
+      expect(r.rangeOccupancy("org").buckets).toEqual([]);
+    }
+  }, false, "inventory-root");
+});
