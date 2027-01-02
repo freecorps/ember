@@ -109,6 +109,7 @@ test.each([[0, "ctx.db.sql"], [16, "ctx.sql.exec"], [32, "ctx.sql.transaction"]]
 test.each([[64, 0], [32, 1], [16, 2], [0, 3]])("seed %i loses creation step %i before flush", async (seed, cut) => {
   const outcome = await simulate(seed, programs);
   expect(outcome.violation).toBeNull();
+  expect(outcome.counts["range cold claim"]).toBe(1);
   expect(outcome.counts["range held claim"]).toBe(1);
   expect(outcome.counts[seed < 32 ? "range ordinary fence" : "range ordinary import"]).toBe(1);
   expect(outcome.counts["range catalog identity"]).toBe(1);
@@ -132,6 +133,7 @@ test.each([[0, "range cold pair"], [128, "range cold gap"]] as const)("seed %i c
 
 test.each([
   ["reopen-root", 0], ["ordinary-report", 0], ["ordinary-batch", 0], ["ordinary-marker", 0],
+  ["other-claim-root", 0], ["early-claim-check", 0], ["skip-claim-group", 0],
   ["unheld-claim", 0], ["skip-reservation-write", 0], ["skip-catalog-debt", 0],
   ["infer-registration", 0], ["malformed-registration", 0], ["ordinary-half", 0],
   ["skip-bucket-history", 0], ["partial-permit", 0], ["early-permit", 0], ["repin", 0], ["ignore-legacy", 0], ["stale-bucket", 0], ["missing-reservation", 0],

@@ -1,4 +1,4 @@
-// Real directory, enrollment, held catalog claim and owner turns. Read the durable records from
+// Real directory, enrollment, catalog admission and owner turns. Read the durable records from
 // outside the bundle. No unflushed response can authorize the next step.
 import { bucketOf, DIR_PROTOCOL, type CatalogScope, type CreationAck, type CreationJournal, type LegacyProbe, type SqlDriver } from "@freecorps/ember-server";
 import type { RangeRuntime } from "./ranges.ts";
@@ -10,7 +10,7 @@ type Deployment = Omit<CatalogScope, "storage">;
 type Answer = { ok: boolean; reason?: string; code?: string };
 type Layout = { p: number; b: number; n: number; incarnation: string };
 type Bucket = { db: { sql: Pick<Disk, "exec">; transaction<T>(run: () => T): T }; b: number;
-  claimHeldRange(gen: number, request: CreationJournal, probe: LegacyProbe | null): CreationAck | null;
+  claimRange(gen: number, request: CreationJournal, probe: LegacyProbe | null): Promise<CreationAck | { ok: false; reason: string }>;
   register(args: Layout & { shard: string }): Promise<Answer>;
   fence(args: Layout & { shard: string }): Promise<Answer>;
   import(args: Layout & { rows: { shard: string; registeredAt: number }[] }): Promise<Answer>;
@@ -19,7 +19,7 @@ type Bucket = { db: { sql: Pick<Disk, "exec">; transaction<T>(run: () => T): T }
 };
 export interface JournalRuntime {
   DirBucket: new (storage: { sql: Disk; transactionSync: Disk["transactionSync"] }, role: { kind: "bucket"; b: number },
-    persisted: boolean, root: (request: { pairs: unknown[] }) => Promise<unknown>, deployments: Deployment[]) => Bucket;
+    persisted: boolean, root: (request: { pairs: unknown[]; b: number; rootDoId?: string }) => Promise<unknown>, deployments: Deployment[]) => Bucket;
   prepareCatalog(bucket: Bucket, deployment: Deployment, fresh: () => string): CatalogScope;
   enableCatalog(bucket: Bucket, deployment: Deployment, target: CatalogScope): boolean;
   catalogPermit(bucket: Bucket, deployment: Deployment): CatalogScope | null;
@@ -34,20 +34,29 @@ export interface JournalRuntime {
   acknowledgeCreation(db: SqlDriver, name: string, ack: CreationAck): CreationJournal;
 }
 
-// Fixture for an already adopted bucket. Only a simulated recheck reaches the root.
-function adopted(rt: RangeRuntime, disk: Disk, deployment: Deployment): Bucket {
+const originalRoot = "00000000-0000-4000-8000-000000000009";
+const otherRoot = "00000000-0000-4000-8000-000000000008";
+
+// The host supplies the root answer. Reopen after storage loss so the bucket
+// must recover from its rows without its in-memory occupancy promise.
+function openBucket(rt: RangeRuntime, disk: Disk, deployment: Deployment, persisted: boolean, occupy: () => string): Bucket {
   const { layout, n, incarnation, bucket } = deployment;
-  const object = new rt.DirBucket({ sql: disk, transactionSync: disk.transactionSync.bind(disk) },
-    { kind: "bucket", b: bucket }, false, async ({ pairs }) => {
-      if (pairs.length) throw new Error("unexpected occupancy call");
+  return new rt.DirBucket({ sql: disk, transactionSync: disk.transactionSync.bind(disk) },
+    { kind: "bucket", b: bucket }, persisted, async ({ pairs, b, rootDoId }) => {
+      if (pairs.length && (b !== bucket || rootDoId !== originalRoot || JSON.stringify(pairs) !== '[["shards","org"]]'))
+        throw new Error("wrong occupancy request");
       return { ok: true, adopted: true, record: { layout, n, incarnation }, p: DIR_PROTOCOL,
-        state: "open", dirDoId: "00000000-0000-4000-8000-000000000008" };
+        state: "open", dirDoId: pairs.length ? occupy() : otherRoot };
     }, [deployment]);
+}
+
+function adopted(rt: RangeRuntime, disk: Disk, deployment: Deployment): Bucket {
+  const { layout, n, incarnation } = deployment;
+  const object = openBucket(rt, disk, deployment, false, () => { throw new Error("unexpected occupancy call"); });
   const { db } = object;
   db.transaction(() => {
     db.sql.exec("INSERT INTO _ember_rt_meta VALUES ('dir_layout',?),('root_do_id',?)",
-      JSON.stringify({ layout, n, incarnation }), "00000000-0000-4000-8000-000000000009");
-    db.sql.exec("INSERT INTO _ember_dir_kinds VALUES ('shards','org',1)");
+      JSON.stringify({ layout, n, incarnation }), originalRoot);
   });
   disk.flush();
   return object;
@@ -131,22 +140,46 @@ export async function checkCreation(world: World, rt: RangeRuntime) {
       const db = new rt.DoSqlDriver({ sql: old, transactionSync: old.transactionSync.bind(old) });
       const probe = rt.probeLegacyShard(db, key.shard, local, request);
       if (old.dirty || !probe) throw new Error("invalid pristine probe");
-      const { bucket, deployment, pin } = enroll(rt, catalog, local);
+      const { deployment, pin } = enroll(rt, catalog, local);
+      let calls = 0;
+      const reopen = (occupy: () => string) => {
+        const current = openBucket(rt, catalog, deployment, true, () => { calls++; return occupy(); });
+        catalog.flush();
+        return current;
+      };
+      let bucket = reopen(() => otherRoot);
       const empty = bucket.db.transaction(() => {
         const evidence = { local, permit: rt.catalogPermit(bucket, deployment), probe, registration: null, reservation: null };
         if (rt.catalogClaim(request, evidence) !== "insert") throw new Error("first claim refused");
         return evidence;
       });
-      const write = () => bucket.claimHeldRange(2, request, probe);
-      catalog.exec("DELETE FROM _ember_dir_kinds");
-      if (write() !== null) throw new Error("grant without occupancy");
+      const write = () => bucket.claimRange(2, request, probe);
+      if ((await write()).ok || catalog.dirty) throw new Error("claim under another root");
+      bucket = reopen(() => {
+        catalog.exec("DELETE FROM _ember_rt_meta WHERE k GLOB 'range:*:org'");
+        return originalRoot;
+      });
+      if ((await write()).ok) throw new Error("ignored permit loss during occupancy");
       catalog.lose();
-      if (!write()) throw new Error("first held claim refused");
+      let lose = true;
+      bucket = reopen(() => {
+        if (lose) throw new Error("lost occupancy reply");
+        return originalRoot;
+      });
+      try {
+        await write();
+        throw new Error("did not observe lost occupancy reply");
+      } catch (error) {
+        if ((error as Error).message !== "lost occupancy reply" || catalog.dirty) throw error;
+      }
+      lose = false;
+      if (!(await write()).ok) throw new Error("first cold claim refused");
       catalog.lose();
-      for (const table of ["_ember_dir_shards", "_ember_range_claims", "_ember_range_reservations", "_ember_dir_stats",
+      for (const table of ["_ember_dir_kinds", "_ember_dir_shards", "_ember_range_claims", "_ember_range_reservations", "_ember_dir_stats",
         "_ember_dir_origin_counts", "_ember_dir_gen_counts"])
         if (catalog.exec(`SELECT 1 FROM ${table}`).toArray().length) throw new Error("unflushed claim survived");
-      if (!write()) throw new Error("refused retry after loss");
+      bucket = reopen(() => originalRoot);
+      if (!(await write()).ok) throw new Error("refused retry after loss");
       catalog.flush(); // Lose the reply. Check the physical bytes and accounting without the writer.
       const expected = "01" + key.id.replaceAll("-", "") + key.schema;
       const read = (table: string) => catalog.exec(`SELECT identity FROM ${table} WHERE kind = 'org' AND key = 'new'`).toArray()[0]?.identity;
@@ -161,8 +194,16 @@ export async function checkCreation(world: World, rt: RangeRuntime) {
           catalog.exec("SELECT v FROM _ember_rt_meta WHERE k = 'agg_dirty'").toArray()[0]?.v !== "1" ||
           !catalog.exec("SELECT v FROM _ember_rt_meta WHERE k = 'agg_due'").toArray().length)
         throw new Error("wrong catalog accounting");
-      const granted = write();
-      if (granted?.kind !== "claimed" || catalog.dirty) throw new Error("catalog retry wrote or refused");
+      if (catalog.exec("SELECT grp FROM _ember_dir_kinds WHERE ns = 'shards'").toArray()[0]?.grp !== "org")
+        throw new Error("claim lost group");
+      bucket = reopen(() => originalRoot);
+      const granted = await write();
+      if (!granted.ok || granted.kind !== "claimed" || catalog.dirty) throw new Error("catalog retry wrote or refused");
+      if (calls !== 5) throw new Error("unexpected occupancy call count");
+      world.count("range cold claim");
+      catalog.exec("DELETE FROM _ember_dir_kinds");
+      if ((await write()).ok) throw new Error("grant without occupancy");
+      catalog.lose();
       world.count("range held claim");
       const stored = rt.readCatalogRecords(key.shard, "present", a, b);
       if (!stored || rt.ordinaryCatalogWrite(stored) !== null) throw new Error("ordinary write over split name");
@@ -188,7 +229,7 @@ export async function checkCreation(world: World, rt: RangeRuntime) {
         "DELETE FROM _ember_range_claims", "DELETE FROM _ember_range_reservations",
         "UPDATE _ember_range_reservations SET identity = x'00'"]) {
         catalog.exec(damage);
-        if (write() !== null) throw new Error("accepted damaged catalog storage");
+        if ((await write()).ok) throw new Error("accepted damaged catalog storage");
         catalog.lose();
       }
       await checkOrdinary(world, bucket, catalog, local, key.shard);

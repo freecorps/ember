@@ -193,7 +193,7 @@ The decision permits insertion or exact replay. It cannot acknowledge a write.
 trusted scope and keep old writers excluded. This read-only SQLite check refuses even empty
 guard tables on the old object. Only the new directory and owner have a reason to retry
 their own interrupted guard setup. A pristine result proves neither historical absence nor
-fleet exclusion. Ordinary boot dispatch, occupancy integration, recovery and authenticated transport
+fleet exclusion. Ordinary boot dispatch, recovery and authenticated transport
 remain open. No public caller may submit a probe or permit.
 
 ### Bucket enrollment
@@ -295,14 +295,27 @@ together with the bucket UUID. A pre-existing table blocks that creation. Every 
 preparation, enable and permit read checks their definitions. A missing or changed table
 blocks the bucket. Stop and reconcile before proceeding.
 
-[DirBucket.claimHeldRange](../../packages/runtime/src/directory.ts) handles only the final
-turn for a group the bucket already holds. The bucket takes a snapshot of local deployments
-when constructed. The caller supplies the catalog generation after admission and occupancy.
-That generation is independent of the range map generation. The turn rereads the permit,
-held group and three records before the first write. A first insert also updates the #218
-counters and marks the aggregate update due. A retry returns the same acknowledgement without modifying the registration
-or counters. The [workerd sweep](../../packages/runtime/test/turn-guard-objects.test.ts)
-cuts preparation, the claim and an ordinary import at every write.
+[DirBucket.claimRange](../../packages/runtime/src/directory.ts) takes the layout from
+the local deployment snapshot. The caller supplies the catalog generation and the
+authenticated legacy probe. That generation is independent of the range map generation.
+The bucket uses the [#218 admission window](catalog.md) shared with ordinary traffic.
+An existing row counts against the re-registration limit (800 calls/s), a new name
+against the first-registration limit (950 calls/s). A busy answer carries the retry
+delay. A creation retry cannot advance a recovery generation.
+
+Check eligibility before requesting occupancy. If the bucket does not hold the group,
+share #218's root call for the same kind and layout. Only an open answer from the
+original root can authorize a new hold. A lost reply can leave the root with a group
+the bucket has yet to record. Retry the insert-only occupancy call on the same layout.
+
+After all waits, check the permit and three records again inside the guarded transaction.
+An ordinary registration or another creator can win in the meantime. A first insert
+saves the held group, registration, both copies, counters and aggregate debt together.
+A replay requires the durable hold, returns the same acknowledgement and writes zero
+rows. Never turn a prior replay into a new insertion after loss. A missing hold on a
+registered name requires reconciliation. The [workerd sweep](../../packages/runtime/test/turn-guard-objects.test.ts)
+cuts preparation, both first and previously held group claims and an ordinary import
+at every write.
 
 **Ordinary writers in a configured bucket.** Use the same local snapshot for both kinds
 of writer. A missing kind cannot claim a split name. Without a range deployment the
@@ -323,8 +336,8 @@ bucket also refuses the migration abort wipe.
 Only tests and simulation supply this snapshot. Production boot still needs a trusted,
 complete deployment on every writer before enrollment, including after restart. Omitting
 a kind from the snapshot leaves its ordinary path unprotected. No RPC invokes the split
-claim. Inventory, the issuer, writer exclusion, split admission and occupancy calls,
-alarm scheduling and recovery are still required. Never enable a kind on a live bucket
+claim. Inventory, the issuer, writer exclusion, authenticated delivery, alarm scheduling
+and recovery are still required. Never enable a kind on a live bucket
 with these internal calls alone.
 
 ## Ids, groups and storage
