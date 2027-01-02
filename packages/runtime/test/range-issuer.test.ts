@@ -71,14 +71,14 @@ function* steps(s: State, evidence: Evidence, fault?: Fault): Generator<[string,
   if (s.slot !== "missing") yield ["lose issuer", { ...s, slot: "missing", received: false }];
 }
 
-function violation(before: State, s: State, evidence: Evidence) {
-  if (before.slot === "missing" && s.slot !== "missing") return "reopened missing slot";
-  if (s.committed === 3) return "changed target";
-  if (s.committed && (s.committed !== 1 || evidence !== "verified")) return "uncertified pin";
-  if (s.sends & ~s.committed) return "sent without pin";
-  if (s.activated & ~s.committed) return "enabled unpinned storage";
-  if (s.enabled && !s.prepared) return "enabled without preparation";
-  if (s.received && (typeof s.slot !== "number" || !(s.activated & s.slot))) return "receipt without activation";
+function* violations(before: State, s: State, evidence: Evidence) {
+  if (before.slot === "missing" && s.slot !== "missing") yield "reopened missing slot";
+  if (s.committed === 3) yield "changed target";
+  if (s.committed && (s.committed !== 1 || evidence !== "verified")) yield "uncertified pin";
+  if (s.sends & ~s.committed) yield "sent without pin";
+  if (s.activated & ~s.committed) yield "enabled unpinned storage";
+  if (s.enabled && !s.prepared) yield "enabled without preparation";
+  if (s.received && (typeof s.slot !== "number" || !(s.activated & s.slot))) yield "receipt without activation";
 }
 
 // Lose every outstanding reply and retry from just the durable records.
@@ -96,6 +96,7 @@ function retry(state: State) {
 function explore(evidence: Evidence, fault?: Fault) {
   const queue = [{ state: initial, path: [] as string[] }];
   const seen = new Set<string>();
+  const witnesses = new Map<string, string[]>();
   let retries = 0, late = 0, orphan = 0;
   for (const { state, path } of queue) {
     const key = JSON.stringify(state);
@@ -106,22 +107,27 @@ function explore(evidence: Evidence, fault?: Fault) {
       retries++;
     }
     for (const [event, next] of steps(state, evidence, fault)) {
-      const error = violation(state, next, evidence);
-      if (error) return { error, trace: [...path, event] };
+      // Check every rule on every edge from a valid state. Keep a shortest
+      // witness per violation and explore the other branches independently.
+      const errors = [...violations(state, next, evidence)];
+      for (const error of errors) {
+        if (!witnesses.has(error)) witnesses.set(error, [...path, event]);
+      }
+      if (errors.length) continue;
       if (state.bucket === 2 && !state.received && next.received) late++;
       if (state.slot === "missing" && !state.enabled && next.enabled) orphan++;
       if (!seen.has(JSON.stringify(next))) queue.push({ state: next, path: [...path, event] });
     }
   }
-  return { states: seen.size, retries, late, orphan };
+  return { states: seen.size, retries, late, orphan, witnesses };
 }
 
 it("resumes intact enrollment and never transfers a delayed grant to replacement storage", () => {
-  expect(explore("verified")).toEqual({ states: 33, retries: 6, late: 2, orphan: 1 });
+  expect(explore("verified")).toEqual({ states: 33, retries: 6, late: 2, orphan: 1, witnesses: new Map() });
 });
 
 it.each(["unknown", "old-writers"] as const)("cannot pin with %s evidence", evidence => {
-  expect(explore(evidence)).toEqual({ states: 12, retries: 0, late: 0, orphan: 0 });
+  expect(explore(evidence)).toEqual({ states: 12, retries: 0, late: 0, orphan: 0, witnesses: new Map() });
 });
 
 it.each([
@@ -129,11 +135,12 @@ it.each([
   ["trust-prepare", "unknown", "uncertified pin"],
   ["ignore-writers", "old-writers", "uncertified pin"],
   ["layout-only", "verified", "uncertified pin"],
-  ["refresh", "verified", "changed target"],
+  ["refresh", "verified", "changed target", "uncertified pin", "receipt without activation"],
   ["wrong-receiver", "verified", "enabled unpinned storage"],
   ["forget-pin", "verified", "reopened missing slot"],
   ["assume-ack", "verified", "receipt without activation"],
   ["accept-foreign", "verified", "receipt without activation"],
-] as const)("detects %s", (fault, evidence, error) => {
-  expect(explore(evidence, fault)).toMatchObject({ error });
+] as const)("detects %s", (fault, evidence, ...errors) => {
+  const { witnesses } = explore(evidence, fault);
+  expect(new Set(witnesses.keys()), JSON.stringify([...witnesses])).toEqual(new Set(errors));
 });

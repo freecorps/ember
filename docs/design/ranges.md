@@ -250,6 +250,10 @@ completion on retry. Two transitions deliver a receipt after bucket loss and one
 delivers a committed permission to the original bucket after issuer loss. Unknown
 inventory and old writers each reach 12 states without a pin. Nine planted faults
 check the decision order, evidence, target, recipient, lost record and receipt checks.
+The search checks every outgoing transition from each valid state and keeps a shortest
+trace per violated rule. Replacing a committed target with a newly prepared bucket
+violates both immutability and inventory checks. If the original activation receipt
+was already recorded, the replacement also inherits a receipt without activation.
 
 Run `bunx vitest run test/range-issuer.test.ts test/range-catalog.test.ts` in
 `packages/runtime` under the heavy lock. The backing store, deployment interlock,
