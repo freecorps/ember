@@ -569,6 +569,21 @@ export const FAULTS: Record<string, Fault> = {
     what: "the point guard lets an out-of-interval id through",
     planted: [{ file: "server/src/range-access.ts", was: "token < this.interval.lo || token >= this.interval.hi", is: "false" }],
   },
+  "range-group-query": {
+    symptom: /routing: ignored fixed child proof on query/,
+    what: "admit a fixed child query without checking the first point",
+    planted: [{ file: "runtime/src/range-query.ts", was: 'if (mode === "fixed-groups") checkInitialPoint(db, app.schema.manifest, point, token, route);', is: "" }],
+  },
+  "range-group-write": {
+    symptom: /routing: ignored fixed child proof on mutation/,
+    what: "admit a fresh fixed child mutation without checking the first point",
+    planted: [{ file: "runtime/src/range-mutation.ts", was: 'else if (binding.mode === "groups") checkInitialPoint(db, app.schema.manifest, point, route.token, route);', is: "" }],
+  },
+  "range-group-forward": {
+    symptom: /routing: accepted remote fixed child forward/,
+    what: "admit a first point whose consistent forward leaves the fixed interval",
+    planted: [{ file: "server/src/range-groups.ts", was: 'if (bounds && proof.kind === "forward" && (proof.token < bounds.lo || proof.token >= bounds.hi))', is: "if (false)" }],
+  },
   "range-child-miss": {
     symptom: /routing: remote child locator answered locally/,
     what: "an out-of-interval locator can return a local miss",

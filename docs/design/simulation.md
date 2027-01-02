@@ -243,6 +243,9 @@ or unconfirmed result fails the run.
 | `deferred-sql` | A getter catches a refusal during answer encoding after the last check (seed 48) |
 | `replay-sql` | A batch retries a refused item with a fresh random stream and skips SQL (seed 96) |
 | `nonlocal-point` | Let a mutation insert a root outside its interval and commit its earlier patch (seed 0) |
+| `range-group-query` | Admit a fixed query despite a missing child forward (seed 0) |
+| `range-group-write` | Admit a new fixed mutation despite a missing child forward (seed 0) |
+| `range-group-forward` | Accept a child and forward that agree on an assignment outside the interval (seed 0) |
 | `range-child-miss` | Answer a remote child lookup with a local miss (seed 0) |
 | `range-child-caught` | Commit a local reattachment after catching a remote child refusal (seed 0) |
 | `range-child-proof` | Serve a child whose assignment lacks its required forward (seed 0) |
@@ -470,6 +473,16 @@ the damage, reattach locally and verify both forwards and the unchanged grandchi
 locator before counting one `range static group`. This probe uses the internal
 engine without publication or transport.
 
+On the same seeds, start with the orphan again behind [fixed RPC](ranges.md#private-rpc-on-fixed-intervals).
+Give each owner its own disk and reopen it for each delivery. Query a child on each
+of the four intervals, checking the exact locator and owner, the local forward and the
+three misses. Refuse a remote parent, reattach locally and check the new parent,
+both tokens and both forwards. Remove the child's forward and flush the damage.
+The original request must still replay the old parent without a write. A fresh mutation and a query
+must refuse even when their handlers skip the child. Restore the forward and change
+it and the child to agree on a remote token. Require refusal before counting one
+`range static group RPC`.
+
 Every sixteenth seed also checks a [frozen lookup](ranges.md#reading-the-pinned-source)
 on a separate simulated disk. The host computes the expected marker and answers
 independently. Reject a guard missing its deferred constraint and one with
@@ -618,7 +631,7 @@ or a rerun cannot replace a failed night. Every part must report one cold call, 
 call per seed in aggregate and exercise both changes. Per 100,000 seeds, each part must also
 report exactly 6,250 of each of the following checks — frozen history, registered patches,
 fixed RPC, concurrent refreshes and local deployment checks. Each part must also report
-exactly 3,125 static group checks. Application operations and events must each
+exactly 3,125 static group checks and 3,125 static group RPC checks. Application operations and events must each
 total at least the number of seeds in each part. Incomplete or repeated parts cannot qualify. Thirty
 consecutive green nights are required for range splitting to leave preview.
 

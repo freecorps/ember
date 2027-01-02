@@ -104,6 +104,7 @@ test.each([[0, "ctx.db.sql"], [16, "ctx.sql.exec"], [32, "ctx.sql.transaction"]]
   expect(o.counts["range stored root"]).toBe(1);
   expect(o.counts["range stored group"] ?? 0).toBe(seed % 32 === 0 ? 1 : 0);
   expect(o.counts["range static group"] ?? 0).toBe(seed % 32 === 0 ? 1 : 0);
+  expect(o.counts["range static group RPC"] ?? 0).toBe(seed % 32 === 0 ? 1 : 0);
   expect(o.counts["range SQL " + op]).toBe(1);
 });
 
@@ -207,6 +208,7 @@ test.each([
   ["skip-claim", 0], ["wrong-copy", 0],
   ["early-split", 0], ["early-merge", 0],
   ["caught-sql", 0], ["deferred-sql", 48], ["replay-sql", 96],
+  ["range-group-query", 0], ["range-group-write", 0], ["range-group-forward", 0],
   ["range-child-miss", 0], ["range-child-caught", 0], ["range-child-proof", 0], ["range-child-remote", 0],
   ["nonlocal-point", 0], ["leave-descendant", 0], ["lost-delete", 0],
   ["stored-token", 0], ["hint-miss", 0], ["argument-order", 0], ["child-token", 0], ["root-outside", 1], ["skip-owner", 0], ["change-retry", 0],

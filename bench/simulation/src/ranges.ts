@@ -56,6 +56,8 @@ export interface RangeRuntime extends JournalRuntime {
   rangeBoot(install: () => readonly ReturnType<RangeRuntime["fixedRpc"]>[]): (
     state: ReturnType<typeof localObject>, namespace: typeof rangeNamespace,
   ) => Peer;
+  groupRpc: RangeRuntime["fixedRpc"];
+  groupEngine: typeof import("./range-storage.ts").groupEngine;
   fixedRpc(map: RangeMap, clock: () => number): Omit<ReturnType<RangeRuntime["rpc"]>, "preflight"> & { stamp: string };
   fixed(map: RangeMap, clock: () => number): { stamp: string; writer: RootWriter };
   writer(pin: CreationJournal, changed?: boolean): RootWriter;
@@ -379,7 +381,7 @@ export async function checkRanges(world: World, rt: RangeRuntime): Promise<strin
     if (counts.calls !== 7 || counts.loads !== 1 || counts.hits !== 5 || counts.joins !== 0 ||
         counts.refreshes !== 1 || counts.refreshLoads !== 1 || counts.lastRanges !== 4)
       throw new Error("wrong four-range counters");
-    if (world.seed % 32 === 0) checkStaticGroup(world, rt, before);
+    const group = world.seed % 32 === 0 ? checkStaticGroup(world, rt, before) : undefined;
     // Four distinct roles. The host knows the placement independently of the Worker's hint.
     // Change the assignment between completed reads, never during an operation.
     const pr = world.random("point placement");
@@ -429,6 +431,7 @@ export async function checkRanges(world: World, rt: RangeRuntime): Promise<strin
     if (world.seed % 16 === 0) {
       await checkCreation(world, rt);
       await checkDispatch(world, rt, before);
+      if (group) await checkStaticGroupRpc(world, rt, before, group);
     }
     world.count(epochOnly ? "range epoch change" : "range boundary change");
     return null;
@@ -512,8 +515,108 @@ function checkStaticGroup(world: World, rt: RangeRuntime, entries: RangeEntry[])
     write("attach");
     check(b);
     world.count("range static group");
+    return { bounds, a, b, item, parent, locator, remote };
   } finally {
     disk.close();
+  }
+}
+
+function publishFixed(directory: Disk, { shard, generation, version, entries }: RangeMap, staticStamp: string) {
+  const put = (key: string, row: unknown) =>
+    directory.exec("INSERT OR REPLACE INTO _ember_rt_meta VALUES (?, ?)", key, JSON.stringify(row));
+  put("range:head", { shard, generation, version, staticStamp });
+  entries.forEach((row, i) => put("range:entry:" + String(i).padStart(5, "0"), row));
+  directory.flush();
+}
+
+// The same orphan as the local engine probe, now behind four serving objects.
+// Only the host knows which locator each request must use.
+async function checkStaticGroupRpc(world: World, rt: RangeRuntime, entries: RangeEntry[],
+  { bounds, a, b, item, parent, locator, remote }: ReturnType<typeof checkStaticGroup>) {
+  const head = { shard: "org:a", generation: 1, version: 1 };
+  const map = { ...head, entries }, clock = () => world.now;
+  const worker = rt.groupRpc(map, clock), peer = rt.groupRpc(map, clock);
+  const boot = rt.rangeBoot(() => [peer]);
+  const directory = new Disk(), dir = rt.rangeDirectoryName(head.shard);
+  const name = (entry: RangeEntry) => rt.rangeOwnerName({ ...head, owner: entry.owner });
+  const owners = new Map(entries.map(entry => [name(entry), new Disk()]));
+  try {
+    directory.exec("CREATE TABLE _ember_rt_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT");
+    publishFixed(directory, map, peer.stamp);
+    for (const entry of entries) {
+      const sql = owners.get(name(entry))!;
+      const db = new rt.DoSqlDriver({ sql, transactionSync: sql.transactionSync.bind(sql) });
+      if (entry === bounds) rt.writeGroup(db, world.now, [a, b, item], "create", entry);
+      else rt.groupEngine(db, world.now, "create", entry);
+      sql.exec("CREATE TABLE _ember_rt_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT");
+      sql.exec("INSERT INTO _ember_rt_meta VALUES ('range:binding', ?)",
+        JSON.stringify({ ...head, ...entry, staticStamp: peer.stamp, state: "serving" }));
+      rt.stageRangeOutcomes(db, world.now);
+      sql.flush();
+    }
+    const disk = owners.get(name(bounds))!;
+    let expected = locator;
+    const client = worker.worker(target => ({
+      publishedMap(version) {
+        if (target !== dir) throw new Error("wrong group directory");
+        return boot(localObject(dir, directory), rangeNamespace).publishedMap(version);
+      },
+      publishedCall(call) {
+        const entry = entries.find(e => e.lo <= expected && expected < e.hi)!;
+        world.note(`static group RPC ${target} token=${call.route.token} expected=${expected}`);
+        if (target !== name(entry) || call.route.token !== expected) throw new Error("wrong fixed child locator");
+        return boot(localObject(target, owners.get(target)!), rangeNamespace).publishedCall(call);
+      },
+    }));
+    const request = { shard: head.shard, generation: head.generation, time: world.now };
+    const query = (id: string, skip = false) => client.query({ ...request, fn: "items:parent",
+      args: JSON.stringify({ id, skip }) }, "reader");
+    const attach = (mid: string, root: string, skip = false) => client.mutation({ ...request, fn: "items:attach",
+      args: JSON.stringify({ root, id: item, skip }), mid, clientId: "tab", seed: world.seed }, "writer");
+    const refuse = async (call: Promise<unknown>, message: string, symptom: string) => {
+      try { await call; } catch (e) {
+        if ((e as Error).message === message) return;
+        throw e;
+      }
+      throw new Error(symptom);
+    };
+    const random = world.random("static group RPC").next;
+    for (const entry of entries) {
+      expected = entry === bounds ? locator : entry.lo;
+      const id = entry === bounds ? item : RangeIds.makeRangeChild("item", world.now * 1000, random, expected);
+      const result = await query(id);
+      if (!result.ok || result.value !== JSON.stringify(entry === bounds ? a : null) || owners.get(name(entry))!.dirty)
+        throw new Error("wrong fixed child read");
+    }
+    expected = locator;
+    await refuse(attach("remote", parent), "Static range refused nonlocal id", "attached to remote parent");
+    disk.flush();
+    const lost = await attach("local", b);
+    disk.flush();
+    const current = await query(item);
+    const token = stableHash(b) >>> 16;
+    const forwards = disk.exec("SELECT assigned, deleted FROM _ember_range_forwards").toArray();
+    if (!lost.ok || lost.value !== JSON.stringify(a) || !current.ok || current.value !== JSON.stringify(b) ||
+        disk.exec("SELECT _token FROM items").one()._token !== token || disk.exec("SELECT _token FROM parts").one()._token !== token ||
+        forwards.length !== 2 || forwards.some(f => f.assigned !== token || f.deleted !== 0) || disk.dirty)
+      throw new Error("wrong fixed reattachment");
+
+    // A retained outcome precedes placement. A new mid and a query must
+    // prove placement even when their handlers would skip the child.
+    disk.exec("DELETE FROM _ember_range_forwards WHERE tbl = 'items'");
+    disk.flush();
+    const replay = await attach("local", b);
+    if (!replay.ok || replay.value !== lost.value || disk.dirty) throw new Error("wrong fixed child replay");
+    await refuse(query(item, true), "Inconsistent initial child placement", "ignored fixed child proof on query");
+    await refuse(attach("fresh", b, true), "Inconsistent initial child placement", "ignored fixed child proof on mutation");
+    disk.exec("UPDATE items SET _token = ?", remote);
+    disk.exec("INSERT INTO _ember_range_forwards VALUES ('items', ?, ?, 0)", item, remote);
+    await refuse(query(item, true), "Nonlocal child placement", "accepted remote fixed child forward");
+    disk.lose();
+    world.count("range static group RPC");
+  } finally {
+    directory.close();
+    for (const disk of owners.values()) disk.close();
   }
 }
 
@@ -789,13 +892,7 @@ async function checkFixedRpc(world: World, rt: RangeRuntime, disk: Disk,
       return boot(localObject(key, sql, actual), rangeNamespace);
     }
     directory.exec("CREATE TABLE _ember_rt_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT");
-    const publish = (input: RangeMap, staticStamp = peer.stamp) => {
-      const put = (key: string, row: unknown) =>
-        directory.exec("INSERT OR REPLACE INTO _ember_rt_meta VALUES (?, ?)", key, JSON.stringify(row));
-      put("range:head", { shard, generation, version: input.version, staticStamp });
-      input.entries.forEach((row, i) => put("range:entry:" + String(i).padStart(5, "0"), row));
-      directory.flush();
-    };
+    const publish = (input: RangeMap, staticStamp = peer.stamp) => publishFixed(directory, input, staticStamp);
     let loads = 0, attempts = 0;
     let race: { old: number; fail: boolean; refusal: Promise<void>; map: Promise<void>; path: string[] } | undefined;
     // Expose the current epoch only after the old route is refused.
