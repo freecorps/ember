@@ -127,6 +127,57 @@ The [workerd tests](../../packages/runtime/test/range-owner.test.ts) and
 is synthetic. No public route or lookup invokes these turns. Catalog admission, authenticated
 transport and boot checks must be in place before exposing them.
 
+### When the catalog can admit a first creation
+
+The [catalog model](../../packages/runtime/test/range-catalog.test.ts) refines step 2 above.
+It covers the decision inside one bucket for a fixed kind, schema and layout. It does not
+authorize a rollout. [Catalog recovery](catalog.md#43-directory-generation-ember-shards-directory-reregister)
+can rebuild a missing row. Neither the layout incarnation, a generation bump, a cleared loss
+warning nor a successful ordinary registration proves that a logical name is free.
+
+1. Before allowing first creation, exclude every old writer, including rollback versions and
+   in-flight work. Keep that exclusion in force. Require a new namespace with known history or
+   a verified upgrade and inventory. If earlier data might have disappeared, stop. During this
+   rollout pin a unique storage UUID for each eligible bucket outside that bucket. Bind the
+   permission to the environment, layout, bucket number, storage UUID and kind. A retry uses
+   the original target. Never issue a new permission by reading the current UUID after a timeout.
+2. Probe the old physical shard named by the logical tenant before an ordinary boot could
+   initialize it. Only a proven pristine object is eligible. Existing uncatalogued storage,
+   a stopped guard, an unknown outcome or an unverifiable name requires recovery or upgrade.
+   This check remains valid across the next RPC only because old writers stay excluded.
+3. The model keeps a separate reservation in the bucket for each name of the enrolled kind.
+   A registration row can disappear without a bucket reset. Include pre-existing names in
+   the verified inventory. An ordinary registration reserves its name against first creation.
+   Keep the default path for unenrolled kinds. The storage cost and enrollment procedure are
+   open questions before adopting this layout.
+4. After occupancy and any other waits, check the permission and read both records inside
+   the guarded registration transaction. When both are absent, insert the registration and
+   its reservation for the exact creation key together. Replay only a matching pair. Refuse
+   ordinary names, conflicts and a missing half, even for the original caller. A delayed
+   ordinary registration can win the race before this transaction. After it, reports, imports
+   and re-registration must preserve the winner. Rebuilding an ordinary row cannot recover
+   a missing creation key. Send success only after commit. Never treat the preliminary read
+   used for admission control as the final check.
+
+A reset bucket has a new storage UUID and no permission. An old rollout message must fail
+even if #218 has already reconstructed the same layout and rows. Stop new grants there.
+A reply committed before loss can still reach the original journal. A replacement journal
+cannot use it. Losing a reply along with the bucket can leave an operation blocked. Require
+explicit reconciliation before issuing any new permission. Automatic re-enabling could admit
+a second tenant after both the directory and the bucket disappeared.
+
+With the heavy lock, run `bunx vitest run test/range-catalog.test.ts test/range-creation.test.ts`
+in `packages/runtime`. The fresh case explores 172 states, including 11 healthy cuts where
+discarding all messages and retrying must work, and 18 transitions admitting a delayed reply
+after bucket loss. Either of two attempts can win, never both. The model allows one loss of
+each store in either order, one selective loss of a registration or reservation before bucket
+reset, a delayed ordinary upsert and arbitrary replay. Ten planted faults cover the boundaries.
+The model assumes atomic bucket turns, trusted enrollment and an accurate old-name probe.
+It cannot detect erasure of **both** records while the permission survives. Uncertain integrity
+requires stopping grants before recovery. The model excludes restore, a second rollout and
+changes of schema or layout. The issuer, fleet exclusion, physical probe, durable
+claim, recovery procedure and authenticated transport still need implementation and evidence.
+
 ## Ids, groups and storage
 
 The routing unit is the **assigned** 16-bit token of a [group](within.md#3-what-splits-archives-and-imports-may-rely-on).
