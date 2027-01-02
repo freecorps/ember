@@ -148,6 +148,9 @@ A missing witness, worker failure or unconfirmed result fails the run.
 | `range-rejection-home` | Omit the encoded mid when locating a rejection (seed 0) |
 | `range-forward-foreign` | Forward a miss from another activation (seed 0) |
 | `range-accept-foreign` | Trust that miss at the owner (seed 0) |
+| `range-query-late` | Read a changed query time after waiting for the map (seed 0) |
+| `range-query-token` | Accept the wrong query token on the same owner (seed 0) |
+| `range-query-identity` | Execute under a different verified identity (seed 0) |
 | `range-late-copy` | Read a caller's changed mid after waiting for a map (seed 0) |
 | `range-trust-token` | Accept the wrong token inside the right owner (seed 0) |
 | `range-other-generation` | Accept a patch from a different logical generation (seed 0) |
@@ -384,6 +387,12 @@ mutation home independently from the retry identity. A missing reply, verified
 miss or wrong marker, token or key must stop at either end. Replay an old
 validation error through one stale epoch with a single history lookup and two
 owner sends. Neither placement nor execution may run, and the disk stays clean.
+
+Finally, query the patched root through the stale map and then the warm cache.
+Change the caller's time after dispatch. Check the committed value, time and
+subject in both replies, a read-only first refusal, two map loads and three
+router sends in total. Separately substitute an identity and, where the interval
+has room, another token at the receiver. Neither may reach the handler.
 
 Every 32nd seed runs a separate socket history after the ordinary checks. Its
 events contribute to the replay digest and trace. The main event and operation

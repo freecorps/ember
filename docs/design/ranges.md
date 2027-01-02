@@ -613,6 +613,27 @@ The local four-owner test uses workerd storage and callbacks for transport. It a
 reads and 100 patches, changing one epoch before a patch. It checks every callback and the final
 values. The full suite, production RPC counts and cache measurements below remain open.
 
+### One-shot native root queries
+
+After logical admission, the internal [query dispatcher](../../packages/runtime/src/range-query.ts)
+binds one public application query to its registered argument shape. Both ends validate the
+whole input. Require the first declared point to be a native root of the admitted shard kind.
+Child placement, imported ids and #248 hints need separate proof. Never substitute a later id.
+
+Snapshot the function, tenant, generation, tagged arguments, time and canonical identity
+before awaiting the map. The receiving side must supply a separately verified identity for
+that logical request. Compare detached inputs with the runtime identity encoding. Preserve
+dates and undefined values. Refuse sparse arrays and values such as maps that have only
+isolate-local tags. Recompute the exact token even if another token
+would reach the same object. Only a pre-execution binding refusal permits one map refresh.
+Stop on generation change.
+
+Inside that guarded turn reopen the matching interval with a read-only driver. Run the
+application query, including its shard check, even when the document is absent. Its handler
+can return an application-specific answer. A nonlocal read still aborts the query. The
+four-owner workerd fixture counts callback sends and database writes. The per-call cost of
+verifying the layout is unmeasured. Public transport, subscriptions and movement remain open.
+
 ### Keeping a mutation on its first route
 
 Freeze the placement rules and id-argument selection per function at activation, including table prefixes,

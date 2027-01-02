@@ -1,9 +1,13 @@
 // The host supplies the id and independently inspects the committed token after losing one patch.
-import { defineSchema, defineShard, defineTable, mutationGeneric, v, type GenericId, type SqlDriver } from "@freecorps/ember-server";
+import { defineSchema, defineShard, defineTable, mutationGeneric, queryGeneric, v, type GenericId, type SqlDriver } from "@freecorps/ember-server";
 import { rootRangeEngine } from "../../../packages/server/src/range-storage.ts";
 
 export const schema = defineSchema({ shards: { org: defineShard({ key: v.string() }) },
   tables: { roots: defineTable({ org: v.string(), n: v.number() }, { idPrefix: "root" }).shard("org", "org") } });
+
+export const getRoot = queryGeneric({ args: { id: v.id("roots") }, handler: (ctx, { id }) => ({
+  n: ctx.db.get(id)!.n, time: ctx.now, subject: ctx.auth.getUserIdentity()?.subject ?? null,
+}) });
 
 export const increment = mutationGeneric({ args: { id: v.id("roots") }, handler: ({ db }, { id }) => {
   const n = Number(db.get(id)!.n) + 1;

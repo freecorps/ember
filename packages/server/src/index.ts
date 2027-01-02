@@ -36,10 +36,10 @@ export {
 export { rangeOutcomeGeneration, rangeOutcomePlan, rangeRetryKey, rangeRetry, type RangeRetryKey, type RangeOutcome, type RangePrior, type RangeRetry } from "./range-retry.ts";
 export { frozenRangeMarker, frozenRangePrior, verifyRangeHistory, rangeObserver, verifyRangeRestart, type RangeRestart, type FrozenRange, type FrozenReply } from "./range-history.ts";
 export { mutationHome } from "./range-ids.ts";
-export { rangeArguments } from "./range-arguments.ts";
+export { rangeArguments, rangeRootArguments } from "./range-arguments.ts";
 export { RangeCache } from "./range-cache.ts";
 export { RangePointReader, type RangePoint, type PointSource, type PointProof } from "./range-point.ts";
-export { pristineRangeStorage, prepareRootStorage } from "./range-storage.ts";
+export { pristineRangeStorage, prepareRootStorage, queryRootStorage } from "./range-storage.ts";
 export { catalogIdentity, readCatalogRecords, ordinaryCatalogWrite } from "./range-creation.ts";
 export { resumeCatalogIssue, type CatalogReply, type CatalogDecision, type CatalogTransport } from "./range-creation.ts";
 export { advanceCatalogIssue, catalogIssueTarget, type CatalogIssue, type CatalogProof } from "./range-creation.ts";

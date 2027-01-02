@@ -107,6 +107,21 @@ export const FAULTS: Record<string, Fault> = {
     what: "forget an effect-free socket failure still stored in the ring",
     planted: [{ file: "runtime/src/range-history.ts", was: "if (entry[0] === identity", is: "if (entry.length === 4 && entry[0] === identity" }],
   },
+  "range-query-late": {
+    symptom: /routing: changed root query/,
+    what: "read the caller's query time after loading the map",
+    planted: [{ file: "runtime/src/range-query.ts", was: "Object.freeze({ ...input, identity:", is: "Object.assign(input, { identity:" }],
+  },
+  "range-query-token": {
+    symptom: /routing: accepted wrong query token/,
+    what: "accept a different token on the same query owner",
+    planted: [{ file: "runtime/src/range-query.ts", was: "route.token !== token || ", is: "" }],
+  },
+  "range-query-identity": {
+    symptom: /routing: accepted wrong query identity/,
+    what: "admit a different verified identity on the query owner",
+    planted: [{ file: "runtime/src/range-query.ts", was: "request.identity !== rangeIdentityId(identity)", is: "false" }],
+  },
   "range-late-copy": {
     symptom: /routing: changed range invocation/,
     what: "use mutable request fields after awaiting the map",

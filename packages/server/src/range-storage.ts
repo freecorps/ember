@@ -1,5 +1,7 @@
 // #225. Internal, one owner with fixed bounds. Never initialize on a lookup.
 // The caller admits the logical tenant and binds the physical object separately.
+import type { RangeRoute } from "./range-map.ts";
+import type { Identity } from "./types.ts";
 import { GUARD_DDL } from "./turn-guard.ts";
 import { q, type SqlDriver } from "./driver.ts";
 import { createEngine, type CreateEngineOptions, type Engine } from "./engine.ts";
@@ -124,15 +126,28 @@ export function rootRangeEngine(options: CreateEngineOptions, shard: string, mod
   });
 }
 
-/** @internal The owner binds its copy in the same outer transaction as creation.
- * A replay must prove it can reopen the original layout without even a repair. */
-export function prepareRootStorage(driver: SqlDriver, schema: CreateEngineOptions["schema"], shard: string, mode: "create" | "open") {
-  const checked: SqlDriver = mode === "create" ? driver : {
+function readOnly(driver: SqlDriver): SqlDriver {
+  return {
     transaction: fn => driver.transaction(fn),
     exec(sql, ...params) {
-      if (!/^\s*SELECT\b/i.test(sql)) throw new Error("Initial range storage requires repair");
+      if (!/^\s*SELECT\b/i.test(sql) || sql.includes(";")) throw new Error("Initial range storage requires repair");
       return driver.exec(sql, ...params);
     },
   };
-  rootRangeEngine({ driver: checked, schema }, shard, mode);
+}
+
+/** @internal The owner binds its copy in the same outer transaction as creation.
+ * A replay must prove it can reopen the original layout without even a repair. */
+export function prepareRootStorage(driver: SqlDriver, schema: CreateEngineOptions["schema"], shard: string, mode: "create" | "open") {
+  rootRangeEngine({ driver: mode === "create" ? driver : readOnly(driver), schema }, shard, mode);
+}
+
+/** @internal After owner admission, reopen exactly the admitted interval. No creation,
+ * repairs or cached results from another binding. A query cannot allocate ids. */
+export function queryRootStorage(options: Pick<CreateEngineOptions, "schema" | "driver" | "functions" | "limits">,
+  { shard, lo, hi }: Pick<RangeRoute, "shard" | "lo" | "hi">, time: number,
+  name: string, args: unknown, identity: Identity | null) {
+  const engine = rootRangeEngine({ ...options, now: () => time, driver: readOnly(options.driver) },
+    shard, "open", { lo, hi, draws: 1 });
+  return engine.runQuery(name, args, { identity }).value;
 }

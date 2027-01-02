@@ -9,7 +9,7 @@ let unique = 0;
  * One text per value, never the same for two values a function could tell apart: what is neither JSON, a bigint, bytes
  * nor a Date (an app's own `verify` may return it) equals nothing else.
  */
-function canonical(x: unknown): string {
+function canonical(x: unknown, portable = false): string {
   switch (typeof x) {
     case "string":
       return JSON.stringify(x);
@@ -22,15 +22,24 @@ function canonical(x: unknown): string {
       return `${x}n`;
   }
   if (x === null) return "null";
-  if (Array.isArray(x)) return `[${Array.from(x, canonical).join(",")}]`;
+  if (Array.isArray(x)) {
+    if (portable && (Object.keys(x).length !== x.length || !Array.from(x, (_, i) => Object.hasOwn(x, i)).every(Boolean)))
+      throw new Error("Unsupported range identity array");
+    return `[${Array.from(x, item => canonical(item, portable)).join(",")}]`;
+  }
   if (x instanceof Date) return `D${x.getTime()}`;
   if (x instanceof Uint8Array) return `B${Array.from(x).join(".")}`;
   const proto = typeof x === "object" ? (Object.getPrototypeOf(x) as unknown) : undefined;
-  if (proto !== null && proto !== Object.prototype) return `?${++unique}`;
-  return `{${pairs(x as Record<string, unknown>, Object.keys(x as object)).join(",")}}`;
+  if (proto !== null && proto !== Object.prototype) {
+    // A process-local unique number cannot travel between isolates.
+    if (portable) throw new Error("Unsupported range identity value");
+    return `?${++unique}`;
+  }
+  return `{${pairs(x as Record<string, unknown>, Object.keys(x as object), portable).join(",")}}`;
 }
 
-const pairs = (o: Record<string, unknown>, keys: string[]): string[] => keys.sort().map((k) => `${JSON.stringify(k)}:${canonical(o[k])}`);
+const pairs = (o: Record<string, unknown>, keys: string[], portable = false): string[] =>
+  keys.sort().map((k) => `${JSON.stringify(k)}:${canonical(o[k], portable)}`);
 
 /**
  * `caller`: without the token's fields. `shape`: also which of them there are (the names are visible without reading a
@@ -67,6 +76,10 @@ const idOf = (text: string): string =>
   btoa(String.fromCharCode(...sha256(new TextEncoder().encode(text)).subarray(0, 24)))
     .replaceAll("+", "-")
     .replaceAll("/", "_");
+
+/** Compare detached one-shot inputs across isolates. Include even explicitly
+ * undefined fields and never memoize an identity supplied by a caller. */
+export const rangeIdentityId = (identity: Identity | null): string => idOf(canonical(identity, true));
 
 /** The id of being signed out: no hash has this length. The tag `ik` has always had for it. */
 const ANON_ID = "950fm1zb10";

@@ -1,11 +1,12 @@
-// Real guarded patches, internal test transport. The application is not exposed over HTTP.
+// Real guarded patches and queries, internal test transport. The application is not exposed over HTTP.
 import { env, runInDurableObject } from "cloudflare:test";
 import { expect, it } from "vitest";
-import { frozenRangeMarker, rangeRetryKey, defineSchema, defineShard, defineTable, mutationGeneric, queryGeneric, seededRandom, v,
-  type FrozenReply, type GenericId, type RangeRoute } from "@freecorps/ember-server";
+import { frozenRangeMarker, rangeRetryKey, fromAuth, makeIdMicros, defineSchema, defineShard, defineTable, mutationGeneric, queryGeneric, seededRandom, v,
+  type FrozenReply, type GenericId, type Identity, type RangeRoute } from "@freecorps/ember-server";
 import { groupToken } from "../../server/src/groups.ts";
 import { rootRangeEngine } from "../../server/src/range-storage.ts";
 import { rangeDispatch, type RangeInvocation } from "../src/range-dispatch.ts";
+import { rangeRootQuery, type RangeQueryRequest } from "../src/range-query.ts";
 import { stageRangeOutcomes } from "../src/range-outcomes.ts";
 import { rangeOwnerName, RangeRouter } from "../src/ranges.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
@@ -86,8 +87,8 @@ it("keeps a private activation and refuses lost or substituted history before ro
   })).toEqual(no);
 });
 
-it("preserves the original patch across an epoch refusal, lost reply and later edits on four owners", async () => {
-  let version = 1;
+async function fixture(org: string) {
+  const shard = "org:" + org;
   const entries = Array.from({ length: 4 }, (_, i) => ({ lo: i * 16384, hi: (i + 1) * 16384, owner: i + 1, epoch: 1 }));
   const names = entries.map(e => rangeOwnerName({ shard, generation, owner: e.owner }));
   const ids: GenericId<"notes">[] = [];
@@ -101,9 +102,15 @@ it("preserves the original patch across an epoch refusal, lost reply and later e
         bind(db, i);
         stageRangeOutcomes(db, time);
       });
-      return engine.runMutation(mutationGeneric({ handler: ctx => ctx.db.insert("notes", { org: "dispatch", n: 0n }) })).value as GenericId<"notes">;
+      return engine.runMutation(mutationGeneric({ handler: ctx => ctx.db.insert("notes", { org, n: 0n }) })).value as GenericId<"notes">;
     }));
   }
+  return { shard, entries, names, ids, bind };
+}
+
+it("preserves the original patch across an epoch refusal, lost reply and later edits on four owners", async () => {
+  let version = 1;
+  const { entries, names, ids, bind } = await fixture("dispatch");
   const path: string[] = [];
   const router = new RangeRouter(async () => {
     path.push("map");
@@ -174,4 +181,116 @@ it("preserves the original patch across an epoch refusal, lost reply and later e
     expect(() => call(route, { ...request, args: "{}" })).toThrow("Invalid range mutation arguments");
     expect(call({ ...route, token: route.token ^ 1 }, request)).toEqual(no);
   });
+});
+
+it("runs the original query on each admitted interval, including a missing document", async () => {
+  const { entries, names, ids, bind, shard } = await fixture("query");
+  let calls = 0;
+  const get = queryGeneric({
+    args: { id: v.id("notes"), offset: v.int64(), other: v.optional(v.id("notes")) },
+    shard: { org: fromAuth("org") },
+    handler: (ctx, { id, offset, other }) => {
+      calls++;
+      const row = ctx.db.get(id);
+      if (other) {
+        try { ctx.db.get(other); } catch { /* the refusal must survive */ }
+      }
+      return row ? { id, n: (row.n as bigint) + offset, at: ctx.now } : { gone: id };
+    },
+  });
+  const config = { schema, functions: { notes: { get, patch } } };
+  const fn = "notes:get";
+  const reader = rangeRootQuery(config, fn), owner = rangeRootQuery(config, fn);
+  expect(() => rangeRootQuery(config, "notes:patch")).toThrow("public root query");
+  const auth = { subject: "reader", claims: { org: "query" } };
+  const input = (id: string) => ({ shard, generation, fn, args: stringify({ id, offset: 3n }), time });
+  let version = 1;
+  const path: string[] = [];
+  const router = new RangeRouter(async () => {
+    path.push("map");
+    return { shard, generation, version, entries };
+  }, now);
+  const send = (name: string, route: RangeRoute, request: RangeQueryRequest, verified: Identity = auth) => {
+    path.push(name);
+    return inside(name, (db, own) => {
+      try {
+        return owner.receive(db, own, route, request, verified);
+      } finally {
+        expect([db.rowsWritten, db.guardRows.rowsWritten]).toEqual([0, 0]);
+      }
+    });
+  };
+  await expect(reader.dispatch(router, { ...input(ids[0]!), args: stringify({ id: ids[0], offset: 3 }) }, auth, send))
+    .rejects.toThrow("native root point");
+  expect(path).toEqual([]);
+  for (const [i, id] of ids.entries()) {
+    const name = names[i]!;
+    if (i === 1) {
+      entries[i]!.epoch++;
+      version++;
+      await inside(name, db => db.transaction(() => { bind(db, i); }));
+    }
+    const mutable = input(id), actor = structuredClone(auth);
+    const answer = reader.dispatch(router, mutable, actor, send);
+    mutable.args = "{}";
+    mutable.time++;
+    actor.claims.org = "changed";
+    expect(await answer).toEqual({ ok: true, value: stringify({ id, n: 3n, at: time }) });
+    expect(path.splice(0)).toEqual(i === 0 ? ["map", name] : i === 1 ? [name, "map", name] : [name]);
+  }
+  expect(calls).toBe(4);
+  const missing = makeIdMicros(schema.manifest.tables.notes!.idPrefix, time * 1000, seededRandom(999));
+  expect(await reader.dispatch(router, input(missing), auth, send)).toEqual({ ok: true, value: stringify({ gone: missing }) });
+  expect(path.splice(0)).toEqual([names[Math.floor(groupToken(missing) / 16384)]]);
+  const denied = { ...auth, claims: { org: "elsewhere" } };
+  await expect(reader.dispatch(router, input(missing), denied, (n, route, req) => send(n, route, req, denied)))
+    .rejects.toMatchObject({ code: "WrongShard" });
+  expect(calls).toBe(5);
+
+  const request = input(ids[0]!);
+  await expect(reader.dispatch(router, request, auth, (n, route, req) => send(n, route, req, denied)))
+    .rejects.toThrow("Mismatched range query");
+  await expect(reader.dispatch(router, request, auth, (n, route, req) => send(n, { ...route, token: route.token ^ 1 }, req)))
+    .rejects.toThrow("Mismatched range query");
+  for (const changed of [{ shard: "org:other" }, { generation: 2 }]) {
+    await expect(reader.dispatch(router, request, auth, (n, route, req) => send(n, route, { ...req, ...changed })))
+      .rejects.toThrow("Mismatched range query");
+  }
+  expect(calls).toBe(5);
+  const profile = (a: unknown) => ({ ...auth, claims: { ...auth.claims, a } });
+  for (const [a, b] of [[[undefined], [null]], [new Date(1), new Date(2)]]) {
+    await expect(reader.dispatch(router, request, profile(a), (n, route, req) => send(n, route, req, profile(b))))
+      .rejects.toThrow("Mismatched range query");
+  }
+  expect(calls).toBe(5);
+  const remote = stringify({ id: ids[0], offset: 3n, other: ids[1] });
+  await expect(reader.dispatch(router, { ...request, args: remote }, auth, send)).rejects.toThrow("nonlocal id");
+  expect(calls).toBe(6);
+  let loads = 0, sends = 0;
+  const restored = new RangeRouter(async () => ({ shard, generation: ++loads, version, entries }), now);
+  await expect(reader.dispatch(restored, request, auth, async () => {
+    sends++;
+    return { ok: false, code: "WrongRange" };
+  })).rejects.toThrow("changed during routing");
+  expect([loads, sends]).toEqual([2, 1]);
+
+  for (const unsupported of [new Map(), Array(1)]) {
+    await expect(reader.dispatch(router, request, profile(unsupported), unexpected)).rejects.toThrow("Unsupported range identity");
+  }
+  const actor = profile(new Date(1));
+  for (const ms of [1, 2]) {
+    actor.claims.a = new Date(ms);
+    expect(await reader.dispatch(router, request, actor, (n, route, req) => send(n, route, req, profile(new Date(ms)))))
+      .toEqual({ ok: true, value: stringify({ id: ids[0], n: 3n, at: time }) });
+  }
+  expect(calls).toBe(8);
+  // The directory and binding agree, but the existing storage covers the old interval.
+  entries[0]!.hi++;
+  entries[1]!.lo++;
+  entries[0]!.epoch++;
+  entries[1]!.epoch++;
+  version++;
+  await inside(names[0]!, db => db.transaction(() => { bind(db, 0); }));
+  await expect(reader.dispatch(router, request, auth, send)).rejects.toThrow("Range storage does not match");
+  expect(calls).toBe(8);
 });
