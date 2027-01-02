@@ -125,6 +125,43 @@ export function canEnableCatalog(local: CatalogScope, prepared: CatalogScope | n
   return validCatalogScope(local) && sameScope(local, prepared) && sameScope(local, target);
 }
 
+/** Internal issuer record. Only an independent rollout can initialize an open
+ * slot. A missing slot is never equivalent to an open one. */
+export type CatalogIssue = Readonly<{ deployment: Omit<CatalogScope, "storage"> } & (
+  { phase: "open"; target: null } | { phase: "pinned" | "confirmed"; target: CatalogScope }
+)>;
+export type CatalogProof = Readonly<{ inventory: CatalogScope | null; writersExcluded: boolean }>;
+
+function verifiedInventory(slot: CatalogIssue, proof: CatalogProof): CatalogScope | null {
+  const { inventory } = proof;
+  if (proof.writersExcluded !== true || !inventory || !validCatalogScope(inventory) ||
+      !sameScope(inventory, { ...slot.deployment, storage: inventory.storage })) return null;
+  if (slot.phase === "open") return slot.target === null ? inventory : null;
+  return (slot.phase === "pinned" || slot.phase === "confirmed") && sameScope(inventory, slot.target) ? inventory : null;
+}
+
+/** Decide inside the external record's atomic update. A new object needs a
+ * commit, the same object means replay, null refuses. Never send from here. */
+export function advanceCatalogIssue(slot: CatalogIssue | null, proof: CatalogProof,
+  reply: { kind: "prepared" | "enabled"; scope: CatalogScope }): CatalogIssue | null {
+  if (!slot) return null;
+  const inventory = verifiedInventory(slot, proof);
+  if (!inventory) return null;
+  if (reply.kind === "prepared") {
+    if (!sameScope(inventory, reply.scope)) return null;
+    if (slot.phase !== "open") return slot;
+    return { deployment: { ...slot.deployment }, phase: "pinned", target: { ...inventory } };
+  }
+  if (reply.kind !== "enabled" || slot.phase === "open" || !sameScope(slot.target, reply.scope)) return null;
+  return slot.phase === "confirmed" ? slot : { deployment: { ...slot.deployment }, phase: "confirmed", target: { ...slot.target } };
+}
+
+/** Use only a committed read. A receipt is historical and needs no new send. */
+export function catalogIssueTarget(slot: CatalogIssue | null, proof: CatalogProof): CatalogScope | null {
+  if (!slot || slot.phase !== "pinned" || !verifiedInventory(slot, proof)) return null;
+  return { ...slot.target };
+}
+
 function matches(key: CreationKey, row: CatalogRecord) {
   return !!row && row !== "ordinary" && row.shard === key.shard && row.id === key.id &&
     row.plan === key.plan && row.schema === key.schema;

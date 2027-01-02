@@ -119,6 +119,9 @@ time (a text that must be there exactly once, so a fault that no longer fits fai
 | `ordinary-report` | Let a newer ordinary report update a split name (seed 0) |
 | `ordinary-batch` | Inspect only the first name in an import (seed 0) |
 | `ordinary-marker` | Omit the ordinary identity markers (seed 0) |
+| `issuer-first-send` | Send an enable request from an open issuer record (seed 0) |
+| `issuer-old-writers` | Pin a target while earlier writers remain (seed 0) |
+| `issuer-other-kind` | Confirm activation from another kind on the same bucket (seed 0) |
 | `wrong-first-owner` | Address the first stage to a different physical owner (seed 0) |
 | `late-stage-reply` | Accept a repeated stage reply when waiting for activation (seed 0) |
 | `other-claim-root` | Use another root's occupancy answer on the same layout (seed 0) |
@@ -233,6 +236,13 @@ Substitute a delayed stage acknowledgement for an activation response. Only an e
 retry may continue. Compare the calls with the expected sequence, then retry after
 publication and check for the same map, no peer calls and no directory writes.
 
+Enrollment also uses a separate simulated issuer disk. The host supplies an open record
+and independent inventory. Check that missing records and old writers block the pin.
+Roll back an unflushed decision, then commit one, lose its reply and require a read-only
+retry. Send the committed target to the bucket. Drop its activation reply, reload the
+target and retry. Reject another kind's receipt on the same storage UUID. Lose a receipt
+before flush and replay it after commit. A confirmed record must need no further send.
+
 Before granting the claim, the host probes a third disk at the old logical name. Check that
 an empty database allows the first insertion and that even one table blocks it. A separate
 disk runs a real catalog bucket with synthetic adoption and root replies. Prepare and
@@ -258,7 +268,7 @@ Discard that change. A second free name in that bucket
 can be won by an ordinary registration (seed 112), fence (0) or duplicate import (32).
 Lose the first write before flush, retry, check both zero markers, apply one report and
 replay it without writes. Remove the reservation and try a newer report and registration.
-Both must refuse. The issuer, deployment distribution, root persistence and delivery over
+Both must refuse. Production issuer storage, deployment distribution, root persistence and delivery over
 RPC are outside this probe.
 
 Another probe every sixteenth seed uses one interval of the seeded four-owner map. The host
