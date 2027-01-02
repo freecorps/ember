@@ -899,7 +899,11 @@ async function checkSharedRpc(world: World, rt: RangeRuntime, first: CreationJou
   const shard = "org:empty", name = rt.rangeDirectoryName(shard);
   const home = (shard: string) => rt.rangeOwnerName({ shard, generation: 1, owner: 1 });
   const now = () => world.now;
-  const auth = { verifier: { async verify(subject: string) { return { subject, exp: Math.floor(world.now / 1000) + 10 }; } }, async admit() { return true; } };
+  // Use the opposite tenant as the credential. Only the verified claim selects the shard.
+  const auth = { verifier: { async verify(subject: string) {
+    const org = subject === "empty" ? "new" : subject === "new" ? "empty" : undefined;
+    return { subject, exp: Math.floor(world.now / 1000) + 10, ...(org && { claims: { org } }) };
+  } }, async admit() { return true; } };
   try {
     const d = driver(directory), o = driver(data);
     const claim = rt.beginCreation(d, name, shard, first.schema, () => uuid(31));
@@ -955,6 +959,41 @@ async function checkSharedRpc(world: World, rt: RangeRuntime, first: CreationJou
         query.lastRanges !== 1 || mutation.calls !== 0 || mutation.ownerCalls !== 0)
       throw new Error("wrong shared cache counters");
     world.count("range shared Worker");
+
+    const byClaim = { generation: 1, time: op.time, args: op.args, fn: "roots:byClaim" };
+    const argument = { ...byClaim, fn: "roots:byArgument", args: JSON.stringify({ ...JSON.parse(op.args), tenant: "empty" }) };
+    // The same credential names the populated tenant by claim, while the argument
+    // selects the empty one. An explicit conflict must fail before either RPC.
+    for (const [input, explicit] of [[byClaim, second.shard], [argument, first.shard]] as const) {
+      try {
+        await client.query({ ...input, shard: explicit }, "empty");
+        throw new Error("overrode conflicting query shard");
+      } catch (e) {
+        if ((e as { code?: string }).code !== "WrongShard") throw e;
+      }
+    }
+    try {
+      await client.query({ ...byClaim, fn: "roots:get" }, "empty");
+      throw new Error("guessed tenant for unbound query");
+    } catch (e) {
+      if ((e as Error).message !== "Missing range query shard") throw e;
+    }
+    if (loads !== 2 || calls !== 4) throw new Error("routed conflicting query shard");
+    const answers = await Promise.allSettled([
+      client.query(byClaim, "empty"), client.query(argument, "empty"), client.query(byClaim, "new"),
+    ]);
+    for (const [i, answer] of answers.entries()) {
+      if (answer.status === "rejected") {
+        if (answer.reason?.code === "WrongShard") throw new Error("derived query disagreed with verified binding");
+        throw answer.reason;
+      }
+      if (!answer.value.ok || answer.value.value !== (i === 0 ? "3" : "null")) throw new Error("wrong derived query tenant");
+    }
+    const totals = client.metrics().query;
+    if (totals.hits !== 4 || totals.calls !== 7 || totals.ownerCalls !== 7 || totals.loads !== 2 ||
+        loads !== totals.loads || Number(calls) !== totals.ownerCalls || data.dirty || directory.dirty)
+      throw new Error("wrong derived query traffic");
+    world.count("range derived query");
   } finally {
     directory.close();
     data.close();

@@ -20,7 +20,7 @@ import type { RestoreRpc } from "./restore.ts";
 import { MAX_LEASE_BATCH, MAX_QUERY_BATCH, revokeMatchError, type ActionJobClaim, type ActionJobOutcome, type MutationOutcome, type QueryBatchItem, type RevokeMatch, type SettleAnswer, type ShardStatus } from "./shard.ts";
 import { installOutsideCalls } from "./outside.ts";
 import { installSingletonHook, singletonScope, singletonScopesReady } from "./singletons.ts";
-import { isKnownShard, knownShardKinds } from "./shard-name.ts";
+import { isKnownShard, knownShardKinds, shardFromArg } from "./shard-name.ts";
 import { refusedSocket, takeOffer, upgradeOffer, withoutOffer } from "./upgrade.ts";
 import { hasSystemBinding, shardStub, singletonStub } from "./stubs.ts";
 import type { RestoreJournalRow } from "./system.ts";
@@ -208,18 +208,6 @@ function bearer(request: Request, url: URL): string | null {
   return url.searchParams.get("token");
 }
 
-/**
- * The shard a `shard: { kind: "argName" }` function derives from its arguments: `<kind>:<value>` for a string, number,
- * bigint or boolean value, undefined without the argument (or without `fromArg`), null for any other value (an object,
- * an array: never coerced, the caller gets a 400). Only consulted when no shard is named (`?shard=`, `x-ember-shard`).
- */
-function shardFromArg(spec: ShardSpec | undefined, args: Record<string, unknown>): string | undefined | null {
-  if (spec?.fromArg === undefined) return undefined;
-  const v = args[spec.fromArg];
-  if (v === undefined) return undefined;
-  if (typeof v === "string" || typeof v === "number" || typeof v === "bigint" || typeof v === "boolean") return `${spec.kind}:${String(v)}`;
-  return null;
-}
 const badShardArg = (spec: ShardSpec) => error(400, "bad_shard", `argument ${spec.fromArg} names the shard: it must be a string or a number`);
 
 /** Constant-time string comparison (admin token). */

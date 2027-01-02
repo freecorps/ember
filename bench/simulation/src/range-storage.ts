@@ -1,5 +1,5 @@
 // The host supplies the id and independently inspects the committed token after losing one patch.
-import { defineSchema, defineShard, defineTable, mutationGeneric, queryGeneric, v, type GenericId, type SqlDriver } from "@freecorps/ember-server";
+import { fromAuth, defineSchema, defineShard, defineTable, mutationGeneric, queryGeneric, v, type GenericId, type SqlDriver } from "@freecorps/ember-server";
 import { rootRangeEngine } from "../../../packages/server/src/range-storage.ts";
 
 export const schema = defineSchema({ shards: { org: defineShard({ key: v.string() }) },
@@ -29,6 +29,11 @@ export const editItem = (reverse: boolean) => mutationGeneric({
 export const getRoot = queryGeneric({ args: { id: v.id("roots") }, handler: (ctx, { id }) => ({
   n: ctx.db.get(id)?.n ?? null, time: ctx.now, subject: ctx.auth.getUserIdentity()?.subject ?? null,
 }) });
+
+export const byClaim = queryGeneric({ shard: { org: fromAuth("org") }, args: { id: v.id("roots") },
+  handler: (ctx, { id }) => ctx.db.get(id)?.n ?? null });
+export const byArgument = queryGeneric({ shard: { org: "tenant" }, args: { id: v.id("roots"), tenant: v.string() },
+  handler: (ctx, { id }) => ctx.db.get(id)?.n ?? null });
 
 export const bump = mutationGeneric({ sensitive: true, args: { id: v.id("roots"), fail: v.optional(v.boolean()) },
   handler: ({ db, auth }, { id, fail }) => {

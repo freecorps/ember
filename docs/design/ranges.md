@@ -253,6 +253,19 @@ attempt before a retained result can be served. A transport failure
 escapes to the caller. An explicit retry keeps its original client and
 mutation id and goes through admission again.
 
+Only the private Worker's one-shot query may omit its logical name.
+Use `claimShardOf` on the verified identity for a registered `fromAuth`
+query or the [per-function HTTP rule](../../packages/runtime/src/shard-name.ts)
+on the supplied wire arguments for an argument binding. For this lookup,
+a non-object argument bag fails with `bad_request`, an invalid routing
+field with `bad_shard` and an absent field with a missing name. Never use a token
+hint, document id, default value or the only installed tenant to fill a
+missing name. Check the installation and generation before policy admission.
+An explicit name must agree with the binding. Carry the resolved name through
+a refresh and require it again at the receiver, which independently verifies
+the credential and binding. A mutation still requires its original logical
+name, so a later change of organization cannot redirect a duplicate.
+
 The [local fixture](../../packages/runtime/test/range-provision.test.ts)
 installs the peers after provisioning and uses real workerd stubs with
 synthetic credentials. One directory lookup serves five owner calls

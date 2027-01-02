@@ -24,6 +24,7 @@ export function summarizeNight(run, parts, result) {
     Number.isSafeInteger(events) && events >= seeds && counts["range cold"] === seeds && counts["range warm"] === 5 * seeds &&
     counts["range frozen history"] === seeds / 16 && counts["range registered patch"] === seeds / 16 &&
     counts["range preflight"] === seeds / 16 && counts["range narrow root"] === seeds / 16 && counts["range static group"] === seeds / 32 &&
+    counts["range derived query"] === seeds / 16 &&
     counts["range deployment inspection"] === seeds / 32 &&
     counts["range static group RPC"] === seeds / 32 && counts["range fixed preflight"] === seeds / 32 &&
     counts["range fixed RPC"] === seeds / 16 && counts["range refresh race"] === seeds / 16 &&
@@ -36,6 +37,7 @@ export function summarizeNight(run, parts, result) {
     });
   const sum = (value) => sorted.reduce((n, p) => n + value(p), 0);
   return { green, failures, races: sum((p) => p.counts["range refresh race"] ?? 0),
+    derivedQueries: sum((p) => p.counts["range derived query"] ?? 0),
     inspections: sum((p) => p.counts["range deployment inspection"] ?? 0),
     fixedPreflights: sum((p) => p.counts["range fixed preflight"] ?? 0),
     groupRpc: sum((p) => p.counts["range static group RPC"] ?? 0),
@@ -61,7 +63,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url) && process.argv[2] === "-
   const day = gh("api", `repos/${repo}/actions/runs/${id}`, "--jq", ".created_at[:10]");
   const marker = `<!-- simulation-${day.slice(0, 7)} -->`;
   const url = `https://github.com/${repo}/actions/runs/${id}`;
-  const line = `- [${day}](${url}) · \`${sha.slice(0, 9)}\` · ${stats.green ? "green" : "failed or incomplete"} · ${stats.seeds} seeds · ${stats.ops} single-range operations · ${stats.crashes} crashes · ${stats.stale} four-range stale calls · ${stats.frozen} frozen history checks · ${stats.registered} registered patches · ${stats.fixedRpc} fixed RPC traces · ${stats.races} concurrent refresh probes · ${stats.preflights} local deployment checks · ${stats.groups} static group checks · ${stats.groupRpc} static group RPC traces · ${stats.fixedPreflights} fixed deployment checks · ${stats.inspections} deployment inspections · ${stats.narrowRoots} narrow root probes · ${stats.sparseCuts} sparse cut checks` +
+  const line = `- [${day}](${url}) · \`${sha.slice(0, 9)}\` · ${stats.green ? "green" : "failed or incomplete"} · ${stats.seeds} seeds · ${stats.ops} single-range operations · ${stats.crashes} crashes · ${stats.stale} four-range stale calls · ${stats.frozen} frozen history checks · ${stats.registered} registered patches · ${stats.fixedRpc} fixed RPC traces · ${stats.races} concurrent refresh probes · ${stats.preflights} local deployment checks · ${stats.groups} static group checks · ${stats.groupRpc} static group RPC traces · ${stats.fixedPreflights} fixed deployment checks · ${stats.inspections} deployment inspections · ${stats.derivedQueries} query binding checks · ${stats.narrowRoots} narrow root probes · ${stats.sparseCuts} sparse cut checks` +
     (stats.failures.length ? ` · failing seeds ${stats.failures.join(", ")}` : "");
   const path = `repos/${repo}/issues`;
   const comments = JSON.parse(gh("api", "--paginate", "--slurp", `${path}/254/comments?per_page=100`)).flat();
