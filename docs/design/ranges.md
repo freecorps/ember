@@ -634,6 +634,45 @@ full retention window from activation, including ring entries with no earlier re
 traffic from writing the frozen shard. Do not accept stale legacy acks as permission to forget an entry.
 Account separately for the extra lookup during this bridge and test a crash at every activation step.
 
+### Frozen history during an upgrade pause
+
+The [bounded model](../../packages/runtime/test/range-frozen.ts) checks one immutable
+request within retention, one ordinary source and one static range owner. Stop new
+admissions first. Every admitted write must commit with its outcome or abort before
+the source can confirm a durable freeze. After a lost confirmation, ask the same
+source again. Publish only on confirmation. A source restart must preserve the
+freeze even when a receipt or a lookup reply is still in flight. A late acknowledgement
+cannot erase a frozen outcome. A failed lookup yields no permission to execute.
+
+For example, if the source freezes with an admitted write still pending, a caller
+can read a miss, the old write can then commit, and the new owner can execute
+the same mutation from that miss. Retaining the new owner's answer cannot undo
+the duplicate. This is why both admission and drain matter.
+
+The model runs the shared retry decision and tracks effects and the first answer
+separately. It explores 28 states with independent restarts of source and caller.
+Every state has a path to a correct replay if failures stop. Six faulty variants
+produce duplicate effects by skipping drain, publishing early, forgetting the fence,
+retiring on a late ack, treating uncertainty as a miss or dropping old history.
+Two other variants prevent recovery by sending the receipt only once or by
+remembering a failed lookup until restart. The forward search includes restarts,
+aborts and lost lookups. The reverse search for a path to replay excludes them.
+A committed answer can be lost without changing either store.
+
+The [local workerd test](../../packages/runtime/test/dedup-ring.test.ts) obtains three
+unacknowledged socket results, reuses ring slots and rotates the generation tables
+once. After eviction it checks the old shard's lookup against one ring entry and
+one row in each live generation. The guarded range turn returns each stored answer
+unchanged before placement, refuses unavailable or mismatched evidence and executes
+a verified miss once. The fixture supplies a fixed token and stops traffic itself.
+
+This checks compatibility with persisted outcomes on an intact shard. The test
+uses the ordinary boot path before measuring reads. Production must exclude old
+writers, maintenance and boot-time changes throughout the freeze. It still needs
+durable activation records, authenticated reads pinned to the original source,
+coverage of volatile results, a retirement rule and a tested restore procedure.
+No upgrade runs here. This pause does not apply to online movement under #226.
+
 ### Static owner retry decision
 
 The [model](../../packages/runtime/test/range-retry.test.ts) considers two deliveries of
@@ -751,9 +790,12 @@ The same cuts without the guard must expose a partial transaction.
 **Limits.** Assume a nondecreasing owner clock and intact storage between turns.
 The table names cannot detect a complete rollback, selective row loss or a clock
 jump forward. No assumption of synchronized clocks across owners is justified by
-this test. Before shipping, measure schema checks, rollover time and bytes against
-ordinary direct outcomes and specify recovery and reclamation. The [seeded
+this test. Before shipping, specify recovery and reclamation. The [seeded
 checker](simulation.md) covers both kinds of rotation with lost turns and replies.
+Heitor [accepted the measured overhead](https://github.com/freecorps/ember/issues/225#issuecomment-8301701790)
+for the opt-in preview only. [Storage and lookup measurements](../PERFORMANCE.md#validate-outcome-definitions-in-sqlite)
+and [local RPC times](../PERFORMANCE.md#point-calls-with-retained-patch-results)
+still exceed the ordinary control. Performance parity remains open.
 The socket spill policy, restore and transfer across owners need separate proofs.
 Existing ordinary shards do not use these tables. No migration or public opt-in
 ships with this adapter.

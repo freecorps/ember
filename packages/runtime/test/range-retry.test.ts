@@ -3,6 +3,7 @@
 // Stay inside retention. An old socket or restored queue may still deliver.
 import { rangeRetry, type RangePrior } from "@freecorps/ember-server";
 import { expect, it } from "vitest";
+import { exploreFreeze } from "./range-frozen.ts";
 
 type History = "fresh" | "miss" | "hit" | "unavailable" | "foreign";
 type Fault = "early-answer" | "drop-result" | "skip-dedup" | "retire-on-ack" |
@@ -99,4 +100,25 @@ it.each([
   ["foreign", "foreign-hit", "wrong answer"], ["miss", "cross-owner", "unexpected execution"],
 ] as const)("detects %s / %s", (history, fault, symptom) => {
   expect(explore(history, fault).witnesses.get(symptom)).toBeDefined();
+});
+
+it("drains before freezing and preserves the first effect after publication and restart", () => {
+  const result = exploreFreeze();
+  expect([...result.witnesses]).toEqual([]);
+  expect(result.recovered).toEqual(new Set(["old", "new"]));
+  expect(result.states).toBe(28);
+  expect(result.recoverable).toBe(result.states);
+});
+
+it.each(["skip-drain", "early-publish", "forget-fence", "late-ack", "unknown-miss", "lose-history"] as const)(
+  "exposes a duplicate across activation with %s", fault => {
+    expect(exploreFreeze(fault).witnesses.get("duplicate effect")).toBeDefined();
+  },
+);
+
+it.each(["one-receipt", "stuck-probe"] as const)("detects stranded retries without further faults (%s)", fault => {
+  const result = exploreFreeze(fault);
+  expect([...result.witnesses]).toEqual([]);
+  expect(result.recoverable).toBeGreaterThan(0);
+  expect(result.recoverable).toBeLessThan(result.states);
 });
