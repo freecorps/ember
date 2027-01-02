@@ -1,11 +1,11 @@
 // #225: exercise the real router and guarded admission between two static snapshots. No move
 // algorithm here. The host also controls the order of overlapping directory replies.
-import { RangeTable, type CreationJournal, type FrozenReply, type RangeRestart, type FrozenRange, type RangePrior, type PointProof, type PointSource, type RangePoint, type RangeEntry, type RangeMap, type RangeRoute, type SqlDriver } from "@freecorps/ember-server";
+import { RangeTable, type CatalogScope, type CreationJournal, type FrozenReply, type RangeRestart, type FrozenRange, type RangePrior, type PointProof, type PointSource, type RangePoint, type RangeEntry, type RangeMap, type RangeRoute, type SqlDriver } from "@freecorps/ember-server";
 import { stableHash } from "../../../packages/server/src/hash.ts";
 import { makeIdMicros } from "../../../packages/server/src/ids.ts";
 import type { RangeHistory } from "../../../packages/server/src/range-signals.ts";
 import * as RangeIds from "../../../packages/server/src/range-ids.ts";
-import { checkCreation, localObject, rangeNamespace, type JournalRuntime } from "./range-creation.ts";
+import { checkCreation, localObject, rangeNamespace, type InventoryPage, type JournalRuntime } from "./range-creation.ts";
 import type { Program } from "./isolate.ts";
 import { checkRangeClient } from "./range-client.ts";
 import { checkFrozen } from "./range-history.ts";
@@ -58,6 +58,8 @@ export interface RangeRuntime extends JournalRuntime {
     verifier: { verify(credential: string, opts?: { sensitive?: boolean }): Promise<{ subject: string; exp: number } | null> };
     admit(): Promise<boolean>;
   }, now: () => number, changed?: boolean, admitShard?: import("@freecorps/ember-server").AdmitShard): Installation & {
+    inspectCatalog(pins: readonly CatalogScope[], read: (scope: CatalogScope, after: string | null) =>
+      Promise<InventoryPage>): Promise<{ split: number; ordinary: number; pages: number }>;
     installations(): Installation[];
     preflight(state: ReturnType<typeof localObject>, namespace: typeof rangeNamespace,
       target: Target): void;
@@ -76,7 +78,7 @@ export interface RangeRuntime extends JournalRuntime {
     namespace: typeof rangeNamespace & { get(id: ReturnType<typeof rangeNamespace.idFromName>): { inspectRange(): Promise<string> } }): Promise<number>;
   groupRpc: RangeRuntime["fixedRpc"];
   groupEngine: typeof import("./range-storage.ts").groupEngine;
-  fixedRpc(map: RangeMap | readonly RangeMap[], clock: () => number): ReturnType<RangeRuntime["rpc"]> & { stamp: string };
+  fixedRpc(map: RangeMap | readonly RangeMap[], clock: () => number): Omit<ReturnType<RangeRuntime["rpc"]>, "inspectCatalog"> & { stamp: string };
   fixed(map: RangeMap, clock: () => number): { stamp: string; writer: RootWriter };
   writer(pin: CreationJournal, changed?: boolean): RootWriter;
   reader(pin: CreationJournal): RootQuery;

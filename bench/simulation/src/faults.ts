@@ -600,6 +600,21 @@ export const FAULTS: Record<string, Fault> = {
     what: "a cold claim leaves out its local occupancy record",
     planted: [{ file: "runtime/src/directory.ts", was: "this.holdKinds([kind], now);\n      if (!this.upsert", is: "if (!this.upsert" }],
   },
+  "inventory-missing": {
+    symptom: /routing: inventory accepted missing tenant/,
+    what: "finish the catalog check without finding every published tenant",
+    planted: [{ file: "runtime/src/range-inventory.ts", was: "if (pending.size)", is: "if (false)" }],
+  },
+  "inventory-rival": {
+    symptom: /routing: inventory accepted rival claim/,
+    what: "accept another creator of the same shard and schema",
+    planted: [{ file: "runtime/src/range-inventory.ts", was: " || row.id !== expected.id", is: "" }],
+  },
+  "inventory-copy": {
+    symptom: /routing: inventory accepted rival copy/,
+    what: "check only the claim identity and ignore a different reservation",
+    planted: [{ file: "runtime/src/range-catalog.ts", was: "a.id !== b.id || ", is: "" }],
+  },
   "unheld-claim": {
     symptom: /routing: grant without occupancy/,
     what: "a registration proceeds without the held group",

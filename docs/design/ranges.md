@@ -1273,6 +1273,44 @@ No result is cached. This checks only the supplied inventory at the times of
 the calls. It cannot discover omitted tenants or establish a simultaneous
 snapshot. There is no public endpoint, CLI gate or activation permission.
 
+#### Checking the published tenant list against the catalog
+
+For an enrolled `single-v1` deployment, the private Worker can also
+[compare its publications](../../packages/runtime/src/range-inventory.ts)
+with the #218 catalog. Supply the original, independently trusted storage
+pins for every bucket of every enrolled kind, including empty buckets.
+Hold creation, registration, imports, enrollment and recovery still
+throughout this inspection. An ordinary list of tenant names would miss
+orphan reservations and could accept a different creator of the same name.
+
+Call `inspectCatalog(pins, read)` on the transport returned by `rangeRpc`.
+The trusted reader calls `DirBucket.rangeInventory` on the pinned bucket.
+Each page checks the local deployment, guard, open layout, storage identity,
+enabled permit and table definitions again. Each nonempty page requires the
+bucket's durable group hold. In one read transaction, walk the registration
+and both marker tables separately by key, up to 128 names each. Reject a
+missing or misplaced row, a malformed name, invalid origin, mismatched
+keys, incomplete markers or disagreement between copies. A full page needs
+a further read strictly after its last logical name. Preserve embedded
+NULs in the key and use SQLite's UTF-8 order throughout.
+
+Require one layout, environment and schema, one storage identity per
+bucket across kinds, and every bucket exactly once per kind. Check the
+scope, cursor and order on each reply. Count complete ordinary triples
+separately. Each split name must match one installed creation key, including
+its schema and creation UUID. Require every installed publication to have
+appeared before returning the counts. The catalog does not record the
+physical copy UUID. Check the directory and owner separately using
+[deployment inspection](#inspecting-a-private-deployment).
+
+On interrupted reads, disagreement or loss of writer exclusion, discard
+the pass, reconcile against trusted history and start again. No repair or
+activation follows from this diagnostic. A kind missing from both inputs,
+a name lost from all evidence, concurrent changes between pages or a
+dishonest reader can escape this comparison. Transport, writer exclusion
+and recovery remain external prerequisites. Fixed test maps have no such
+catalog claims.
+
 ### Frozen history during an upgrade pause
 
 The [bounded model](../../packages/runtime/test/range-frozen.ts) checks one immutable
