@@ -4,18 +4,14 @@ import { makeIdMicros, seededRandom } from "@freecorps/ember-server";
 import { groupToken } from "../../../packages/server/src/groups.ts";
 import { rangeOwnerName } from "../../../packages/runtime/src/ranges.ts";
 import { directRangeMutation, inspectRangeOutcomes, stageRangeOutcomes } from "../../../packages/runtime/src/range-outcomes.ts";
-import { dedupTable, DEDUP_RETENTION_MS as week } from "../../../packages/runtime/src/shard.ts";
+import { OrdinaryOutcomes } from "./ordinary.ts";
+import { DEDUP_RETENTION_MS as week } from "../../../packages/runtime/src/shard.ts";
 import { DoSqlDriver } from "../../../packages/runtime/src/sql-driver.ts";
 import type { Audit, Batch, Config, Stats } from "./check.ts";
 
 type Env = { OWNERS: DurableObjectNamespace<OutcomeOwner> };
 const route = { shard: "org:a", generation: 1, version: 1, owner: 1, epoch: 1, lo: 0, hi: 65536 };
 const owner = rangeOwnerName(route);
-
-// SQL control pinned to dedupDdl in shard.ts at bf5905678. Start with two
-// generations, as on a warm shard with known spills. No ring or metadata cache.
-const ddl = (n: number) =>
-  `CREATE TABLE IF NOT EXISTS ${dedupTable(n)} (identity TEXT NOT NULL, client_id TEXT NOT NULL, mid TEXT NOT NULL, at INTEGER NOT NULL, result TEXT NOT NULL, PRIMARY KEY (identity, client_id, mid)) STRICT, WITHOUT ROWID`;
 
 function inputs({ seed, perWeek }: Config) {
   const random = seededRandom(seed);
@@ -28,7 +24,7 @@ function inputs({ seed, perWeek }: Config) {
 export class OutcomeOwner extends DurableObject<Env> {
   private db = new DoSqlDriver(this.ctx.storage);
   private run?: Config & { requests: ReturnType<typeof inputs> };
-  private current = 2;
+  private ordinary = new OrdinaryOutcomes(this.db);
 
   setup(config: Config) {
     if (this.run) throw new Error("Reused owner");
@@ -38,34 +34,12 @@ export class OutcomeOwner extends DurableObject<Env> {
       db.exec("CREATE TABLE effects (n INTEGER NOT NULL) STRICT");
       db.exec("INSERT INTO effects VALUES (0)");
       if (config.path === "ordinary") {
-        db.exec(ddl(1));
-        db.exec(ddl(2));
+        this.ordinary.setup();
       } else {
         db.exec("CREATE TABLE _ember_rt_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT");
         db.exec("INSERT INTO _ember_rt_meta VALUES ('range:binding', ?)", JSON.stringify({ ...route, state: "serving" }));
         stageRangeOutcomes(db, week);
       }
-    });
-  }
-
-  private ordinary(who: ReturnType<typeof inputs>[number]["who"], generation: number, apply: () => string) {
-    const db = this.db;
-    const key = [who.identity, who.clientId, who.mid];
-    return db.transaction(() => {
-      if (generation !== this.current) {
-        if (generation !== this.current + 1) throw new Error("Unexpected control rotation");
-        db.exec("DROP TABLE IF EXISTS " + dedupTable(generation - 2));
-        db.exec(ddl(generation));
-        this.current = generation;
-      }
-      for (const n of [generation, generation - 1]) {
-        const hit = db.exec(`SELECT result FROM ${dedupTable(n)} WHERE identity = ? AND client_id = ? AND mid = ?`, ...key).rows[0];
-        if (hit) return hit.result;
-      }
-      const result = apply();
-      db.exec(`INSERT OR IGNORE INTO ${dedupTable(generation)}(identity, client_id, mid, at, result) VALUES (?, ?, ?, ?, ?)`,
-        ...key, (generation - 1) * week, result);
-      return result;
     });
   }
 
@@ -91,7 +65,7 @@ export class OutcomeOwner extends DurableObject<Env> {
           const n = db.exec("UPDATE effects SET n = n + 1 RETURNING n").rows[0]!.n;
           return JSON.stringify({ id, n });
         };
-        const reply = path === "ordinary" ? { ok: true, value: this.ordinary(who, generation, apply) }
+        const reply = path === "ordinary" ? { ok: true, value: this.ordinary.run(who, generation, apply, (generation - 1) * week) }
           : directRangeMutation(db, this.ctx.id.name, { ...route, token: who.token }, who, "fresh",
             { local: () => true, apply }, () => (generation - 1) * week);
         if (!reply.ok || reply.value !== JSON.stringify({ id, n: expected })) throw new Error("Incorrect outcome");

@@ -6,7 +6,11 @@ import { groupToken } from "../../../packages/server/src/groups.ts";
 import { rootRangeEngine } from "../../../packages/server/src/range-storage.ts";
 import { RangeRouter, rangeDirectoryName, rangeOwnerName, readRangeMap, runOnRange } from "../../../packages/runtime/src/ranges.ts";
 import { DoSqlDriver } from "../../../packages/runtime/src/sql-driver.ts";
-import { checkPath, counts, reconcile, type Config } from "./check.ts";
+import { rangeDispatch, type RangeInvocation } from "../../../packages/runtime/src/range-dispatch.ts";
+import { stageRangeOutcomes } from "../../../packages/runtime/src/range-outcomes.ts";
+import { parse, stringify } from "../../../packages/runtime/src/wire.ts";
+import { OrdinaryOutcomes } from "../outcomes/ordinary.ts";
+import { checkOutcome, checkPath, checkReadOnly, counts, reconcile, type Config } from "./check.ts";
 
 type Env = { POINTS: DurableObjectNamespace<PointOwner> };
 type Id = GenericId<"notes">;
@@ -22,9 +26,14 @@ const patch = mutationGeneric({ args: { id: v.id("notes") }, handler: ({ db }, {
   return { _id: id, n };
 } });
 
+const fn = "notes:patch";
+const sender = rangeDispatch(schema, fn, patch.args);
+const receiver = rangeDispatch(schema, fn, patch.args);
+
 export class PointOwner extends DurableObject<Env> {
   private driver = new DoSqlDriver(this.ctx.storage);
   private engine?: Engine;
+  private ordinary = new OrdinaryOutcomes(this.driver);
   private received = counts();
   private reads = 0;
   private published = false;
@@ -48,11 +57,15 @@ export class PointOwner extends DurableObject<Env> {
       entries.forEach((e, i) => db.exec("INSERT INTO _ember_rt_meta VALUES (?, ?)", "range:entry:" + String(i).padStart(5, "0"), JSON.stringify(e)));
     });
   }
-  setup(ids: Id[], entry: RangeEntry | null) {
+  setup(ids: Id[], entry: RangeEntry | null, retained: boolean) {
     const options = { schema, driver: this.driver, now, shardName: () => shard, bornAs: shard };
     const engine = this.engine = entry ? rootRangeEngine(options, shard, "create", { ...entry, draws: 256 }) : createEngine(options);
     if (entry) this.bind(entry);
     else engine.migrate();
+    if (retained) {
+      if (entry) stageRangeOutcomes(this.driver, now());
+      else this.driver.transaction(() => this.ordinary.setup());
+    }
     for (let i = 0; i < ids.length; i += 64) engine.runMutation(mutationGeneric({ handler: ({ db }) => {
       for (const id of ids.slice(i, i + 64)) db.insert("notes", { org: "a", n: 0 }, { id });
     } }), {});
@@ -77,6 +90,24 @@ export class PointOwner extends DurableObject<Env> {
     if (!result.ok) this.received.refused++;
     return result;
   }
+  mutate(route: RangeRoute | null, request: RangeInvocation) {
+    const engine = this.engine, db = this.driver;
+    if (!engine) throw new Error("Owner restarted");
+    const writes = db.rowsWritten, guard = db.guardRows.rowsWritten, before = this.received.patches;
+    const apply = (args: unknown) => {
+      this.received.patches++;
+      return stringify(engine.runMutation(patch, args).value);
+    };
+    const answer = route ? receiver.receive(db, this.ctx.id.name, route, request, "fresh", {
+      local: point => point?.table === "notes" && groupToken(point.id) === route.token,
+      apply,
+    }, now) : { ok: true, value: this.ordinary.run(request, 2, () => apply(parse(request.args)), now()) } as const;
+    if (!answer.ok) this.received.refused++;
+    else if (before === this.received.patches) this.received.replays++;
+    if (!answer.ok || before === this.received.patches)
+      checkReadOnly(db.rowsWritten - writes, db.guardRows.rowsWritten - guard);
+    return answer;
+  }
   audit(ids: Id[]) {
     const engine = this.engine;
     if (!engine || this.driver.exec("SELECT count(*) AS n FROM notes").rows[0]?.n !== ids.length)
@@ -94,7 +125,7 @@ export class PointOwner extends DurableObject<Env> {
   }
 }
 
-function workload(env: Env, { seed, operations, ranges }: Config) {
+function workload(env: Env, { seed, operations, ranges, retained = false }: Config) {
   const random = seededRandom(seed);
   const ids = Array.from({ length: 1024 }, (_, i) => makeIdMicros("note", now() * 1000 - i, random) as Id);
   const expected = new Map(ids.map(id => [id as string, 0]));
@@ -110,19 +141,37 @@ function workload(env: Env, { seed, operations, ranges }: Config) {
   for (const id of ids) owners[bucket(id)]!.ids.push(id);
   const stub = (name: string) => env.POINTS.get(env.POINTS.idFromName(name));
   const path: string[] = [];
-  let reads = 0, completed = 0, direct = 0;
+  let reads = 0, completed = 0, direct = 0, replayed = 0;
   const router = new RangeRouter(async name => {
     path.push(name);
     reads++;
     return stub(name).directory();
   }, Date.now);
 
+  async function retainedPatch(index: number, id: Id, n: number, replay: boolean) {
+    const owner = owners[bucket(id)]!;
+    const request = { shard, generation, fn, args: stringify({ id }), identity: "user", clientId: "tab",
+      mid: String(index), time: now(), seed };
+    const send = async (name: string, route: RangeRoute | null, input: RangeInvocation) => {
+      if (route && route.token !== groupToken(id) || JSON.stringify(input) !== JSON.stringify(request))
+        throw new Error("Changed patch");
+      path.push(name);
+      const answer = await stub(name).mutate(route, input);
+      if (!answer.ok) owner.sent.refused++;
+      else if (replay) owner.sent.replays++;
+      else owner.sent.patches++;
+      return answer;
+    };
+    const answer = ranges ? await sender.dispatch(router, request, send) : await send(shard, null, request);
+    checkOutcome(answer.ok && answer.value, id, n);
+  }
+
   return {
     async setup() {
       if (expected.size !== ids.length || operations % 4 || operations < 200) throw new Error("Invalid workload");
       for (const [i, owner] of owners.entries()) {
         if (!owner.ids.length) throw new Error("Empty owner");
-        await stub(owner.name).setup(owner.ids, ranges ? entries[i]! : null);
+        await stub(owner.name).setup(owner.ids, ranges ? entries[i]! : null, retained);
       }
       if (ranges) await stub(directory).publish(entries, 1);
     },
@@ -138,29 +187,43 @@ function workload(env: Env, { seed, operations, ranges }: Config) {
           await stub(owner.name).bind(entries[i]!);
           await stub(directory).publish(entries, 2);
         }
-        const request = JSON.stringify({ id, write, index: completed });
         path.length = 0;
-        const send = async (name: string, route: RangeRoute | null, input: string) => {
-          if (input !== request || route && route.token !== groupToken(id)) throw new Error("Changed request");
-          path.push(name);
-          const answer = await stub(name).invoke(route, input);
-          if (!answer.ok) owner.sent.refused++;
-          else if (write) owner.sent.patches++;
-          else owner.sent.gets++;
-          return answer;
-        };
-        const token = groupToken(id);
-        const result = !ranges ? await send(shard, null, request) : write
-          ? await router.call(shard, token, request, send)
-          : await router.readPoint(shard, { table: "notes", id, token }, request, async (name, route, input) => {
-            const answer = await send(name, route, input);
-            return answer.ok ? { ok: true, value: { kind: "found", value: answer.value } } : answer;
-          });
+        const n = expected.get(id)! + Number(write);
+        if (write && retained) await retainedPatch(completed, id, n, false);
+        else {
+          const request = JSON.stringify({ id, write, index: completed });
+          const send = async (name: string, route: RangeRoute | null, input: string) => {
+            if (input !== request || route && route.token !== groupToken(id)) throw new Error("Changed request");
+            path.push(name);
+            const answer = await stub(name).invoke(route, input);
+            if (!answer.ok) owner.sent.refused++;
+            else if (write) owner.sent.patches++;
+            else owner.sent.gets++;
+            return answer;
+          };
+          const token = groupToken(id);
+          const result = !ranges ? await send(shard, null, request) : write
+            ? await router.call(shard, token, request, send)
+            : await router.readPoint(shard, { table: "notes", id, token }, request, async (name, route, input) => {
+              const answer = await send(name, route, input);
+              return answer.ok ? { ok: true, value: { kind: "found", value: answer.value } } : answer;
+            });
+          if (!result.ok || result.value?.id !== id || result.value.n !== n) throw new Error(`Wrong response at ${completed}`);
+        }
         checkPath(completed, path, owner.name, directory, stale);
         if (path.length === 1) direct++;
-        const n = expected.get(id)! + Number(write);
-        if (!result.ok || result.value?.id !== id || result.value.n !== n) throw new Error(`Wrong response at ${completed}`);
         expected.set(id, n);
+      }
+    },
+    async replay(start: number, end: number) {
+      if (!retained || completed !== operations || replayed !== start || end > operations / 2)
+        throw new Error("Incomplete replay");
+      for (; replayed < end; replayed++) {
+        const index = 2 * replayed + 1, id = ids[replayed % ids.length]!;
+        path.length = 0;
+        // Expect the original increment even when newer patches changed the row.
+        await retainedPatch(index, id, 1 + Math.floor(replayed / ids.length), true);
+        checkPath(index, path, owners[bucket(id)]!.name, directory, false);
       }
     },
     async finish() {
@@ -171,12 +234,15 @@ function workload(env: Env, { seed, operations, ranges }: Config) {
         received.gets += audit.received.gets;
         received.patches += audit.received.patches;
         received.refused += audit.received.refused;
+        received.replays += audit.received.replays;
       }
       const directoryRPCs = ranges ? await stub(directory).directoryReads() : 0;
       if (completed !== operations || received.gets !== operations / 2 || received.patches !== operations / 2 ||
           received.refused !== Number(!!ranges) || directoryRPCs !== reads || reads !== (ranges ? 2 : 0) ||
+          replayed !== (retained ? operations / 2 : 0) || received.replays !== replayed ||
           direct !== operations - reads || direct < operations * 0.99) throw new Error("Invalid point RPC counts");
-      return { completed, ...received, ownerRPCs: completed + received.refused, directoryRPCs, direct,
+      const { replays, ...first } = received;
+      return { completed, ...first, ...(retained && { replays }), ownerRPCs: completed + received.refused + replays, directoryRPCs, direct,
         verified: expected.size, setupRPCs: owners.length + Number(!!ranges), controlRPCs: ranges ? 2 : 0,
         verificationRPCs: owners.length + Number(!!ranges) };
     },
@@ -193,6 +259,7 @@ export default {
       await run.setup();
     } else if (!run) throw new Error("Worker restarted");
     else if (pathname === "/finish") return Response.json(await run.finish());
+    else if (pathname === "/replay") await run.replay(Number(searchParams.get("start")), Number(searchParams.get("end")));
     else await run.batch(Number(searchParams.get("start")), Number(searchParams.get("end")));
     return new Response("ok");
   },
