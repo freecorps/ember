@@ -15,8 +15,18 @@ type Invocation = { shard: string; generation: number; fn: string; args: string;
 type Reply<T = string> = { ok: true; value: T } | { ok: false; code: "WrongRange" };
 type Send = (name: string, route: RangeRoute, input: string) => Promise<Reply>;
 
+type Query = Pick<Invocation, "shard" | "generation" | "fn" | "time" | "args">;
+type QueryRequest = Query & { identity: string };
+interface RootQuery {
+  dispatch(router: InstanceType<RangeRuntime["RangeRouter"]>, input: Query, identity: { subject: string },
+    send: (name: string, route: RangeRoute, request: QueryRequest) => Promise<Reply>): Promise<Reply>;
+  receive(db: SqlDriver, name: string, route: RangeRoute, request: QueryRequest, verified: { subject: string }): Reply;
+}
+
 // Only the bundle sees Worker types (entry-runtime.ts).
 export interface RangeRuntime extends JournalRuntime {
+  queryWorker: RootQuery;
+  queryOwner: RootQuery;
   patchRoot: typeof import("./range-storage.ts").patchRoot;
   txnActivation(pin: FrozenRange): RangeRuntime["patchDispatch"];
   patchActivation(pin: FrozenRange): RangeRuntime["patchDispatch"];
@@ -536,6 +546,48 @@ function checkRetry(world: World, rt: RangeRuntime, disk: Disk, name: string, ro
   world.count("range outcome rollover");
 }
 
+// After a committed patch and an epoch change, read the same root with a
+// stale map and then a warm one. Each attempt opens a new owner driver.
+async function checkRootQuery(world: World, rt: RangeRuntime, disk: Disk, driver: () => SqlDriver,
+  name: string, entries: RangeEntry[], current: RangeEntry, token: number, op: Query) {
+  const { shard, generation, args, time } = op;
+  const subject = "reader:" + world.seed;
+  let loads = 0, sends = 0;
+  const router = new rt.RangeRouter(async () => ({ shard, generation, version: ++loads,
+    entries: loads === 1 ? entries : entries.map(e => e.owner === current.owner ? current : e) }), () => world.now);
+  const send = async (target: string, route: RangeRoute, request: QueryRequest) => {
+    sends++;
+    if (target !== name || route.token !== token || request.args !== args || request.time !== time)
+      throw new Error("changed root query");
+    const receive = (ask: RangeRoute, actor: string) => rt.queryOwner.receive(driver(), name, ask, request, { subject: actor });
+    if (sends === 2) {
+      const reject = (ask: RangeRoute, actor: string, what: string) => {
+        try { receive(ask, actor); } catch (error) {
+          if (error instanceof Error && error.message === "Mismatched range query") return;
+          throw error;
+        }
+        throw new Error("accepted wrong query " + what);
+      };
+      reject(route, "other", "identity");
+      if (current.hi - current.lo > 1)
+        reject({ ...route, token: token === current.lo ? token + 1 : token - 1 }, subject, "token");
+    }
+    const answer = receive(route, subject);
+    if (disk.dirty || (sends === 1 && (answer.ok || answer.code !== "WrongRange")))
+      throw new Error("wrong query admission");
+    return answer;
+  };
+  for (const expected of [2, 3]) {
+    const input = { shard, generation, args, time, fn: "roots:get" };
+    const result = rt.queryWorker.dispatch(router, input, { subject }, send);
+    input.time++;
+    const answer = await result;
+    if (!answer.ok || answer.value !== JSON.stringify({ n: 2, time, subject }) || loads !== 2 || sends !== expected)
+      throw new Error("wrong routed query");
+  }
+  world.count("range root query");
+}
+
 // One real root on a seeded interval. The host owns the map, disk decisions,
 // expected token and patch count. Each delivery reopens the storage driver.
 async function checkDispatch(world: World, rt: RangeRuntime, entries: RangeEntry[]) {
@@ -658,6 +710,7 @@ async function checkDispatch(world: World, rt: RangeRuntime, entries: RangeEntry
     }
     world.count("range activated replay");
     await checkInvalidReplay(world, rt, entries, pin, hit.marker, original);
+    await checkRootQuery(world, rt, disk, driver, name, entries, current, token, original);
   } finally {
     disk.close();
   }

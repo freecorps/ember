@@ -2,6 +2,7 @@
 // placement schema frozen at activation. No directory hints, current map or row reads.
 import { validate, type ObjectShape, type Shape, type ValidateOptions } from "@freecorps/ember-values";
 import { scopesOf } from "./components.ts";
+import { parseId } from "./ids.ts";
 import { isForeignId } from "./foreignIds.ts";
 import { initialLocator, mutationHome } from "./range-ids.ts";
 
@@ -72,5 +73,21 @@ export function rangeArguments(schema: Parameters<typeof scopesOf>[0], name: str
     if (!table) throw new Error("Unknown range argument table");
     const token = initialLocator(found.id, schema.manifest.tables[table]!.within ? "child" : "root");
     return { ok: true, token, point: { table, id: found.id } } as const;
+  };
+}
+
+/** Internal static root queries. A child or foreign id needs its own placement
+ * proof. Never skip the first point to route on a later, more convenient id. */
+export function rangeRootArguments(...definition: Parameters<typeof rangeArguments>) {
+  const locate = rangeArguments(...definition);
+  const { tables } = definition[0].manifest;
+  return (args: unknown, shard: string): number | null => {
+    const result = locate(args);
+    if (!result.ok || !result.point) return null;
+    const { table, id } = result.point;
+    const root = tables[table];
+    if (!root?.shard || root.within || !shard.startsWith(root.shard.name + ":") ||
+        parseId(id)?.prefix !== root.idPrefix) return null;
+    return result.token;
   };
 }

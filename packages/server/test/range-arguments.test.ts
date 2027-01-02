@@ -1,9 +1,9 @@
 import { expect, test } from "vitest";
-import { composeApp, defineApp, defineComponent, defineSchema, defineTable, makeConvexId, makeIdMicros,
+import { composeApp, defineApp, defineComponent, defineSchema, defineShard, defineTable, makeConvexId, makeIdMicros,
   mutationGeneric, seededRandom, v, type GenericId } from "../src/index.ts";
 import { groupToken } from "../src/groups.ts";
 import { makeRangeChild } from "../src/range-ids.ts";
-import { rangeArguments } from "../src/range-arguments.ts";
+import { rangeArguments, rangeRootArguments } from "../src/range-arguments.ts";
 
 const schema = defineSchema({ tables: {
   orders: defineTable({ n: v.number() }, { idPrefix: "order_item" }),
@@ -88,4 +88,22 @@ test("component names resolve in their own scope even when the app has the same 
   expect(select({ line: makeConvexId(1, seededRandom(24)) })).toMatchObject({ ok: false });
   expect(rangeArguments(composed, "t:q", shape)({ line: id })).toMatchObject({ ok: false });
   expect(() => rangeArguments(composed, "@absent/t:q", shape)).toThrow("scope");
+});
+
+test("a direct query requires the first declared point to be a native root of the admitted kind", () => {
+  const placed = defineSchema({ shards: { org: defineShard({ key: v.string() }) }, tables: {
+    orders: defineTable({ org: v.string() }, { idPrefix: "order_item" }).shard("org", "org"),
+    lines: defineTable({ org: v.string(), order: v.id("orders") }, { idPrefix: "ln" })
+      .shard("org", "org").within("orders", "order"),
+  } });
+  const shape = mutationGeneric({ args: {
+    child: v.optional(v.id("lines")), root: v.optional(v.id("orders")), n: v.number(),
+  }, handler: () => null }).args;
+  const locate = rangeRootArguments(placed, "t:get", shape);
+  for (const shard of ["org:a", "team:a"]) for (const child of [undefined, line])
+    for (const id of [undefined, order, makeConvexId(7, seededRandom(33))]) for (const n of [0, "bad"]) {
+      const args = { n, ...(id && { root: id }), ...(child && { child }) };
+      const allowed = shard === "org:a" && !child && id === order && n === 0;
+      expect(locate(args, shard)).toBe(allowed ? groupToken(order) : null);
+    }
 });
