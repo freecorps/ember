@@ -202,6 +202,17 @@ export const FAULTS: Record<string, Fault> = {
     what: "omit attempted mutation deliveries from the Worker snapshot",
     planted: [{ file: "runtime/src/range-rpc.ts", was: "mutationOwners++;", is: "" }],
   },
+  "range-http-owner": {
+    symptom: /routing: HTTP lost owner refusal/,
+    what: "report a policy refusal as an invalid credential across the owner RPC",
+    planted: [{ file: "runtime/src/range-rpc.ts", was: "if (e instanceof RangeDenied) return { ok: false, code: e.code };",
+      is: 'if (e instanceof RangeDenied) return { ok: false, code: "unauthenticated" };' }],
+  },
+  "range-http-scalar": {
+    symptom: /routing: HTTP coerced a routing argument/,
+    what: "skip the routing argument check on a named query",
+    planted: [{ file: "runtime/src/range-rpc.ts", was: "if (routed === null)", is: "if (routed === null && shard === undefined)" }],
+  },
   "range-http-tenant": {
     symptom: /routing: HTTP ignored conflicting tenant/,
     what: "discard the explicit tenant on an HTTP query",

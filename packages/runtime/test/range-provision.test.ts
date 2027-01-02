@@ -701,7 +701,7 @@ async function rpcCalls(pin: CreationJournal) {
     guarded.fetchQuery(new Request("https://app.test" + path, { method: "POST",
       headers: { "cf-connecting-ip": ip, ...(token && { authorization: "Bearer " + token }) },
       body: JSON.stringify(body) }), { SHARD: env.SHARD, region: "west" }, createExecutionContext());
-  const rejected = async (res: Promise<Response>, status: number, code: string) => {
+  const rejected = async (res: Promise<Response> | Response, status: number, code: string) => {
     const reply = await res;
     expect(reply.status).toBe(status);
     const text = await reply.text();
@@ -749,11 +749,25 @@ async function rpcCalls(pin: CreationJournal) {
     expect(await response.json()).toEqual({ ok: true, value: { $int64: "1" } });
   }
   expect(guarded.metrics().query).toMatchObject({ hits: 2, ownerCalls: 3 });
+  // An owner can refuse after Worker admission. Exercise actual workerd RPC,
+  // which does not preserve the class of a thrown error.
+  change = call => ({ ...call, credential: "denied" });
+  const revoked = await requestQuery(envelope);
+  change = call => call;
+  refuse = "object";
+  const refused = await requestQuery(envelope);
+  refuse = "";
+  const invalid = await requestQuery({ ...argsById, tenant: { toString: null } }, typed + "?shard=org:first");
+  await rejected(revoked, 401, "unauthenticated");
+  await rejected(refused, 403, "shard_refused");
+  await rejected(invalid, 400, "bad_shard");
+  expect(guarded.metrics().query).toMatchObject({ hits: 2, ownerCalls: 5, refreshes: 0 });
+  expect(reports).toEqual(["auth_unavailable", "unavailable"]);
   const attempts = seen.length;
   stale = true;
   await rejected(requestQuery(envelope), 503, "unavailable");
   expect(seen.length).toBe(attempts + 1);
-  expect(guarded.metrics().query).toMatchObject({ hits: 2, refreshLoads: 1, refreshes: 1, ownerCalls: 5 });
+  expect(guarded.metrics().query).toMatchObject({ hits: 2, refreshLoads: 1, refreshes: 1, ownerCalls: 7 });
 }
 
 // Only the catalog acknowledgement is synthetic. Install each real directory

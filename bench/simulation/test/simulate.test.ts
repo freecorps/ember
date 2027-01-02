@@ -211,6 +211,7 @@ test.each([
   ["range-boot-name", 0], ["range-boot-guard", 0],
   ["range-refresh-join", 0], ["range-refresh-late", 0], ["range-refresh-revive", 0],
   ["range-metrics-join", 0], ["range-metrics-refresh", 0], ["range-metrics-owner", 0],
+  ["range-http-owner", 0], ["range-http-scalar", 0],
   ["range-http-tenant", 0], ["range-http-envelope", 0],
   ["range-query-claim", 0], ["range-query-override", 0],
   ["range-worker-fill", 0], ["range-worker-duplicate", 0], ["range-worker-tenant", 0],

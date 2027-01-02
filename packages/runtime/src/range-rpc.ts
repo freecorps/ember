@@ -38,9 +38,22 @@ export type RangeDelivery = { codeVersion: string; credential: string; route: Ra
 export interface RangeInspector {
   inspectRange(): Promise<string>;
 }
+type Denial = "unauthenticated" | "shard_refused";
+class RangeDenied extends EmberError<Denial> {
+  constructor(code: Denial) { super(code, "Range call denied"); }
+}
+
 export interface RangePeer {
   publishedMap(expected: Version): Promise<RangeMap>;
-  publishedCall(delivery: RangeDelivery): Promise<RangeAnswer<string | null>>;
+  publishedCall(delivery: RangeDelivery): Promise<RangeAnswer<string | null> | { ok: false; code: Denial }>;
+}
+
+// Refusals stop the attempt before the router can treat one as a stale map.
+async function deliver(peer: RangePeer, delivery: RangeDelivery): Promise<RangeAnswer<string | null>> {
+  const reply = await peer.publishedCall(delivery);
+  if (reply.ok) return reply;
+  if (reply.code === "WrongRange") return { ok: false, code: reply.code };
+  throw new RangeDenied(reply.code);
 }
 
 type App = Parameters<typeof rangeMutationPlan>[0] & { app?: { admitShard?: AdmitShard; onError?: FunctionErrorHandler | undefined } };
@@ -120,26 +133,25 @@ function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: Ran
     }
     if (!identity || typeof identity.subject !== "string" ||
         (identity.issuer !== undefined && typeof identity.issuer !== "string") || identity.operator || expired(identity))
-      throw new EmberError("unauthenticated", "Range call denied");
+      throw new RangeDenied("unauthenticated");
     // Check the registered binding before any map lookup. Only an argument
     // binding needs the decoded wire value here. The owner repeats the check.
     const supplied = access.shard?.fromArg === undefined ? undefined : parse(args);
     let shard = named;
-    if (shard === undefined) {
-      let routed: string | null | undefined;
-      if (access.shard?.fromArg === undefined) routed = claimShardOf(access.shard, identity);
-      else {
-        if (!isPlainObject(supplied)) throw new EmberError("bad_request", "args must be an object");
-        routed = shardFromArg(access.shard, supplied);
-        if (routed === null) throw new EmberError("bad_shard", `Invalid shard argument ${access.shard.fromArg}`);
-      }
-      if (routed === undefined) throw new EmberError("bad_shard", "Missing range query shard");
-      shard = routed;
+    if (kind === "query" && access.shard?.fromArg !== undefined) {
+      // Even a named query must not coerce an object in checkShard.
+      if (!isPlainObject(supplied)) throw new EmberError("bad_request", "args must be an object");
+      const routed = shardFromArg(access.shard, supplied);
+      if (routed === null) throw new EmberError("bad_shard", `Invalid shard argument ${access.shard.fromArg}`);
+      shard ??= routed;
+    } else if (shard === undefined) {
+      shard = claimShardOf(access.shard, identity);
     }
+    if (shard === undefined) throw new EmberError("bad_shard", "Missing range query shard");
     if (report) report.shard = shard;
     const fields = access.shard?.fromArg === undefined ? undefined : withDefaults(access.args, supplied);
     const bound = checkShard(fn, access.shard, shard, fields, { identity });
-    if (bound?.identity?.operator) throw new EmberError("shard_refused", "Range call denied");
+    if (bound?.identity?.operator) throw new RangeDenied("shard_refused");
     // An HTTP caller must prove the binding before learning whether a tenant is installed.
     if (httpQuery || named === undefined) publications.get(shard, input.generation);
     // A hook may throw an EmberError with the same code as a client mistake.
@@ -152,7 +164,7 @@ function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: Ran
       throw e;
     }
     if (admitted !== true || expired(identity))
-      throw new EmberError(admitted !== true ? "shard_refused" : "unauthenticated", "Range call denied");
+      throw new RangeDenied(admitted !== true ? "shard_refused" : "unauthenticated");
     // Only the Worker has a client request. Ask once per logical attempt,
     // before a route can refresh or a retained result can be returned.
     if (source && admit) {
@@ -185,7 +197,7 @@ function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: Ran
         queries.get(call.fn)!.dispatch(reads, Object.assign(call, { shard }), who, async (name, route, request) => {
           const owner = peer(name, route);
           queryOwners++;
-          const reply = await owner.publishedCall({ codeVersion, credential, route, kind: "query", request });
+          const reply = await deliver(owner, { codeVersion, credential, route, kind: "query", request });
           if (!reply.ok) return reply;
           if (typeof reply.value !== "string") throw new Error("Missing range query result");
           return { ok: true as const, value: reply.value };
@@ -205,7 +217,7 @@ function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: Ran
           mutations.get(call.fn)!.dispatch(writes, call, who, (name, route, request) => {
             const owner = peer(name, route);
             mutationOwners++;
-            return owner.publishedCall({ codeVersion, credential, route, kind: "mutation", request });
+            return deliver(owner, { codeVersion, credential, route, kind: "mutation", request });
           }));
       },
     };
@@ -224,12 +236,19 @@ function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: Ran
       async publishedCall(delivery) {
         const call = structuredClone(delivery);
         if (call.codeVersion !== codeVersion) throw new Error("Wrong range owner deployment");
-        if (call.kind === "query")
-          return authorize("owner", call.credential, call.kind, call.request, context, who =>
-            queries.get(call.request.fn)!.receive(db, name, call.route, call.request, who));
-        if (call.kind !== "mutation") throw new Error("Unsupported range call");
-        return authorize("owner", call.credential, call.kind, call.request.op, context, who =>
-          mutations.get(call.request.op.fn)!.receive(db, name, call.route, call.request, who));
+        try {
+          if (call.kind === "query")
+            return await authorize("owner", call.credential, call.kind, call.request, context, who =>
+              queries.get(call.request.fn)!.receive(db, name, call.route, call.request, who));
+          if (call.kind !== "mutation") throw new Error("Unsupported range call");
+          return await authorize("owner", call.credential, call.kind, call.request.op, context, who =>
+            mutations.get(call.request.op.fn)!.receive(db, name, call.route, call.request, who));
+        } catch (e) {
+          // workerd discards exception subclasses over RPC. Only transport
+          // refusals have this type, never a hook or handler's EmberError.
+          if (e instanceof RangeDenied) return { ok: false, code: e.code };
+          throw e;
+        }
       },
     };
   }

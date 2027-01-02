@@ -36,7 +36,7 @@ type RouteCounts = { calls: number; loads: number; joins: number; hits: number;
 
 interface Peer {
   publishedMap(expected: { codeVersion: string; publication: string }): Promise<RangeMap>;
-  publishedCall(call: { codeVersion: string; credential: string; route: RangeRoute }): Promise<Reply<string | null>>;
+  publishedCall(call: { codeVersion: string; credential: string; route: RangeRoute }): Promise<Reply<string | null> | { ok: false; code: "unauthenticated" | "shard_refused" }>;
 }
 
 // Only the bundle sees Worker types (entry-runtime.ts).

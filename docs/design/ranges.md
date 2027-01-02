@@ -310,8 +310,12 @@ Construct a fresh call with the installed generation and Worker clock.
 Only the registered binding may supply an omitted name. A successful reply
 contains the tagged result in `{ok: true, value}`.
 
+Check the routing argument for a scalar even when a shard is named.
 Reject invalid inputs before routing. Report a refused credential as 401,
-a policy refusal as 403 and the organization lookup limit as 429. Preserve
+a policy refusal as 403 and the organization lookup limit as 429.
+The owner returns an explicit refusal code across RPC because workerd
+does not preserve exception subclasses. A refusal never triggers a
+map refresh or counts as a cache hit. Preserve
 the verifier's own rate limit. A thrown admission hook is a service failure
 even if its error code matches a caller mistake. Keep diagnostics on the
 Worker and send a fixed message. If a refreshed map still fails admission
