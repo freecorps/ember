@@ -180,6 +180,8 @@ or unconfirmed result fails the run.
 | `range-metrics-owner` | Omit attempted mutation RPCs from the Worker snapshot (seed 0) |
 | `range-client-rollback` | Restore the older client's unknown outcome for a rolled back nonlocal patch (seed 0) |
 | `range-client-loss` | Classify a lost response after commit as rejected (seed 0) |
+| `range-client-origin` | Drop the listed origin on the unsupported batch response (seed 0) |
+| `range-client-batch` | Forget a batch refusal and probe again on the second pair of SDK reads (seed 0) |
 | `range-http-rekey` | Change the invocation id during a stale HTTP mutation retry (seed 0) |
 | `range-http-reuse` | Reuse an invocation id across independent POSTs (seed 0) |
 | `range-http-lost` | Treat loss after commit as permission to refresh and resend (seed 0) |
@@ -570,8 +572,16 @@ call. Check all four rejections against the original SQLite value and
 retained result count. Keep the application's tagged int64 data. Complete
 one write and lose the next response after flushing its effect and result.
 Require an unknown outcome, two increments, two new retained answers,
-six POSTs, six deliveries and no refresh. Only the two commits earn hits.
-Count one `range HTTP client` on completion.
+six mutation POSTs, six deliveries and no refresh. Only the two commits earn mutation hits.
+
+Through the same private fetch entry, ask for the count and parent together
+twice after the lost answer. The SDK first tries a batch. Check the listed
+origin on every answer, including the batch 404. The SDK falls back to
+individual reads and remembers the refusal on the second pair. Require
+four read hits and four owner calls with the same map, unchanged retained
+results and no new write. Compare both answers with SQLite. The host checks
+headers, without simulating browser enforcement. Count one `range HTTP client`
+on completion.
 
 With the result still on disk, run the candidate's local preflight on the directory
 and all four owners. Then advance one interval's epoch in the candidate alone,

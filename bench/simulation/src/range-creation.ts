@@ -1031,7 +1031,7 @@ async function checkSharedRpc(world: World, rt: RangeRuntime, first: CreationJou
       throw new Error("wrong derived query traffic");
     world.count("range derived query");
 
-    const post = (body: object, suffix = "") => client.fetchQuery(new Request("https://app.test/api/query" + suffix, {
+    const post = (body: object, suffix = "") => client.fetch(new Request("https://app.test/api/query" + suffix, {
       method: "POST", headers: { authorization: "Bearer empty" }, body: JSON.stringify(body),
     }), {}, { waitUntil() { throw new Error("unexpected HTTP background work"); } });
     const request = { fn: byClaim.fn, args: JSON.parse(byClaim.args) };
@@ -1075,7 +1075,7 @@ async function checkSharedRpc(world: World, rt: RangeRuntime, first: CreationJou
 
     // The empty tenant has the same point id. A stale refusal precedes
     // execution. The last answer disappears after the owner's flush.
-    const write = () => client.fetchMutation(new Request("https://app.test/api/mutation", {
+    const write = () => client.fetch(new Request("https://app.test/api/mutation", {
       method: "POST", headers: { authorization: "Bearer new" },
       body: JSON.stringify({ fn: "roots:post", args: request.args, shard }),
     }), {}, { waitUntil() { throw new Error("unexpected HTTP background work"); } });

@@ -214,6 +214,7 @@ test.each([
   ["range-refresh-join", 0], ["range-refresh-late", 0], ["range-refresh-revive", 0],
   ["range-metrics-join", 0], ["range-metrics-refresh", 0], ["range-metrics-owner", 0],
   ["range-client-rollback", 0], ["range-client-loss", 0],
+  ["range-client-origin", 0], ["range-client-batch", 0],
   ["range-http-rekey", 0], ["range-http-reuse", 0], ["range-http-lost", 0],
   ["range-http-refusal", 0], ["range-rpc-refusal", 0],
   ["range-http-retry", 0], ["range-http-payload", 0],

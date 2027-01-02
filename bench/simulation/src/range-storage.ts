@@ -115,6 +115,7 @@ export const groupApp = { schema: grouped, functions: {
       } catch { /* Try to commit the patch despite the refusal. */ }
       return n;
     } }),
+  "items:count": queryGeneric({ args: { id: v.id("items") }, handler: ({ db }, { id }) => db.get(id)?.n ?? null }),
   "items:parent": queryGeneric({ args: { id: v.id("items"), skip: v.boolean() },
     handler: ({ db }, { id, skip }) => skip ? true : db.get(id)?.root ?? null }),
   "items:attach": mutationGeneric({ args: { id: v.id("items"), root: v.id("roots"), skip: v.boolean() },

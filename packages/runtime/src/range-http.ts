@@ -1,8 +1,9 @@
 // Private, one-shot point calls only. No public mount or fallback to an ordinary shard.
-import { errorInfo, isEmberError, type FunctionErrorHandler } from "@freecorps/ember-server";
+import { errorInfo, isEmberError, type AppOrigins, type FunctionErrorHandler } from "@freecorps/ember-server";
 import { isPlainObject } from "@freecorps/ember-values";
 import { CREDENTIAL_CONTROL, type EmberEnv } from "./config.ts";
 import { ADMISSION_RETRY_S, bearer, error, failedCall, json, PlatformFailure, postBody, retryLater, stubFailure, type PlatformCall } from "./http-call.ts";
+import { withOrigins } from "./origins.ts";
 import { AdmissionLimited } from "./organizations.ts";
 import { isValidShardName } from "./shard-name.ts";
 import { RangeAppError, RangeOperationError } from "./range-query.ts";
@@ -12,15 +13,26 @@ import { parse, stringify } from "./wire.ts";
 export type HttpContext = { request: Request; env: EmberEnv; ctx: ExecutionContext };
 type Input = { fn: string; args: string; shard?: string; generation: number; time: number };
 
-export function rangeHttpCall(kind: "query" | "mutation", registry: ReadonlyMap<string, unknown>, generation: number, now: () => number,
-  onError: FunctionErrorHandler | undefined,
-  dispatch: (input: Input, token: string, context: HttpContext, call: PlatformCall) => Promise<RangeAnswer<string | null>>) {
-  const endpoint = "/api/" + kind;
+type Endpoint = {
+  registry: ReadonlyMap<string, unknown>;
+  dispatch(input: Input, token: string, context: HttpContext, call: PlatformCall): Promise<RangeAnswer<string | null>>;
+};
+
+export function rangeHttp(routes: Record<"query" | "mutation", Endpoint>, generation: number, now: () => number,
+  origins?: AppOrigins, onError?: FunctionErrorHandler) {
   return async (request: Request, env: EmberEnv, ctx: ExecutionContext): Promise<Response> => {
     const url = new URL(request.url);
-    const path = url.pathname.startsWith(endpoint + "/") ? url.pathname.slice(endpoint.length + 1) : "";
-    if ((!path && url.pathname !== endpoint) || url.pathname === "/api/query/batch")
-      return error(404, "not_found", "not found");
+    const match = /^\/api\/(query|mutation)(?:\/(.+))?$/.exec(url.pathname);
+    const kind = match?.[1];
+    if (kind !== "query" && kind !== "mutation") return error(404, "not_found", "not found");
+    const serve = () => point(kind, match?.[2] ?? "", url, request, env, ctx);
+    return origins ? withOrigins(origins, request, env, url.pathname, serve) : serve();
+  };
+
+  async function point(kind: "query" | "mutation", path: string, url: URL, request: Request, env: EmberEnv, ctx: ExecutionContext) {
+    // A browser must be able to read the batch refusal to fall back to point reads.
+    if (url.pathname === "/api/query/batch") return error(404, "not_found", "not found");
+    const { registry, dispatch } = routes[kind];
     if (request.method !== "POST") return error(405, "method_not_allowed", "use POST");
     const token = bearer(request, url);
     if (!token || CREDENTIAL_CONTROL.test(token)) return error(401, "unauthenticated", "invalid token");
@@ -76,5 +88,5 @@ export function rangeHttpCall(kind: "query" | "mutation", registry: ReadonlyMap<
         return error(500, "internal", "internal error");
       }
     }
-  };
+  }
 }

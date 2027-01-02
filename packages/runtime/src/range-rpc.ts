@@ -1,8 +1,8 @@
 // Private, signed-in first-owner or fixed interval transport. Each peer gets its own installed
 // publication set and admission hook. Never accept either from an RPC argument.
-import { checkShard, claimShardOf, EmberError, sha256Hex, type AdmitShard, type FunctionErrorHandler, type CreationJournal, type Identity, type RangeMap, type RangeRoute } from "@freecorps/ember-server";
+import { checkShard, claimShardOf, EmberError, sha256Hex, type AdmitShard, type AppOrigins, type FunctionErrorHandler, type CreationJournal, type Identity, type RangeMap, type RangeRoute } from "@freecorps/ember-server";
 import { isPlainObject, withDefaults } from "@freecorps/ember-values";
-import { rangeHttpCall, type HttpContext } from "./range-http.ts";
+import { rangeHttp, type HttpContext } from "./range-http.ts";
 import { PlatformFailure, rpc, type PlatformCall } from "./http-call.ts";
 import { addressOf, AdmissionLimited, shardAdmission } from "./organizations.ts";
 import { shardFromArg } from "./shard-name.ts";
@@ -63,7 +63,7 @@ async function deliver(peer: RangePeer, delivery: RangeDelivery, report?: Platfo
   throw new RangeDenied(reply.code);
 }
 
-type App = Parameters<typeof rangeMutationPlan>[0] & { app?: { admitShard?: AdmitShard; onError?: FunctionErrorHandler | undefined } };
+type App = Parameters<typeof rangeMutationPlan>[0] & { app?: { origins?: AppOrigins; admitShard?: AdmitShard; onError?: FunctionErrorHandler | undefined } };
 type Allowed = { queries: readonly string[]; mutations: readonly string[] };
 
 export function rangeRpc(config: App, publication: CreationJournal | readonly CreationJournal[],
@@ -227,14 +227,19 @@ function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: Ran
         mutation: { ...writes.snapshot(), ownerCalls: mutationOwners },
       }),
       query, mutation,
-      fetchQuery: rangeHttpCall("query", queries, generation, now, app?.onError, query),
-      fetchMutation: rangeHttpCall("mutation", mutations, generation, now, app?.onError, (input, token, context, report) => {
-        if (input.shard === undefined) throw new EmberError("bad_shard", "Missing range mutation shard");
-        // Socket client ids are nonempty. Allocate once per POST, outside
-        // the router so a pre-execution refresh keeps the same invocation.
-        return mutation({ ...input, shard: input.shard, clientId: "", mid: JSON.stringify(crypto.randomUUID()),
-          seed: crypto.getRandomValues(new Uint32Array(1))[0]! }, token, context, report);
-      }),
+      fetch: rangeHttp({
+        query: { registry: queries, dispatch: query },
+        mutation: {
+          registry: mutations,
+          dispatch(input, token, context, report) {
+            if (input.shard === undefined) throw new EmberError("bad_shard", "Missing range mutation shard");
+            // Socket client ids are nonempty. Allocate once per POST, outside
+            // the router so a pre-execution refresh keeps the same invocation.
+            return mutation({ ...input, shard: input.shard, clientId: "", mid: JSON.stringify(crypto.randomUUID()),
+              seed: crypto.getRandomValues(new Uint32Array(1))[0]! }, token, context, report);
+          },
+        },
+      }, generation, now, app?.origins, app?.onError),
     };
   }
 

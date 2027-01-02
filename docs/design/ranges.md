@@ -300,7 +300,7 @@ cost for a verifier that needs another object.
 
 #### Private HTTP point queries
 
-The private Worker's [`fetchQuery`](../../packages/runtime/src/range-http.ts)
+The private Worker's [`fetch`](../../packages/runtime/src/range-http.ts)
 accepts a signed-in POST for an installed point query. Use `/api/query`
 with `{fn, args?, shard?}` or `/api/query/<fn>` with the argument object
 and an optional logical name in `?shard=` or `x-ember-shard`. Reject extra
@@ -351,13 +351,13 @@ when the stored token points to another range. Raw SQL carries
 `SplitSql` with the SQL entry point. A nonlocal id, scan or aggregate carries
 the private code `RangeCoordinatorRequired` with the operation. Until #227,
 #229 and #230 provide those paths, stop the call. A refused mutation leaves
-neither its writes nor a retained result. Both private HTTP adapters return 400.
+neither its writes nor a retained result. Both HTTP operations return 400.
 These refusals earn no cache hit and trigger no map refresh. Inconsistent
 placement, draw exhaustion and other internal failures stay private.
 
 #### Private HTTP point mutations
 
-The private Worker's `fetchMutation` accepts a signed-in POST for an installed
+The same `fetch` entry accepts a signed-in POST for an installed
 mutation. Use `/api/mutation` with `{fn, args?, shard}` or
 `/api/mutation/<fn>` with the argument object and a logical tenant in
 `?shard=` or `x-ember-shard`. Require the name even for a claim-bound
@@ -395,8 +395,14 @@ POST. After a lost answer, reconcile the effect before resubmitting.
 The [client simulation](simulation.md#6-what-each-protocol-adds) checks rollback and
 commit against SQLite across the private Worker.
 
-Both entries are internal. They have no public mount, origin or CORS
-integration, batch, GET or resumption support. The
+The private Worker chooses the registry by URL path before reading the body.
+It shares the [app origins policy](../../packages/runtime/src/origins.ts)
+on query and mutation paths only. With origins configured, the Worker handles
+OPTIONS before authentication or lookup. The headers apply to errors as well.
+A listed page can read the 404 for `/api/query/batch`, so the SDK can send
+the individual queries and skip subsequent batch probes. An unlisted origin
+gets no read permission. Bearer verification and shard admission still apply.
+There is no public mount, batch execution, GET or resumption support. The
 [four-owner fixture](../../packages/runtime/test/range-dispatch.test.ts)
 checks eight reads and four patches with one directory load and twelve
 owner calls across local restarts. Fleet hit rate remains open.

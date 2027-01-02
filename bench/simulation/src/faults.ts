@@ -213,6 +213,17 @@ export const FAULTS: Record<string, Fault> = {
     planted: [{ file: client, was: '?? "network error", undefined, kind === "query" ? {} : { outcome: "unknown" });',
       is: '?? "network error", undefined, kind === "query" ? {} : { outcome: "rejected" });' }],
   },
+  "range-client-origin": {
+    symptom: /routing: unreadable range client response/,
+    what: "send the unsupported batch answer without the listed page's origin",
+    planted: [{ file: "runtime/src/range-http.ts", was: "return origins ? withOrigins",
+      is: 'return origins && url.pathname !== "/api/query/batch" ? withOrigins' }],
+  },
+  "range-client-batch": {
+    symptom: /routing: wrong range client batch fallback/,
+    what: "forget the batch refusal and probe again on the next pair of reads",
+    planted: [{ file: client, was: "this.queryBatch = false;\n          alone(chunk);", is: "alone(chunk);" }],
+  },
   "range-http-rekey": {
     symptom: /routing: HTTP changed the invocation during refresh/,
     what: "allocate a new mutation id on each delivery of the same HTTP request",
