@@ -6,7 +6,7 @@ import { groupToken } from "../../server/src/groups.ts";
 import { initialLocator } from "../../server/src/range-ids.ts";
 import { input, probes } from "./worker.ts";
 import { codeVersionOf } from "../src/behind.ts";
-import { rangeBoot } from "../src/range-object.ts";
+import { inspectRangeDeployment, rangeBoot } from "../src/range-object.ts";
 import { rangeRpc, type RangeDelivery, type RangePeer } from "../src/range-rpc.ts";
 import { checkPreflight } from "./range-preflight.ts";
 import { checkedRangeName, rangeStub, type RangeNamespace } from "../src/stubs.ts";
@@ -652,6 +652,32 @@ async function publish(shard: string) {
 const at = 1_800_000_000_000;
 const sharedId = makeIdMicros(schema.manifest.tables.notes!.idPrefix, at * 1000, seededRandom(42));
 const peek = (shard: string) => ({ shard, generation: 1, time: at, fn: readFn, args: JSON.stringify({ id: sharedId }) });
+
+it("checks every configured tenant and rejects mixed publications, code and method lists", async () => {
+  const a = await publish("org:inspect-a"), b = await publish("org:inspect-b");
+  if (b.phase !== "published") throw new Error("Missing publication");
+  const first = multiRpc(a), last = multiRpc(b);
+  const all = (candidate: typeof last) => inspectRangeDeployment([first, candidate], env.RANGE_BOX);
+  expect(await all(last)).toBe(4);
+  const auth = { verifier: { verify: unused }, admit: unused };
+  const allowed = { queries: [readFn], mutations: [bumpFn] };
+  for (const candidate of [
+    multiRpc({ ...b, copy: crypto.randomUUID() }),
+    rangeRpc(multiApp, b, "cache-2", allowed, auth),
+    rangeRpc(multiApp, b, "cache-1", { ...allowed, queries: [] }, auth),
+    rangeRpc(multiApp, b, "cache-1", { ...allowed, mutations: [] }, auth),
+  ]) await expect(all(candidate)).rejects.toThrow("Wrong range inspection reply");
+
+  const noCalls = { idFromName: (key: string) => env.RANGE_BOX.idFromName(key), get: unused };
+  await expect(inspectRangeDeployment([], noCalls)).rejects.toThrow("Empty range deployment");
+  await expect(inspectRangeDeployment([first, last, last], noCalls)).rejects.toThrow("Conflicting range object roles");
+
+  // A warm role cannot reuse a previous pass after losing part of its store.
+  await turn(rangeOwnerName({ shard: b.shard, generation: 1, owner: 1 }), state => {
+    state.storage.sql.exec("DROP INDEX _ember_range_token_notes");
+  });
+  await expect(all(last)).rejects.toThrow("Missing or incompatible range storage for notes");
+});
 
 it("preflights the exact publication on each physical role without writing", async () => {
   const shard = "org:preflight", pin = await publish(shard);

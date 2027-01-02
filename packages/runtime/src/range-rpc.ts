@@ -1,6 +1,6 @@
 // Private, signed-in first-owner or fixed interval transport. Each peer gets its own installed
 // publication set and admission hook. Never accept either from an RPC argument.
-import { checkShard, type CreationJournal, type Identity, type RangeMap, type RangeRoute } from "@freecorps/ember-server";
+import { checkShard, sha256Hex, type CreationJournal, type Identity, type RangeMap, type RangeRoute } from "@freecorps/ember-server";
 import { withDefaults } from "@freecorps/ember-values";
 import { FixedRanges } from "./range-fixed.ts";
 import { parse } from "./wire.ts";
@@ -30,6 +30,9 @@ export type RangeDelivery = { codeVersion: string; credential: string; route: Ra
   | { kind: "query"; request: RangeQueryRequest }
   | { kind: "mutation"; request: PublishedMutation }
 );
+export interface RangeInspector {
+  inspectRange(): Promise<string>;
+}
 export interface RangePeer {
   publishedMap(expected: Version): Promise<RangeMap>;
   publishedCall(delivery: RangeDelivery): Promise<RangeAnswer<string | null>>;
@@ -161,17 +164,30 @@ function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: Ran
     };
   }
 
-  return {
-    worker, object,
-    // Local diagnostic only. Check each role independently, never through a peer RPC.
-    preflight(state: DurableObjectState, namespace: Pick<RangeNamespace, "idFromName">, target: RangeTarget): void {
+  // Only the diagnostic pays for the exact snapshot. The code version identifies
+  // the build (including hooks). The allowlists can vary within the same build.
+  let candidate: string | undefined;
+  function inspection(id: string) {
+    if (!candidate) {
       const binding = publications.single();
-      const { db, name } = openLocal(state, namespace, target);
-      if (binding instanceof FixedRanges) return binding.preflight(db, name, target);
-      const { pin } = binding;
-      if (typeof target === "string") readPublishedRange(db, name, pin);
-      else preflightRangeOwner(db, name, pin, plan, now());
-    },
+      const snapshot = binding instanceof FixedRanges ? binding.snapshot() : null;
+      candidate = sha256Hex(JSON.stringify(["inspection-v1", codeVersion, plan.placement,
+        [...queries.keys()].sort(), [...mutations.keys()].sort(), binding.stamp, snapshot]));
+    }
+    return JSON.stringify([id, candidate]);
+  }
+
+  function preflight(state: DurableObjectState, namespace: Pick<RangeNamespace, "idFromName">, target: RangeTarget): void {
+    const binding = publications.single();
+    const { db, name } = openLocal(state, namespace, target);
+    if (binding instanceof FixedRanges) return binding.preflight(db, name, target);
+    const { pin } = binding;
+    if (typeof target === "string") readPublishedRange(db, name, pin);
+    else preflightRangeOwner(db, name, pin, plan, now());
+  }
+
+  return {
+    worker, object, inspection, preflight,
     *targets(): IterableIterator<RangeTarget> {
       const binding = publications.single();
       if (binding instanceof FixedRanges) yield* binding.targets();
@@ -187,7 +203,7 @@ function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: Ran
 
     // The deployment chooses this object's role, never a caller. Check
     // for a partial write before the first transaction can hide it.
-    boot(state: DurableObjectState, namespace: Pick<RangeNamespace, "idFromName">, target: RangeTarget): RangePeer {
+    boot(state: DurableObjectState, namespace: Pick<RangeNamespace, "idFromName">, target: RangeTarget): RangePeer & RangeInspector {
       const directory = typeof target === "string";
       const binding = publications.get(directory ? target : target.shard, directory ? generation : target.generation);
       if (!directory && !(binding instanceof FixedRanges ? binding.hasOwner(target.owner) : target.owner === 1))
@@ -195,6 +211,10 @@ function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: Ran
       const { name, db } = openLocal(state, namespace, target);
       const peer = object(db, name, p => state.waitUntil(p));
       return {
+        async inspectRange() {
+          preflight(state, namespace, target);
+          return inspection(state.id.toString());
+        },
         publishedMap: directory ? peer.publishedMap : async () => { throw new Error("Expected range directory"); },
         publishedCall: directory ? async () => { throw new Error("Expected range owner"); } : peer.publishedCall,
       };
