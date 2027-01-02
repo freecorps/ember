@@ -38,3 +38,12 @@ it("replays original patches after later increments and a stale epoch on DO SQLi
       direct: ranges ? 4094 : 4096, ownerRPCs: ranges ? 6145 : 6144, directoryRPCs: ranges ? 2 : 0 });
   }
 });
+
+it("routes registered queries and retained patches through one cache across successive stale epochs", async () => {
+  const result = await measurePoints(await script, {
+    ranges: 4, operations: 4096, seed: 225000, retained: true, dispatchQueries: true,
+  });
+  // One cold get. The same root then changes epoch before a get and again before its patch.
+  expect(result).toMatchObject({ verified: 1024, gets: 2048, patches: 2048, replays: 2048,
+    dispatchedGets: 2048, refused: 2, direct: 4093, ownerRPCs: 6146, directoryRPCs: 3, controlRPCs: 4 });
+});
