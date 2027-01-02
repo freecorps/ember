@@ -1,5 +1,6 @@
 // Directory, catalog and owner rules for first creation (#225). The plan name fixes generation, version,
 // owner and epoch at 1 and the interval at [0, 65536). Never use this to restore.
+import { hex, hexToBytes } from "./sigv4.ts";
 import { bucketOf, isDirBuckets, isDirIncarnation, sameDirLayout, wellFormed, type DirLayoutRecord } from "./directory.ts";
 
 export type CreationKey = Readonly<{ plan: "single-v1"; shard: string; schema: string; id: string }>;
@@ -50,6 +51,60 @@ export type ClaimEvidence = Readonly<{
   reservation: CatalogRecord;
 }>;
 
+// The runtime separately checks the deployed kind and physical object.
+function catalogName(shard: string) {
+  if (typeof shard !== "string" || wellFormed(shard) !== shard) return false;
+  const separator = shard.indexOf(":");
+  return separator > 0 && separator < shard.length - 1 && !shard.startsWith("global:") && !shard.startsWith("auth:");
+}
+
+/** Each copy is self-contained except for the logical name in its primary key.
+ * Ordinary names of an enrolled kind also need an explicit marker. */
+export function catalogIdentity(record: Exclude<CatalogRecord, null>): ArrayBuffer {
+  if (record === "ordinary") return new Uint8Array([0]).buffer;
+  const { id, schema, shard } = creationJournal({ ...record, phase: "claim", copy: null });
+  if (!catalogName(shard)) throw new Error("Invalid range catalog name");
+  const bytes = new Uint8Array(49);
+  bytes[0] = 1;
+  bytes.set(hexToBytes(id.replaceAll("-", "")), 1);
+  bytes.set(hexToBytes(schema), 17);
+  return bytes.buffer;
+}
+
+function readIdentity(shard: string, blob: ArrayBuffer | null): CatalogRecord | undefined {
+  if (blob === null) return null;
+  if (!(blob instanceof ArrayBuffer)) return undefined;
+  const bytes = new Uint8Array(blob);
+  if (bytes.length === 1 && bytes[0] === 0) return "ordinary";
+  if (bytes.length !== 49 || bytes[0] !== 1) return undefined;
+  const raw = hex(bytes.subarray(1, 17));
+  const id = raw.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, "$1-$2-$3-$4-$5");
+  if (!uuid(id)) return undefined;
+  return { plan: "single-v1", shard, id, schema: hex(bytes.subarray(17)) };
+}
+
+type CatalogPair = Pick<ClaimEvidence, "registration" | "reservation">;
+
+/** Project three reads of the same canonical name, before any writes. Only
+ * a missing row is passed as null. A null result stops the entire turn.
+ * The caller must still check both identities with the writer's rule. */
+export function readCatalogRecords(shard: string, row: "present" | "absent" | "malformed",
+  claim: ArrayBuffer | null, reservation: ArrayBuffer | null): CatalogPair | null {
+  if (!catalogName(shard)) return null;
+  if (row !== "present" && row !== "absent") return null;
+  if ((row === "absent") !== (claim === null)) return null;
+  const a = readIdentity(shard, claim), b = readIdentity(shard, reservation);
+  if (a === undefined || b === undefined) return null;
+  return { registration: a, reservation: b };
+}
+
+/** After enrollment and authority checks. A standalone ordinary report
+ * requires "replay" and cannot insert. Neither case may replace a split name. */
+export function ordinaryCatalogWrite(pair: CatalogPair): "insert" | "replay" | null {
+  if (pair.registration === null && pair.reservation === null) return "insert";
+  return pair.registration === "ordinary" && pair.reservation === "ordinary" ? "replay" : null;
+}
+
 function sameScope(local: CatalogScope, other: CatalogScope | null) {
   return !!other && sameDirLayout(local, other) && local.environment === other.environment &&
     local.storage === other.storage && local.bucket === other.bucket &&
@@ -80,10 +135,8 @@ function matches(key: CreationKey, row: CatalogRecord) {
 export function catalogClaim(request: CreationJournal, evidence: ClaimEvidence): "insert" | "replay" | null {
   const j = creationJournal(request);
   const { local, permit, probe, registration, reservation } = evidence;
-  const separator = j.shard.indexOf(":");
   if (j.phase !== "claim" || !validCatalogScope(local) || local.schema !== j.schema ||
-      separator < 1 || separator === j.shard.length - 1 || j.shard.slice(0, separator) !== local.kind ||
-      wellFormed(j.shard) !== j.shard ||
+      !catalogName(j.shard) || !j.shard.startsWith(local.kind + ":") ||
       bucketOf(j.shard, local.n) !== local.bucket || !sameScope(local, permit) ||
       probe?.pristine !== true || !sameScope(local, probe.scope) || !matches(j, probe)) return null;
   if (registration === null && reservation === null) return "insert";

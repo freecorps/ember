@@ -15,6 +15,21 @@ const client = "client/src/client.ts";
 const shard = "runtime/src/shard.ts";
 
 export const FAULTS: Record<string, Fault> = {
+  "infer-registration": {
+    symptom: /routing: inferred missing registration/,
+    what: "a surviving claim substitutes for a missing registration",
+    planted: [{ file: "server/src/range-creation.ts", was: 'if ((row === "absent") !== (claim === null)) return null;', is: "" }],
+  },
+  "malformed-registration": {
+    symptom: /routing: accepted malformed registration/,
+    what: "the projection treats an ambiguous registration as present",
+    planted: [{ file: "server/src/range-creation.ts", was: 'if (row !== "present" && row !== "absent") return null;', is: "" }],
+  },
+  "ordinary-half": {
+    symptom: /routing: wrong ordinary reservation/,
+    what: "ordinary replay ignores the reservation",
+    planted: [{ file: "server/src/range-creation.ts", was: ' && pair.reservation === "ordinary"', is: "" }],
+  },
   "skip-bucket-history": {
     symptom: /routing: ignored bucket guard history/,
     what: "a claim trusts the bucket boot report without rereading durable guard history",
