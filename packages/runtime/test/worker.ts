@@ -6,6 +6,19 @@ import { getEmberConfig } from "../src/config.ts";
 import { appTriggers, functionsV1, probes as appProbes, schemaV1 } from "./app.ts";
 import { app, componentFunctions, hooksFunctions, http, officialFunctions, tokenFunctions } from "./components-app.ts";
 
+import type { RangePeer } from "../src/range-rpc.ts";
+
+// The test installs each object's own deployment directly, outside the RPC.
+export class RangeBox extends DurableObject implements RangePeer {
+  peer!: RangePeer;
+  publishedMap(expected: Parameters<RangePeer["publishedMap"]>[0]) {
+    return this.peer.publishedMap(expected);
+  }
+  publishedCall(call: Parameters<RangePeer["publishedCall"]>[0]) {
+    return this.peer.publishedCall(call);
+  }
+}
+
 export { Shard, System } from "../src/index.ts";
 
 /** Same isolate as the tests: lets tests observe side effects outside SQL. */

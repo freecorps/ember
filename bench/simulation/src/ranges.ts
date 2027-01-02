@@ -10,7 +10,7 @@ import { checkFrozen } from "./range-history.ts";
 import { Disk } from "./storage.ts";
 import type { World } from "./world.ts";
 
-type Invocation = { shard: string; generation: number; fn: string; args: string; mid: string;
+export type Invocation = { shard: string; generation: number; fn: string; args: string; mid: string;
   identity: string; clientId: string; time: number; seed: number };
 type Reply<T = string> = { ok: true; value: T } | { ok: false; code: "WrongRange" };
 type Send = (name: string, route: RangeRoute, input: string) => Promise<Reply>;
@@ -30,8 +30,20 @@ interface RootQuery {
   receive(db: SqlDriver, name: string, route: RangeRoute, request: QueryRequest, verified: { subject: string }): Reply;
 }
 
+interface Peer {
+  publishedMap(expected: { codeVersion: string; publication: string }): Promise<RangeMap>;
+  publishedCall(call: { codeVersion: string; credential: string }): Promise<Reply<string | null>>;
+}
+
 // Only the bundle sees Worker types (entry-runtime.ts).
 export interface RangeRuntime extends JournalRuntime {
+  rpc(pin: CreationJournal, admit: (credential: string) => Promise<{ subject: string; exp: number } | null>, now: () => number): {
+    object(db: SqlDriver, name: string): Peer;
+    worker(peer: (name: string) => Peer): {
+      query(input: Query, credential: string): Promise<Reply>;
+      mutation(input: Omit<Invocation, "identity">, credential: string): Promise<Reply<string | null>>;
+    };
+  };
   writer(pin: CreationJournal): RootWriter;
   reader(pin: CreationJournal): RootQuery;
   queryWorker: RootQuery;
