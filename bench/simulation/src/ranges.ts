@@ -55,7 +55,9 @@ export interface RangeRuntime extends JournalRuntime {
   };
   rangeBoot(install: () => readonly ReturnType<RangeRuntime["fixedRpc"]>[]): (
     state: ReturnType<typeof localObject>, namespace: typeof rangeNamespace,
-  ) => Peer;
+  ) => Peer & { inspectRange(): Promise<string> };
+  inspectRangeDeployment(installations: readonly ReturnType<RangeRuntime["fixedRpc"]>[],
+    namespace: typeof rangeNamespace & { get(id: ReturnType<typeof rangeNamespace.idFromName>): { inspectRange(): Promise<string> } }): Promise<number>;
   groupRpc: RangeRuntime["fixedRpc"];
   groupEngine: typeof import("./range-storage.ts").groupEngine;
   fixedRpc(map: RangeMap, clock: () => number): ReturnType<RangeRuntime["rpc"]> & { stamp: string };
@@ -644,6 +646,36 @@ async function checkStaticGroupRpc(world: World, rt: RangeRuntime, entries: Rang
     inspect(candidate, undefined, "Stale fixed range directory");
     inspect(candidate, changed, "Wrong fixed range owner");
     world.count("range fixed preflight");
+
+    // The inspector receives real booted peers. Track the expected physical
+    // addresses from the host's disks independently of the candidate's targets.
+    const stores = new Map([[dir, directory] as const, ...owners]);
+    const addresses = new Map([...stores.keys()].map(key => [String(rangeNamespace.idFromName(key)), key]));
+    const seen = new Set<string>();
+    const sweep = (install: typeof peer, fault?: "swap" | "lose") => rt.inspectRangeDeployment([install], {
+      ...rangeNamespace,
+      get(id) {
+        const key = addresses.get(String(id));
+        if (!key || seen.has(key)) throw new Error("unexpected range inspection target");
+        const actual = fault === "swap" && key === name(changed) ? name(entries.find(e => e !== changed)!) : key;
+        return { async inspectRange() {
+          world.note(`inspect range ${key} at ${actual}`);
+          seen.add(key);
+          const reply = await boot(localObject(actual, stores.get(actual)!), rangeNamespace).inspectRange();
+          if (fault === "lose" && seen.size === stores.size) throw new Error("lost final inspection");
+          return reply;
+        } };
+      },
+    });
+    await refuse(sweep(worker, "lose"), "lost final inspection", "accepted incomplete range inspection");
+    seen.clear();
+    if (await sweep(worker) !== stores.size || seen.size !== stores.size) throw new Error("incomplete range inspection");
+    seen.clear();
+    await refuse(sweep(worker, "swap"), "Wrong range inspection reply", "inspection accepted another owner");
+    seen.clear();
+    await refuse(sweep(candidate), "Wrong range inspection reply", "inspection accepted another epoch");
+    if ([...stores.values()].some(sql => sql.dirty)) throw new Error("range inspection wrote data");
+    world.count("range deployment inspection");
 
     // A retained outcome precedes placement. A new mid and a query must
     // prove placement even when their handlers would skip the child.
