@@ -2,8 +2,9 @@
 import { env, runInDurableObject } from "cloudflare:test";
 import { expect, it } from "vitest";
 import { frozenRangeMarker, rangeRetryKey, fromAuth, makeIdMicros, defineSchema, defineShard, defineTable, mutationGeneric, mutationHome, queryGeneric, seededRandom, v,
-  type FrozenReply, type GenericId, type Identity, type RangeRoute } from "@freecorps/ember-server";
+  type FrozenReply, type GenericId, type Identity, type RangeRoute, type SchemaDefinition } from "@freecorps/ember-server";
 import { groupToken } from "../../server/src/groups.ts";
+import { initialLocator } from "../../server/src/range-ids.ts";
 import { rootRangeEngine } from "../../server/src/range-storage.ts";
 import { rangeDispatch, type RangeInvocation } from "../src/range-dispatch.ts";
 import { fixedRangeRpc } from "../src/range-rpc.ts";
@@ -230,7 +231,7 @@ it("uses the installed generation and repeats admission on a fixed owner", async
   expect(calls).toEqual(["worker", "directory", "owner", "worker", "owner"]);
 });
 
-async function fixture(org: string, staticStamp?: string) {
+async function fixture(org: string, staticStamp?: string, groups?: SchemaDefinition) {
   const shard = "org:" + org;
   const { entries } = fixedMap(org);
   const names = entries.map(e => rangeOwnerName({ shard, generation, owner: e.owner }));
@@ -239,7 +240,8 @@ async function fixture(org: string, staticStamp?: string) {
     JSON.stringify({ shard, generation, ...entries[i], state: "serving", staticStamp }));
   for (const [i, name] of names.entries()) {
     ids.push(await inside(name, db => {
-      const engine = rootRangeEngine({ driver: db, schema, now, random: seededRandom(i + 1) }, shard, "create", { ...entries[i]!, draws: 256 });
+      const engine = rootRangeEngine({ driver: db, schema: groups ?? schema, now, random: seededRandom(i + 1) },
+        shard, "create", { ...entries[i]!, draws: 256, ...(groups && { groups: true }) });
       db.transaction(() => {
         db.exec("CREATE TABLE _ember_rt_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT");
         bind(db, i);
@@ -250,6 +252,104 @@ async function fixture(org: string, staticStamp?: string) {
   }
   return { shard, entries, names, ids, bind };
 }
+
+it("routes fixed groups by the child's original locator and checks placement only on a fresh call", async () => {
+  const org = "fixed-groups", actor = "reader";
+  const grouped = defineSchema({ shards: { org: defineShard({ key: v.string() }) }, tables: {
+    notes: defineTable({ org: v.string(), n: v.int64() }).shard("org", "org"),
+    replies: defineTable({ org: v.string(), note: v.id("notes") }).shard("org", "org").within("notes", "note"),
+  } });
+  const child = { id: v.id("replies") };
+  const app = { schema: grouped, functions: {
+    "replies:add": mutationGeneric({ args: { note: v.id("notes") }, handler: ({ db }, { note }) => {
+      const id = db.insert("replies", { org, note });
+      db.delete(note);
+      return id;
+    } }),
+    "replies:read": queryGeneric({ args: child, handler: ({ db }, { id }) => db.get(id)?.note ?? null }),
+    "replies:attach": mutationGeneric({ args: { ...child, note: v.optional(v.id("notes")) },
+      handler: ({ db }, { id, note }) => {
+        const next = note ?? db.insert("notes", { org, n: 1n });
+        db.patch(id, { note: next });
+        return next;
+      } }),
+    // Neither handler looks up its argument. Admission must check the proof itself.
+    "replies:probe": queryGeneric({ args: child, handler: unexpected }),
+    "replies:touch": mutationGeneric({ args: child, handler: unexpected }),
+  } };
+  const allowed = { queries: ["replies:read", "replies:probe"], mutations: ["replies:add", "replies:attach", "replies:touch"] };
+  const auth = { verifier: { async verify(subject: string) { return { subject }; } }, async admit() { return true; } };
+  const install = () => fixedRangeRpc(app, fixedMap(org), "v1", allowed, auth, now, "groups");
+  expect(() => fixedRangeRpc(app, fixedMap(org), "v1", allowed, auth, now)).toThrow("Expected fixed root tables");
+  const owner = install();
+  const { entries, names, ids, bind, shard } = await fixture(org, owner.stamp, grouped);
+  let version = 1;
+  const path: string[] = [];
+  const client = install().worker(name => ({
+    async publishedMap(expected) {
+      expect(expected.publication).toBe(owner.stamp);
+      path.push(name);
+      return { shard, generation, version, entries };
+    },
+    async publishedCall(call) {
+      path.push(name);
+      expect(call.route.token).toBe(groupToken(ids[call.route.owner - 1]!));
+      return inside(name, (db, own) => owner.object(db, own).publishedCall(call));
+    },
+  }));
+  const base = { shard, generation, time };
+  const write = (fn: string, mid: string, args: object) =>
+    client.mutation({ ...base, fn, mid, args: stringify(args), seed: 42, clientId: "tab" }, actor);
+  const read = (id: string, fn = "replies:read") => client.query({ ...base, fn, args: stringify({ id }) }, actor);
+  const children: string[] = [];
+  for (const [i, note] of ids.entries()) {
+    const made = await write("replies:add", String(i), { note });
+    if (!made.ok || !made.value) throw new Error("Expected a generated reply");
+    const id: string = JSON.parse(made.value);
+    expect(initialLocator(id, "child")).toBe(groupToken(note));
+    expect(await read(id)).toEqual({ ok: true, value: stringify(note) });
+    children.push(id);
+  }
+  expect(client.metrics().mutation).toMatchObject({ loads: 1, hits: 3, ownerCalls: 4, lastRanges: 4 });
+  expect(client.metrics().query).toMatchObject({ loads: 0, hits: 4, ownerCalls: 4 });
+  path.length = 0;
+
+  const id = children[0]!, name = names[0]!;
+  await expect(write("replies:attach", "remote", { id, note: ids[1] })).rejects.toThrow("nonlocal id");
+  expect(await read(id)).toEqual({ ok: true, value: stringify(ids[0]) });
+  expect(path.splice(0)).toEqual([name, name]);
+  const attach = () => write("replies:attach", "local", { id });
+  const moved = await attach();
+  if (!moved.ok || !moved.value) throw new Error("Expected a new local parent");
+  const assigned = groupToken(JSON.parse(moved.value));
+  expect(assigned).not.toBe(initialLocator(id, "child"));
+  expect(await read(id)).toEqual(moved);
+  expect(path.splice(0)).toEqual([name, name]);
+
+  entries[0]!.epoch++;
+  version++;
+  await inside(name, db => db.transaction(() => { bind(db, 0); }));
+  expect(await attach()).toEqual(moved);
+  expect(path.splice(0)).toEqual([name, rangeDirectoryName(shard), name]);
+  await inside(name, db => db.transaction(() => {
+    expect(db.exec("SELECT assigned, deleted FROM _ember_range_forwards WHERE id = ?", id).rows)
+      .toEqual([{ assigned, deleted: 0 }]);
+    db.exec("UPDATE _ember_range_forwards SET deleted = 1 WHERE id = ?", id);
+  }));
+  const refused = async (reason: string) => {
+    await expect(read(id, "replies:probe")).rejects.toThrow(reason);
+    await expect(write("replies:touch", "fresh", { id })).rejects.toThrow(reason);
+    expect(await attach()).toEqual(moved);
+    expect(path.splice(0)).toEqual([name, name, name]);
+  };
+  await refused("Inconsistent initial child placement");
+  // A consistent tombstone still cannot prove absence outside the admitted interval.
+  await inside(name, db => db.transaction(() => {
+    db.exec("DELETE FROM replies WHERE _id = ?", id);
+    db.exec("UPDATE _ember_range_forwards SET assigned = ? WHERE id = ?", entries[0]!.hi, id);
+  }));
+  await refused("Nonlocal child placement");
+});
 
 it("preserves the original patch across an epoch refusal, lost reply and later edits on four owners", async () => {
   let version = 1;

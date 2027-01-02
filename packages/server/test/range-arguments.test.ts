@@ -90,7 +90,7 @@ test("component names resolve in their own scope even when the app has the same 
   expect(() => rangeArguments(composed, "@absent/t:q", shape)).toThrow("scope");
 });
 
-test("a direct query requires the first declared point to be a native root of the admitted kind", () => {
+test("only a group installation admits a native child as the first declared point", () => {
   const placed = defineSchema({ shards: { org: defineShard({ key: v.string() }) }, tables: {
     orders: defineTable({ org: v.string() }, { idPrefix: "order_item" }).shard("org", "org"),
     lines: defineTable({ org: v.string(), order: v.id("orders") }, { idPrefix: "ln" })
@@ -101,16 +101,19 @@ test("a direct query requires the first declared point to be a native root of th
   }, handler: () => null }).args;
   const locate = rangeRootArguments(placed, "t:get", shape);
   const mutate = rangeArguments(placed, "t:write", shape, "native-roots");
-  const published = rangeQueryPoint(placed, "t:get", shape, "single-v1");
-  const write = rangeArguments(placed, "t:write", shape, "single-v1");
-  const args = { n: 1, child: line, root: order };
-  expect(published(args, request.shard)).toEqual({ ...first.point, token: 0 });
-  expect(write(args, request)).toEqual(first);
-  expect(published(args, "team:a")).toBeNull();
-  expect(() => write(args, { ...request, shard: "team:a" })).toThrow("native group point");
-  const foreign = { ...args, child: makeConvexId(7, seededRandom(33)) };
-  expect(published(foreign, request.shard)).toBeNull();
-  expect(() => write(foreign, request)).toThrow("native group point");
+  for (const mode of ["single-v1", "fixed-groups"] as const) {
+    const published = rangeQueryPoint(placed, "t:get", shape, mode);
+    const write = rangeArguments(placed, "t:write", shape, mode);
+    const args = { n: 1, child: line, root: order };
+    expect(published(args, request.shard)).toEqual({ ...first.point, token: 0 });
+    expect(write(args, request)).toEqual(first);
+    expect(published(args, "team:a")).toBeNull();
+    expect(() => write(args, { ...request, shard: "team:a" })).toThrow("native group point");
+    const foreign = { ...args, child: makeConvexId(7, seededRandom(33)) };
+    expect(published(foreign, request.shard)).toBeNull();
+    expect(() => write(foreign, request)).toThrow("native group point");
+    expect(write({ n: 1, root: order }, request)).toEqual(root);
+  }
   expect(mutate({ n: 1 }, request)).toMatchObject({ ok: true, point: null });
   expect(mutate({ n: 1, root: order }, request)).toEqual(root);
   for (const bad of [{ child: line, root: order }, { root: makeConvexId(7, seededRandom(33)) }])

@@ -217,8 +217,8 @@ Point restrictions still apply, including refusal of scans and raw SQL.
 The [workerd fixture](../../packages/runtime/test/range-provision.test.ts)
 creates an orphan, aborts one reattachment, attaches to another parent
 and replays after deletion. The [cut sweep](../../packages/runtime/test/turn-guard-objects.test.ts)
-covers a parent, child, forward and result in one commit. This grants
-no child access to a fixed interval, even one that covers all tokens.
+covers a parent, child, forward and result in one commit. A [fixed group
+installation](#private-rpc-on-fixed-intervals) requires its own stamp and bounds.
 Imported foreign ids, remote reservations and cross-owner reattachment
 remain outside this transport.
 
@@ -801,7 +801,7 @@ aggregate reads, operator mode and services needing tenant-wide state remain una
 occupancy cannot admit an operator. Require a logical occupancy proof before enabling that path.
 A separate, internal engine fixture can create a fresh interval with `groups: true`.
 It requires a schema with children and uses a distinct `range-groups-v1` storage
-marker, even at full width. Existing fixed RPC installations still require root tables.
+marker, even at full width. The default fixed RPC installation still requires root tables.
 
 For a child, check the embedded locator before a lookup, including a cache hit or
 an absent id. Read the row token and forwarding entry through the engine's
@@ -878,8 +878,23 @@ turn even for a warm query.
 Only a stale route refusal permits the one refresh and retry. Treat a
 different installation as an error. Stop the fixture and check its
 configuration and durable records before serving again. Never restamp a
-live owner to make a retry succeed. Only fresh root fixtures use this
-path. It provides no public enrollment, migration or online movement.
+live owner to make a retry succeed. Only fresh fixtures use this path.
+It provides no public enrollment, migration or online movement.
+
+To serve native children, explicitly install `groups` on every peer. Require
+a schema with at least one child and bind the same map and placement rules
+under `fixed-groups-v1`. The default `fixed-roots-v1` stamp stays byte-for-byte
+compatible. Neither the wire call nor a full-width interval selects the mode.
+
+Both peers route on the first declared id. For a child this is its original
+locator, even after reattachment. Inside the guarded turn the owner verifies
+the stamp before any result lookup. For a query or a new mutation, also
+[check the child](../../packages/server/src/range-groups.ts) before calling
+the handler, even if it ignores the argument. Require the locator and any
+forward, including a deletion, in the same interval. Inconsistent evidence
+or a remote assignment stops the call without a directory retry. A retained
+mutation result survives a later change of parent. The engine repeats its
+[point checks](#static-point-intervals) on every actual access.
 
 ### Binding the private objects
 
@@ -938,8 +953,9 @@ and replacement of trusted configurations remain open.
 
 After logical admission, the internal [query dispatcher](../../packages/runtime/src/range-query.ts)
 binds one public application query to its registered argument shape. Both ends validate the
-whole input. On a fixed interval require the first declared point to be a native root of the admitted shard kind.
-Child placement, imported ids and #248 hints need separate proof. Never substitute a later id.
+whole input. Require a native point of the admitted shard kind. A fixed interval accepts a child
+only under the [group installation](#private-rpc-on-fixed-intervals). Imported ids and #248 hints
+need separate proof. Never substitute a later id.
 
 Snapshot the function, tenant, generation, tagged arguments, time and canonical identity
 before awaiting the map. The receiving side must supply a separately verified identity for

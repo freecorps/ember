@@ -10,18 +10,24 @@ export class FixedRanges {
   readonly stamp: string;
   private readonly table: RangeTable;
 
-  constructor(readonly plan: ReturnType<typeof rangeMutationPlan>, input: RangeMap, readonly clock: () => number) {
+  constructor(readonly plan: ReturnType<typeof rangeMutationPlan>, input: RangeMap, readonly clock: () => number,
+    readonly mode: "roots" | "groups" = "roots") {
     this.table = new RangeTable(rangeLogicalName(input.shard), input);
     const { shard, generation, entries } = this.table.map;
     const kind = shard.split(":")[0]!;
     const { manifest } = plan.config.schema;
-    if (!Object.hasOwn(manifest.shards, kind) || Object.values(manifest.tables).some(t => t.within || t.shard?.name !== kind))
-      throw new Error("Expected fixed root tables");
-    this.stamp = sha256Hex(JSON.stringify(["fixed-roots-v1", shard, generation, plan.placement,
+    const tables = Object.values(manifest.tables);
+    if (mode !== "roots" && mode !== "groups") throw new Error("Invalid fixed range mode");
+    if (!Object.hasOwn(manifest.shards, kind) || tables.some(t => t.shard?.name !== kind) ||
+        tables.some(t => t.within) !== (mode === "groups"))
+      throw new Error(mode === "groups" ? "Expected fixed group tables" : "Expected fixed root tables");
+    const format = mode === "groups" ? "fixed-groups-v1" : "fixed-roots-v1";
+    this.stamp = sha256Hex(JSON.stringify([format, shard, generation, plan.placement,
       entries.map(({ lo, hi, owner }) => [lo, hi, owner])]));
     Object.freeze(this);
   }
 
+  get points() { return this.mode === "groups" ? "fixed-groups" as const : "native-roots" as const; }
   get generation() { return this.table.map.generation; }
 
   get(shard: string, generation: number) {

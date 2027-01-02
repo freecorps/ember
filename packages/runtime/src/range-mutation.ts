@@ -1,4 +1,4 @@
-// Fresh single-v1 or fixed root intervals. Both peers independently admit
+// Fresh single-v1 or fixed intervals. Both peers independently admit
 // the logical call and install the same trusted placement rules.
 import { checkInitialPoint, checkShard, mutateRootStorage, type RangeMap, type CreationJournal,
   type Identity, type RangeRoute } from "@freecorps/ember-server";
@@ -56,7 +56,7 @@ function registered({ config, mutation: lookup, placement }: Plan, fn: string,
     ...(config.maxIdAgeMs !== undefined && { maxIdAgeMs: config.maxIdAgeMs }),
     ...(config.limits && { limits: config.limits }) };
   const calls = rangeDispatch("fresh", app.schema, fn, mutation.args,
-    publications instanceof RangePublications ? "single-v1" : "native-roots");
+    publications instanceof RangePublications ? "single-v1" : publications.points);
 
   return {
     access: { args: mutation.args, shard: mutation.shard, sensitive: mutation.sensitive === true },
@@ -91,11 +91,12 @@ function registered({ config, mutation: lookup, placement }: Plan, fn: string,
         local(point) {
           if (binding.pin) {
             checkInitialPoint(db, app.schema.manifest, point, route.token);
-          }
+          } else if (binding.mode === "groups") checkInitialPoint(db, app.schema.manifest, point, route.token, route);
           return true;
         },
         apply: args => mutateRootStorage({ ...app, driver: db }, op, args, identity,
-          binding.pin ? undefined : { lo: route.lo, hi: route.hi, draws: 32768 }),
+          binding.pin ? undefined : { lo: route.lo, hi: route.hi, draws: 32768,
+            ...(binding.mode === "groups" && { groups: true }) }),
       }, clock);
     },
   };
