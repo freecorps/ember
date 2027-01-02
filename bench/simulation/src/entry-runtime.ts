@@ -36,8 +36,8 @@ const ownerApp = { schema: publishedSchema, functions: {
 const changedApp = { schema: publishedSchema, functions: { ...ownerApp.functions, "items:edit": editItem(true) } };
 const writer = (pin: CreationJournal, changed = false) =>
   rangeRootMutation(rangeMutationPlan(changed ? changedApp : ownerApp), "roots:bump", pin);
-const rpc = (pin: CreationJournal | readonly CreationJournal[], auth: Parameters<typeof rangeRpc>[4], now: () => number) =>
-  rangeRpc(ownerApp, pin, "sim-v1", { queries: ["roots:get", "items:get"], mutations: ["roots:bump", "items:edit"] }, auth, now);
+const rpc = (pin: CreationJournal | readonly CreationJournal[], auth: Parameters<typeof rangeRpc>[4], now: () => number, changed = false) =>
+  rangeRpc(changed ? changedApp : ownerApp, pin, "sim-v1", { queries: ["roots:get", "items:get"], mutations: ["roots:bump", "items:edit"] }, auth, now);
 const fixed = (map: Parameters<typeof rangeStaticMutations>[1], clock: () => number) => {
   const fn = "roots:increment";
   const installed = rangeStaticMutations(rangeMutationPlan({ schema: ownerSchema, functions: { [fn]: increment } }), map, clock);

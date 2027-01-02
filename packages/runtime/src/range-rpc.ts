@@ -9,7 +9,7 @@ import type { RangeInvocation } from "./range-dispatch.ts";
 import { readPublishedRange } from "./range-journal.ts";
 import { rangeRootMutation, type PublishedMutation } from "./range-mutation.ts";
 import { rangeMutationPlan } from "./range-placement.ts";
-import { RangePublications } from "./range-owner.ts";
+import { preflightRangeOwner, RangePublications } from "./range-owner.ts";
 import { rangeRootQuery, type RangeQueryRequest } from "./range-query.ts";
 import { RangeRouter, type RangeAnswer } from "./ranges.ts";
 import { checkedRangeName, rangeStub, type RangeNamespace, type RangeTarget } from "./stubs.ts";
@@ -41,7 +41,27 @@ type Allowed = { queries: readonly string[]; mutations: readonly string[] };
 export function rangeRpc(app: App, publication: CreationJournal | readonly CreationJournal[],
   codeVersion: string | null, allowed: Allowed, auth: Admission, now = Date.now) {
   const publications = new RangePublications(app.schema.manifest.version, publication);
-  return transport(rangeMutationPlan(app), publications, codeVersion, allowed, auth, now);
+  const plan = rangeMutationPlan(app);
+  return {
+    ...transport(plan, publications, codeVersion, allowed, auth, now),
+    // A local diagnostic on the candidate installation, never a peer RPC.
+    // Both roles must pass separately. Neither result authorizes a later call.
+    preflight(state: DurableObjectState, namespace: Pick<RangeNamespace, "idFromName">, target: RangeTarget): void {
+      const { pin } = publications.single();
+      const { db, name } = openLocal(state, namespace, target);
+      if (typeof target === "string") readPublishedRange(db, name, pin);
+      else preflightRangeOwner(db, name, pin, plan, now());
+    },
+  };
+}
+
+function openLocal(state: DurableObjectState, namespace: Pick<RangeNamespace, "idFromName">, target: RangeTarget) {
+  const name = checkedRangeName(namespace, state.id, target);
+  const guard = guardAtBoot(state.storage.sql, state.id.toString());
+  if (guard.stop) throw guard.stop;
+  const db = new DoSqlDriver(state.storage);
+  db.guard.known(guard.exists);
+  return { name, db };
 }
 
 export function fixedRangeRpc(app: App, map: RangeMap, codeVersion: string | null,
@@ -173,11 +193,7 @@ function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: Ran
       const binding = publications.get(directory ? target : target.shard, directory ? generation : target.generation);
       if (!directory && !(binding instanceof FixedRanges ? binding.hasOwner(target.owner) : target.owner === 1))
         throw new Error("Unknown range owner");
-      const name = checkedRangeName(namespace, state.id, target);
-      const guard = guardAtBoot(state.storage.sql, state.id.toString());
-      if (guard.stop) throw guard.stop;
-      const db = new DoSqlDriver(state.storage);
-      db.guard.known(guard.exists);
+      const { name, db } = openLocal(state, namespace, target);
       const peer = object(db, name, p => state.waitUntil(p));
       return {
         publishedMap: directory ? peer.publishedMap : async () => { throw new Error("Expected range directory"); },
