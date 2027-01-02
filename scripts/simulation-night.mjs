@@ -3,6 +3,19 @@ import { execFileSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
+// Stay aligned with both the one-in-16 and one-in-32 probes. Keep the
+// original run-number offset even when the number of jobs changes.
+const million = 1_000_000;
+const size = 40_000;
+const jobs = million / size;
+
+export function nightPart(run, part) {
+  if (!Number.isSafeInteger(run) || run < 1 || (run + 1) * million > 2 ** 32 ||
+      !Number.isInteger(part) || part < 1 || part > jobs)
+    throw new Error("Invalid nightly simulation range");
+  return { from: run * million + (part - 1) * size, seeds: size };
+}
+
 export function summarizeNight(run, parts, result) {
   const sorted = [...parts].sort((a, b) => a.from - b.from);
   const failures = sorted.flatMap((p) => p.bad.map((b) => b.seed));
@@ -15,8 +28,11 @@ export function summarizeNight(run, parts, result) {
     counts["range fixed RPC"] === seeds / 16 && counts["range refresh race"] === seeds / 16 &&
     counts["range stale"] === seeds && counts["range boundary change"] > 0 && counts["range epoch change"] > 0 &&
     counts["range boundary change"] + counts["range epoch change"] === seeds;
-  const green = result === "success" && failures.length === 0 && sorted.length === 10 &&
-    sorted.every((p, i) => p.from === run * 1000000 + i * 100000 && p.seeds === 100000 && covered(p));
+  const green = result === "success" && failures.length === 0 && sorted.length === jobs &&
+    sorted.every((p, i) => {
+      const expected = nightPart(run, i + 1);
+      return p.from === expected.from && p.seeds === expected.seeds && covered(p);
+    });
   const sum = (value) => sorted.reduce((n, p) => n + value(p), 0);
   return { green, failures, races: sum((p) => p.counts["range refresh race"] ?? 0),
     groupRpc: sum((p) => p.counts["range static group RPC"] ?? 0),
@@ -27,7 +43,12 @@ export function summarizeNight(run, parts, result) {
     frozen: sum((p) => p.counts["range frozen history"] ?? 0), seeds: sum((p) => p.seeds), ops: sum((p) => p.ops), stale: sum((p) => p.counts["range stale"] ?? 0), crashes: sum((p) => (p.counts.crash ?? 0) + (p.counts["crash that lost writes"] ?? 0)) };
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (process.argv[1] === fileURLToPath(import.meta.url) && process.argv[2] === "--part") {
+  const part = Number(process.env.PART);
+  const { from, seeds } = nightPart(Number(process.env.GITHUB_RUN_NUMBER), part);
+  execFileSync("bun", ["run", "--cwd", "bench/simulation", "sim", "--seeds", String(seeds), "--from", String(from),
+    "--json", `${process.env.RUNNER_TEMP}/simulation-${part}.json`], { stdio: "inherit" });
+} else if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const { GITHUB_RUN_ID: id, GITHUB_REPOSITORY: repo, GITHUB_RUN_NUMBER: run, GITHUB_SHA: sha, RESULT: result } = process.env;
   const gh = (...args) => execFileSync("gh", args, { encoding: "utf8" }).trim();
   const files = readdirSync("parts", { recursive: true }).filter((f) => /simulation-\d+\.json$/.test(f));

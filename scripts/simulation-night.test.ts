@@ -1,15 +1,32 @@
 import { expect, test } from "bun:test";
-import { summarizeNight } from "./simulation-night.mjs";
+import { nightPart, summarizeNight } from "./simulation-night.mjs";
 
-const parts = Array.from({ length: 10 }, (_, i) => ({
-  from: 9000000 + i * 100000, seeds: 100000, ops: 2000000, events: 9000000, bad: [] as { seed: number }[], counts: {
-    "range frozen history": 6250, "range registered patch": 6250, "range fixed RPC": 6250, "range refresh race": 6250, "range preflight": 6250,
-    "range static group": 3125, "range static group RPC": 3125, crash: 4, "range cold": 100000, "range warm": 500000, "range stale": 100000, "range boundary change": 75000, "range epoch change": 25000,
+const parts = Array.from({ length: 25 }, (_, i) => ({
+  from: 9000000 + i * 40000, seeds: 40000, ops: 800000, events: 3600000, bad: [] as { seed: number }[], counts: {
+    "range frozen history": 2500, "range registered patch": 2500, "range fixed RPC": 2500, "range refresh race": 2500, "range preflight": 2500,
+    "range static group": 1250, "range static group RPC": 1250, crash: 4, "range cold": 40000, "range warm": 200000, "range stale": 40000, "range boundary change": 30000, "range epoch change": 10000,
   },
 }));
 
+test("the workflow covers exactly one new million, in order, without extra concurrency", async () => {
+  const yaml = await Bun.file(new URL("../.github/workflows/nightly.yml", import.meta.url)).text();
+  const { jobs } = Bun.YAML.parse(yaml) as { jobs: { simulation: {
+    strategy: { matrix: { part: number[] }; "max-parallel": number };
+    steps: { run?: string; env?: { PART?: string } }[];
+  } } };
+  const { strategy, steps } = jobs.simulation;
+  expect(strategy["max-parallel"]).toBe(10);
+  expect(steps.find(step => step.run?.includes("node scripts/simulation-night.mjs --part"))?.env?.PART)
+    .toBe("${{ matrix.part }}");
+  const ranges = strategy.matrix.part.map(i => nightPart(9, i));
+  expect(ranges).toEqual(parts.map(({ from, seeds }) => ({ from, seeds })));
+  expect(nightPart(10, 1).from).toBe(10000000);
+  for (const bad of [0, 1.5, 26, NaN]) expect(() => nightPart(9, bad)).toThrow("Invalid nightly");
+  for (const bad of [0, NaN, 4294]) expect(() => nightPart(bad, 1)).toThrow("Invalid nightly");
+});
+
 test("only a complete night of distinct successful seed ranges is green", () => {
-  expect(summarizeNight(9, [...parts].reverse(), "success")).toMatchObject({ green: true, seeds: 1000000, ops: 20000000, crashes: 40, stale: 1000000, frozen: 62500, registered: 62500, fixedRpc: 62500, races: 62500, preflights: 62500, groups: 31250, groupRpc: 31250 });
+  expect(summarizeNight(9, [...parts].reverse(), "success")).toMatchObject({ green: true, seeds: 1000000, ops: 20000000, crashes: 100, stale: 1000000, frozen: 62500, registered: 62500, fixedRpc: 62500, races: 62500, preflights: 62500, groups: 31250, groupRpc: 31250 });
   expect(summarizeNight(9, parts.slice(1), "success").green).toBe(false);
   expect(summarizeNight(9, [...parts.slice(1), parts[1]!], "success").green).toBe(false);
   expect(summarizeNight(9, parts, "failure").green).toBe(false);
@@ -28,22 +45,21 @@ test("the nightly count includes crashes that rolled back dirty writes", () => {
 
 test("missing range coverage cannot qualify, even if two parts compensate in the total", () => {
   const part = (i: number, patch: Record<string, number>) => ({ ...parts[i]!, counts: { ...parts[i]!.counts, ...patch } });
-  expect(summarizeNight(9, [part(0, { "range frozen history": 6249 }), part(1, { "range frozen history": 6251 }), ...parts.slice(2)], "success").green).toBe(false);
-  expect(summarizeNight(9, [part(0, { "range registered patch": 6249 }), part(1, { "range registered patch": 6251 }), ...parts.slice(2)], "success").green).toBe(false);
-  expect(summarizeNight(9, [part(0, { "range fixed RPC": 6249 }), part(1, { "range fixed RPC": 6251 }), ...parts.slice(2)], "success").green).toBe(false);
-  expect(summarizeNight(9, [part(0, { "range refresh race": 6249 }), part(1, { "range refresh race": 6251 }), ...parts.slice(2)], "success").green).toBe(false);
-  expect(summarizeNight(9, [part(0, { "range preflight": 6249 }), part(1, { "range preflight": 6251 }), ...parts.slice(2)], "success").green).toBe(false);
-  expect(summarizeNight(9, [part(0, { "range static group": 3124 }), part(1, { "range static group": 3126 }), ...parts.slice(2)], "success").green).toBe(false);
-  expect(summarizeNight(9, [part(0, { "range static group RPC": 3124 }), part(1, { "range static group RPC": 3126 }), ...parts.slice(2)], "success").green).toBe(false);
+  for (const [name, count] of Object.entries(parts[0]!.counts)) {
+    if (name === "crash") continue;
+    const shifted = [part(0, { [name]: count - 1 }), part(1, { [name]: count + 1 }), ...parts.slice(2)];
+    expect(summarizeNight(9, shifted, "success").green, name).toBe(false);
+  }
+  expect(summarizeNight(9, [{ ...parts[0]!, from: 9000001 }, ...parts.slice(1)], "success").green).toBe(false);
+  expect(summarizeNight(9, [{ ...parts[0]!, seeds: 39999 }, ...parts.slice(1)], "success").green).toBe(false);
   const missing = structuredClone(parts);
   Reflect.deleteProperty(missing[0]!.counts, "range registered patch");
   expect(summarizeNight(9, missing, "success").green).toBe(false);
-  expect(summarizeNight(9, [part(0, { "range stale": 99999 }), part(1, { "range stale": 100001 }), ...parts.slice(2)], "success").green).toBe(false);
-  expect(summarizeNight(9, [part(0, { "range epoch change": 0, "range boundary change": 100000 }), ...parts.slice(1)], "success").green).toBe(false);
+  expect(summarizeNight(9, [part(0, { "range epoch change": 0, "range boundary change": 40000 }), ...parts.slice(1)], "success").green).toBe(false);
 });
 
 test("every part needs application traffic as well as routing", () => {
-  for (const field of ["ops", "events"]) for (const value of [0, 99999, undefined]) {
+  for (const field of ["ops", "events"]) for (const value of [0, 39999, undefined]) {
     expect(summarizeNight(9, [{ ...parts[0]!, [field]: value }, ...parts.slice(1)], "success").green).toBe(false);
   }
 });
