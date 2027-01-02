@@ -1,10 +1,10 @@
-import { addressKey, admitsShard, claimShardOf, outsideIdentity, componentQueueName, type AnyRegisteredFunction, type QueryCache, composeApp, appCrons, isRuntimeFunction, flattenFunctions, type FunctionErrorKind, hookShard, matchRoute, MAX_HTTP_BODY_BYTES as SERVER_MAX_HTTP_BODY_BYTES, projectionApplyFunction, replicaApplyFunction, replicatedTablesOf, REPLICATED_SOURCE, resolveTriggers, schemaInService, uniqueCrons, type ComposedQueue, type InboundEmailMessage, type ShardAdmission, type UnavailableData, type WireError } from "@freecorps/ember-server";
+import { claimShardOf, outsideIdentity, componentQueueName, type AnyRegisteredFunction, type QueryCache, composeApp, appCrons, isRuntimeFunction, flattenFunctions, type FunctionErrorKind, hookShard, matchRoute, MAX_HTTP_BODY_BYTES as SERVER_MAX_HTTP_BODY_BYTES, projectionApplyFunction, replicaApplyFunction, replicatedTablesOf, REPLICATED_SOURCE, resolveTriggers, schemaInService, uniqueCrons, type ComposedQueue, type InboundEmailMessage, type ShardAdmission, type UnavailableData, type WireError } from "@freecorps/ember-server";
 import { isEmbedPage, withEmbedPolicy } from "./embed-policy.ts";
 import { unverifiedJwtPayload, type ShardSpec } from "@freecorps/ember-values";
 import { actionDispatch, ActionRunner, DO_RPC_CAP_ERROR, runHandler, type ShardApi } from "./actions.ts";
 import type { AdminShardRpc } from "./admin-api.ts";
 import { ADMIN_MODULE, adminDataFunctions } from "./admin-data.ts";
-import { CREDENTIAL_CONTROL, appEnv, blobGraceOf, compactFormatOf, indexBuildBudgetOf, indexEnv, isValidShardName, resolvedCrons, setEmberConfig, type ActionJobMessage, type EmberAuthVerifyOptions, type EmberConfig, type EmberEnv, type ReplicationSourceRpc } from "./config.ts";
+import { CREDENTIAL_CONTROL, blobGraceOf, compactFormatOf, indexBuildBudgetOf, indexEnv, isValidShardName, resolvedCrons, setEmberConfig, type ActionJobMessage, type EmberAuthVerifyOptions, type EmberConfig, type EmberEnv, type ReplicationSourceRpc } from "./config.ts";
 import type { Identity } from "./engine-types.ts";
 import { actionStorage, r2BucketOf, isR2Event, type FileRpc, type R2EventMessage, type StorageDeps } from "./files.ts";
 import { deliverIndexBatch, isIndexMessage, type ExternalIndexRpc, type IndexMessage } from "./ai-indexes.ts";
@@ -14,7 +14,7 @@ import { labelOf, messageOf, reportFunctionError } from "./on-error.ts";
 import { notForAdminHost } from "./admin-host.ts";
 import { fitsInvocation, INVOCATION_MS } from "./killed-jobs.ts";
 import { withOrigins } from "./origins.ts";
-import { AdmissionLimited, organizations } from "./organizations.ts";
+import { addressOf, AdmissionLimited, shardAdmission } from "./organizations.ts";
 import { metricsEnabled, recordCall, recordPrewarmEvent } from "./metrics.ts";
 import type { RestoreRpc } from "./restore.ts";
 import { MAX_LEASE_BATCH, MAX_QUERY_BATCH, revokeMatchError, type ActionJobClaim, type ActionJobOutcome, type MutationOutcome, type QueryBatchItem, type RevokeMatch, type SettleAnswer, type ShardStatus } from "./shard.ts";
@@ -189,9 +189,6 @@ function retryLater(code: string, message: string, status = 503, afterS = PLATFO
 
 /** When a caller over `admitShard`'s limit may try again (a Rate Limiting binding counts by 10 or 60 seconds). */
 const ADMISSION_RETRY_S = 10;
-
-/** The address that a request comes from: Cloudflare's to write, on every request over the internet. */
-const addressOf = (request: Request): string | null => request.headers.get("cf-connecting-ip");
 
 /** A request's path for a log line (`failed`), never its query; "?" for a URL that does not parse. */
 function pathOf(request: Request): string {
@@ -557,15 +554,14 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     return config.componentQueues.find((q) => componentQueueName(project, envName, q.queue) === name);
   };
 
-  const admit = config.app?.admitShard;
-  const organizationsOf = organizations(config.auth?.commands);
+  const hook = config.app?.admitShard;
+  const admit = hook && shardAdmission(hook, config.auth?.commands);
   /** Whether the app keeps this caller from the shard (`defineApp({ admitShard })`): asked before the shard is reached, which makes it. */
   const keptOut = async (by: { request: Request; env: EmberEnv; ctx: ExecutionContext }, identity: Identity | null | undefined, shard: string, via: ShardAdmission["via"], call: PlatformCall): Promise<{ code: "shard_refused" | "shard_rate_limited"; message: string } | null> => {
     if (!admit) return null;
     const { request, env, ctx } = by;
     try {
-      const organizationExists = organizationsOf({ env, ctx, origin: new URL(request.url).origin });
-      if (await admitsShard(admit, identity ?? null, { shard, via, env: appEnv(env) as ShardAdmission["env"], ip: addressOf(request), ipKey: addressKey(addressOf(request)), organizationExists })) return null;
+      if (await admit(identity ?? null, shard, via, { env, ctx, origin: new URL(request.url).origin, ip: addressOf(request) })) return null;
     } catch (e) {
       if (e instanceof AdmissionLimited) return { code: "shard_rate_limited", message: `too many shards that are not known here were asked for: retry in ${ADMISSION_RETRY_S} s` };
       // (Of a socket's upgrade too, which is `silent` otherwise: it is the app's function that failed.)

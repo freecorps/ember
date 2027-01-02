@@ -1,7 +1,7 @@
 // Real guarded patches and queries, internal test transport. The application is not exposed over HTTP.
-import { env, runInDurableObject } from "cloudflare:test";
+import { createExecutionContext, env, runInDurableObject } from "cloudflare:test";
 import { expect, it } from "vitest";
-import { frozenRangeMarker, rangeRetryKey, fromAuth, makeIdMicros, defineSchema, defineShard, defineTable, mutationGeneric, mutationHome, queryGeneric, seededRandom, v,
+import { frozenRangeMarker, rangeRetryKey, fromAuth, makeIdMicros, defineApp, defineSchema, defineShard, defineTable, mutationGeneric, mutationHome, queryGeneric, seededRandom, v,
   type FrozenReply, type GenericId, type Identity, type RangeRoute, type SchemaDefinition } from "@freecorps/ember-server";
 import { groupToken } from "../../server/src/groups.ts";
 import { initialLocator } from "../../server/src/range-ids.ts";
@@ -232,10 +232,13 @@ it("runs the app's message mutations through a directory and four bound owners, 
 it("uses the installed generation and repeats admission on a fixed owner", async () => {
   const map = { ...fixedMap("renewed"), generation: 7 };
   const add = mutationGeneric({ args: {}, handler: unexpected });
-  const app = { schema, functions: { "notes:add": add } };
+  const calls: string[] = [];
+  const app = { schema, functions: { "notes:add": add }, app: defineApp({ admitShard: (_, request) => {
+    calls.push("app:" + request.shard);
+    return request.ip !== null;
+  } }) };
   const install = (admit: () => Promise<boolean>) => fixedRangeRpc(app, map, "v1",
     { queries: [], mutations: ["notes:add"] }, { verifier: { async verify(subject) { return { subject }; } }, admit }, now);
-  const calls: string[] = [];
   const owner = install(async () => { calls.push("owner"); return false; });
   const client = install(async () => { calls.push("worker"); return true; }).worker(name => ({
     async publishedMap(expected) {
@@ -252,9 +255,13 @@ it("uses the installed generation and repeats admission on a fixed owner", async
   const op = { shard: map.shard, generation: 7, fn: "notes:add", args: "{}", time, seed: 7, mid: "7", clientId: "client" };
   await expect(client.mutation({ ...op, generation: 1 }, "user")).rejects.toThrow("Wrong fixed range scope");
   expect(calls).toEqual([]);
-  await expect(client.mutation(op, "user")).rejects.toThrow("Range call denied");
-  await expect(client.mutation(op, "user")).rejects.toThrow("Range call denied");
-  expect(calls).toEqual(["worker", "directory", "owner", "worker", "owner"]);
+  const http = { request: new Request("https://app.test/api/mutation"), env: { SHARD: env.SHARD }, ctx: createExecutionContext() };
+  await expect(client.mutation(op, "user", http)).rejects.toMatchObject({ code: "shard_refused" });
+  expect(calls).toEqual(["worker", "app:" + map.shard]);
+  http.request.headers.set("cf-connecting-ip", "192.0.2.4");
+  await expect(client.mutation(op, "user", http)).rejects.toThrow("Range call denied");
+  await expect(client.mutation(op, "user", http)).rejects.toThrow("Range call denied");
+  expect(calls.slice(2)).toEqual(["worker", "app:" + map.shard, "directory", "owner", "worker", "app:" + map.shard, "owner"]);
 });
 
 async function fixture(org: string, staticStamp?: string, groups?: SchemaDefinition) {

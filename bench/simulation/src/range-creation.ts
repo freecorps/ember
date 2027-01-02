@@ -823,7 +823,17 @@ async function checkRpc(world: World, rt: RangeRuntime, pin: CreationJournal, di
   const remote = rt.rpc({ ...pin }, auth("owner"), () => clock);
   const maps = remote.object(dir, directory), data = remote.object(owner, home);
   let skew = false;
-  const client = rt.rpc(pin, auth("worker"), () => world.now).worker(target => ({
+  const http = { request: new Request("https://app.test/api/mutation", { headers: { "cf-connecting-ip": "192.0.2.9" } }),
+    env: {}, ctx: { waitUntil() { throw new Error("unexpected background work"); } } };
+  let appCalls = 0, appRefuses = false, expireInApp = false, workerClock = world.now;
+  const client = rt.rpc(pin, auth("worker"), () => workerClock, false, async (who, request) => {
+    appCalls++;
+    if (who?.subject !== original.subject || request.shard !== pin.shard || request.via !== "http" || request.ipKey !== "192.0.2.9")
+      throw new Error("wrong app admission context");
+    // Cross expiry here. The owner below probes equality independently.
+    if (expireInApp) workerClock = exp * 1000 + 1;
+    return !appRefuses;
+  }).worker(target => ({
     publishedMap(expected) {
       if (target !== directory) throw new Error("wrong RPC directory");
       loads++;
@@ -842,10 +852,10 @@ async function checkRpc(world: World, rt: RangeRuntime, pin: CreationJournal, di
     if ((e as Error).message !== "Wrong range directory deployment") throw e;
   }
   const { shard, generation, time, args } = op;
-  const current = await client.query({ shard, generation, time, args, fn: "roots:get" }, "live");
+  const current = await client.query({ shard, generation, time, args, fn: "roots:get" }, "live", http);
   if (!current.ok || current.value !== JSON.stringify({ n: 3, time, subject: original.subject }))
     throw new Error("wrong RPC query");
-  const retry = () => client.mutation(op, "live");
+  const retry = () => client.mutation(op, "live", http);
   skew = true;
   try {
     await retry();
@@ -867,6 +877,20 @@ async function checkRpc(world: World, rt: RangeRuntime, pin: CreationJournal, di
     }
     if (sends !== before + deliveries) throw new Error("wrong RPC refusal site");
   }
+  appRefuses = true;
+  try {
+    await retry();
+    throw new Error("replay despite app refusal");
+  } catch (e) {
+    if ((e as { code?: string }).code !== "shard_refused") throw e;
+  }
+  appRefuses = false;
+  expireInApp = true;
+  await denied("replay after expiry in app admission", 0);
+  expireInApp = false;
+  workerClock = world.now;
+  if (Number(loads) !== 1 || Number(sends) !== 3 || appCalls !== 5) throw new Error("wrong app admission trace");
+  world.count("range app admission");
   for (const side of ["worker", "owner"]) {
     const deliveries = side === "worker" ? 0 : 1;
     revoked = side;

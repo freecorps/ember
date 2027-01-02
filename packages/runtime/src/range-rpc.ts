@@ -1,7 +1,8 @@
 // Private, signed-in first-owner or fixed interval transport. Each peer gets its own installed
 // publication set and admission hook. Never accept either from an RPC argument.
-import { checkShard, claimShardOf, EmberError, sha256Hex, type CreationJournal, type Identity, type RangeMap, type RangeRoute } from "@freecorps/ember-server";
+import { checkShard, claimShardOf, EmberError, sha256Hex, type AdmitShard, type CreationJournal, type Identity, type RangeMap, type RangeRoute } from "@freecorps/ember-server";
 import { isPlainObject, withDefaults } from "@freecorps/ember-values";
+import { addressOf, shardAdmission } from "./organizations.ts";
 import { shardFromArg } from "./shard-name.ts";
 import { FixedRanges } from "./range-fixed.ts";
 import { parse } from "./wire.ts";
@@ -22,9 +23,10 @@ type WorkerQuery = Omit<Read, "shard"> & { shard?: string };
 type Write = Omit<RangeInvocation, "identity">;
 type Access = Readonly<{ kind: "query" | "mutation"; fn: string; args: string; shard: string }>;
 type Context = Pick<EmberAuthVerifyOptions, "client" | "waitUntil">;
+type HttpContext = { request: Request; env: EmberEnv; ctx: ExecutionContext };
 type Admission = {
   // Both peers verify. Only install a hook that can repeat a check without consuming another use.
-  verifier: Pick<EmberAuthHook, "verify">;
+  verifier: Pick<EmberAuthHook, "verify" | "commands">;
   admit(identity: Identity, access: Access): Promise<boolean>;
 };
 type Version = { codeVersion: string; publication: string };
@@ -40,14 +42,14 @@ export interface RangePeer {
   publishedCall(delivery: RangeDelivery): Promise<RangeAnswer<string | null>>;
 }
 
-type App = Parameters<typeof rangeMutationPlan>[0];
+type App = Parameters<typeof rangeMutationPlan>[0] & { app?: { admitShard?: AdmitShard } };
 type Allowed = { queries: readonly string[]; mutations: readonly string[] };
 
-export function rangeRpc(app: App, publication: CreationJournal | readonly CreationJournal[],
+export function rangeRpc(config: App, publication: CreationJournal | readonly CreationJournal[],
   codeVersion: string | null, allowed: Allowed, auth: Admission, now = Date.now) {
-  const publications = new RangePublications(app.schema.manifest.version, publication);
-  const plan = rangeMutationPlan(app);
-  return transport(plan, publications, codeVersion, allowed, auth, now);
+  const publications = new RangePublications(config.schema.manifest.version, publication);
+  const plan = rangeMutationPlan(config);
+  return transport(plan, publications, codeVersion, allowed, auth, now, config.app?.admitShard);
 }
 
 function openLocal(state: DurableObjectState, namespace: Pick<RangeNamespace, "idFromName">, target: RangeTarget) {
@@ -59,27 +61,29 @@ function openLocal(state: DurableObjectState, namespace: Pick<RangeNamespace, "i
   return { name, db };
 }
 
-export function fixedRangeRpc(app: App, map: RangeMap, codeVersion: string | null,
+export function fixedRangeRpc(config: App, map: RangeMap, codeVersion: string | null,
   allowed: Allowed, auth: Admission, now = Date.now, mode: FixedRanges["mode"] = "roots") {
-  const plan = rangeMutationPlan(app);
+  const plan = rangeMutationPlan(config);
   const installed = new FixedRanges(plan, map, now, mode);
-  return { stamp: installed.stamp, ...transport(plan, installed, codeVersion, allowed, auth, now) };
+  return { stamp: installed.stamp, ...transport(plan, installed, codeVersion, allowed, auth, now, config.app?.admitShard) };
 }
 
 function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: RangePublications | FixedRanges,
-  version: string | null, allowed: Allowed, auth: Admission, now: () => number) {
+  version: string | null, allowed: Allowed, auth: Admission, now: () => number, admitShard?: AdmitShard) {
   if (typeof version !== "string" || !version) throw new Error("Missing range code version");
   const codeVersion = version;
   const generation = publications instanceof FixedRanges ? publications.generation : 1;
   const queries = new Map(allowed.queries.map(fn => [fn, rangeRootQuery(plan.config, fn, publications)]));
   const mutations = new Map(allowed.mutations.map(fn => [fn, rangeRootMutation(plan, fn, publications)]));
 
+  const admit = admitShard && shardAdmission(admitShard, auth.verifier.commands);
+
   function expired(identity: Identity) {
     return identity.exp !== undefined && (!Number.isFinite(identity.exp) || identity.exp * 1000 <= now());
   }
 
   async function authorize<T>(side: "worker" | "owner", credential: string, kind: Access["kind"], input: WorkerQuery,
-    context: Context, run: (identity: Identity, shard: string) => T) {
+    context: Context | HttpContext, run: (identity: Identity, shard: string) => T) {
     const { fn, args, shard: named } = input;
     // Only a new read can select a tenant. A retry must keep its original
     // logical name even if the caller's current organization has changed.
@@ -92,8 +96,18 @@ function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: Ran
     // failure must escape, distinct from the verifier refusing a credential.
     const opts: EmberAuthVerifyOptions = {};
     if (access.sensitive) opts.sensitive = true;
-    if (context.client) opts.client = context.client;
-    if (context.waitUntil) opts.waitUntil = context.waitUntil;
+    let source: { env: EmberEnv; ctx: ExecutionContext; origin: string; ip: string | null } | undefined;
+    if ("request" in context) {
+      const { request, env, ctx } = context;
+      const ip = addressOf(request);
+      source = { env, ctx, ip, origin: new URL(request.url).origin };
+      if (ip) opts.client = ip;
+      opts.waitUntil = p => ctx.waitUntil(p);
+    } else {
+      if (side === "worker" && admit) throw new Error("Missing range admission context");
+      if (context.client) opts.client = context.client;
+      if (context.waitUntil) opts.waitUntil = context.waitUntil;
+    }
     const identity = structuredClone(await auth.verifier.verify(credential, opts));
     if (!identity || typeof identity.subject !== "string" ||
         (identity.issuer !== undefined && typeof identity.issuer !== "string") || identity.operator || expired(identity))
@@ -119,6 +133,13 @@ function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: Ran
     if (bound?.identity?.operator) throw new Error("Range call denied");
     const admitted = await auth.admit(structuredClone(identity), Object.freeze({ kind, fn, args, shard }));
     if (admitted !== true || expired(identity)) throw new Error("Range call denied");
+    // Only the Worker has a client request. Ask once per logical attempt,
+    // before a route can refresh or a retained result can be returned.
+    if (source && admit) {
+      if (!await admit(identity, shard, "http", source))
+        throw new EmberError("shard_refused", `The app refused ${shard}`);
+      if (expired(identity)) throw new Error("Range call denied");
+    }
     return run(identity, shard);
   }
 
@@ -136,7 +157,7 @@ function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: Ran
         query: { ...reads.snapshot(), ownerCalls: queryOwners },
         mutation: { ...writes.snapshot(), ownerCalls: mutationOwners },
       }),
-      async query(input: WorkerQuery, credential: string, context: Context = {}) {
+      async query(input: WorkerQuery, credential: string, context: Context | HttpContext = {}) {
         const call = { ...input };
         return authorize("worker", credential, "query", call, context, (who, shard) =>
           queries.get(call.fn)!.dispatch(reads, Object.assign(call, { shard }), who, async (name, route, request) => {
@@ -148,7 +169,7 @@ function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: Ran
             return { ok: true as const, value: reply.value };
           }));
       },
-      async mutation(input: Write, credential: string, context: Context = {}) {
+      async mutation(input: Write, credential: string, context: Context | HttpContext = {}) {
         const call = { ...input };
         return authorize("worker", credential, "mutation", call, context, who =>
           mutations.get(call.fn)!.dispatch(writes, call, who, (name, route, request) => {

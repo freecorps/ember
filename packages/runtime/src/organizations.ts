@@ -2,9 +2,9 @@
 // callers who are anonymous and name one (a shop's page). The Auth object is asked once for each organization and Cloudflare location a
 // day, not once a request (PLAN D16): a yes is kept in this isolate and in the location's cache. A no is not kept: the organization may
 // be made the next moment, and whoever makes it goes on to its shard at once.
-import { EmberError, type ShardAdmission } from "@freecorps/ember-server";
+import { addressKey, admitsShard, EmberError, type AdmitShard, type Identity, type ShardAdmission } from "@freecorps/ember-server";
 import { AUTH_ADMIN_DEADLINE_MS, authAdminHost } from "./auth-admin.ts";
-import type { EmberAuthHook, EmberEnv } from "./config.ts";
+import { appEnv, type EmberAuthHook, type EmberEnv } from "./config.ts";
 
 /** How many an isolate remembers. */
 export const ORGANIZATIONS_KEPT = 10_000;
@@ -22,6 +22,16 @@ interface Asker {
   env: EmberEnv;
   origin: string;
   ctx: ExecutionContext;
+}
+
+/** Cloudflare supplies the address. Capture it before any asynchronous verification. */
+export const addressOf = (request: Request): string | null => request.headers.get("cf-connecting-ip");
+
+export function shardAdmission(admit: AdmitShard, hook: EmberAuthHook["commands"]) {
+  const organizationsOf = organizations(hook);
+  return (identity: Identity | null, shard: string, via: ShardAdmission["via"], by: Asker & { ip: string | null }) =>
+    admitsShard(admit, identity, { shard, via, env: appEnv(by.env) as ShardAdmission["env"],
+      ip: by.ip, ipKey: addressKey(by.ip), organizationExists: organizationsOf(by) });
 }
 
 export function organizations(hook: EmberAuthHook["commands"]): (by: Asker) => ShardAdmission["organizationExists"] {

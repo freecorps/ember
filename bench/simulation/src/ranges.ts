@@ -15,6 +15,7 @@ export type Invocation = { shard: string; generation: number; fn: string; args: 
 type Reply<T = string> = { ok: true; value: T } | { ok: false; code: "WrongRange" };
 type Send = (name: string, route: RangeRoute, input: string) => Promise<Reply>;
 
+type HttpCall = { request: Request; env: object; ctx: { waitUntil(): void } };
 type Query = Pick<Invocation, "shard" | "generation" | "fn" | "time" | "args">;
 type QueryRequest = Query & { identity: string };
 type Actor = { subject: string; issuer?: string; claims: { rev: number } };
@@ -43,14 +44,14 @@ export interface RangeRuntime extends JournalRuntime {
   rpc(pin: CreationJournal | readonly CreationJournal[], auth: {
     verifier: { verify(credential: string, opts?: { sensitive?: boolean }): Promise<{ subject: string; exp: number } | null> };
     admit(): Promise<boolean>;
-  }, now: () => number, changed?: boolean): {
+  }, now: () => number, changed?: boolean, admitShard?: import("@freecorps/ember-server").AdmitShard): {
     preflight(state: ReturnType<typeof localObject>, namespace: typeof rangeNamespace,
       target: string | { shard: string; generation: number; owner: number }): void;
     object(db: SqlDriver, name: string): Peer;
     worker(peer: (name: string) => Peer): {
       metrics(): Record<"query" | "mutation", RouteCounts & { ownerCalls: number }>;
-      query(input: Omit<Query, "shard"> & { shard?: string }, credential: string): Promise<Reply>;
-      mutation(input: Omit<Invocation, "identity">, credential: string): Promise<Reply<string | null>>;
+      query(input: Omit<Query, "shard"> & { shard?: string }, credential: string, http?: HttpCall): Promise<Reply>;
+      mutation(input: Omit<Invocation, "identity">, credential: string, http?: HttpCall): Promise<Reply<string | null>>;
     };
   };
   rangeBoot(install: () => readonly ReturnType<RangeRuntime["fixedRpc"]>[]): (
