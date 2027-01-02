@@ -1,6 +1,6 @@
 // #225. Refine the first-creation model's catalog step. One logical name, fixed
 // layout and schema. The permit issuer and legacy probe are assumptions, not RPCs.
-import { advanceCreation, bucketOf, canEnableCatalog, catalogClaim, type CreationJournal } from "@freecorps/ember-server";
+import { advanceCreation, bucketOf, canEnableCatalog, catalogClaim, catalogIdentity, ordinaryCatalogWrite, readCatalogRecords, type CreationJournal } from "@freecorps/ember-server";
 import { expect, it, vi } from "vitest";
 
 type Start = "fresh" | "registered" | "legacy" | "unknown" | "old-writers" | "uncertified";
@@ -262,7 +262,7 @@ const occupied = (writer: Writer): Name => ({ registration: "present", claim: wr
 // import. Their mutable report fields and counters are outside this model.
 function decide(name: Name, writer: Writer, damage?: Damage, split = catalogClaim) {
   let { registration, claim, reservation } = name;
-  // Corrupt the physical observation before projecting it. The server only
+  // Corrupt the physical observation before projecting it. catalogClaim only
   // sees the logical pair and cannot recover the registration's presence or
   // malformed flag from that pair.
   if (damage === "infer-row") registration = claim === "absent" ? "absent" : "present";
@@ -272,17 +272,18 @@ function decide(name: Name, writer: Writer, damage?: Damage, split = catalogClai
   if (damage === "infer-reservation") reservation = claim;
   if (damage === "repair-ordinary" && writer === "ordinary" && registration === "present" &&
       claim === "ordinary" && reservation === "absent") return "replay";
-  if (registration === "malformed" || (registration === "absent") !== (claim === "absent")) return null;
-  if (claim === "invalid" || reservation === "invalid") return null;
-  if (writer === "ordinary") {
-    if (claim === "absent" && reservation === "absent") return "insert";
-    return claim === "ordinary" && reservation === "ordinary" ? "replay" : null;
-  }
-  const read = (cell: Exclude<Cell, "invalid">) => cell !== "old" ? record(cell) :
-    damage === "current-schema" ? key(1) : { ...key(1), schema: "d".repeat(64) };
+  const blob = (cell: Cell) => {
+    if (cell === "absent") return null;
+    if (cell === "invalid") return new Uint8Array([1]).buffer;
+    if (cell === "ordinary") return catalogIdentity(cell);
+    if (cell === "old") return catalogIdentity(damage === "current-schema" ? key(1) : { ...key(1), schema: "d".repeat(64) });
+    return catalogIdentity(key(cell));
+  };
+  const pair = readCatalogRecords(key(1).shard, registration, blob(claim), blob(reservation));
+  if (!pair) return null;
+  if (writer === "ordinary") return ordinaryCatalogWrite(pair);
   return split({ ...key(writer), phase: "claim", copy: null }, {
-    local: scope, permit: scope, probe: { ...key(writer), scope, pristine: true },
-    registration: read(claim), reservation: read(reservation),
+    local: scope, permit: scope, probe: { ...key(writer), scope, pristine: true }, ...pair,
   });
 }
 
@@ -305,15 +306,15 @@ function checkImages(damage?: Damage) {
       if (got === "insert") inserts++;
       if (got === "replay") replays++;
     }
-  return { checked, inserts, replays, serverCalls: split.mock.calls.length };
+  return { checked, inserts, replays, logicalCalls: split.mock.calls.length };
 }
 
 it("refines three physical records into one logical winner", () => {
-  expect(checkImages()).toEqual({ checked: 324, inserts: 3, replays: 3, serverCalls: 50 });
+  expect(checkImages()).toEqual({ checked: 324, inserts: 3, replays: 3, logicalCalls: 50 });
 });
 
 it.each([["absent", "infer-row"], ["malformed", "ignore-malformed"]] as const)(
-  "the physical model must reject a %s registration before the server sees a matching pair", (registration, fault) => {
+  "the server projection rejects a %s registration before the logical rule sees a matching pair", (registration, fault) => {
     const name = { ...occupied(1), registration };
     const split = vi.fn(catalogClaim);
     expect(decide(name, 1, undefined, split)).toBeNull();

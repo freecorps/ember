@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { bucketOf } from "../src/directory.ts";
-import { canEnableCatalog, type CatalogScope, catalogClaim, type ClaimEvidence, advanceOwner, advanceCreation, creationJournal, type CreationAck, type CreationJournal } from "../src/range-creation.ts";
+import { catalogIdentity, readCatalogRecords, ordinaryCatalogWrite, canEnableCatalog, type CatalogScope, catalogClaim, type ClaimEvidence, advanceOwner, advanceCreation, creationJournal, type CreationAck, type CreationJournal } from "../src/range-creation.ts";
 
 const key = { plan: "single-v1", shard: "org:a", schema: "a".repeat(64), id: "00000000-0000-4000-8000-000000000001" } as const;
 const copy = "00000000-0000-4000-8000-000000000002";
@@ -104,5 +104,50 @@ it("even matching evidence cannot authorize a malformed scope or misrouted claim
       { bucket: (local.bucket + 1) % 32 }, { kind: "o" }, { schema: "b".repeat(64) }]) {
     const scope = { ...local, ...patch };
     expect(catalogClaim(claim, { ...evidence, local: scope, permit: scope, probe: { ...probe, scope } } as ClaimEvidence)).toBeNull();
+  }
+});
+
+const example = { ...key, id: "01234567-89ab-4cde-bf01-23456789abcd", schema: "0123456789abcdef".repeat(4) };
+const encoded = "010123456789ab4cdebf0123456789abcd" + "0123456789abcdef".repeat(4);
+const bytesOf = (s: string) => Uint8Array.from(Buffer.from(s, "hex")).buffer;
+
+it("stores the initial identity in fixed byte order, separate from the primary key", () => {
+  expect(Buffer.from(catalogIdentity(example)).toString("hex")).toBe(encoded);
+  expect(Buffer.from(catalogIdentity("ordinary")).toString("hex")).toBe("00");
+  const shard = "org:a:b\0c";
+  const pair = readCatalogRecords(shard, "present", bytesOf(encoded), bytesOf(encoded));
+  expect(pair).toEqual({ registration: { ...example, shard }, reservation: { ...example, shard } });
+  expect(ordinaryCatalogWrite(pair!)).toBeNull();
+  for (const shard of ["org:\ud800", "org:", ":key", "no-kind", "global:main", "auth:one"]) {
+    expect(readCatalogRecords(shard, "present", bytesOf(encoded), bytesOf(encoded))).toBeNull();
+    expect(() => catalogIdentity({ ...example, shard })).toThrow(/Invalid range catalog name/);
+  }
+  for (const bad of [{ id: "bad" }, { id: example.id.toUpperCase() }, { schema: "g".repeat(64) }, { schema: "a" }])
+    expect(() => catalogIdentity({ ...example, ...bad })).toThrow(/Invalid range creation identity/);
+});
+
+it("refuses malformed storage in either copy without treating it as an absent row", () => {
+  const good = bytesOf(encoded);
+  for (const bad of [bytesOf(""), bytesOf("01"), bytesOf("0000"), bytesOf("00" + encoded.slice(2)),
+    bytesOf("02" + encoded.slice(2)), bytesOf(encoded.slice(2)), bytesOf(encoded.slice(0, -2)), bytesOf(encoded + "ff"),
+    bytesOf(encoded.replace("4cde", "3cde")), bytesOf(encoded.replace("bf01", "cf01")), undefined, "00", 0]) {
+    expect(readCatalogRecords(key.shard, "present", bad as ArrayBuffer, good)).toBeNull();
+    expect(readCatalogRecords(key.shard, "present", good, bad as ArrayBuffer)).toBeNull();
+  }
+  expect(readCatalogRecords(key.shard, "absent", null, null)).toEqual({ registration: null, reservation: null });
+  expect(readCatalogRecords(key.shard, "present", null, null)).toBeNull();
+  expect(readCatalogRecords(key.shard, "absent", good, good)).toBeNull();
+  expect(readCatalogRecords(key.shard, "malformed", good, good)).toBeNull();
+});
+
+it("requires two explicit ordinary markers and never fills a missing record on replay", () => {
+  const ordinary = bytesOf("00"), split = bytesOf(encoded);
+  for (const a of [null, ordinary, split]) for (const b of [null, ordinary, split]) {
+    const pair = readCatalogRecords(key.shard, a ? "present" : "absent", a, b)!;
+    expect(ordinaryCatalogWrite(pair)).toBe(!a && !b ? "insert" : a === ordinary && b === ordinary ? "replay" : null);
+    expect(catalogClaim({ ...claim, id: example.id, schema: example.schema }, {
+      local: { ...local, schema: example.schema }, permit: { ...local, schema: example.schema },
+      probe: { ...example, scope: { ...local, schema: example.schema }, pristine: true }, ...pair,
+    })).toBe(!a && !b ? "insert" : a === split && b === split ? "replay" : null);
   }
 });

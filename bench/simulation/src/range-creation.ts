@@ -14,6 +14,9 @@ export interface JournalRuntime {
   enableCatalog(bucket: Bucket, deployment: Deployment, target: CatalogScope): boolean;
   catalogPermit(bucket: Bucket, deployment: Deployment): CatalogScope | null;
   ownerSchema: OwnerSchema;
+  catalogIdentity: typeof import("@freecorps/ember-server").catalogIdentity;
+  readCatalogRecords: typeof import("@freecorps/ember-server").readCatalogRecords;
+  ordinaryCatalogWrite: typeof import("@freecorps/ember-server").ordinaryCatalogWrite;
   catalogClaim: typeof import("@freecorps/ember-server").catalogClaim;
   probeLegacyShard(db: SqlDriver, name: string, scope: CatalogScope, request: CreationJournal): LegacyProbe | null;
   initialOwnerTurn(db: SqlDriver, name: string, schema: OwnerSchema, request: CreationJournal, fresh: () => string): CreationAck;
@@ -75,7 +78,28 @@ export function checkCreation(world: World, rt: RangeRuntime) {
         if (rt.catalogClaim(request, evidence) !== "insert") throw new Error("first claim refused");
         return evidence;
       });
-      const pair = { ...empty, registration: key, reservation: key };
+      // Exercise BLOB binding and readback independently of the future catalog
+      // writer. The second copy comes from the host's own byte specification.
+      const expected = "01" + key.id.replaceAll("-", "") + key.schema;
+      const encoded = rt.catalogIdentity(key);
+      if (Buffer.from(encoded).toString("hex") !== expected) throw new Error("wrong catalog identity bytes");
+      catalog.exec("CREATE TABLE fixture (a BLOB NOT NULL, b BLOB NOT NULL) STRICT");
+      catalog.exec("INSERT INTO fixture VALUES (?, ?)", encoded, Buffer.from(expected, "hex"));
+      catalog.flush();
+      const { a, b } = catalog.exec("SELECT a, b FROM fixture").one();
+      if (!(a instanceof ArrayBuffer) || !(b instanceof ArrayBuffer)) throw new Error("missing catalog blobs");
+      const stored = rt.readCatalogRecords(key.shard, "present", a, b);
+      if (!stored || rt.ordinaryCatalogWrite(stored) !== null) throw new Error("ordinary write over split name");
+      if (rt.readCatalogRecords(key.shard, "absent", a, b) !== null) throw new Error("inferred missing registration");
+      if (rt.readCatalogRecords(key.shard, "malformed", a, b) !== null) throw new Error("accepted malformed registration");
+      const marker = rt.catalogIdentity("ordinary");
+      const ordinary = rt.readCatalogRecords(key.shard, "present", marker, marker);
+      const partial = rt.readCatalogRecords(key.shard, "present", marker, null);
+      if (Buffer.from(marker).toString("hex") !== "00" || !ordinary || rt.ordinaryCatalogWrite(ordinary) !== "replay" ||
+          (partial && rt.ordinaryCatalogWrite(partial) !== null)) throw new Error("wrong ordinary reservation");
+      if (catalog.dirty) throw new Error("catalog read wrote to storage");
+      world.count("range catalog identity");
+      const pair = { ...empty, ...stored };
       if (rt.catalogClaim(request, pair) !== "replay") throw new Error("lost claim reply not replayable");
       if (rt.catalogClaim(request, { ...empty, local: { ...local, storage: uuid(11) } }) !== null)
         throw new Error("grant after bucket reset");
