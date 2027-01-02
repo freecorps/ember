@@ -173,6 +173,7 @@ or unconfirmed result fails the run.
 | `range-fixed-header` | Read through an unrelated directory stamp (seed 0) |
 | `range-fixed-directory` | Accept a different owner on an unrelated interval (seed 0) |
 | `range-fixed-read` | Skip the durable installation check on a warm query (seed 0) |
+| `range-fixed-omission` | Omit the second tenant from the private deployment inventory (seed 0) |
 | `range-fixed-duplicate-read` | Repeat an owner query without charging the Worker counter (seed 0) |
 | `range-fixed-generation` | Force generation one on fresh HTTP calls to every fixed tenant (seed 0) |
 | `range-fixed-cuts` | Omit owner numbers from the fixed map stamp (seed 0) |
@@ -687,7 +688,10 @@ query, patch and replay against the stored value and count the loads,
 deliveries and direct hits.
 
 On every 16th seed, install that map and a second tenant at generation
-seven in a shared Worker. Read the same document id through HTTP on
+seven in a shared Worker. Derive the expected directory and owner names
+from both input maps, including the owners that receive no traffic.
+Compare the full ordered list with the transport's installation targets.
+Boot the selected peers from that transport. Read the same document id through HTTP on
 both cold maps concurrently. Use the first tenant's committed mutation
 key on the second, then replay both keys. Compare responses with both
 SQLite rows and require clean disks after replay. Count peer deliveries

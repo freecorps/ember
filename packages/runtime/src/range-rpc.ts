@@ -107,7 +107,8 @@ function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: Ran
     return identity.exp !== undefined && (!Number.isFinite(identity.exp) || identity.exp * 1000 <= now());
   }
 
-  async function authorize<T>(side: "worker" | "owner", credential: string, kind: Access["kind"], input: Attempt<WorkerQuery>,
+  type Binding = ReturnType<typeof publications.single>;
+  async function authorize<T>(side: "worker" | Binding, credential: string, kind: Access["kind"], input: Attempt<WorkerQuery>,
     context: Context | HttpContext, run: (identity: Identity, shard: string, generation: number) => T, report?: PlatformCall) {
     const { fn, args, shard: named } = input;
     // Only a new read can select a tenant. A retry must keep its original
@@ -117,7 +118,11 @@ function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: Ran
     if (generation === fresh && !http) throw new Error("Unexpected fresh range call");
     if (named === undefined) {
       if (side !== "worker" || kind !== "query") throw new Error("Missing range call shard");
-    } else if (!http && generation !== fresh) publications.get(named, generation);
+    } else if (!http && generation !== fresh) {
+      // The registry is shared, but a receiving object serves exactly one tenant.
+      const binding = publications.get(named, generation);
+      if (side !== "worker" && binding !== side) throw new Error("Wrong range receiver");
+    }
     const access = (kind === "query" ? queries : mutations).get(fn)?.access;
     if (!access || typeof credential !== "string" || !credential || CREDENTIAL_CONTROL.test(credential) || typeof args !== "string")
       throw new Error("Unsupported range call");
@@ -254,90 +259,102 @@ function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: Ran
     };
   }
 
-  // The receiving object supplies its actual name and boot-checked driver.
-  function object(db: DoSqlDriver, name: string | undefined, waitUntil?: Context["waitUntil"]): RangePeer {
-    const binding = publications.single();
-    const context = waitUntil ? { waitUntil } : {};
+  // Capture a single binding for every physical role. Share the compiled
+  // dispatchers across tenants, but never share their inspection digests.
+  function installation(select: () => Binding) {
+    // The receiving object supplies its actual name and boot-checked driver.
+    function object(db: DoSqlDriver, name: string | undefined, waitUntil?: Context["waitUntil"]): RangePeer {
+      const binding = select();
+      const context = waitUntil ? { waitUntil } : {};
+      return {
+        async publishedMap(version) {
+          if (version.codeVersion !== codeVersion || version.publication !== binding.stamp)
+            throw new Error("Wrong range directory deployment");
+          return binding instanceof FixedRanges ? binding.read(db, name) : readPublishedRange(db, name, binding.pin);
+        },
+        async publishedCall(delivery) {
+          const call = structuredClone(delivery);
+          if (call.codeVersion !== codeVersion) throw new Error("Wrong range owner deployment");
+          try {
+            if (call.kind === "query")
+              return await authorize(binding, call.credential, call.kind, call.request, context, who =>
+                rangeReply(() => queries.get(call.request.fn)!.receive(db, name, call.route, call.request, who), "QueryError", call.request.fn));
+            if (call.kind !== "mutation") throw new Error("Unsupported range call");
+            return await authorize(binding, call.credential, call.kind, call.request.op, context, who =>
+              rangeReply(() => mutations.get(call.request.op.fn)!.receive(db, name, call.route, call.request, who), "MutationError", call.request.op.fn));
+          } catch (e) {
+            // workerd discards exception subclasses over RPC. Only transport
+            // refusals have this type, never a hook or handler's EmberError.
+            if (e instanceof RangeDenied) return { ok: false, code: e.code };
+            throw e;
+          }
+        },
+      };
+    }
+
+    // Only the diagnostic pays for the exact snapshot. The code version identifies
+    // the build (including hooks). The allowlists can vary within the same build.
+    let candidate: string | undefined;
+    function inspection(id: string) {
+      if (!candidate) {
+        const binding = select();
+        const snapshot = binding instanceof FixedRanges ? binding.snapshot() : null;
+        candidate = sha256Hex(JSON.stringify(["inspection-v1", codeVersion, plan.placement,
+          [...queries.keys()].sort(), [...mutations.keys()].sort(), binding.stamp, snapshot]));
+      }
+      return JSON.stringify([id, candidate]);
+    }
+
+    function preflight(state: DurableObjectState, namespace: Pick<RangeNamespace, "idFromName">, target: RangeTarget): void {
+      const binding = select();
+      const { db, name } = openLocal(state, namespace, target);
+      if (binding instanceof FixedRanges) return binding.preflight(db, name, target);
+      const { pin } = binding;
+      if (typeof target === "string") readPublishedRange(db, name, pin);
+      else preflightRangeOwner(db, name, pin, plan, now());
+    }
+
     return {
-      async publishedMap(version) {
-        if (version.codeVersion !== codeVersion || version.publication !== binding.stamp)
-          throw new Error("Wrong range directory deployment");
-        return binding instanceof FixedRanges ? binding.read(db, name) : readPublishedRange(db, name, binding.pin);
-      },
-      async publishedCall(delivery) {
-        const call = structuredClone(delivery);
-        if (call.codeVersion !== codeVersion) throw new Error("Wrong range owner deployment");
-        try {
-          if (call.kind === "query")
-            return await authorize("owner", call.credential, call.kind, call.request, context, who =>
-              rangeReply(() => queries.get(call.request.fn)!.receive(db, name, call.route, call.request, who), "QueryError", call.request.fn));
-          if (call.kind !== "mutation") throw new Error("Unsupported range call");
-          return await authorize("owner", call.credential, call.kind, call.request.op, context, who =>
-            rangeReply(() => mutations.get(call.request.op.fn)!.receive(db, name, call.route, call.request, who), "MutationError", call.request.op.fn));
-        } catch (e) {
-          // workerd discards exception subclasses over RPC. Only transport
-          // refusals have this type, never a hook or handler's EmberError.
-          if (e instanceof RangeDenied) return { ok: false, code: e.code };
-          throw e;
+      object, inspection, preflight,
+      *targets(): IterableIterator<RangeTarget> {
+        const binding = select();
+        if (binding instanceof FixedRanges) yield* binding.targets();
+        else {
+          const { shard } = binding.pin;
+          yield shard;
+          yield { shard, generation: 1, owner: 1 };
         }
+      },
+      // The deployment chooses this object's role, never a caller. Check
+      // for a partial write before the first transaction can hide it.
+      boot(state: DurableObjectState, namespace: Pick<RangeNamespace, "idFromName">, target: RangeTarget): RangePeer & RangeInspector {
+        const directory = typeof target === "string";
+        const binding = publications.get(directory ? target : target.shard, directory ? generationOf(target) : target.generation);
+        if (binding !== select()) throw new Error("Wrong range receiver");
+        if (!directory && !(binding instanceof FixedRanges ? binding.hasOwner(target.owner) : target.owner === 1))
+          throw new Error("Unknown range owner");
+        const { name, db } = openLocal(state, namespace, target);
+        const peer = object(db, name, p => state.waitUntil(p));
+        return {
+          async inspectRange() {
+            preflight(state, namespace, target);
+            return inspection(state.id.toString());
+          },
+          publishedMap: directory ? peer.publishedMap : async () => { throw new Error("Expected range directory"); },
+          publishedCall: directory ? async () => { throw new Error("Expected range owner"); } : peer.publishedCall,
+        };
       },
     };
   }
 
-  // Only the diagnostic pays for the exact snapshot. The code version identifies
-  // the build (including hooks). The allowlists can vary within the same build.
-  let candidate: string | undefined;
-  function inspection(id: string) {
-    if (!candidate) {
-      const binding = publications.single();
-      const snapshot = binding instanceof FixedRanges ? binding.snapshot() : null;
-      candidate = sha256Hex(JSON.stringify(["inspection-v1", codeVersion, plan.placement,
-        [...queries.keys()].sort(), [...mutations.keys()].sort(), binding.stamp, snapshot]));
-    }
-    return JSON.stringify([id, candidate]);
-  }
-
-  function preflight(state: DurableObjectState, namespace: Pick<RangeNamespace, "idFromName">, target: RangeTarget): void {
-    const binding = publications.single();
-    const { db, name } = openLocal(state, namespace, target);
-    if (binding instanceof FixedRanges) return binding.preflight(db, name, target);
-    const { pin } = binding;
-    if (typeof target === "string") readPublishedRange(db, name, pin);
-    else preflightRangeOwner(db, name, pin, plan, now());
-  }
-
   return {
-    worker, object, inspection, preflight,
-    *targets(): IterableIterator<RangeTarget> {
-      const binding = publications.single();
-      if (binding instanceof FixedRanges) yield* binding.targets();
-      else {
-        const { shard } = binding.pin;
-        yield shard;
-        yield { shard, generation: 1, owner: 1 };
-      }
+    worker,
+    ...installation(() => publications.single()),
+    installations() {
+      return [...publications.bindings()].map(binding => installation(() => binding));
     },
     boundWorker(env: EmberEnv, namespace: RangeNamespace) {
       return worker((name, target) => rangeStub(env, plan.config.schema.manifest, namespace, target, name));
-    },
-
-    // The deployment chooses this object's role, never a caller. Check
-    // for a partial write before the first transaction can hide it.
-    boot(state: DurableObjectState, namespace: Pick<RangeNamespace, "idFromName">, target: RangeTarget): RangePeer & RangeInspector {
-      const directory = typeof target === "string";
-      const binding = publications.get(directory ? target : target.shard, directory ? generationOf(target) : target.generation);
-      if (!directory && !(binding instanceof FixedRanges ? binding.hasOwner(target.owner) : target.owner === 1))
-        throw new Error("Unknown range owner");
-      const { name, db } = openLocal(state, namespace, target);
-      const peer = object(db, name, p => state.waitUntil(p));
-      return {
-        async inspectRange() {
-          preflight(state, namespace, target);
-          return inspection(state.id.toString());
-        },
-        publishedMap: directory ? peer.publishedMap : async () => { throw new Error("Expected range directory"); },
-        publishedCall: directory ? async () => { throw new Error("Expected range owner"); } : peer.publishedCall,
-      };
     },
   };
 }

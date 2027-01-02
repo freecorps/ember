@@ -8,7 +8,7 @@ routingControls([
   ["range-forward-foreign", 0], ["range-accept-foreign", 0],
   ["range-fixed-header", 0], ["range-fixed-directory", 0], ["range-fixed-read", 0],
   ["range-fixed-disk", 0], ["range-fixed-owner", 0], ["range-fixed-cuts", 0], ["range-fixed-generation", 0],
-  ["range-fixed-duplicate-read", 0],
+  ["range-fixed-duplicate-read", 0], ["range-fixed-omission", 0],
   ["range-inspection-owner", 0], ["range-inspection-epoch", 0],
   ["range-fixed-preflight-directory", 0], ["range-fixed-preflight-owner", 0],
   ["range-boot-name", 0], ["range-boot-guard", 0],

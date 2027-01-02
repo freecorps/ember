@@ -48,6 +48,8 @@ export class RangePublications {
     return binding;
   }
 
+  bindings() { return this.#bindings.values(); }
+
   single() {
     if (this.#bindings.size !== 1) throw new Error("Expected one range publication per object");
     return this.#bindings.values().next().value!;

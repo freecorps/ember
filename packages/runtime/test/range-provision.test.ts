@@ -998,6 +998,9 @@ it("checks every configured tenant and rejects mixed publications, code and meth
   const a = await publish("org:inspect-a"), b = await publish("org:inspect-b");
   if (b.phase !== "published") throw new Error("Missing publication");
   const first = multiRpc(a), last = multiRpc(b);
+  const installed = multiRpc([a, b]);
+  const inspect = () => inspectRangeDeployment(installed.installations(), env.RANGE_BOX);
+  expect(await inspect()).toBe(4);
   const all = (candidate: typeof last) => inspectRangeDeployment([first, candidate], env.RANGE_BOX);
   expect(await all(last)).toBe(4);
   const auth = { verifier: { verify: unused }, admit: unused };
@@ -1018,6 +1021,7 @@ it("checks every configured tenant and rejects mixed publications, code and meth
     state.storage.sql.exec("DROP INDEX _ember_range_token_notes");
   });
   await expect(all(last)).rejects.toThrow("Missing or incompatible range storage for notes");
+  await expect(inspect()).rejects.toThrow("Missing or incompatible range storage for notes");
 });
 
 it("preflights the exact publication on each physical role without writing", async () => {
@@ -1102,12 +1106,14 @@ it("binds the installed role to the namespace and uses logical hints for directo
 it("indexes complete installations by namespace and physical id before serving any role", async () => {
   const a = await publish("org:left"), b = await publish("org:right");
   if (a.phase !== "published" || b.phase !== "published") throw new Error("Missing publication");
-  const deployments = [multiRpc(a), multiRpc(b)];
+  const deployments = multiRpc([a, b]).installations();
   let installs = 0;
   const boot = rangeBoot(() => { installs++; return deployments; });
   const first = rangeDirectoryName(a.shard);
   await turn(first, async state => {
     expect(() => rangeBoot(() => [])(state, env.RANGE_BOX)).toThrow("Empty range deployment");
+    // The target is in the registry and matches the physical id, but belongs to the first installation.
+    expect(() => deployments[1]!.boot(state, env.RANGE_BOX, a.shard)).toThrow("Wrong range receiver");
     expect(() => rangeBoot(() => [multiRpc([a, b])])(state, env.RANGE_BOX)).toThrow("one range publication");
     const conflict = rangeBoot(() => [...deployments, multiRpc({ ...b, copy: crypto.randomUUID() })]);
     // A failure at the end must not leave the first role in a partial index.

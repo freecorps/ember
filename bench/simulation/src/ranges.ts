@@ -45,14 +45,22 @@ interface Peer {
     | { ok: false; code: "QueryError" | "MutationError"; error: import("@freecorps/ember-server").WireError }>;
 }
 
+type Target = string | { shard: string; generation: number; owner: number };
+type Installation = {
+  targets(): Iterable<Target>;
+  boot(state: ReturnType<typeof localObject>, namespace: typeof rangeNamespace, target: Target): Peer & { inspectRange(): Promise<string> };
+  inspection(id: string): string;
+};
+
 // Only the bundle sees Worker types (entry-runtime.ts).
 export interface RangeRuntime extends JournalRuntime {
   rpc(pin: CreationJournal | readonly CreationJournal[], auth: {
     verifier: { verify(credential: string, opts?: { sensitive?: boolean }): Promise<{ subject: string; exp: number } | null> };
     admit(): Promise<boolean>;
-  }, now: () => number, changed?: boolean, admitShard?: import("@freecorps/ember-server").AdmitShard): {
+  }, now: () => number, changed?: boolean, admitShard?: import("@freecorps/ember-server").AdmitShard): Installation & {
+    installations(): Installation[];
     preflight(state: ReturnType<typeof localObject>, namespace: typeof rangeNamespace,
-      target: string | { shard: string; generation: number; owner: number }): void;
+      target: Target): void;
     object(db: SqlDriver, name: string): Peer;
     worker(peer: (name: string) => Peer): {
       metrics(): Record<"query" | "mutation", RouteCounts & { ownerCalls: number }>;
@@ -61,10 +69,10 @@ export interface RangeRuntime extends JournalRuntime {
       mutation(input: Omit<Invocation, "identity">, credential: string, http?: HttpCall): Promise<Reply<string | null>>;
     };
   };
-  rangeBoot(install: () => readonly ReturnType<RangeRuntime["fixedRpc"]>[]): (
+  rangeBoot(install: () => readonly Installation[]): (
     state: ReturnType<typeof localObject>, namespace: typeof rangeNamespace,
   ) => Peer & { inspectRange(): Promise<string> };
-  inspectRangeDeployment(installations: readonly ReturnType<RangeRuntime["fixedRpc"]>[],
+  inspectRangeDeployment(installations: readonly Installation[],
     namespace: typeof rangeNamespace & { get(id: ReturnType<typeof rangeNamespace.idFromName>): { inspectRange(): Promise<string> } }): Promise<number>;
   groupRpc: RangeRuntime["fixedRpc"];
   groupEngine: typeof import("./range-storage.ts").groupEngine;
@@ -1024,8 +1032,16 @@ async function checkFixedTenants(world: World, rt: RangeRuntime, map: RangeMap, 
       entries: map.entries.map(e => ({ ...e, owner: e.owner + 100 })) };
     const { identity, args, ...write } = op;
     const { id } = JSON.parse(args);
-    const a = rt.fixedRpc(map, clock), b = rt.fixedRpc(other, clock);
-    const boot = rt.rangeBoot(() => [a, b]);
+    const b = rt.fixedRpc(other, clock);
+    const transport = rt.fixedRpc([map, other], clock);
+    const roles = transport.installations();
+    const expected = [map, other].flatMap(m => [rt.rangeDirectoryName(m.shard),
+      ...m.entries.map(e => rt.rangeOwnerName({ ...m, owner: e.owner }))]);
+    const actual = roles.flatMap(role => [...role.targets()].map(target =>
+      typeof target === "string" ? rt.rangeDirectoryName(target) : rt.rangeOwnerName(target)));
+    if (roles.length !== 2 || JSON.stringify(actual) !== JSON.stringify(expected))
+      throw new Error("incomplete fixed tenant inventory");
+    const boot = rt.rangeBoot(transport.installations);
     const name = rt.rangeOwnerName({ ...map, owner: selected.owner });
     const entry = other.entries.find(e => e.lo === selected.lo)!;
     const owner = rt.rangeOwnerName({ ...other, owner: entry.owner });
@@ -1043,7 +1059,7 @@ async function checkFixedTenants(world: World, rt: RangeRuntime, map: RangeMap, 
       [name, first], [owner, second]]);
     // Count actual peer methods even when a stub is reused or Worker metrics miss a send.
     const traffic = new Map<string, string[]>();
-    const client = rt.fixedRpc([map, other], clock).worker(target => {
+    const client = transport.worker(target => {
       const disk = stores.get(target);
       if (!disk) throw new Error("unexpected fixed tenant target");
       const peer = boot(localObject(target, disk), rangeNamespace);

@@ -420,7 +420,7 @@ SQLite rows and handler counts. Run `bun run test:browser` in
 
 Install a fixed list of trusted first-owner publications in the private
 Worker. Reject an empty list, duplicate logical names, invalid names and
-unpublished or incompatible journals. Each object installs exactly one
+unpublished or incompatible journals. Each object serves exactly one
 publication. Both sides reject a request outside the installed scope.
 The directory and the owner still check their own durable records.
 
@@ -447,7 +447,7 @@ The [fixed-map transport](../../packages/runtime/src/range-rpc.ts) can
 also serve a list of tenants. Use one placement plan and one point mode
 (roots or groups) across the list. Each tenant has its own generation,
 cuts, owners and stamp. Reject duplicate logical names even across
-generations. An object, inspection or stamp lookup requires exactly one
+generations. Each object, inspection digest or stamp lookup requires exactly one
 tenant. The full installed maps are trusted configuration outside the
 cache budget. This fixture cannot load a fleet inventory on demand.
 
@@ -1235,8 +1235,22 @@ upgrades.
 #### Inspecting a private deployment
 
 The [deployment check](../../packages/runtime/src/range-object.ts) takes a
-trusted list of single-tenant installations and the private namespace. It
-builds the same role index as the object constructors. Reject an empty list
+trusted list of single-tenant installations and the private namespace.
+For a shared Worker, pass the transport's `installations` function to
+`rangeBoot` and its `installations()` result to `inspectRangeDeployment`.
+Both use the same configured publications or fixed maps as the Worker.
+This avoids maintaining another tenant list. Each call returns a new
+list in configuration order. The roles share compiled handlers and
+placement rules. Each tenant has its own inspection digest.
+
+On boot, require the target to resolve to the role's original binding.
+On delivery, resolve the request's logical name and generation again.
+Reject a different binding before the owner verifier or admission hook
+runs, even if the other tenant exists in the shared registry. This
+refusal cannot trigger a map refresh. Physical routing and durable
+admission still apply to calls within that binding.
+
+The check builds the same role index as the object constructors. Reject an empty list
 or duplicate physical id before contacting any object. Walk the index in
 order, with one outstanding call at a time and no route cache. Each
 `inspectRange()` takes no arguments. The receiver repeats the local check
