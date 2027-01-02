@@ -159,14 +159,14 @@ export function prepareRootStorage(driver: SqlDriver, schema: CreateEngineOption
  * repairs or cached results from another binding. A query cannot allocate ids. */
 export function queryRootStorage(options: Pick<CreateEngineOptions, "schema" | "driver" | "functions" | "limits">,
   { shard, lo, hi }: Pick<RangeRoute, "shard" | "lo" | "hi">, time: number,
-  name: string, args: unknown, identity: Identity | null, plan?: "single-v1") {
-  if (plan && (lo !== 0 || hi !== 65536)) throw new Error("Initial range must cover all tokens");
+  name: string, args: unknown, identity: Identity | null, plan?: "single-v1" | "fixed-groups") {
+  if (plan === "single-v1" && (lo !== 0 || hi !== 65536)) throw new Error("Initial range must cover all tokens");
   const engine = openRoot({ ...options, now: () => time, driver: readOnly(options.driver) },
-    shard, "open", plan === "single-v1" ? "initial-points" : { lo, hi, draws: 1 });
+    shard, "open", plan === "single-v1" ? "initial-points" : { lo, hi, draws: 1, ...(plan === "fixed-groups" && { groups: true }) });
   return engine.runQuery(name, args, { identity }).value;
 }
 
-/** @internal A fresh single-v1 owner or a fixed root interval. The outer guarded turn retains these exact
+/** @internal A fresh single-v1 owner or a fixed interval. The outer guarded turn retains these exact
  * bytes together with the effect. Encoding failures roll the mutation back. */
 export function mutateRootStorage(options: Pick<CreateEngineOptions, "schema" | "driver" | "functions" | "limits" | "triggers" | "maxIdAgeMs">,
   request: { shard: string; time: number; seed: number; fn: string }, args: unknown, identity: Identity | null,

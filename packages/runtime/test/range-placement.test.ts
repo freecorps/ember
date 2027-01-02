@@ -1,5 +1,6 @@
-import { defineSchema, defineShard, defineTable, makeIdMicros, mutationGeneric, rangeArguments, seededRandom, v } from "@freecorps/ember-server";
+import { defineSchema, defineShard, defineTable, makeIdMicros, mutationGeneric, rangeArguments, seededRandom, sha256Hex, v } from "@freecorps/ember-server";
 import { expect, it } from "vitest";
+import { FixedRanges } from "../src/range-fixed.ts";
 import { rangeStaticMutations } from "../src/range-mutation.ts";
 import { rangeMutationPlan } from "../src/range-placement.ts";
 
@@ -83,8 +84,14 @@ it("detaches the installed edges and fields and rejects a stale manifest version
   const edit = mutationGeneric({ args: { id: v.id("replies"), note: v.id("notes") }, handler: () => null });
   const app = { schema: local, functions: { "replies:edit": edit } };
   const plan = rangeMutationPlan(app);
-  expect(() => rangeStaticMutations(plan, { shard: "org:a", generation: 1, version: 1,
-    entries: [{ lo: 0, hi: 65536, owner: 1, epoch: 1 }] })).toThrow("Expected fixed root tables");
+  const map = { shard: "org:a", generation: 1, version: 1, entries: [{ lo: 0, hi: 65536, owner: 1, epoch: 1 }] };
+  const roots = rangeMutationPlan({ schema, functions: {} });
+  const stamp = (format: string, placement: string) =>
+    sha256Hex(JSON.stringify([format, "org:a", 1, placement, [[0, 65536, 1]]]));
+  expect(rangeStaticMutations(roots, map).stamp).toBe(stamp("fixed-roots-v1", roots.placement));
+  expect(() => rangeStaticMutations(plan, map)).toThrow("Expected fixed root tables");
+  expect(() => new FixedRanges(roots, map, Date.now, "groups")).toThrow("Expected fixed group tables");
+  expect(new FixedRanges(plan, map, Date.now, "groups").stamp).toBe(stamp("fixed-groups-v1", plan.placement));
   expect(Reflect.deleteProperty(edit.args.fields, "id")).toBe(true);
   expect(Reflect.deleteProperty(local.manifest.tables.replies!, "within")).toBe(true);
   expect(Object.keys(plan.mutation("replies:edit")!.args.fields)).toEqual(["id", "note"]);

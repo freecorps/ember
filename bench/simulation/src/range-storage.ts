@@ -67,9 +67,22 @@ const grouped = defineSchema({ shards: { org: defineShard({ key: v.string() }) }
   parts: defineTable({ org: v.string(), item: v.id("items") }).shard("org", "org").within("items", "item"),
 } });
 
+// A proof must hold even when the handler skips the id entirely.
+export const groupApp = { schema: grouped, functions: {
+  "items:parent": queryGeneric({ args: { id: v.id("items"), skip: v.boolean() },
+    handler: ({ db }, { id, skip }) => skip ? true : db.get(id)?.root ?? null }),
+  "items:attach": mutationGeneric({ args: { id: v.id("items"), root: v.id("roots"), skip: v.boolean() },
+    handler: ({ db }, { id, root, skip }) => {
+      if (skip) return true;
+      const previous = db.get(id)!.root;
+      db.patch(id, { root });
+      return previous;
+    } }),
+} };
+
 type Bounds = { lo: number; hi: number };
 
-function groupEngine(driver: SqlDriver, time: number, mode: "create" | "open", bounds?: Bounds) {
+export function groupEngine(driver: SqlDriver, time: number, mode: "create" | "open", bounds?: Bounds) {
   return rootRangeEngine({ schema: grouped, driver, now: () => time, random: () => 0.5 }, "org:a", mode,
     bounds && { lo: bounds.lo, hi: bounds.hi, draws: 128, groups: true });
 }

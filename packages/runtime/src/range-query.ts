@@ -24,7 +24,8 @@ export function rangeRootQuery(config: Pick<CreateEngineOptions, "schema" | "fun
     throw new Error("Expected a public root query");
   const app = { schema: config.schema, functions: Object.fromEntries(registry),
     ...(config.limits && { limits: config.limits }) };
-  const locate = rangeQueryPoint(app.schema, fn, query.args, publications && !(publications instanceof FixedRanges) ? "single-v1" : "native-roots");
+  const mode = publications instanceof FixedRanges ? publications.points : publications ? "single-v1" : "native-roots";
+  const locate = rangeQueryPoint(app.schema, fn, query.args, mode);
   function decode(request: Input) {
     const binding = publications?.get(request.shard, request.generation);
     if (request.fn !== fn || typeof request.args !== "string" || !Number.isSafeInteger(request.time) ||
@@ -32,7 +33,7 @@ export function rangeRootQuery(config: Pick<CreateEngineOptions, "schema" | "fun
       throw new Error("Invalid range query");
     const args = parse(request.args);
     const point = locate(args, request.shard);
-    if (!point) throw new Error(binding?.pin ? "Expected a native group point" : "Expected a native root point");
+    if (!point) throw new Error(mode === "native-roots" ? "Expected a native root point" : "Expected a native group point");
     return { args, point, token: point.token, binding };
   }
 
@@ -68,7 +69,9 @@ export function rangeRootQuery(config: Pick<CreateEngineOptions, "schema" | "fun
           checkPublishedOwner(db, pin, null);
           checkInitialPoint(db, app.schema.manifest, point, token);
         }
-        const value = queryRootStorage({ ...app, driver: db }, route, request.time, fn, args, identity, pin?.plan);
+        if (mode === "fixed-groups") checkInitialPoint(db, app.schema.manifest, point, token, route);
+        const value = queryRootStorage({ ...app, driver: db }, route, request.time, fn, args, identity,
+          mode === "native-roots" ? undefined : mode);
         checkAnswer(fn, value);
         return stringify(value);
       });

@@ -48,14 +48,17 @@ export function storedPlacement(exec: Tx["exec"], table: string, id: string, ask
     f && { token: Number(f.assigned), deleted: f.deleted === 1 });
 }
 
-/** Only for an admitted full-space owner. childPlacement checks the exact row
- * and forward together, including the assigned token and deletion bit. Both
- * ends of a valid forward are on this disk, so no second hop is needed. */
+/** Check the first declared point even when the handler never reads it.
+ * Only the initial full-space owner may omit bounds. A deleted forward still
+ * needs its last assignment on this disk. */
 export function checkInitialPoint(driver: SqlDriver, manifest: SchemaManifest,
-  point: { table: string; id: string } | null, token: number) {
+  point: { table: string; id: string } | null, token: number, bounds?: { lo: number; hi: number }) {
   if (!point || !manifest.tables[point.table]?.within) return;
+  if (bounds && (token < bounds.lo || token >= bounds.hi)) throw new Error("Nonlocal child locator");
   const proof = childPlacement(driver, point.table, point.id, token, "locator");
   if (proof.kind === "unknown") throw new Error("Inconsistent initial child placement");
+  if (bounds && proof.kind === "forward" && (proof.token < bounds.lo || proof.token >= bounds.hi))
+    throw new Error("Nonlocal child placement");
 }
 
 export class RangeGroups {

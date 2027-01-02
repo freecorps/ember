@@ -46,11 +46,14 @@ function firstId(shape: Shape, value: unknown, options: ValidateOptions): Declar
   }
 }
 
+type PointMode = "native-roots" | "single-v1" | "fixed-groups";
 type Request = { shard: string; identity: string; clientId: string; mid: string };
 
 /** Internal Worker lookup after logical admission. Supply the effective wire shape for
  * the function. The receiving shard must still validate the arguments and prove placement. */
-export function rangeArguments(schema: Parameters<typeof scopesOf>[0], name: string, shape: ObjectShape, mode?: "native-roots" | "single-v1") {
+export function rangeArguments(schema: Parameters<typeof scopesOf>[0], name: string, shape: ObjectShape, mode?: PointMode) {
+  if (mode !== undefined && mode !== "native-roots" && mode !== "single-v1" && mode !== "fixed-groups")
+    throw new Error("Invalid range point mode");
   const scopes = scopesOf(schema);
   const scope = scopes.scopeOfFunction(name);
   if (!scope) throw new Error("Unknown range function scope");
@@ -72,20 +75,20 @@ export function rangeArguments(schema: Parameters<typeof scopesOf>[0], name: str
     const table = scope.tables.get(found.table);
     if (!table) throw new Error("Unknown range argument table");
     if (mode && mutation && !nativePoint(schema, table, found.id, mutation.shard, mode))
-      throw new Error(mode === "single-v1" ? "Expected a native group point" : "Expected a native root point");
+      throw new Error(mode === "native-roots" ? "Expected a native root point" : "Expected a native group point");
     const token = initialLocator(found.id, schema.manifest.tables[table]!.within ? "child" : "root");
     return { ok: true, token, point: { table, id: found.id } } as const;
   };
 }
 
 function nativePoint(schema: Parameters<typeof scopesOf>[0], table: string, id: string, shard: string,
-  mode: "native-roots" | "single-v1") {
+  mode: PointMode) {
   const t = schema.manifest.tables[table];
-  return !!t?.shard && (!t.within || mode === "single-v1") &&
+  return !!t?.shard && (!t.within || mode !== "native-roots") &&
     shard.startsWith(t.shard.name + ":") && parseId(id)?.prefix === t.idPrefix;
 }
 
-/** Only the installed initial publication owns both ends of every local forward.
+/** Group installations must prove both ends of a forward on the receiving owner.
  * Never skip a foreign or unsupported first point to route on a later id. */
 export function rangeQueryPoint(...definition: Parameters<typeof rangeArguments>) {
   const locate = rangeArguments(...definition);
@@ -98,7 +101,7 @@ export function rangeQueryPoint(...definition: Parameters<typeof rangeArguments>
   };
 }
 
-/** Static intervals stay root-only, even at full width. */
+/** The root selector stays root-only, even at full width. */
 export function rangeRootArguments(schema: Parameters<typeof scopesOf>[0], name: string, shape: ObjectShape, _mode?: "native-roots") {
   const locate = rangeQueryPoint(schema, name, shape, "native-roots");
   return (args: unknown, shard: string) => locate(args, shard)?.token ?? null;

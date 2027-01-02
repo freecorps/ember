@@ -65,9 +65,9 @@ function openLocal(state: DurableObjectState, namespace: Pick<RangeNamespace, "i
 }
 
 export function fixedRangeRpc(app: App, map: RangeMap, codeVersion: string | null,
-  allowed: Allowed, auth: Admission, now = Date.now) {
+  allowed: Allowed, auth: Admission, now = Date.now, mode: FixedRanges["mode"] = "roots") {
   const plan = rangeMutationPlan(app);
-  const installed = new FixedRanges(plan, map, now);
+  const installed = new FixedRanges(plan, map, now, mode);
   return { stamp: installed.stamp, ...transport(plan, installed, codeVersion, allowed, auth, now) };
 }
 
