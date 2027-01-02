@@ -868,6 +868,21 @@ Across shapes too wide to use the buffer, the median paired p99 change ranged
 from −2.34% to +0.88%. No shape was slower in nine of ten pairs. No production
 write throughput or remote latency was measured here.
 
+### Sparse split proposals and root draws (#225, local)
+
+With 2 GB of simulated weight on each of tokens 0 and 65,535, the original
+proposal left token 65,535 alone. In a [local replay](../bench/megatenant/evidence/roots-sparse.md)
+of 128 requests per side, that owner exhausted its draw budget 81 times.
+The [revised planner](design/ranges.md#split-signals) kept each weight on the
+same side and proposed two equal intervals. All 256 allocations succeeded
+with at most eight draws each.
+
+Moving the first weight to 65,534 left only one possible cut. The isolated
+owner still exhausted 81 of 128 requests in both builds. The earlier 72 of
+128 result used the other end of the token space, token 0. Narrow intervals
+remain an availability risk. This experiment exercised advisory planning
+and local id generation only.
+
 ## The large tenant before and after Hyperscale 1 (#251, local)
 
 The scale harness (#233) on v0.12.4 (`78d7bdab8`) and on `69808439e`, which has key format 4 (#212 to #214), `.within()` (#224) and the archive (#222). AMD Ryzen 7 9800X3D in WSL, SQLite on disk, two runs of each in turn, all valid; both values are given. Not to be compared with the baseline above, which is of another machine. No table here has `.retain()`.
