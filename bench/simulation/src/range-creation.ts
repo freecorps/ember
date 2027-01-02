@@ -1,4 +1,4 @@
-// Real directory, enrollment and owner turns. Synthetic catalog records. Read the durable records from
+// Real directory, enrollment, held catalog claim and owner turns. Read the durable records from
 // outside the bundle. No unflushed response can authorize the next step.
 import { bucketOf, type CatalogScope, type CreationAck, type CreationJournal, type LegacyProbe, type SqlDriver } from "@freecorps/ember-server";
 import type { RangeRuntime } from "./ranges.ts";
@@ -7,9 +7,12 @@ import type { World } from "./world.ts";
 
 type OwnerSchema = typeof import("./range-storage.ts").schema;
 type Deployment = Omit<CatalogScope, "storage">;
-type Bucket = { db: { sql: Pick<Disk, "exec">; transaction<T>(run: () => T): T }; b: number };
+type Bucket = { db: { sql: Pick<Disk, "exec">; transaction<T>(run: () => T): T }; b: number;
+  claimHeldRange(deployment: Deployment, gen: number, request: CreationJournal, probe: LegacyProbe | null): CreationAck | null;
+};
 export interface JournalRuntime {
-  guarded(storage: { sql: Disk; transactionSync: Disk["transactionSync"] }, who: string): Bucket["db"];
+  DirBucket: new (storage: { sql: Disk; transactionSync: Disk["transactionSync"] }, role: { kind: "bucket"; b: number },
+    persisted: boolean, root: () => never) => Bucket;
   prepareCatalog(bucket: Bucket, deployment: Deployment, fresh: () => string): CatalogScope;
   enableCatalog(bucket: Bucket, deployment: Deployment, target: CatalogScope): boolean;
   catalogPermit(bucket: Bucket, deployment: Deployment): CatalogScope | null;
@@ -26,14 +29,16 @@ export interface JournalRuntime {
 
 // Fixture for an already adopted bucket. No rollout or occupancy traffic.
 function adopted(rt: RangeRuntime, disk: Disk, { layout, n, incarnation, bucket }: Deployment): Bucket {
-  const db = rt.guarded({ sql: disk, transactionSync: disk.transactionSync.bind(disk) }, "catalog");
+  const object = new rt.DirBucket({ sql: disk, transactionSync: disk.transactionSync.bind(disk) },
+    { kind: "bucket", b: bucket }, false, () => { throw new Error("unexpected occupancy call"); });
+  const { db } = object;
   db.transaction(() => {
-    db.sql.exec("CREATE TABLE _ember_rt_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT");
-    db.sql.exec("INSERT INTO _ember_rt_meta VALUES ('rt_schema','dir'),('dir_role',?),('dir_layout',?),('root_do_id',?)",
-      "bucket:" + bucket, JSON.stringify({ layout, n, incarnation }), "00000000-0000-4000-8000-000000000009");
+    db.sql.exec("INSERT INTO _ember_rt_meta VALUES ('dir_layout',?),('root_do_id',?)",
+      JSON.stringify({ layout, n, incarnation }), "00000000-0000-4000-8000-000000000009");
+    db.sql.exec("INSERT INTO _ember_dir_kinds VALUES ('shards','org',1)");
   });
   disk.flush();
-  return { db, b: bucket };
+  return object;
 }
 
 function enroll(rt: RangeRuntime, disk: Disk, local: CatalogScope) {
@@ -78,16 +83,33 @@ export function checkCreation(world: World, rt: RangeRuntime) {
         if (rt.catalogClaim(request, evidence) !== "insert") throw new Error("first claim refused");
         return evidence;
       });
-      // Exercise BLOB binding and readback independently of the future catalog
-      // writer. The second copy comes from the host's own byte specification.
+      const write = () => bucket.claimHeldRange(deployment, 2, request, probe);
+      catalog.exec("DELETE FROM _ember_dir_kinds");
+      if (write() !== null) throw new Error("grant without occupancy");
+      catalog.lose();
+      if (!write()) throw new Error("first held claim refused");
+      catalog.lose();
+      for (const table of ["_ember_dir_shards", "_ember_range_claims", "_ember_range_reservations", "_ember_dir_stats",
+        "_ember_dir_origin_counts", "_ember_dir_gen_counts"])
+        if (catalog.exec(`SELECT 1 FROM ${table}`).toArray().length) throw new Error("unflushed claim survived");
+      if (!write()) throw new Error("refused retry after loss");
+      catalog.flush(); // Lose the reply. Check the physical bytes and accounting without the writer.
       const expected = "01" + key.id.replaceAll("-", "") + key.schema;
-      const encoded = rt.catalogIdentity(key);
-      if (Buffer.from(encoded).toString("hex") !== expected) throw new Error("wrong catalog identity bytes");
-      catalog.exec("CREATE TABLE fixture (a BLOB NOT NULL, b BLOB NOT NULL) STRICT");
-      catalog.exec("INSERT INTO fixture VALUES (?, ?)", encoded, Buffer.from(expected, "hex"));
-      catalog.flush();
-      const { a, b } = catalog.exec("SELECT a, b FROM fixture").one();
-      if (!(a instanceof ArrayBuffer) || !(b instanceof ArrayBuffer)) throw new Error("missing catalog blobs");
+      const read = (table: string) => catalog.exec(`SELECT identity FROM ${table} WHERE kind = 'org' AND key = 'new'`).toArray()[0]?.identity;
+      const a = read("_ember_range_claims"), b = read("_ember_range_reservations");
+      if (!(a instanceof ArrayBuffer) || !(b instanceof ArrayBuffer) ||
+          Buffer.from(a).toString("hex") !== expected || Buffer.from(b).toString("hex") !== expected)
+        throw new Error("wrong stored catalog copies");
+      if (catalog.exec("SELECT gen FROM _ember_dir_shards WHERE kind = 'org' AND key = 'new' AND origin = 'shard'").one().gen !== 2 ||
+          catalog.exec("SELECT shards FROM _ember_dir_stats WHERE kind = 'org'").one().shards !== 1 ||
+          catalog.exec("SELECT n FROM _ember_dir_origin_counts WHERE origin = 'shard'").one().n !== 1 ||
+          catalog.exec("SELECT n FROM _ember_dir_gen_counts WHERE gen = 2").one().n !== 1 ||
+          catalog.exec("SELECT v FROM _ember_rt_meta WHERE k = 'agg_dirty'").toArray()[0]?.v !== "1" ||
+          !catalog.exec("SELECT v FROM _ember_rt_meta WHERE k = 'agg_due'").toArray().length)
+        throw new Error("wrong catalog accounting");
+      const granted = write();
+      if (granted?.kind !== "claimed" || catalog.dirty) throw new Error("catalog retry wrote or refused");
+      world.count("range held claim");
       const stored = rt.readCatalogRecords(key.shard, "present", a, b);
       if (!stored || rt.ordinaryCatalogWrite(stored) !== null) throw new Error("ordinary write over split name");
       if (rt.readCatalogRecords(key.shard, "absent", a, b) !== null) throw new Error("inferred missing registration");
@@ -108,6 +130,13 @@ export function checkCreation(world: World, rt: RangeRuntime) {
       const rival = { ...request, id: uuid(12) };
       if (rt.catalogClaim(rival, { ...pair, probe: { ...probe, id: rival.id } }) !== null)
         throw new Error("two catalog grants");
+      for (const damage of ["DELETE FROM _ember_dir_shards", "UPDATE _ember_dir_shards SET malformed = 1",
+        "DELETE FROM _ember_range_claims", "DELETE FROM _ember_range_reservations",
+        "UPDATE _ember_range_reservations SET identity = x'00'"]) {
+        catalog.exec(damage);
+        if (write() !== null) throw new Error("accepted damaged catalog storage");
+        catalog.lose();
+      }
       // Counterfactual old-name storage. A table alone must block creation.
       old.exec("CREATE TABLE legacy (v INTEGER)");
       old.flush();
@@ -140,7 +169,7 @@ export function checkCreation(world: World, rt: RangeRuntime) {
       if (!stopped || catalog.dirty) throw new Error("accepted incomplete enrollment");
       world.count("range enrollment replay");
       world.count("range catalog replay");
-      return { ...key, ok: true, kind: "claimed" };
+      return granted;
     } finally {
       old.close();
       catalog.close();

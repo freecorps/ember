@@ -124,8 +124,9 @@ changed epoch or fence stops a retry. Never recreate the owner from the publishe
 
 The [workerd tests](../../packages/runtime/test/range-owner.test.ts) and
 [simulation](simulation.md) exercise separate directory and owner stores. The catalog reply
-uses synthetic records in simulation. No public route or lookup invokes these turns. Durable
-catalog admission, authenticated transport and boot checks must be in place before exposing them.
+in simulation comes from a bucket with synthetic adoption and occupancy. No public route or
+lookup invokes these turns. Writer exclusion, authenticated transport and boot checks must
+be in place before exposing them.
 
 ### When the catalog can admit a first creation
 
@@ -192,7 +193,7 @@ The decision permits insertion or exact replay. It cannot acknowledge a write.
 trusted scope and keep old writers excluded. This read-only SQLite check refuses even empty
 guard tables on the old object. Only the new directory and owner have a reason to retry
 their own interrupted guard setup. A pristine result proves neither historical absence nor
-fleet exclusion. Ordinary boot dispatch, durable claims, recovery and authenticated transport
+fleet exclusion. Ordinary boot dispatch, occupancy integration, recovery and authenticated transport
 remain open. No public caller may submit a probe or permit.
 
 ### Bucket enrollment
@@ -286,8 +287,26 @@ logical rule accept a replay in both cases. The separate ordinary report check a
 Another 135 cases cross the three writers at each of five cuts with a second writer and
 a retry. Seven faulty interpretations, checking only registration for reports, torn
 writes and early replies must each fail. The cuts assume a working transaction guard.
-The [simulator](simulation.md) checks SQLite BLOB round trips in a fixture. The production
-tables, guarded writes, catalog accounting, inventory and recovery remain open.
+The [simulator](simulation.md) checks raw identities and accounting after losing a write
+before flush and losing a reply after flush.
+
+**Internal storage.** First preparation creates [both tables](../../packages/runtime/src/range-catalog.ts)
+together with the bucket UUID. A pre-existing table blocks that creation. Every later
+preparation, enable and permit read checks their definitions. A missing or changed table
+blocks the bucket. Stop and reconcile before proceeding.
+
+[DirBucket.claimHeldRange](../../packages/runtime/src/directory.ts) handles only the final
+turn for a group the bucket already holds. The caller supplies trusted local deployment
+and catalog generation after admission and occupancy. That generation is independent of
+the range map generation. The turn rereads the permit, held group and three records before
+the first write. A first insert also updates the #218 counters and marks the aggregate
+update due. A retry returns the same acknowledgement without modifying the registration
+or counters. The [workerd sweep](../../packages/runtime/test/turn-guard-objects.test.ts)
+cuts preparation and the claim at every write.
+
+No RPC invokes this turn. Inventory, the issuer, admission and occupancy calls, alarm
+scheduling, protection of all ordinary writers and recovery are still required. Never
+enable a kind on a live bucket with these internal calls alone.
 
 ## Ids, groups and storage
 

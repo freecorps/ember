@@ -14,7 +14,7 @@ import { Shard } from "../src/shard.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
 import { drainReplication, enqueueReplica, ensureReplicationTables, requestSnapshot } from "../src/index.ts";
 import { catalogPermit, enableCatalog, prepareCatalog } from "../src/range-enrollment.ts";
-import { createEnrollmentTurns, createOwnerTurns, createDirectoryTurns, createRootTurn, groupTurn } from "./cut-turns.ts";
+import { createCatalogTurn, createEnrollmentTurns, createOwnerTurns, createDirectoryTurns, createRootTurn, groupTurn } from "./cut-turns.ts";
 import { freshOf, rowsWrittenBy, sweepObject, type OwnTurn } from "./cut-objects.ts";
 import { config, outbox, type OutboxBoxInstance, type SyncAuthBoxInstance } from "./worker.ts";
 
@@ -95,8 +95,18 @@ const adoptBucket = async (s: DurableObjectState) => ok(await bucket(s, false).r
 
 const turns: Record<string, OwnTurn> = {
   "an adopted bucket prepares a range kind before enabling it": {
-    units: ["_ember_rt_meta", "_ember_rt_meta"], stub: box, setup: (_i, s) => adoptBucket(s),
+    units: ["_ember_rt_meta schema", "_ember_rt_meta"], stub: box, setup: (_i, s) => adoptBucket(s),
     run: (_i, s) => createEnrollmentTurns(bucket(s), deployment),
+  },
+  "a held range claim writes its registration, counters and both identities": {
+    units: ["_ember_dir_gen_counts _ember_dir_origin_counts _ember_dir_shards _ember_dir_stats _ember_range_claims _ember_range_reservations _ember_rt_meta"],
+    stub: box, setup: async (_i, s) => {
+      await adoptBucket(s);
+      const b = bucket(s);
+      createEnrollmentTurns(b, deployment);
+      b.db.transaction(() => b.db.sql.exec("DELETE FROM _ember_rt_meta WHERE k IN ('agg_due', 'agg_dirty')"));
+    },
+    run: (_i, s) => createCatalogTurn(bucket(s), deployment, B),
   },
   "a range owner stages its schema and binding before activation": {
     units: ["_ember_meta _ember_rt_meta schema", "_ember_rt_meta"], stub: box, run: createOwnerTurns,
@@ -392,6 +402,64 @@ describe("a turn that changes little or nothing pays for no guard", () => {
 });
 
 describe("range enrollment in an adopted bucket", () => {
+  it("commits one held claim, refuses conflicting or damaged records and replays without writes", async () => {
+    await runInDurableObject(box()(), async (_i, s) => {
+      await adoptBucket(s);
+      const b = bucket(s);
+      const scope = prepareCatalog(b, deployment);
+      const shard = Array.from({ length: 512 }, (_, i) => "org:x:\0" + i).find(name => bucketOf(name, REC.n) === b.b)!;
+      const key = { plan: "single-v1", shard, schema: deployment.schema, id: "00000000-0000-4000-8000-000000000001" } as const;
+      const probe = { ...key, scope, pristine: true } as const;
+      const claim = (target = b, name = shard, id: string = key.id) =>
+        target.claimHeldRange(deployment, 2, { ...key, shard: name, id, phase: "claim", copy: null }, { ...probe, shard: name, id });
+      expect(claim()).toBeNull();
+      expect(enableCatalog(b, deployment, scope)).toBe(true);
+      expect(claim(b, A)).toBeNull(); // existing #218 registration without a claim
+      expect(claim()).toEqual({ ...key, ok: true, kind: "claimed" });
+      expect(b.stats().shards).toBe(2);
+      for (const table of ["_ember_range_claims", "_ember_range_reservations"])
+        expect(s.storage.sql.exec(`SELECT hex(identity) AS v FROM ${table} WHERE kind = 'org' AND key = ?`, shard.slice(4)).one().v)
+          .toBe(("01" + key.id.replaceAll("-", "") + key.schema).toUpperCase());
+      expect(await rowsWrittenBy(s.storage, async () => {
+        const reopened = bucket(s);
+        expect(claim(reopened)).toEqual({ ...key, ok: true, kind: "claimed" });
+        expect(claim(reopened, shard, "00000000-0000-4000-8000-000000000002")).toBeNull();
+      })).toBe(0);
+      for (const sql of ["DELETE FROM _ember_dir_kinds", "DELETE FROM _ember_dir_shards",
+        "UPDATE _ember_dir_shards SET malformed = 1", "DELETE FROM _ember_range_claims", "DELETE FROM _ember_range_reservations",
+        "UPDATE _ember_range_claims SET identity = x'00'", "UPDATE _ember_range_reservations SET identity = x'ff'"]) {
+        expect(() => s.storage.transactionSync(() => {
+          s.storage.sql.exec(sql);
+          expect(claim()).toBeNull();
+          throw new Error("rollback fixture");
+        })).toThrow("rollback fixture");
+      }
+    });
+  });
+
+  it("never recreates or adopts a leftover, missing or changed table", async () => {
+    await runInDurableObject(box()(), async (_i, s) => {
+      await adoptBucket(s);
+      const b = bucket(s);
+      expect(() => s.storage.transactionSync(() => {
+        s.storage.sql.exec("CREATE TABLE _ember_range_reservations (v INTEGER)");
+        expect(() => prepareCatalog(b, deployment)).toThrow();
+        expect(s.storage.sql.exec("SELECT name FROM sqlite_master WHERE name = '_ember_range_claims'").toArray()).toEqual([]);
+        throw new Error("rollback fixture");
+      })).toThrow("rollback fixture");
+      const pin = prepareCatalog(b, deployment);
+      for (const change of ["DROP TABLE _ember_range_claims", "ALTER TABLE _ember_range_reservations ADD COLUMN v INTEGER"]) {
+        expect(() => s.storage.transactionSync(() => {
+          s.storage.sql.exec(change);
+          expect(() => prepareCatalog(b, deployment)).toThrow(/catalog tables/);
+          expect(() => enableCatalog(b, deployment, pin)).toThrow(/catalog tables/);
+          expect(() => catalogPermit(b, deployment)).toThrow(/catalog tables/);
+          throw new Error("rollback fixture");
+        })).toThrow("rollback fixture");
+      }
+    });
+  });
+
   it("shares a storage lifetime across kinds but never their permissions", async () => {
     await runInDurableObject(box()(), async (_i, s) => {
       await adoptBucket(s);

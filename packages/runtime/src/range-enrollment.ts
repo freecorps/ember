@@ -2,7 +2,9 @@
 // The separate target of enableCatalog must come from a trusted, durable pin.
 import { canEnableCatalog, sameDirLayout, validCatalogScope, type CatalogScope } from "@freecorps/ember-server";
 import { GUARD_READ, isSavedHalfway } from "@freecorps/ember-server/turn-guard";
-import { DIR_MARKER, type DirBucket } from "./directory.ts";
+import type { DirBucket } from "./directory.ts";
+import { DIR_MARKER } from "./directory-identity.ts";
+import { checkCatalogTables, createCatalogTables } from "./range-catalog.ts";
 import { isValidShardName } from "./shard-name.ts";
 
 type Bucket = Pick<DirBucket, "db" | "b">;
@@ -37,6 +39,7 @@ function inspect({ db, b }: Bucket, deployment: Deployment, fresh?: () => string
       throw new Error("Missing range bucket identity");
     storage = fresh();
   } else {
+    checkCatalogTables(db);
     storage = JSON.parse(String(raw)).storage;
   }
   const identity = JSON.stringify({ version: 1, environment, layout, n, incarnation, bucket: b, root, storage });
@@ -60,7 +63,10 @@ export function prepareCatalog(bucket: Bucket, deployment: Deployment, fresh: ()
   return bucket.db.transaction(() => {
     const { local, prepared, identity } = inspect(bucket, deployment, fresh);
     const insert = "INSERT INTO _ember_rt_meta (k, v) VALUES (?, ?)";
-    if (identity) bucket.db.sql.exec(insert, marker, identity);
+    if (identity) {
+      createCatalogTables(bucket.db);
+      bucket.db.sql.exec(insert, marker, identity);
+    }
     if (!prepared) {
       bucket.db.sql.exec(insert, preparation(local.kind), encode(local, false));
       bucket.db.sql.exec(insert, enrollment(local.kind), encode(local, false));
