@@ -340,6 +340,23 @@ claim. Inventory, the issuer, writer exclusion, authenticated delivery, alarm sc
 and recovery are still required. Never enable a kind on a live bucket
 with these internal calls alone.
 
+### Resuming explicit first creation
+
+The [internal driver](../../packages/runtime/src/range-provision.ts) runs in the tenant's
+directory. Its caller must keep the same trusted deployment pin and exclude old writers
+throughout the attempt and its retries. A lookup miss never starts this flow. During
+`claim`, probe the old name again on each attempt and require the pinned scope.
+The bucket validates the proof and registration. Return a refusal to the caller with
+its retry delay intact. Never spin on backpressure or transport failure.
+
+Before applying a reply to the latest journal, require that it would advance the exact
+request sent. A delayed stage reply cannot answer an activation request. A matching
+reply that another caller has already applied is harmless. Restart at the saved step
+after a lost reply. Once published, return the map without contacting any peers.
+The [local workerd test](../../packages/runtime/test/range-provision.test.ts) drops
+replies from the #218 root, the bucket and both owner steps. Test callbacks supply the
+transport. This introduces no remote entry point or additional write transaction.
+
 ## Ids, groups and storage
 
 The routing unit is the **assigned** 16-bit token of a [group](within.md#3-what-splits-archives-and-imports-may-rely-on).

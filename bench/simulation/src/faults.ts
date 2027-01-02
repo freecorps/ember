@@ -15,6 +15,16 @@ const client = "client/src/client.ts";
 const shard = "runtime/src/shard.ts";
 
 export const FAULTS: Record<string, Fault> = {
+  "wrong-first-owner": {
+    symptom: /routing: wrong first owner/,
+    what: "send the first stage to another physical owner",
+    planted: [{ file: "runtime/src/range-provision.ts", was: "generation: 1, owner: 1", is: "generation: 1, owner: 2" }],
+  },
+  "late-stage-reply": {
+    symptom: /routing: accepted stale stage reply/,
+    what: "allow a duplicate stage response to stand in for activation",
+    planted: [{ file: "runtime/src/range-provision.ts", was: "if (!next || next === j)", is: "if (!next)" }],
+  },
   "reopen-root": {
     symptom: /routing: replacement root reopened bucket/,
     what: "a replacement root can reopen a closed bucket on the original pin",

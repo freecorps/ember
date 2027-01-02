@@ -119,6 +119,8 @@ time (a text that must be there exactly once, so a fault that no longer fits fai
 | `ordinary-report` | Let a newer ordinary report update a split name (seed 0) |
 | `ordinary-batch` | Inspect only the first name in an import (seed 0) |
 | `ordinary-marker` | Omit the ordinary identity markers (seed 0) |
+| `wrong-first-owner` | Address the first stage to a different physical owner (seed 0) |
+| `late-stage-reply` | Accept a repeated stage reply when waiting for activation (seed 0) |
 | `other-claim-root` | Use another root's occupancy answer on the same layout (seed 0) |
 | `early-claim-check` | Reuse a decision after losing the permit during occupancy (seed 0) |
 | `skip-claim-group` | Commit the split registration without the group (seed 0) |
@@ -215,6 +217,13 @@ runs the owner turns. Alternate between losing an unflushed stage and an unflush
 Drop both replies after flush and use only their read-only replays. Check admission before and
 after activation. After publication, lose the owner entirely, restage from a delayed request
 and check that the original activation cannot open this new copy.
+
+Every sixteenth seed also drives the internal creation loop on separate disks. Rotate the
+lost reply between claim, stage and activation after flushing the corresponding peer.
+Check the outgoing request against the journal and the destination against the expected
+object. Return a delayed stage acknowledgement instead of an activation response. Only
+an explicit retry may continue. Compare the sequence of calls with the expected steps,
+then check the completed retry for the same map, no peer calls and no writes.
 
 Before granting the claim, the host probes a third disk at the old logical name. Check that
 an empty database allows the first insertion and that even one table blocks it. A separate
