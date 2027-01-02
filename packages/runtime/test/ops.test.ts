@@ -8,6 +8,7 @@ import { locationHintFor } from "../src/stubs.ts";
 import { byHand, runAlarm } from "./alarms.ts";
 import { schemaRefused, schemaV2 } from "./app.ts";
 import { api, catalogued, connect, hello, is, shardStub, sleep } from "./helpers.ts";
+import { sealedSchema } from "./range-seal.ts";
 import worker, { config } from "./worker.ts";
 
 async function until<T>(f: () => Promise<T>, ok: (v: T) => boolean, timeoutMs = 10_000): Promise<T> {
@@ -353,8 +354,8 @@ describe("migration status", () => {
     expect((await stub.status(shard)).migrationError).toBeNull();
   });
 
-  it("a shard refused by RuntimeSchemaTooNew writes nothing at any entry point, and serves again once the marker is back", async () => {
-    const shard = "mig:ahead-tail";
+  it.each(["6", sealedSchema])("RuntimeSchemaTooNew (%s) blocks writes at every entry point until the marker is back", async ahead => {
+    const shard = ahead === "6" ? "mig:ahead-tail" : "mig:sealed-tail";
     const stub = shardStub(shard);
     const rpc = stub as any;
     const admin = async (path: string, init: { method?: string; body?: unknown } = {}) => {
@@ -395,7 +396,7 @@ describe("migration status", () => {
     };
     await catalogued(shard);
     try {
-      await sql(`UPDATE _ember_rt_meta SET v = '6' WHERE k = 'rt_schema'`);
+      await sql(`UPDATE _ember_rt_meta SET v = '${ahead}' WHERE k = 'rt_schema'`);
       const before = await snapshot();
       expect(before.rows._jobs!.some((r) => r.includes('"dispatched"'))).toBe(true);
       expect(before.rows._ember_revoked).toHaveLength(1);

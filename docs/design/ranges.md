@@ -676,6 +676,72 @@ durable activation records, authenticated reads pinned to the original source,
 coverage of volatile results, a retirement rule and a tested restore procedure.
 No upgrade runs here. This pause does not apply to online movement under #226.
 
+#### Stopping the old shard
+
+This experiment covers an ordinary tenant during the planned upgrade pause.
+The old object must stop even if the Worker rolls back. A new metadata key
+alone is invisible to an older runtime. An in-memory stop alone disappears
+on eviction. Use both a live admission barrier and a durable boot refusal.
+
+1. Keep the activation UUID and pause outside the source.
+   Exclude deployments that can ignore the
+   schema guard. Quiesce sockets (including acks), RPCs, queues, alarms,
+   maintenance, imports, restores and admin writers. Finish or abort admitted
+   work before reading the resident set. Take and verify the pre-upgrade
+   bookmark and backup after drain so they include every last committed
+   effect and its outcome. Keep the pause in force on restart.
+2. In one guarded turn on the old instance, insert each remaining entry from
+   `Shard.volatile` into the current dedup generation. Preserve the identity,
+   client, encoded mid and result bytes. Reject conflicts. Leave the ring and
+   older generation intact. Write the exact `range:frozen` inventory and change
+   `rt_schema` from `5` to `5+range-frozen` in that turn. Do not rotate tables,
+   manufacture a document version or clear RAM before durable completion.
+3. Keep ordinary work blocked through storage sync and restart. A warm object
+   can still serve a query after both markers have been written. On a new boot
+   the existing schema check refuses the suffix before ordinary app startup.
+   Require a new instance to confirm the persisted markers, guards and inventory
+   against the paused activation before publication. Repeat confirmation after
+   response loss. Reject receipts for any other activation.
+4. After an interruption, inspect the same source under the pause. A clean
+   original image permits a new attempt. An intact matching seal permits
+   confirmation again. A partial write, inconsistent inventory or unknown
+   outcome keeps the pause in place for recovery. Never clear a marker as a
+   rollback procedure. Keep destructive restores and partial-write acceptance
+   excluded throughout retention. The ordinary refusal can still rearm an alarm.
+
+Keep old sockets and reconnects away from the sealed object, even on a
+Worker rollback. Close or hold the connection without a terminal `mres`
+until the compatibility proxy can replay the original mid. The old object
+refuses before deduplication. The [client](../../packages/client/src/client.ts)
+removes a settled mid from storage even when it reports an unknown outcome.
+Before activation, lose a committed reply, reconnect an older client with its
+persisted queue and require the original answer with exactly one effect.
+
+The [existing no-effect rule](contracts.md) applies until the seal commits.
+Eviction before commit can lose a resident error or no-op answer. It cannot
+lose a committed effect's dedup record. After commit even the resident answers
+included in the turn must survive a lost confirmation and late acks.
+
+The [model](../../packages/runtime/test/range-seal.ts) starts after drain with
+one answer of each kind. All 24 states can reach publication without further
+failures. Five controls expose early or foreign confirmation, a missing copy
+or a lost durable answer. Two more block recovery by omitting the boot stop
+or issuing confirmation just once. This models atomic storage success or
+rollback. It does not model a torn SQLite image.
+
+In [workerd](../../packages/runtime/test/dedup-ring.test.ts) a fixture copies
+a no-op and a failed socket call. A late ack and a write on the original socket
+after each of two evictions leave both copies and the ring result unchanged.
+Even a retry of the committed mid gets a refusal on that socket. This tests
+storage exclusion only. Client recovery through the proxy remains open.
+The [entry point tests](../../packages/runtime/test/ops.test.ts) compare all
+application and runtime SQL rows before and after refusal. Neither test installs
+the external pause. The current pinned reader requires schema `5` and refuses
+a stopped driver. Serving a sealed image still needs a dedicated read path
+before ordinary boot, cut tests of the production turn, a verified restart
+and restore procedure, and measurements at the resident limit. No operator
+command or online move uses this experiment.
+
 #### Reading the pinned source
 
 The [internal reader](../../packages/runtime/src/range-history.ts) expects a
@@ -928,8 +994,10 @@ Require a bucketed environment and compatible runtime fleet. For existing data u
 upgrade with a write pause, PITR bookmark and export, stable manifest, old client inventory and a tested restore.
 Scan the logical key and group ancestry, reject misplaced rows, reconcile orphan tokens, archived references
 and existing id exceptions, and stage the layout. Compare counts and `DocSetHash` before switching. On a cut
-resume the journal or restore the prior bookmark before reopening writes. Do not allow an old runtime to
-write the former shard after activation. An online move never uses this maintenance window.
+resume the journal under the pause. Restore the verified post-drain bookmark only before attempting
+the seal and after cancelling the activation. Once sealing may have begun, a delayed receipt can
+still authorize publication. Keep the source fenced and recover the same activation. Do not allow an
+old runtime to write the former shard after activation. An online move never uses this maintenance window.
 
 - Run the unchanged runtime suite and a required second CI row with four forced ranges on eligible kinds,
   retaining all assertions. Expose incompatible cases, including raw SQL, with the original test and an

@@ -4,6 +4,7 @@
 import { rangeRetry, type RangePrior } from "@freecorps/ember-server";
 import { expect, it } from "vitest";
 import { exploreFreeze } from "./range-frozen.ts";
+import { exploreSeal } from "./range-seal.ts";
 
 type History = "fresh" | "miss" | "hit" | "unavailable" | "foreign";
 type Fault = "early-answer" | "drop-result" | "skip-dedup" | "retire-on-ack" |
@@ -132,4 +133,25 @@ it.each(["one-receipt", "stuck-probe"] as const)("detects stranded retries witho
   }
   expect(result.recoverable).toBeGreaterThan(0);
   expect(result.recoverable).toBeLessThan(result.states);
+});
+
+it("can finish the upgrade after every interrupted seal, with or without a resident result", () => {
+  const result = exploreSeal();
+  expect([...result.witnesses]).toEqual([]);
+  expect(result.stranded).toBe(0);
+  expect(result.copies).toEqual(new Set([true, false]));
+  expect(result.states).toBe(24);
+});
+
+it.each([
+  ["warm-receipt", "legacy writer"], ["before-sync", "published after rollback"], ["foreign", "missing pin"],
+  ["skip-copy", "lost resident answer"], ["lose-commit", "lost durable answer"],
+] as const)("detects a broken upgrade seal with %s", (fault, symptom) => {
+  expect(exploreSeal(fault).witnesses.get(symptom)).toBeDefined();
+});
+
+it.each(["no-stop", "once"] as const)("cannot always finish the seal with %s", fault => {
+  const result = exploreSeal(fault);
+  expect([...result.witnesses]).toEqual([]);
+  expect(result.stranded).toBeGreaterThan(0);
 });

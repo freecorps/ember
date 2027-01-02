@@ -1,0 +1,87 @@
+// #225. Refine "freeze" after admission and drain. One resident effect-free
+// answer, one durable effect, two activation ids. The upgrade pause is external.
+// Model the storage sync boundary explicitly. A failed sync discards the instance.
+import { catalogMarker, runtimeSchemaAhead } from "../src/shard.ts";
+
+export const sealedSchema = "5+range-frozen";
+type Fault = "warm-receipt" | "before-sync" | "skip-copy" | "lose-commit" | "no-stop" | "foreign" | "once";
+type State = {
+  resident: boolean;
+  staging: boolean;
+  schema: string;
+  pin: boolean;
+  copy: boolean;
+  committed: boolean;
+  stopped: boolean;
+  receipt: "current" | "foreign" | null;
+  published: boolean;
+  // Oracle only. An eviction BEFORE durable commit can lose a no-effect answer.
+  owed: boolean;
+};
+const initial: State = { resident: true, staging: false, schema: "5", pin: false, copy: false, committed: true,
+  stopped: false, receipt: null, published: false, owed: false };
+
+function reboot(s: State): State {
+  const stored = catalogMarker(s.schema, "org:upgrade") ?? s.schema;
+  return { ...s, staging: false, resident: false, stopped: runtimeSchemaAhead(stored) };
+}
+
+type Step = [event: string, next: State, failure?: true];
+function* steps(s: State, fault?: Fault): Generator<Step> {
+  if (!s.pin && !s.staging) yield ["stage", { ...s, staging: true }];
+  if (s.staging) {
+    if (fault === "before-sync") yield ["reply before sync", { ...s, receipt: "current" }];
+    yield ["durable commit", { ...s, staging: false, pin: true, schema: fault === "no-stop" ? "5" : sealedSchema,
+      copy: s.resident && fault !== "skip-copy", committed: fault !== "lose-commit", owed: s.resident }];
+  }
+  // The sender can lose its receipt independently of the old object's reboot.
+  yield ["lose receipt", { ...s, receipt: null }, true];
+  yield ["crash source", reboot(s), true];
+  if (s.pin && !s.stopped) {
+    const next = reboot(s);
+    yield ["restart under pause", fault === "once" && next.stopped ? { ...next, receipt: "current" } : next];
+    if (fault === "warm-receipt") yield ["confirm on warm instance", { ...s, receipt: "current" }];
+  }
+  if (s.pin && s.stopped && s.schema === sealedSchema && fault !== "once")
+    yield ["confirm after boot", { ...s, receipt: "current" }];
+  yield ["delayed other activation", { ...s, receipt: "foreign" }, true];
+  if (!s.published && (s.receipt === "current" || (fault === "foreign" && s.receipt === "foreign")))
+    yield ["publish", { ...s, published: true }];
+}
+
+export function exploreSeal(fault?: Fault) {
+  const queue = [{ state: initial, path: [] as string[] }];
+  const seen = new Set<string>();
+  const witnesses = new Map<string, string[]>();
+  const copies = new Set<boolean>();
+  const predecessors = new Map<string, Set<string>>();
+  const complete = new Set<string>();
+  for (const { state, path } of queue) {
+    const id = JSON.stringify(state);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const record = (reason: string) => {
+      if (!witnesses.has(reason)) witnesses.set(reason, path);
+    };
+    if (!state.committed) record("lost durable answer");
+    if (state.owed && !state.copy) record("lost resident answer");
+    if (state.published) {
+      if (!state.pin) record("missing pin");
+      if (!state.pin && !state.staging && !state.resident) record("published after rollback");
+      if (!state.stopped) record("legacy writer");
+      copies.add(state.copy);
+      complete.add(id);
+    }
+    for (const [event, next, failure] of steps(state, fault)) {
+      queue.push({ state: next, path: [...path, event] });
+      if (failure) continue;
+      const target = JSON.stringify(next);
+      if (!predecessors.has(target)) predecessors.set(target, new Set());
+      predecessors.get(target)!.add(id);
+    }
+  }
+  // Include every interrupted attempt but require a path without another failure.
+  for (const id of complete)
+    for (const prior of predecessors.get(id) ?? []) complete.add(prior);
+  return { states: seen.size, stranded: seen.size - complete.size, witnesses, copies };
+}

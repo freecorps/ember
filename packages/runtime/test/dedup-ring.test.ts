@@ -12,6 +12,7 @@ import { functionsV1, schemaV1 } from "./app.ts";
 import { rangeDispatch } from "../src/range-dispatch.ts";
 import { RangeRouter, rangeOwnerName } from "../src/ranges.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
+import { sealedSchema } from "./range-seal.ts";
 import { effect, fixture, route as binding } from "./range-retention.ts";
 import { api, connect, hello, is, shardStub, type Client } from "./helpers.ts";
 
@@ -516,4 +517,61 @@ it("replays pre-upgrade outcomes from the old ring and both generations on a sta
     expect(await invoke("5", "new")).toEqual({ ok: true, value: '{"version":2}' });
   expect(executed).toBe(1);
   expect(path).toEqual(Array(5).fill([shard, name]).flat());
+});
+
+// #225. Force a proposed disk image under a test-only pause. The warm query
+// is a negative control: the boot marker alone cannot stop a live object.
+it("preserves the resident answers and refuses the old socket after a sealed restart", async () => {
+  const shard = "chat:sealed-history", clientId = "old-phone";
+  const stub = shardStub(shard);
+  const c = await connect(shard);
+  await hello(c, clientId, undefined, ["ack"]);
+  const first = await mutate(c, "written", "once");
+  if (!first.ok) throw new Error("Missing durable result");
+  expect(await call(c, "noop", "misc:noop", {})).toMatchObject({ ok: true, value: null });
+  expect(await mutate(c, "failed", "fail")).toMatchObject({ ok: false });
+  const expected = await runInDurableObject(stub, (i: Shard) => {
+    const { driver: db, volatile } = i as unknown as {
+      driver: DoSqlDriver;
+      volatile: Map<string, [string, string, string, string]>;
+    };
+    const meta = (key: string) => String(db.exec("SELECT v FROM _ember_rt_meta WHERE k = ?", key).rows[0]!.v);
+    const marker = frozenRangeMarker({ shard, generation: 1, activation: crypto.randomUUID(), schema: meta("schema_version"),
+      epoch: meta("epoch"), version: first.version, dedup: 1, previous: false, ringRows: 1 });
+    const pending = [...volatile.values()];
+    expect(pending.map(e => e.slice(0, 3))).toEqual(["noop", "failed"].map(mid => ["anon", clientId, JSON.stringify(mid)]));
+    const ring = db.exec("SELECT dedup FROM _ember_changes WHERE dedup IS NOT NULL").rows;
+    expect(ring).toHaveLength(1);
+    db.transaction(() => {
+      for (const [identity, client, mid, result] of pending)
+        db.exec("INSERT INTO _ember_dedup_1(identity, client_id, mid, at, result) VALUES (?, ?, ?, ?, ?)",
+          identity, client, mid, Date.now(), result);
+      db.exec("INSERT INTO _ember_rt_meta VALUES ('range:frozen', ?)", marker);
+      db.exec("UPDATE _ember_rt_meta SET v = ? WHERE k = 'rt_schema' AND v = '5'", sealedSchema);
+    });
+    const rows = pending.map(([identity, client_id, mid, result]) => ({ identity, client_id, mid, result }));
+    return { marker, ring, rows: rows.sort((a, b) => a.mid < b.mid ? -1 : a.mid > b.mid ? 1 : 0) };
+  });
+  const query = () => api("query", { fn: "messages:list", args: { channel: "ring" }, shard });
+  expect((await query()).body.value).toHaveLength(1);
+  const refused = { ok: false, error: { code: "RuntimeSchemaTooNew" } };
+  for (let boot = 0; boot < 2; boot++) {
+    await evictDurableObject(stub);
+    c.send({ t: "ack", mids: ["written", "noop", "failed"] });
+    expect(await mutate(c, "late-" + boot, "late")).toMatchObject(refused);
+    // A raw socket even gets a terminal refusal for a lost reply. A real
+    // upgrade must hold reconnects until the compatibility proxy can replay.
+    expect(await mutate(c, "written", "once")).toMatchObject(refused);
+    expect((await query()).body).toMatchObject(refused);
+    const snapshot = await runInDurableObject(stub, (_i, state) => {
+      const sql = state.storage.sql;
+      return {
+        marker: sql.exec("SELECT v FROM _ember_rt_meta WHERE k = 'range:frozen'").one().v,
+        ring: sql.exec("SELECT dedup FROM _ember_changes WHERE dedup IS NOT NULL").toArray(),
+        rows: sql.exec("SELECT identity, client_id, mid, result FROM _ember_dedup_1 ORDER BY mid").toArray(),
+      };
+    });
+    expect(snapshot).toEqual(expected);
+  }
+  c.close();
 });
