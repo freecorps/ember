@@ -24,6 +24,8 @@ The walks over every order of a protocol's steps (`test/node/shard-refs-*orders.
 
 [auth-sharding.md](../design/auth-sharding.md) (#217): `ember.shards` > 1, in `shards/`. The router of the adapter is `router.ts`, the Worker's `route.ts`; uniqueness `directory.ts`, `reservations.ts` and `queues.ts`; membership `mirror.ts` and `refs.ts`; an Auth shard's boot record `boot.ts`; profile sync `app-sync.ts`. `test/shards-*.test.ts`, `test/node/shard-*.test.ts`.
 
+An incoming directory check can record a fence at the holder outside a request or an alarm. `queryKey` in `shards/reservations.ts` arms retention from the transaction time (#1270). `test/node/directory-protocol.test.ts` walks the deadlines on two fixed clocks. `test/alarm-invariant.test.ts` checks all components sharing the alarm in workerd.
+
 ## What Ember adds to Better Auth's rows
 
 - **How long a revocation holds**: the hook's `tokenTtl` (`worker.ts`, `lazy.ts`; in the build's settings), read by `revokeMsOf` of the runtime's `shard.ts`; `remote.ts` has none. A token whose check a revocation overtakes, and a cookie-cache value shown as one (`verify-core.ts` asks its session), with the real object: `test/plugins/revoke.test.ts`.
