@@ -462,6 +462,53 @@ storage layout, admission and routing. It does not isolate any one cost or measu
 This exercises internal direct routing on a hot tenant. Public opt-in, auth, socket forwarding,
 foreign ids, multi-tenant eviction, online movement and the forced runtime suite remain unproven.
 
+### Direct mutation results on a static owner (#225, local)
+
+The [internal adapter](design/ranges.md#direct-outcome-retention-experiment) missed parity
+with the ordinary SQL control. Median database growth per answer rose **19%**, write time
+**54%** and replay time **170%**. Every reply matched the expected document id and effect
+number. Replaying all 20,000 calls added zero effects and wrote zero rows in each run.
+
+| Measurement | Ordinary SQL control | Static range |
+|---|---:|---:|
+| Database growth, bytes per result | 123.49 (123.49) | 146.84 (147.66) |
+| 20,000 effects with direct inserts, ms | 467.60 (492.68) | 719.13 (723.96) |
+| 20,000 replays, ms | 159.51 (166.30) | 430.52 (438.29) |
+| First new effect expiring 10,000 results, ms | 1.22 (1.36) | 1.37 (1.51) |
+| 20,000 standalone schema inspections, ms | — | 239.68 (241.50) |
+| First new effect after four windows, ms | — | 0.84 (1.07) |
+
+Medians with maxima in parentheses, five matched rounds on 2027-01-02. See the
+[raw measurements](../bench/megatenant/evidence/outcomes.json) at `9d82cbb0f`, same
+packages as `bf5905678`. Apple M3, Node 24.22.1, Miniflare 5.20261103.0-beta,
+workerd 1.20261103.1. Run `cd bench/megatenant && bun run bench:outcomes` under the
+heavy lock. Seeds 225000–225004, reversing path order every other round. Each path
+gets a fresh local Worker and SQLite object. The two paths use the same 64 synthetic
+users, 128 client ids and 20,000 native document ids as encoded mutation ids.
+A guarded counter increment returns the id and new count. Insert 10,000 results
+per simulated week, replay both weeks, then reuse the first expired id. The range
+also jumps from generation 4 to 8 and replaces both tables. Each path verifies
+generation numbers and row counts, the durable counter and every reply.
+
+Growth uses the difference in DO database size between setup and the two full tables.
+The ordinary control uses the direct generation table layout and lookup SQL from
+`shard.ts`, with both generations known. It rotates synchronously at the boundary
+without maintaining the shard's metadata. The range path includes owner admission,
+schema validation, the tenant and generation in its key, and a stored token. It reads
+both live tables to detect duplicates. The control stops at the first hit. The timed
+write phase includes the first rotation of an empty predecessor. Each path wrote
+40,002 rows plus 40,000 guard rows. Replay took 30,000 statements and 20,000 row
+reads on the control versus 80,000 statements and 180,000 row reads on the range.
+
+A separate loop through the range schema check and generation plan took 140,000 row
+reads on this small schema. Its time was close to the extra write time, but the
+standalone loop cannot attribute the whole difference. Test reducing repeated work
+while preserving rejection of damaged tables and unexpected triggers before enabling
+the public path. The host timed batches of 250 calls including local dispatch and
+validation. Each final rotation was one dispatch per round. These samples do not
+establish tail latency, production throughput or the cost of a full mutation. They
+exclude application handlers, the socket ring, acknowledgements and network traffic.
+
 ### Catalog reservations for split tenants (#225, local)
 
 A separate [reservation](design/ranges.md#when-the-catalog-can-admit-a-first-creation)
