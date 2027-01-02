@@ -206,8 +206,19 @@ map is read. Queries and mutations share that map.
 
 Only explicitly selected registered functions can use this transport.
 Snapshot the call before awaiting admission. Both the Worker and the
-owner must verify the credential and authorize that logical call through
-their own hook. Require a signed-in, unexpired, non-operator identity.
+owner use their own `EmberAuthHook.verify` and a separate policy for
+the logical call. Reject control characters before verification. A
+registered sensitive mutation requires a session check at both ends,
+including on replay. Neither arguments nor request context select
+sensitivity or session renewal. Each side supplies its own `waitUntil`.
+Only the Worker receives the client address, scoped to this call.
+A thrown lookup failure stays distinct from a refusal.
+
+Require a signed-in, unexpired, non-operator identity. Check the
+registered shard kind and claim or argument binding before loading the
+map and again on the owner. Refuse operator elevation. Give the policy
+a detached copy and recheck expiry after it returns, before dispatch
+or synchronous owner execution.
 Send the caller's version on each owner call, even on a warm route.
 A different version, rejected credential or changed identity ends this
 attempt before a retained result can be served. A transport failure
@@ -218,9 +229,14 @@ The [local fixture](../../packages/runtime/test/range-provision.test.ts)
 installs the peers after provisioning and uses real workerd stubs with
 synthetic credentials. One directory lookup serves five owner calls
 including a lost reply, a later edit and a replay after claims refresh.
-Only the test Worker binds the object class. Publication distribution,
-production auth and admission hooks, revocation, deployment retries and
-public routing remain open. This trace gives no fleet cache hit rate or
+The fixture also revokes a session between peers and refuses a replay
+at the owner. Only the test Worker binds the object class. Use only
+repeatable verifiers that return the same identity across a delivery.
+A checker that consumes an API key use on each verification could charge
+twice. Production needs a way to account for such uses, handle identities
+with a fresh expiry on each lookup, integrate app admission and live
+revocation, distribute publications and handle deployment retries.
+Public routing remains open. This trace gives no fleet cache hit rate or
 cost for a verifier that needs another object.
 
 ### When the catalog can admit a first creation

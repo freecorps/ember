@@ -169,6 +169,7 @@ test.each([
   ["range-no-freeze", 0], ["range-foreign-source", 0], ["range-skip-ring", 0], ["range-skip-flagged", 0],
   ["range-route-invalid", 0], ["range-run-invalid", 0], ["range-rejection-home", 0],
   ["range-forward-foreign", 0], ["range-accept-foreign", 0],
+  ["range-rpc-sensitive", 0], ["range-rpc-admission", 0], ["range-rpc-late-expiry", 0],
   ["range-rpc-version", 0], ["range-rpc-expiry", 0], ["range-rpc-map", 0],
   ["range-empty-issuer", 0], ["range-issuer-boundary", 16],
   ["range-mutation-copy", 0], ["range-mutation-claims", 0], ["range-mutation-publication", 0],

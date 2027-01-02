@@ -56,6 +56,9 @@ export interface ActionQueue {
   sendBatch?(messages: Iterable<{ body: ActionJobMessage }>): Promise<unknown>;
 }
 
+/** A C0 control character or DEL: in no credential, and never written to a log line as is. */
+export const CREDENTIAL_CONTROL = /[\x00-\x1f\x7f]/;
+
 export interface EmberAuthVerifyOptions {
   /** Authoritative session check (Auth DO): set for `sensitive` mutations and actions. */
   sensitive?: boolean;

@@ -35,6 +35,7 @@ export function rangeRootQuery(config: Pick<CreateEngineOptions, "schema" | "fun
   }
 
   return {
+    access: { args: query.args, shard: query.shard, sensitive: false },
     async dispatch(router: RangeRouter, input: Input, identity: Identity | null, send: Send) {
       if (Object.hasOwn(input, "publication")) throw new Error("Unexpected publication in query input");
       const request = Object.freeze({ ...input, identity: rangeIdentityId(structuredClone(identity)),

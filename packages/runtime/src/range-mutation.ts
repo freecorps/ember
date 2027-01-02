@@ -42,6 +42,7 @@ export function rangeRootMutation(config: Pick<CreateEngineOptions, "schema" | "
   const calls = rangeDispatch("fresh", app.schema, fn, mutation.args, "native-roots");
 
   return {
+    access: { args: mutation.args, shard: mutation.shard, sensitive: mutation.sensitive === true },
     async dispatch(router: RangeRouter, input: Input, verified: Identity | null, send: Send) {
       const identity = structuredClone(verified);
       const request = { ...input, identity: principal(identity) };

@@ -107,6 +107,21 @@ export const FAULTS: Record<string, Fault> = {
     what: "forget an effect-free socket failure still stored in the ring",
     planted: [{ file: "runtime/src/range-history.ts", was: "if (entry[0] === identity", is: "if (entry.length === 4 && entry[0] === identity" }],
   },
+  "range-rpc-sensitive": {
+    symptom: /routing: replay after revocation at worker/,
+    what: "skip the authoritative session check for a sensitive mutation",
+    planted: [{ file: "runtime/src/range-rpc.ts", was: "opts.sensitive = true", is: "opts.sensitive = false" }],
+  },
+  "range-rpc-admission": {
+    symptom: /routing: replay despite refusal at worker/,
+    what: "ignore the logical policy decision on replay",
+    planted: [{ file: "runtime/src/range-rpc.ts", was: "admitted !== true || ", is: "" }],
+  },
+  "range-rpc-late-expiry": {
+    symptom: /routing: replay after slow admission/,
+    what: "check expiry only before awaiting logical admission",
+    planted: [{ file: "runtime/src/range-rpc.ts", was: "admitted !== true || expired(identity)", is: "admitted !== true" }],
+  },
   "range-rpc-version": {
     symptom: /routing: replay across code versions/,
     what: "let a worker on different code replay a retained answer",

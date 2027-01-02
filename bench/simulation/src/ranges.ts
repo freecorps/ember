@@ -37,7 +37,10 @@ interface Peer {
 
 // Only the bundle sees Worker types (entry-runtime.ts).
 export interface RangeRuntime extends JournalRuntime {
-  rpc(pin: CreationJournal, admit: (credential: string) => Promise<{ subject: string; exp: number } | null>, now: () => number): {
+  rpc(pin: CreationJournal, auth: {
+    verifier: { verify(credential: string, opts?: { sensitive?: boolean }): Promise<{ subject: string; exp: number } | null> };
+    admit(): Promise<boolean>;
+  }, now: () => number): {
     object(db: SqlDriver, name: string): Peer;
     worker(peer: (name: string) => Peer): {
       query(input: Query, credential: string): Promise<Reply>;
