@@ -890,6 +890,30 @@ The full forced suite remains open. It needs public routing, merged
 subscriptions and atomic multi-owner mutations. Only test deployments
 supply this namespace and trusted role configuration.
 
+#### Reopening after eviction
+
+Use a fresh [role index](../../packages/runtime/src/range-object.ts) per
+deployment and namespace. Build it locally from the trusted installations.
+Each installation supplies one published tenant or one fixed map. Derive
+both directory and owner ids with the same namespace as the caller.
+Reject an empty list or a repeated physical id before caching any entry.
+In particular, two deployments of the same logical tenant cannot share
+the directory, even if they assign different generations to the owners.
+
+On each construction, find the role by the local id and run the full
+[boot checks](#binding-the-private-objects) again. The object holds its own
+peer and storage driver. Only role definitions and their installed
+configuration can be shared. A fresh isolate can rebuild the index without
+the previous instance, an RPC argument or stored routing metadata. A
+missing role stops construction. A missing or mismatched record cannot
+authorize a call. Correct the configuration or recover the original store
+before trying again. Never initialize a replacement on a cache miss.
+
+Building the index takes time and space proportional to the configured
+objects. It is separate from the evictable Worker map cache. This is a
+private fixture with a fixed list of installations. Live distribution
+and replacement of trusted configurations remain open.
+
 ### One-shot native root queries
 
 After logical admission, the internal [query dispatcher](../../packages/runtime/src/range-query.ts)

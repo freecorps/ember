@@ -14,7 +14,8 @@ import { stageRangeOutcomes } from "../src/range-outcomes.ts";
 import { rangeDirectoryName, rangeOwnerName, RangeRouter } from "../src/ranges.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
 import { parse, stringify } from "../src/wire.ts";
-import { functionsV1 } from "./app.ts";
+import { evicted } from "./helpers.ts";
+import { fixedMap, restartApp } from "./range-reboot-app.ts";
 
 const schema = defineSchema({ shards: { org: defineShard({ key: v.string() }) }, tables: {
   notes: defineTable({ org: v.string(), n: v.int64() }).shard("org", "org"),
@@ -91,27 +92,22 @@ it("keeps a private activation and refuses lost or substituted history before ro
   })).toEqual(no);
 });
 
-function fixedMap(org: string) {
-  return { shard: "org:" + org, generation, version: 1,
-    entries: Array.from({ length: 4 }, (_, i) => ({ lo: i * 16384, hi: (i + 1) * 16384, owner: i + 1, epoch: 1 })) };
-}
-
 it("runs the app's message mutations through a directory and four bound owners, including replay after deletion", async () => {
-  const channel = "messages", map = fixedMap(channel);
-  const { shard, entries, version } = map;
-  const messages = defineTable({ channel: v.string(), body: v.string(), author: v.optional(v.string()) }).shard("org", "channel");
-  const schema = defineSchema({ shards: { org: defineShard({ key: v.string() }) }, tables: { messages } });
-  const get = queryGeneric({ args: { id: v.id("messages") }, handler: ({ db }, { id }) => db.get(id)?.body ?? null });
-  const { send, edit, remove, perChannel } = functionsV1.messages;
-  const app = { schema, functions: { messages: { send, edit, remove, get, perChannel } } };
-  const deployment = fixedRangeRpc(app, map, "v1", {
-    queries: ["messages:get"], mutations: ["messages:send", "messages:edit", "messages:remove"],
-  }, { verifier: { async verify(subject) { return { subject }; } }, async admit(_who, call) { return call.shard === shard; } }, now);
-  const box = (name: string) => env.RANGE_BOX.get(env.RANGE_BOX.idFromName(name));
+  const { deployment, app, map, channel, time, now } = restartApp();
+  const { shard, generation, entries, version } = map;
+  const box = (name: string) => env.RESTART_BOX.get(env.RESTART_BOX.idFromName(name));
+  const worker = () => deployment.boundWorker({ SHARD: env.SHARD }, env.RESTART_BOX);
+  const directory = rangeDirectoryName(shard);
+  const actor = "reader", clientId = "tab";
+  const send = (mid: string, seed: number) => ({ shard, generation, clientId, time, seed, fn: "messages:send", mid,
+    args: stringify({ channel, body: "original" }) });
+
+  // Probe both roles before seeding. Neither cold lookup may initialize its store.
+  await expect(worker().mutation(send("empty", 1), actor)).rejects.toThrow("Missing range directory");
   for (const entry of [undefined, ...entries]) {
-    const target = entry ? { shard, generation, owner: entry.owner } : shard;
-    const name = typeof target === "string" ? rangeDirectoryName(target) : rangeOwnerName(target);
-    await runInDurableObject(box(name), (installed, state) => {
+    const name = entry ? rangeOwnerName({ shard, generation, owner: entry.owner }) : directory;
+    await runInDurableObject(box(name), (_, state) => {
+      expect(state.storage.sql.exec("SELECT name FROM sqlite_master").toArray()).toEqual([]);
       const driver = new DoSqlDriver(state.storage);
       const head = { shard, generation, staticStamp: deployment.stamp };
       if (entry) {
@@ -131,41 +127,79 @@ it("runs the app's message mutations through a directory and four bound owners, 
           entries.forEach((e, i) => put("range:entry:" + String(i).padStart(5, "0"), e));
         }
       });
-      installed.peer = deployment.boot(state, env.RANGE_BOX, target);
     });
+    if (!entry) expect(await worker().mutation(send("empty", 1), actor)).toEqual({ ok: false, code: "WrongRange" });
   }
 
-  const client = deployment.boundWorker({ SHARD: env.SHARD }, env.RANGE_BOX);
-  const actor = "reader", clientId = "tab";
+  const client = worker();
+  const sent = [];
   const mids = Array.from({ length: 256 }, (_, i) => String(i));
   for (const { lo, hi, owner } of entries) {
     const inRange = (token: number) => lo <= token && token < hi;
     const mid = mids.find(m => inRange(mutationHome(shard, actor, clientId, m)));
     if (mid === undefined) throw new Error("No message routed to owner " + owner);
     const call = { shard, generation, clientId, time, seed: owner };
-    const post = () => client.mutation({ ...call, fn: "messages:send", mid, args: stringify({ channel, body: "original" }) }, actor);
+    const request = send(mid, owner);
+    const post = () => client.mutation(request, actor);
     const first = await post();
     if (!first.ok || !first.value) throw new Error("Expected the new message id");
     const id = parse(first.value);
     if (typeof id !== "string") throw new Error("Invalid message id");
     expect(inRange(groupToken(id))).toBe(true);
     const body = "edited on " + owner;
-    const read = () => client.query({ shard, generation, time, fn: "messages:get", args: stringify({ id }) }, actor);
+    const query = { shard, generation, time, fn: "messages:get", args: stringify({ id }) };
+    const read = () => client.query(query, actor);
     expect(await client.mutation({ ...call, fn: "messages:edit", mid: "edit" + mid, args: stringify({ id, body }) }, actor))
       .toEqual({ ok: true, value: "null" });
     expect(await read()).toEqual({ ok: true, value: stringify(body) });
-    const stub = box(rangeOwnerName({ shard, generation, owner }));
-    const rows = () => runInDurableObject(stub, (_, state) =>
+    const name = rangeOwnerName({ shard, generation, owner });
+    const rows = () => runInDurableObject(box(name), (_, state) =>
       state.storage.sql.exec("SELECT _id, _token, channel, body, author FROM messages").toArray());
     expect(await rows()).toEqual([{ _id: id, _token: groupToken(id), channel, body, author: actor }]);
     expect(await client.mutation({ ...call, fn: "messages:remove", mid: "remove" + mid, args: stringify({ id }) }, actor))
       .toEqual({ ok: true, value: "null" });
+    const before = await box(name).instanceId();
+    await evicted(box(name));
     expect(await post()).toEqual(first);
+    expect(await box(name).instanceId()).not.toBe(before);
     expect(await read()).toEqual({ ok: true, value: "null" });
     expect(await rows()).toEqual([]);
+    sent.push({ name, query, request, first });
   }
   expect(client.metrics().mutation).toMatchObject({ loads: 1, hits: 15, ownerCalls: 16, lastRanges: 4 });
   expect(client.metrics().query).toMatchObject({ loads: 0, hits: 8, ownerCalls: 8 });
+
+  const before = await box(directory).instanceId();
+  await evicted(box(directory));
+  const cold = worker();
+  for (const { request, first, query } of sent) {
+    expect(await cold.mutation(request, actor)).toEqual(first);
+    expect(await cold.query(query, actor)).toEqual({ ok: true, value: "null" });
+  }
+  expect(await box(directory).instanceId()).not.toBe(before);
+  expect(cold.metrics().mutation).toMatchObject({ loads: 1, hits: 3, ownerCalls: 4, lastRanges: 4 });
+  expect(cold.metrics().query).toMatchObject({ loads: 0, hits: 4, ownerCalls: 4 });
+
+  // Reboot with a different durable installation. Even a retained answer needs the original stamp.
+  const { name, query, request } = sent[0]!;
+  for (const target of [name, directory]) {
+    const key = target === name ? "range:binding" : "range:head";
+    const stamp = "0".repeat(64);
+    await runInDurableObject(box(target), (_, { storage }) => {
+      const db = new DoSqlDriver(storage);
+      db.transaction(() => db.exec("UPDATE _ember_rt_meta SET v = json_set(v, '$.staticStamp', ?) WHERE k = ?", stamp, key));
+    });
+    await evicted(box(target));
+    if (target === name) {
+      await expect(cold.mutation(request, actor)).rejects.toThrow("Wrong fixed range installation");
+      await expect(cold.query(query, actor)).rejects.toThrow("Wrong fixed range installation");
+    } else {
+      await expect(worker().query(query, actor)).rejects.toThrow("Wrong fixed directory installation");
+    }
+    const stored = await runInDurableObject(box(target), (_, { storage }) =>
+      storage.sql.exec("SELECT json_extract(v, '$.staticStamp') AS stamp FROM _ember_rt_meta WHERE k = ?", key).one());
+    expect(stored.stamp).toBe(stamp);
+  }
 });
 
 it("uses the installed generation and repeats admission on a fixed owner", async () => {

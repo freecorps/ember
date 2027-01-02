@@ -6,6 +6,7 @@ import { groupToken } from "../../server/src/groups.ts";
 import { initialLocator } from "../../server/src/range-ids.ts";
 import { input, probes } from "./worker.ts";
 import { codeVersionOf } from "../src/behind.ts";
+import { rangeBoot } from "../src/range-object.ts";
 import { rangeRpc, type RangeDelivery, type RangePeer } from "../src/range-rpc.ts";
 import { checkedRangeName, rangeStub, type RangeNamespace } from "../src/stubs.ts";
 import { rangeRootMutation, type PublishedMutation } from "../src/range-mutation.ts";
@@ -638,9 +639,9 @@ async function publish(shard: string) {
     const ack = await turn(home, s => initialOwnerTurn(new DoSqlDriver(s.storage), s.id.name, multiApp, journal));
     journal = await turn(directory, s => acknowledgeCreation(new DoSqlDriver(s.storage), s.id.name, ack));
   }
+  const boot = rangeBoot(() => [multiRpc(journal)]);
   for (const name of [directory, home]) await runInDurableObject(box(name), (instance, state) => {
-    const target = name === directory ? shard : { shard, generation: 1, owner: 1 };
-    instance.peer = multiRpc(journal).boot(state, env.RANGE_BOX, target);
+    instance.peer = boot(state, env.RANGE_BOX);
   });
   return journal;
 }
@@ -695,14 +696,49 @@ it("binds the installed role to the namespace and uses logical hints for directo
   });
 });
 
+it("indexes complete installations by namespace and physical id before serving any role", async () => {
+  const a = await publish("org:left"), b = await publish("org:right");
+  if (a.phase !== "published" || b.phase !== "published") throw new Error("Missing publication");
+  const deployments = [multiRpc(a), multiRpc(b)];
+  let installs = 0;
+  const boot = rangeBoot(() => { installs++; return deployments; });
+  const first = rangeDirectoryName(a.shard);
+  await turn(first, async state => {
+    expect(() => rangeBoot(() => [])(state, env.RANGE_BOX)).toThrow("Empty range deployment");
+    expect(() => rangeBoot(() => [multiRpc([a, b])])(state, env.RANGE_BOX)).toThrow("one range publication");
+    const conflict = rangeBoot(() => [...deployments, multiRpc({ ...b, copy: crypto.randomUUID() })]);
+    // A failure at the end must not leave the first role in a partial index.
+    for (let i = 0; i < 2; i++) expect(() => conflict(state, env.RANGE_BOX)).toThrow("Conflicting range object roles");
+    const peer = boot(state, env.RANGE_BOX);
+    expect((await peer.publishedMap({ codeVersion: "cache-1", publication: JSON.stringify(a) })).shard).toBe(a.shard);
+    expect(() => boot(state, env.NO_SYNC_BOX)).toThrow("Unconfigured range object");
+    expect(installs).toBe(2);
+  });
+  deployments.length = 0;
+  await turn(rangeDirectoryName(b.shard), async state => {
+    const peer = boot(state, env.RANGE_BOX);
+    expect((await peer.publishedMap({ codeVersion: "cache-1", publication: JSON.stringify(b) })).shard).toBe(b.shard);
+    await expect(peer.publishedMap({ codeVersion: "cache-1", publication: JSON.stringify(a) }))
+      .rejects.toThrow("Wrong range directory deployment");
+  });
+  await turn(rangeDirectoryName("org:unconfigured"), state => {
+    expect(() => boot(state, env.RANGE_BOX)).toThrow("Unconfigured range object");
+    expect(state.storage.sql.exec("SELECT name FROM sqlite_master WHERE name GLOB '_ember*'").toArray()).toEqual([]);
+  });
+  expect(installs).toBe(2);
+});
+
 it("stops before a new turn can clear evidence of a partial write on a range", async () => {
   const shard = "org:interrupted", pin = await publish(shard);
+  const boot = rangeBoot(() => [multiRpc(pin)]);
   await turn(rangeDirectoryName(shard), state => {
+    boot(state, env.RANGE_BOX);
     const sql = state.storage.sql;
     // Reproduce a stored open guard without leaving a deferred key violation at commit.
     sql.exec("INSERT INTO _ember_never(id) VALUES (1)");
     sql.exec("UPDATE _ember_guard SET open = 1 WHERE one = 1");
     expect(() => multiRpc(pin).boot(state, env.RANGE_BOX, shard)).toThrow(/saved halfway/);
+    expect(() => boot(state, env.RANGE_BOX)).toThrow(/saved halfway/);
     expect(sql.exec("SELECT open FROM _ember_guard WHERE one = 1").one().open).toBe(1);
   });
 });

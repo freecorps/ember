@@ -72,7 +72,7 @@ export interface RangeNamespace {
   get(id: DurableObjectId, options?: DurableObjectNamespaceGetDurableObjectOptions): RangePeer;
 }
 
-function rangeAddress(namespace: Pick<RangeNamespace, "idFromName">, target: RangeTarget) {
+export function rangeAddress(namespace: Pick<RangeNamespace, "idFromName">, target: RangeTarget) {
   const name = typeof target === "string" ? rangeDirectoryName(target) : rangeOwnerName(target);
   return { name, id: namespace.idFromName(name) };
 }

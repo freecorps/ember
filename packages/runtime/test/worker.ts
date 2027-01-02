@@ -7,6 +7,19 @@ import { appTriggers, functionsV1, probes as appProbes, schemaV1 } from "./app.t
 import { app, componentFunctions, hooksFunctions, http, officialFunctions, tokenFunctions } from "./components-app.ts";
 
 import type { RangePeer } from "../src/range-rpc.ts";
+import { RangeObject, rangeBoot } from "../src/range-object.ts";
+import { restartApp } from "./range-reboot-app.ts";
+
+const restart = rangeBoot(() => [restartApp().deployment]);
+export class RestartRangeBox extends RangeObject<Cloudflare.Env> {
+  readonly #instance = crypto.randomUUID();
+
+  constructor(state: DurableObjectState, env: Cloudflare.Env) {
+    super(state, env, restart, env.RESTART_BOX);
+  }
+
+  async instanceId() { return this.#instance; }
+}
 
 // The test installs each object's own deployment directly, outside the RPC.
 export class RangeBox extends DurableObject implements RangePeer {

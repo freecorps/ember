@@ -153,6 +153,15 @@ function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: Ran
 
   return {
     worker, object,
+    *targets(): IterableIterator<RangeTarget> {
+      const binding = publications.single();
+      if (binding instanceof FixedRanges) yield* binding.targets();
+      else {
+        const { shard } = binding.pin;
+        yield shard;
+        yield { shard, generation: 1, owner: 1 };
+      }
+    },
     boundWorker(env: EmberEnv, namespace: RangeNamespace) {
       return worker((name, target) => rangeStub(env, plan.config.schema.manifest, namespace, target, name));
     },
