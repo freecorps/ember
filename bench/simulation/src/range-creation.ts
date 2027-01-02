@@ -1,6 +1,6 @@
 // Real directory, enrollment, catalog admission and owner turns. Read the durable records from
 // outside the bundle. No unflushed response can authorize the next step.
-import { bucketOf, DIR_PROTOCOL, type CatalogScope, type CreationAck, type CreationJournal, type LegacyProbe, type RangeMap, type SqlDriver } from "@freecorps/ember-server";
+import { bucketOf, DIR_PROTOCOL, type CatalogIssue, type CatalogScope, type CreationAck, type CreationJournal, type LegacyProbe, type RangeMap, type SqlDriver } from "@freecorps/ember-server";
 import type { RangeRuntime } from "./ranges.ts";
 import { Disk } from "./storage.ts";
 import type { World } from "./world.ts";
@@ -18,6 +18,8 @@ type Bucket = { db: { sql: Pick<Disk, "exec">; transaction<T>(run: () => T): T }
     report: { dbSize: number; lastWrite: number; schemaVersion: string } }): Answer & { applied?: boolean };
 };
 export interface JournalRuntime {
+  advanceCatalogIssue: typeof import("@freecorps/ember-server").advanceCatalogIssue;
+  catalogIssueTarget: typeof import("@freecorps/ember-server").catalogIssueTarget;
   provisionRange(db: SqlDriver, name: string, shard: string, pin: CatalogScope, io: {
     probe(name: string, scope: CatalogScope, j: CreationJournal): Promise<LegacyProbe | null>;
     claim(b: number, j: CreationJournal, proof: LegacyProbe): ReturnType<Bucket["claimRange"]>;
@@ -72,17 +74,62 @@ function enroll(rt: RangeRuntime, disk: Disk, local: CatalogScope) {
   const bucket = adopted(rt, disk, deployment);
   const read = () => bucket.db.transaction(() => rt.catalogPermit(bucket, deployment));
   rt.prepareCatalog(bucket, deployment, () => storage);
-  disk.flush(); // Lose the reply. The second call supplies the issuer's pin.
-  const pin = rt.prepareCatalog(bucket, deployment, () => { throw new Error("redrew bucket identity"); });
-  if (pin.storage !== storage || disk.dirty) throw new Error("rewrote range preparation");
+  disk.flush(); // Lose the first preparation reply.
+  const prepared = rt.prepareCatalog(bucket, deployment, () => { throw new Error("redrew bucket identity"); });
+  if (prepared.storage !== storage || disk.dirty) throw new Error("rewrote range preparation");
   if (read() !== null) throw new Error("pending permit used");
-  if (!rt.enableCatalog(bucket, deployment, pin)) throw new Error("refused first activation");
-  disk.lose();
-  if (read() !== null) throw new Error("unflushed enrollment survived");
-  if (!rt.enableCatalog(bucket, deployment, pin)) throw new Error("could not replay activation");
-  disk.flush();
-  if (!rt.enableCatalog(bucket, deployment, pin) || !read() || disk.dirty) throw new Error("rewrote active permit");
-  return { bucket, deployment, pin };
+  const issuer = new Disk();
+  try {
+    // An independent slot and proof. Never derive the inventory from the reply.
+    const proof = { inventory: local, writersExcluded: true };
+    const offer = { kind: "prepared", scope: prepared } as const;
+    const open: CatalogIssue = { deployment, phase: "open", target: null };
+    issuer.exec("CREATE TABLE issue (record TEXT NOT NULL)");
+    issuer.exec("INSERT INTO issue VALUES (?)", JSON.stringify(open));
+    issuer.flush();
+    const load = (): CatalogIssue => JSON.parse(String(issuer.exec("SELECT record FROM issue").one().record));
+    const update = (reply: Parameters<RangeRuntime["advanceCatalogIssue"]>[2]) => issuer.transactionSync(() => {
+      const before = load();
+      const next = rt.advanceCatalogIssue(before, proof, reply);
+      if (!next) throw new Error("issuer refused valid reply");
+      if (next !== before) issuer.exec("UPDATE issue SET record = ?", JSON.stringify(next));
+    });
+    const blocked = { ...proof, writersExcluded: false };
+    if (rt.advanceCatalogIssue(null, proof, offer) || rt.advanceCatalogIssue(open, blocked, offer))
+      throw new Error("issuer pinned without authority");
+    update(offer);
+    issuer.lose();
+    if (load().phase !== "open" || rt.catalogIssueTarget(load(), proof)) throw new Error("sent before durable pin");
+    update(offer);
+    issuer.flush(); // Lose the decision reply and load only the durable record.
+    update(offer);
+    const pin = rt.catalogIssueTarget(load(), proof);
+    if (!pin || pin.storage !== storage || issuer.dirty) throw new Error("lost issuer decision");
+    if (rt.catalogIssueTarget(load(), blocked)) throw new Error("issuer ignored returning writers");
+    if (!rt.enableCatalog(bucket, deployment, pin)) throw new Error("refused first activation");
+    disk.lose();
+    if (read() !== null) throw new Error("unflushed enrollment survived");
+    if (!rt.enableCatalog(bucket, deployment, pin)) throw new Error("could not replay activation");
+    disk.flush();
+    const retry = rt.catalogIssueTarget(load(), proof);
+    if (!retry || !rt.enableCatalog(bucket, deployment, retry) || disk.dirty) throw new Error("rewrote active permit");
+    const scope = read();
+    if (!scope || disk.dirty) throw new Error("missing or rewritten active permit");
+    const receipt = { kind: "enabled", scope } as const;
+    if (rt.advanceCatalogIssue(load(), proof, { ...receipt, scope: { ...scope, kind: "team" } }))
+      throw new Error("issuer accepted foreign receipt");
+    update(receipt);
+    issuer.lose();
+    if (load().phase !== "pinned") throw new Error("unflushed receipt survived");
+    update(receipt);
+    issuer.flush();
+    update(receipt);
+    if (load().phase !== "confirmed" || rt.catalogIssueTarget(load(), proof) || issuer.dirty)
+      throw new Error("issuer rewrote confirmed receipt");
+    return { bucket, deployment, pin };
+  } finally {
+    issuer.close();
+  }
 }
 
 // The first name already belongs to a split creator. A different name in
@@ -268,6 +315,7 @@ export async function checkCreation(world: World, rt: RangeRuntime) {
         stopped = true;
       }
       if (!stopped || catalog.dirty) throw new Error("accepted incomplete enrollment");
+      world.count("range issuer replay");
       world.count("range enrollment replay");
       world.count("range catalog replay");
       return granted;

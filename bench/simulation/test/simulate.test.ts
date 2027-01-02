@@ -113,6 +113,7 @@ test.each([[64, 0], [32, 1], [16, 2], [0, 3]])("seed %i loses creation step %i b
   expect(outcome.counts["range held claim"]).toBe(1);
   expect(outcome.counts[seed < 32 ? "range ordinary fence" : "range ordinary import"]).toBe(1);
   expect(outcome.counts["range catalog identity"]).toBe(1);
+  expect(outcome.counts["range issuer replay"]).toBe(1);
   expect(outcome.counts["range enrollment replay"]).toBe(1);
   expect(outcome.counts["range catalog replay"]).toBe(1);
   expect(outcome.counts["range creation cut " + cut]).toBe(1);
@@ -133,6 +134,7 @@ test.each([[0, "range cold pair"], [128, "range cold gap"]] as const)("seed %i c
 });
 
 test.each([
+  ["issuer-first-send", 0], ["issuer-old-writers", 0], ["issuer-other-kind", 0],
   ["wrong-first-owner", 0], ["late-stage-reply", 0],
   ["reopen-root", 0], ["ordinary-report", 0], ["ordinary-batch", 0], ["ordinary-marker", 0],
   ["other-claim-root", 0], ["early-claim-check", 0], ["skip-claim-group", 0],

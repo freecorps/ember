@@ -15,6 +15,22 @@ const client = "client/src/client.ts";
 const shard = "runtime/src/shard.ts";
 
 export const FAULTS: Record<string, Fault> = {
+  "issuer-first-send": {
+    symptom: /routing: sent before durable pin/,
+    what: "send to a verified bucket before committing the external decision",
+    planted: [{ file: "server/src/range-creation.ts", was: 'if (!slot || slot.phase !== "pinned"',
+      is: 'if (slot?.phase === "open") return proof.inventory; if (!slot || slot.phase !== "pinned"' }],
+  },
+  "issuer-old-writers": {
+    symptom: /routing: issuer pinned without authority/,
+    what: "ignore old writers at the initial pin",
+    planted: [{ file: "server/src/range-creation.ts", was: "proof.writersExcluded !== true || ", is: "" }],
+  },
+  "issuer-other-kind": {
+    symptom: /routing: issuer accepted foreign receipt/,
+    what: "mark a different kind's activation as complete",
+    planted: [{ file: "server/src/range-creation.ts", was: " || !sameScope(slot.target, reply.scope)", is: "" }],
+  },
   "wrong-first-owner": {
     symptom: /routing: wrong first owner/,
     what: "send the first stage to another physical owner",

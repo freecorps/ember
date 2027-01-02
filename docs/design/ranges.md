@@ -255,6 +255,18 @@ trace per violated rule. Replacing a committed target with a newly prepared buck
 violates both immutability and inventory checks. If the original activation receipt
 was already recorded, the replacement also inherits a receipt without activation.
 
+**Shared issuer rules.** The model and the [simulator](simulation.md) now call
+`advanceCatalogIssue` inside a symbolic or simulated update of the external record.
+Only an explicit `open` with no target can become `pinned`. Check the deployment and
+the authenticated preparation against independent inventory, then copy the verified
+scope. A matching activation receipt changes `pinned` to `confirmed`. Exact replays
+return the same object to avoid a write. Conflicts and missing evidence return null.
+
+After commit, `catalogIssueTarget` rechecks evidence and returns a copy of the pinned
+target only while a receipt is outstanding. The caller must read the committed record
+at the expected key, enforce the writer exclusion and supply trustworthy evidence for
+each call. A successful decision in memory cannot substitute for the committed read.
+
 Run `bunx vitest run test/range-issuer.test.ts test/range-catalog.test.ts` in
 `packages/runtime` under the heavy lock. The backing store, deployment interlock,
 inventory procedure, transport and recovery after loss remain open. The model does

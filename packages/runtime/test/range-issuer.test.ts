@@ -1,6 +1,6 @@
 // #225. One independently initialized issuer slot and one bucket, fixed
 // deployment. A crash drops local work. Messages can outlive either store.
-import { canEnableCatalog, type CatalogScope } from "@freecorps/ember-server";
+import { advanceCatalogIssue, catalogIssueTarget, canEnableCatalog, type CatalogIssue, type CatalogScope } from "@freecorps/ember-server";
 import { expect, it } from "vitest";
 
 type Lifetime = 1 | 2;
@@ -34,31 +34,37 @@ const scope = (id: Lifetime): CatalogScope => ({
 const lifetimes = [1, 2] as const;
 
 function* steps(s: State, evidence: Evidence, fault?: Fault): Generator<[string, State]> {
-  const open = s.slot === "open" || (fault === "forget-pin" && s.slot === "missing");
+  const { storage: _, ...deployment } = scope(1);
+  const slot: CatalogIssue | null = typeof s.slot === "number"
+    ? { deployment, phase: s.received ? "confirmed" : "pinned", target: scope(s.slot) }
+    : s.slot === "open" || fault === "forget-pin" ? { deployment, phase: "open", target: null } : null;
+  const proof = {
+    inventory: evidence === "unknown" && fault !== "trust-prepare" ? null : scope(1),
+    writersExcluded: evidence !== "old-writers" || fault === "ignore-writers",
+  };
   // An old prepare may still reach the bucket after a pin or a loss.
   yield ["prepare", { ...s, prepared: true, offers: s.offers | s.bucket }];
+  const target = catalogIssueTarget(slot, proof);
   for (const id of lifetimes) {
     if (s.offers & id) {
-      // The inventory is independently certified for lifetime 1 only.
-      // Even a preparation from the right deployment cannot certify itself.
-      const eligible = (evidence !== "unknown" || fault === "trust-prepare") &&
-        (evidence !== "old-writers" || fault === "ignore-writers") &&
-        (fault === "layout-only" || canEnableCatalog(scope(1), scope(1), scope(id)));
-      if (open && eligible) {
+      const checked = fault === "layout-only" ? { ...proof, inventory: scope(id) } : proof;
+      const next = advanceCatalogIssue(slot, checked, { kind: "prepared", scope: scope(id) });
+      if (next && next !== slot) {
+        if (next.phase !== "pinned" || next.target.storage !== scope(id).storage) throw new Error("Wrong pin");
         if (fault === "send-first") yield ["send before pin", { ...s, sends: s.sends | id }];
         yield ["pin " + id, { ...s, slot: id, committed: s.committed | id }];
       }
       if (fault === "refresh" && typeof s.slot === "number" && s.slot !== id)
         yield ["refresh pin", { ...s, slot: id, committed: s.committed | id }];
     }
+    if (target?.storage === scope(id).storage) yield ["send " + id, { ...s, sends: s.sends | id }];
     if (s.slot === id) {
-      yield ["send " + id, { ...s, sends: s.sends | id }];
       // A reply for another kind can have the same storage UUID.
       const pin = scope(id);
-      const foreign = { ...pin, kind: "team" };
-      const reply = s.replies & id ? pin : foreign;
+      const reply = s.replies & id ? pin : { ...pin, kind: "team" };
+      const accepted = advanceCatalogIssue(slot, proof, { kind: "enabled", scope: reply });
       if ((fault === "assume-ack" && (s.sends & id)) ||
-          (fault === "accept-foreign" ? reply.storage === pin.storage : canEnableCatalog(pin, pin, reply)))
+          (fault === "accept-foreign" ? reply.storage === pin.storage : accepted?.phase === "confirmed"))
         yield ["record receipt " + id, { ...s, received: true }];
     }
     if (s.sends & id) {
