@@ -552,6 +552,59 @@ serial traffic with one synthetic credential and a fixed clock. They do not
 measure throughput, latency, production authentication, fleet cache behavior
 or online movement.
 
+#### Bound Worker point calls on resident objects
+
+The [local trace](../bench/megatenant/points/worker.ts) uses the
+[bound Worker](design/ranges.md#binding-the-private-objects) and observes
+the actual namespace, location hint, physical destinations and RPC order.
+Each run starts with a fresh Miniflare instance, empty Worker map cache
+and 1,024 documents. Alternate 50,000 gets with 50,000 patches, then
+replay every patch. Seeds 225000, 225001 and 225002 use the same bundle
+for the ordinary control and 1, 4 and 64 fixed owners. Reverse the order
+in round two. The [raw results](../bench/megatenant/evidence/points-bound.json)
+include both Worker snapshots for each split run.
+
+Every split run served **99,997 of 100,000** initial calls directly
+(99.997%, both median and worst). Each of 49,998 direct gets and 49,999
+direct patches used one owner RPC. The cold get loaded the directory.
+A stale get and a stale patch each needed one refresh and one retry.
+All 50,000 replays per run used one owner RPC and returned the original
+bytes without writing rows or running the handler again. That makes
+150,002 owner and three directory calls per split run. The Worker
+snapshots matched the observed paths and recipient counts. All final
+values matched. No singleton was available to the fixture.
+
+| Path | Get/patch, ms | Replay, ms |
+|---|---:|---:|
+| Ordinary control | 7,606 (7,728) | 1,763 (1,813) |
+| 1 fixed owner | 15,727 (15,757) | 3,545 (3,564) |
+| 4 fixed owners | 15,962 (16,047) | 3,585 (3,613) |
+| 64 fixed owners | 16,463 (16,503) | 3,632 (3,644) |
+
+Times in milliseconds for each phase, median (maximum) across three runs.
+Both phases include host batch calls and checks inside the trace.
+The initial split phase also includes four epoch control calls. Setup and final audit each make one
+call per owner plus one per directory outside the timers. The ordinary
+control uses the compact engine and direct SQL retention. Only the split
+runs verify a synthetic credential at both ends and dispatch both
+registered functions. The times describe these different paths. They
+cannot isolate routing overhead or establish write latency parity.
+
+The first experiment at `c19097550` stopped at seed 225000 with one
+owner. The directory had restarted before the final audit and lost its
+counters. Discard that attempt including its ordinary control. In the
+reported runs the [harness](../bench/megatenant/points.ts) sets Miniflare's
+`unsafePreventEviction` on the local namespace for all four paths. It
+adds no keepalive RPCs. A restart, missing call, wrong result or mismatched
+counter still invalidates the run. Eviction is tested
+[separately](design/ranges.md#reopening-after-eviction).
+
+Run `cd bench/megatenant && bun run bench:points --bound` under the heavy
+lock. Measured on 2027-01-02 at `0ec520c8a` (runtime `2250ce690`) on
+Apple M3, Darwin 27.2.0 arm64, Node 24.22.1, Miniflare 5.20261103.0-beta, workerd 1.20261103.1. These serial calls use a fixed clock and instrumented
+SQLite recipients. Fleet cache churn, old sockets, foreign ids, production
+authorization, online moves and public routing remain unmeasured here.
+
 ### Direct mutation results on a static owner (#225, local)
 
 The [internal adapter](design/ranges.md#direct-outcome-retention-experiment) missed parity
