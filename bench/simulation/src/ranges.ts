@@ -51,6 +51,11 @@ export interface RangeRuntime extends JournalRuntime {
       mutation(input: Omit<Invocation, "identity">, credential: string): Promise<Reply<string | null>>;
     };
   };
+  rangeBoot(install: () => readonly ReturnType<RangeRuntime["fixedRpc"]>[]): (
+    state: { id: { toString(): string; name?: string }; storage: { sql: Disk; transactionSync: Disk["transactionSync"] };
+      waitUntil(p: Promise<unknown>): void },
+    namespace: { idFromName(name: string): { toString(): string; equals(other: unknown): boolean } },
+  ) => Peer;
   fixedRpc(map: RangeMap, clock: () => number): ReturnType<RangeRuntime["rpc"]> & { stamp: string };
   fixed(map: RangeMap, clock: () => number): { stamp: string; writer: RootWriter };
   writer(pin: CreationJournal, changed?: boolean): RootWriter;
@@ -679,7 +684,7 @@ async function checkFixedWriter(world: World, rt: RangeRuntime, disk: Disk, driv
   }
   if (value() !== 3 || disk.dirty) throw new Error("changed fixed installation wrote data");
   world.count("range registered patch");
-  await checkFixedRpc(world, rt, disk, driver, map, updated, current, original, value);
+  await checkFixedRpc(world, rt, disk, map, updated, current, original, value);
 }
 
 function gate() {
@@ -688,7 +693,7 @@ function gate() {
   return { wait, release };
 }
 
-async function checkFixedRpc(world: World, rt: RangeRuntime, disk: Disk, driver: () => SqlDriver,
+async function checkFixedRpc(world: World, rt: RangeRuntime, disk: Disk,
   map: RangeMap, updated: RangeMap, current: RangeEntry, original: Invocation, value: () => unknown) {
   const directory = new Disk();
   const { shard, generation, fn, args, clientId, seed, time, identity } = original;
@@ -698,7 +703,16 @@ async function checkFixedRpc(world: World, rt: RangeRuntime, disk: Disk, driver:
   const clock = () => world.now;
   const worker = rt.fixedRpc(map, clock), peer = rt.fixedRpc(updated, clock);
   try {
-    const db = new rt.DoSqlDriver({ sql: directory, transactionSync: directory.transactionSync.bind(directory) });
+    // Each delivery opens a new peer. A cold id need not carry its name.
+    const namespace = { idFromName: (key: string) => ({
+      toString: () => "range:" + key, equals: (other: unknown) => String(other) === "range:" + key,
+    }) };
+    const boot = rt.rangeBoot(() => [peer]);
+    function reopen(key: string, sql: Disk, actual?: string) {
+      const id = { ...namespace.idFromName(key), ...(actual !== undefined && { name: actual }) };
+      return boot({ id, storage: { sql, transactionSync: sql.transactionSync.bind(sql) },
+        waitUntil() { throw new Error("unexpected range background task"); } }, namespace);
+    }
     directory.exec("CREATE TABLE _ember_rt_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT");
     const publish = (input: RangeMap, staticStamp = peer.stamp) => {
       const put = (key: string, row: unknown) =>
@@ -714,7 +728,7 @@ async function checkFixedRpc(world: World, rt: RangeRuntime, disk: Disk, driver:
       async publishedMap(expected) {
         if (target !== dir) throw new Error("wrong fixed directory");
         loads++;
-        const snapshot = await peer.object(db, dir).publishedMap(expected);
+        const snapshot = await reopen(dir, directory).publishedMap(expected);
         if (race) {
           race.path.push("map" + snapshot.version);
           if (snapshot.version === race.old + 1) await race.map;
@@ -726,7 +740,7 @@ async function checkFixedRpc(world: World, rt: RangeRuntime, disk: Disk, driver:
         if (target !== name) throw new Error("wrong fixed RPC owner");
         const { route, credential } = delivery;
         if (race) race.path.push(credential + route.version);
-        const reply = await peer.object(driver(), name).publishedCall(delivery);
+        const reply = await reopen(name, disk).publishedCall(delivery);
         if (++attempts === 1) {
           if (reply.ok || disk.dirty) throw new Error("missing fixed RPC refusal");
           publish(updated);
@@ -845,6 +859,22 @@ async function checkFixedRpc(world: World, rt: RangeRuntime, disk: Disk, driver:
       JSON.stringify({ shard, generation, ...serving, state: "serving", staticStamp: "other" }));
     disk.flush();
     await reject("Wrong fixed range installation", "queried under wrong fixed owner stamp");
+    function rejectBoot(open: () => Peer, expected: string, fault: string) {
+      try { open(); } catch (e) {
+        if ((e as Error).message.startsWith(expected)) return;
+        throw e;
+      }
+      throw new Error(fault);
+    }
+    rejectBoot(() => reopen(name, disk, dir), "Wrong range object identity", "accepted conflicting range name");
+    rejectBoot(() => reopen("unknown", disk), "Unconfigured range object", "accepted unknown range object");
+    // Save the interrupted turn marker without violating SQLite's deferred key.
+    disk.exec("INSERT INTO _ember_never(id) VALUES (1)");
+    disk.exec("UPDATE _ember_guard SET open = 1 WHERE one = 1");
+    disk.flush();
+    rejectBoot(() => reopen(name, disk), "A transaction of this shard was saved halfway", "ignored range boot guard");
+    if (disk.dirty || disk.exec("SELECT open FROM _ember_guard WHERE one = 1").one().open !== 1)
+      throw new Error("changed interrupted range guard");
     world.count("range fixed RPC");
   } finally { directory.close(); }
 }

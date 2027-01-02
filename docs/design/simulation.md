@@ -154,6 +154,8 @@ A missing witness, worker failure or unconfirmed result fails the run.
 | `range-fixed-directory` | Accept a different owner on an unrelated interval (seed 0) |
 | `range-fixed-read` | Skip the durable installation check on a warm query (seed 0) |
 | `range-fixed-cuts` | Omit owner numbers from the fixed map stamp (seed 0) |
+| `range-boot-name` | Boot an owner with the directory's name (seed 0) |
+| `range-boot-guard` | Ignore a saved open transaction on restart (seed 0) |
 | `range-refresh-join` | Let a later refusal join an already dispatched refresh (seed 0) |
 | `range-refresh-late` | Retry on the delayed map after a newer one arrived (seed 0) |
 | `range-refresh-revive` | Resurrect an invalidated map when the newer read fails (seed 0) |
@@ -512,7 +514,12 @@ a direct hit. Repeat with a lost second map reply. Neither call may reach
 the owner again or use the invalidated map. The next query must load a
 fresh map. Count one `range refresh race` after both cases and recovery
 on every 16th seed. Only epochs and versions change on this fixed layout.
-Finally change only the owner stamp and require a warm query to fail.
+Reopen the directory and owner by nameless physical id on each delivery
+through the same deployment index. Finally change only the owner stamp and
+require a warm query to fail. Reject a conflicting name, an unconfigured id
+and a saved open transaction. Check the guard is still open on disk before
+counting the fixed RPC probe. The namespace is simulated. The runtime suite
+separately evicts and reopens the four real local owners and their directory.
 
 Every 32nd seed runs a separate socket history after the ordinary checks. Its
 events contribute to the replay digest and trace. The main event and operation

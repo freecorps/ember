@@ -137,6 +137,16 @@ export const FAULTS: Record<string, Fault> = {
     what: "bind the retry history to the cuts but omit the physical owners",
     planted: [{ file: "runtime/src/range-fixed.ts", was: "=> [lo, hi, owner]", is: "=> [lo, hi]" }],
   },
+  "range-boot-name": {
+    symptom: /routing: accepted conflicting range name/,
+    what: "boot an owner under a conflicting physical name",
+    planted: [{ file: "runtime/src/stubs.ts", was: " || (actual.name !== undefined && actual.name !== name)", is: "" }],
+  },
+  "range-boot-guard": {
+    symptom: /routing: ignored range boot guard/,
+    what: "reopen a range object with an interrupted turn",
+    planted: [{ file: "runtime/src/range-rpc.ts", was: "if (guard.stop) throw guard.stop;", is: "" }],
+  },
   "range-refresh-join": {
     symptom: /routing: joined an already dispatched refresh/,
     what: "join a map read that started before the second refusal",
