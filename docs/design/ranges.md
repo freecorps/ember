@@ -706,6 +706,16 @@ candidates until `groupToken(id)` lies in its interval. Keep time and seed fixed
 Bound the work per turn and abort before effects on exhaustion. Measure the cost for skewed and uniform
 maps at 1 to 1,024 ranges. A declared id argument takes precedence over the new-root rule.
 
+For a root interval at most 2,048 tokens wide, the [allocator](../../packages/server/src/range-ids.ts)
+can reuse one byte buffer after the first miss. Schema prefixes and ULID digits
+are ASCII. Keep the prefix, separator, timestamp and microsecond slot. Each
+new candidate consumes the two displaced random digits and the next 14 digits
+in the same order as `makeIdMicros`. Hash the complete bytes with the same
+MurmurHash3 function as `groupToken` and construct the string only on a hit.
+For non-ASCII inputs keep the original generator. The first match, draw
+budget and subsequent random stream stay identical. This saves CPU on misses
+and leaves the probability of exhaustion unchanged.
+
 A child inherits the stored parent token. For split-aware ids keep the prefix, ULID alphabet, 48-bit time and
 10-bit microsecond slot. Use 16 of the remaining 70 bits for a child token, leaving 54 random bits. For a child
 id allocated before a callback supplies the parent, use the provisional token as a hint and check the actual
