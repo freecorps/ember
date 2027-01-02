@@ -1,0 +1,139 @@
+// #225. One independently initialized issuer slot and one bucket, fixed
+// deployment. A crash drops local work. Messages can outlive either store.
+import { canEnableCatalog, type CatalogScope } from "@freecorps/ember-server";
+import { expect, it } from "vitest";
+
+type Lifetime = 1 | 2;
+type Evidence = "verified" | "unknown" | "old-writers";
+type Fault = "send-first" | "trust-prepare" | "ignore-writers" | "layout-only" | "refresh" |
+  "wrong-receiver" | "forget-pin" | "assume-ack" | "accept-foreign";
+interface State {
+  bucket: Lifetime;
+  prepared: boolean;
+  enabled: boolean;
+  // The external slot is initialized once. A missing slot cannot issue.
+  slot: "open" | "missing" | Lifetime;
+  received: boolean;
+  // Sets of messages that may be delivered any number of times.
+  offers: number;
+  sends: number;
+  replies: number;
+  // History for the oracle only. Neither store can recover it after loss.
+  committed: number;
+  activated: number;
+}
+
+const initial: State = {
+  bucket: 1, prepared: false, enabled: false, slot: "open", received: false,
+  offers: 0, sends: 0, replies: 0, committed: 0, activated: 0,
+};
+const scope = (id: Lifetime): CatalogScope => ({
+  layout: "buckets", n: 32, incarnation: "fixed", environment: "test", bucket: 3,
+  kind: "org", schema: "a".repeat(64), storage: "00000000-0000-4000-8000-00000000000" + id,
+});
+const lifetimes = [1, 2] as const;
+
+function* steps(s: State, evidence: Evidence, fault?: Fault): Generator<[string, State]> {
+  const open = s.slot === "open" || (fault === "forget-pin" && s.slot === "missing");
+  // An old prepare may still reach the bucket after a pin or a loss.
+  yield ["prepare", { ...s, prepared: true, offers: s.offers | s.bucket }];
+  for (const id of lifetimes) {
+    if (s.offers & id) {
+      // The inventory is independently certified for lifetime 1 only.
+      // Even a preparation from the right deployment cannot certify itself.
+      const eligible = (evidence !== "unknown" || fault === "trust-prepare") &&
+        (evidence !== "old-writers" || fault === "ignore-writers") &&
+        (fault === "layout-only" || canEnableCatalog(scope(1), scope(1), scope(id)));
+      if (open && eligible) {
+        if (fault === "send-first") yield ["send before pin", { ...s, sends: s.sends | id }];
+        yield ["pin " + id, { ...s, slot: id, committed: s.committed | id }];
+      }
+      if (fault === "refresh" && typeof s.slot === "number" && s.slot !== id)
+        yield ["refresh pin", { ...s, slot: id, committed: s.committed | id }];
+    }
+    if (s.slot === id) {
+      yield ["send " + id, { ...s, sends: s.sends | id }];
+      // A reply for another kind can have the same storage UUID.
+      const pin = scope(id);
+      const foreign = { ...pin, kind: "team" };
+      const reply = s.replies & id ? pin : foreign;
+      if ((fault === "assume-ack" && (s.sends & id)) ||
+          (fault === "accept-foreign" ? reply.storage === pin.storage : canEnableCatalog(pin, pin, reply)))
+        yield ["record receipt " + id, { ...s, received: true }];
+    }
+    if (s.sends & id) {
+      const local = scope(s.bucket);
+      if (canEnableCatalog(local, s.prepared ? local : null, fault === "wrong-receiver" ? local : scope(id)))
+        yield ["enable " + id, { ...s, enabled: true, activated: s.activated | s.bucket, replies: s.replies | id }];
+    }
+  }
+  if (s.bucket === 1) yield ["reset bucket", { ...s, bucket: 2, prepared: false, enabled: false }];
+  if (s.slot !== "missing") yield ["lose issuer", { ...s, slot: "missing", received: false }];
+}
+
+function violation(before: State, s: State, evidence: Evidence) {
+  if (before.slot === "missing" && s.slot !== "missing") return "reopened missing slot";
+  if (s.committed === 3) return "changed target";
+  if (s.committed && (s.committed !== 1 || evidence !== "verified")) return "uncertified pin";
+  if (s.sends & ~s.committed) return "sent without pin";
+  if (s.activated & ~s.committed) return "enabled unpinned storage";
+  if (s.enabled && !s.prepared) return "enabled without preparation";
+  if (s.received && (typeof s.slot !== "number" || !(s.activated & s.slot))) return "receipt without activation";
+}
+
+// Lose every outstanding reply and retry from just the durable records.
+// Follow the same transitions used by the search, without further failures.
+function retry(state: State) {
+  let s = { ...state, offers: 0, sends: 0, replies: 0 };
+  const begin = s.slot === "open" ? ["prepare", "pin 1"] : [];
+  for (const action of [...begin, "send 1", "enable 1", "record receipt 1"]) {
+    const next = [...steps(s, "verified")].find(([name]) => name === action);
+    if (next) s = next[1];
+  }
+  return s.enabled && s.received && s.slot === 1;
+}
+
+function explore(evidence: Evidence, fault?: Fault) {
+  const queue = [{ state: initial, path: [] as string[] }];
+  const seen = new Set<string>();
+  let retries = 0, late = 0, orphan = 0;
+  for (const { state, path } of queue) {
+    const key = JSON.stringify(state);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (!fault && evidence === "verified" && state.bucket === 1 && state.slot !== "missing") {
+      if (!retry(state)) throw new Error("Cannot resume after " + path.join(" / "));
+      retries++;
+    }
+    for (const [event, next] of steps(state, evidence, fault)) {
+      const error = violation(state, next, evidence);
+      if (error) return { error, trace: [...path, event] };
+      if (state.bucket === 2 && !state.received && next.received) late++;
+      if (state.slot === "missing" && !state.enabled && next.enabled) orphan++;
+      if (!seen.has(JSON.stringify(next))) queue.push({ state: next, path: [...path, event] });
+    }
+  }
+  return { states: seen.size, retries, late, orphan };
+}
+
+it("resumes intact enrollment and never transfers a delayed grant to replacement storage", () => {
+  expect(explore("verified")).toEqual({ states: 33, retries: 6, late: 2, orphan: 1 });
+});
+
+it.each(["unknown", "old-writers"] as const)("cannot pin with %s evidence", evidence => {
+  expect(explore(evidence)).toEqual({ states: 12, retries: 0, late: 0, orphan: 0 });
+});
+
+it.each([
+  ["send-first", "verified", "sent without pin"],
+  ["trust-prepare", "unknown", "uncertified pin"],
+  ["ignore-writers", "old-writers", "uncertified pin"],
+  ["layout-only", "verified", "uncertified pin"],
+  ["refresh", "verified", "changed target"],
+  ["wrong-receiver", "verified", "enabled unpinned storage"],
+  ["forget-pin", "verified", "reopened missing slot"],
+  ["assume-ack", "verified", "receipt without activation"],
+  ["accept-foreign", "verified", "receipt without activation"],
+] as const)("detects %s", (fault, evidence, error) => {
+  expect(explore(evidence, fault)).toMatchObject({ error });
+});

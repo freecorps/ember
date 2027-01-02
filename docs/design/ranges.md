@@ -215,6 +215,47 @@ pin and an authenticated local deployment. Never retry by discovering a new targ
 An uncertain history, including the loss of both records for a kind, requires operator
 reconciliation. These turns do not handle a schema change, a restore or a second rollout.
 
+### Who may issue the first permission
+
+The [issuer model](../../packages/runtime/test/range-issuer.test.ts) checks the other side
+of bucket enrollment. Its scope is a single rollout of one kind in one bucket. No issuer
+runs in production. The model assumes a trusted store outside the bucket, independent
+inventory evidence, authenticated replies and continuous exclusion of earlier writers.
+It does not establish those prerequisites.
+
+1. Start from an explicitly initialized, open rollout record outside the bucket. Keep
+   one record for the deployment, kind and bucket. A missing record has unknown history.
+   Refuse to issue anything from it. Neither a local retry file nor the bucket's own
+   preparation can distinguish first use from loss of a previous decision.
+2. Require a preparation matching the verified inventory's exact environment, layout,
+   incarnation, bucket, storage UUID, kind and schema. The evidence must still apply at
+   the decision. A preparation alone says nothing about old data or writers. Two
+   deliveries may race. Atomically change the open record to the verified target once,
+   before sending any enable request. Keep that target immutable even after success.
+3. If the decision reply is lost, read the durable record. Retry an open record only
+   with valid evidence. For a committed decision, send the stored target unchanged.
+   Never discover a replacement target on timeout. The recipient checks its local scope
+   and preparation in the enable turn. Record completion only for the pinned scope.
+   Different kinds can share one storage UUID.
+4. A receipt records a past activation. It cannot attest to the current bucket after
+   a reset. Likewise, losing the issuer record cannot recall a message already sent to
+   the original bucket. On suspected loss, stop new grants at the deployment boundary,
+   keep old writers excluded and reconcile against independent history. Never recreate
+   an open record or assume that loss revoked the old permission.
+
+The exhaustive search keeps sent messages available for duplication and reordering,
+with at most one bucket reset and one independent issuer loss. It reaches 33 states
+with verified inventory. Dropping all messages at each of six intact cuts permits
+completion on retry. Two transitions deliver a receipt after bucket loss and one
+delivers a committed permission to the original bucket after issuer loss. Unknown
+inventory and old writers each reach 12 states without a pin. Nine planted faults
+check the decision order, evidence, target, recipient, lost record and receipt checks.
+
+Run `bunx vitest run test/range-issuer.test.ts test/range-catalog.test.ts` in
+`packages/runtime` under the heavy lock. The backing store, deployment interlock,
+inventory procedure, transport and recovery after loss remain open. The model does
+not cover concurrent deployments, selective corruption or a second rollout.
+
 ### Physical catalog records
 
 For the preview, keep the #218 registration unchanged. Use two separate bucket tables,
