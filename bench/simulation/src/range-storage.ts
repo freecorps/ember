@@ -2,7 +2,7 @@
 import { defineSchema, defineShard, defineTable, mutationGeneric, v, type GenericId, type SqlDriver } from "@freecorps/ember-server";
 import { rootRangeEngine } from "../../../packages/server/src/range-storage.ts";
 
-const schema = defineSchema({ shards: { org: defineShard({ key: v.string() }) },
+export const schema = defineSchema({ shards: { org: defineShard({ key: v.string() }) },
   tables: { roots: defineTable({ org: v.string(), n: v.number() }, { idPrefix: "root" }).shard("org", "org") } });
 
 export function writeRoot(driver: SqlDriver, time: number, key: string, n: number) {

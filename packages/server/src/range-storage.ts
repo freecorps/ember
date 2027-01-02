@@ -1,11 +1,12 @@
 // #225. Internal, one owner with fixed bounds. Never initialize on a lookup.
 // The caller admits the logical tenant and binds the physical object separately.
+import { GUARD_DDL } from "./turn-guard.ts";
 import { q, type SqlDriver } from "./driver.ts";
 import { createEngine, type CreateEngineOptions, type Engine } from "./engine.ts";
 import { PointAccess, pointInterval, type PointInterval } from "./range-access.ts";
 import { forwardSql, forwardTable, RangeGroups } from "./range-groups.ts";
 import { RANGE_ENGINE } from "./range-sql.ts";
-import { CLASSIC_STORAGE, createTableSql } from "./ddl.ts";
+import { CLASSIC_STORAGE, createTableSql, ownedObjects, SYSTEM_TABLES } from "./ddl.ts";
 import { tableLayout } from "./layout.ts";
 
 const column = '"_token" INTEGER NOT NULL CHECK ("_token" BETWEEN 0 AND 65535)';
@@ -25,8 +26,10 @@ export class RootLayout {
   readonly marker: string;
   readonly groups?: RangeGroups;
   readonly access?: () => PointAccess;
+  private readonly triggers = new Map<string, string>();
+  private readonly indexes = new Map<string, string>();
   private readonly tables = new Map<string, string>();
-  constructor(shard: string, { manifest, privateSql }: CreateEngineOptions["schema"], interval?: PointInterval) {
+  constructor(shard: string, { manifest, privateSql, indexKinds }: CreateEngineOptions["schema"], interval?: PointInterval) {
     const kind = shard.split(":")[0]!;
     const names = Object.keys(manifest.tables);
     if (!kind || !shard.startsWith(kind + ":") || !shard.slice(kind.length + 1) || kind === "global" || kind === "auth" ||
@@ -36,7 +39,11 @@ export class RootLayout {
       const t = manifest.tables[table]!;
       if (t.shard?.name !== kind || t.replica || t.replicated || t.retain)
         throw new Error(`Unsupported range root table ${table}`);
-      const classic = createTableSql(table, tableLayout(table, t), t, CLASSIC_STORAGE);
+      const layout = tableLayout(table, t);
+      for (const { objects } of ownedObjects(table, t, indexKinds, layout, CLASSIC_STORAGE)) {
+        for (const o of objects) (o.type === "trigger" ? this.triggers : this.indexes).set(o.name, o.sql);
+      }
+      const classic = createTableSql(table, layout, t, CLASSIC_STORAGE);
       this.tables.set(table, classic.replace(/\) STRICT$/, ", " + column + ") STRICT"));
     }
     if (names.some(name => manifest.tables[name]!.within)) {
@@ -60,13 +67,36 @@ export class RootLayout {
     driver.exec(`INSERT INTO "_ember_meta" ("key","value") VALUES ('storage',?)`, this.marker);
   }
 
-  verify(objects: ReadonlyMap<string, { sql: string }>) {
+  verify(driver: SqlDriver, objects: ReadonlyMap<string, { sql: string }>) {
+    for (const name of SYSTEM_TABLES)
+      if (!objects.has(name)) throw new Error("Missing range metadata " + name);
+    for (const [name, sql] of this.indexes)
+      if (objects.get(name)?.sql !== sql) throw new Error("Missing or incompatible range index " + name);
+    // The normal boot snapshot contains only tables and indexes. A missing search
+    // trigger would otherwise let a serving copy silently stop updating the index.
+    if (this.triggers.size) {
+      const rows = driver.exec("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'").rows;
+      const actual = new Map(rows.map(row => [row.name, row.sql]));
+      for (const [name, sql] of this.triggers)
+        if (actual.get(name) !== sql) throw new Error("Missing or incompatible range trigger " + name);
+    }
     for (const [name, expected] of this.tables) {
       if (objects.get(name)?.sql !== expected ||
           (name !== forwardTable && objects.get(rootTokenIndex(name))?.sql !== indexSql(name)))
         throw new Error(`Missing or incompatible range storage for ${name}`);
     }
   }
+}
+
+// A kill before the guard opens can commit a prefix of its DDL. SQLite drops
+// IF NOT EXISTS from sqlite_master. No application or guard row may survive here.
+const guardTables = GUARD_DDL.split("; ").map(sql => sql.replace(" IF NOT EXISTS", ""));
+export function pristineRangeStorage(db: SqlDriver) {
+  const objects = db.exec("SELECT sql FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' ORDER BY name DESC LIMIT 3").rows;
+  if (!objects.length) return true;
+  if (objects.some((row, i) => row.sql !== guardTables[i])) return false;
+  if (db.exec("SELECT 1 FROM _ember_never LIMIT 1").rows.length) return false;
+  return objects.length === 1 || !db.exec("SELECT 1 FROM _ember_guard LIMIT 1").rows.length;
 }
 
 /** Fresh classic DDL, token columns and the marker commit together. An open never creates
@@ -85,11 +115,24 @@ export function rootRangeEngine(options: CreateEngineOptions, shard: string, mod
   if (mode === "open") return open();
   if (mode !== "create") throw new Error("Expected explicit range creation or open");
   return driver.transaction(() => {
-    if (driver.exec("SELECT 1 FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' LIMIT 1").rows.length)
+    if (!pristineRangeStorage(driver))
       throw new Error("Range creation requires a fresh database");
     const init = { ...base, [RANGE_ENGINE]: true as const };
     createEngine(init).migrate();
     layout.install(driver);
     return open();
   });
+}
+
+/** @internal The owner binds its copy in the same outer transaction as creation.
+ * A replay must prove it can reopen the original layout without even a repair. */
+export function prepareRootStorage(driver: SqlDriver, schema: CreateEngineOptions["schema"], shard: string, mode: "create" | "open") {
+  const checked: SqlDriver = mode === "create" ? driver : {
+    transaction: fn => driver.transaction(fn),
+    exec(sql, ...params) {
+      if (!/^\s*SELECT\b/i.test(sql)) throw new Error("Initial range storage requires repair");
+      return driver.exec(sql, ...params);
+    },
+  };
+  rootRangeEngine({ driver: checked, schema }, shard, mode);
 }

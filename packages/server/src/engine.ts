@@ -1110,7 +1110,7 @@ class EngineImpl implements Engine {
     if (this.roots) {
       if (stored !== this.roots.marker || snap.meta?.get("version") !== this.manifest.version)
         throw new Error("Range storage does not match the logical shard and schema");
-      this.roots.verify(snap.objects);
+      this.roots.verify(this.driver, snap.objects);
     } else if (storageAhead(stored)) throw storageTooNew(stored!);
     ensureDdl(this.driver, snap, OWN_DDL);
     if (snap.meta) this.noticeOlder(snap.meta, snap.objects.has(BLOBS_KEPT));

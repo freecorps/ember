@@ -1,6 +1,6 @@
-// #225. The production directory rule with symbolic catalog and owner. Each transition is
+// #225. Production directory and owner rules with a symbolic catalog. Each transition is
 // one durable turn. Messages can be delivered repeatedly, including after storage loss.
-import { advanceCreation, type CreationAck, type CreationJournal } from "@freecorps/ember-server";
+import { advanceOwner, advanceCreation, type CreationAck, type CreationJournal } from "@freecorps/ember-server";
 import { expect, it } from "vitest";
 
 type Claim = 1 | 2;
@@ -61,6 +61,21 @@ function acknowledge(s: State, ack: CreationAck) {
   s.directory = { id: d.id, chosen, admitted: next.phase !== "claim", published: next.phase === "published" };
 }
 
+function ownerReply(s: State, id: Claim, nonce: Nonce | 0) {
+  const o = s.owner;
+  const next = advanceOwner(o ? { ...key(o.id), copy: uuid(o.nonce), state: o.serving ? "serving" : "staging" } : null,
+    nonce ? { ...key(id), phase: "activate", copy: uuid(nonce) } : { ...key(id), phase: "stage", copy: null },
+    () => {
+      if (s.issued === 2) throw new Error("nonce space exceeded");
+      return uuid(++s.issued);
+    });
+  if (!next) return;
+  const copy = next.copy === uuid(1) ? 1 : next.copy === uuid(2) ? 2 : null;
+  if (!copy || next.id !== key(id).id) throw new Error("Unexpected owner identity");
+  s.owner = { id, nonce: copy, serving: next.state === "serving" };
+  send(s, [nonce ? "publish" : "choose", id, copy]);
+}
+
 function deliver(s: State, [step, id, nonce]: Message, fault?: Fault) {
   const d = s.directory, o = s.owner;
   switch (step) {
@@ -73,14 +88,7 @@ function deliver(s: State, [step, id, nonce]: Message, fault?: Fault) {
       acknowledge(s, { ...key(id), ok: true, kind: "claimed" });
       break;
     case "stage":
-      if (o && o.id !== id) return;
-      // A fresh random value in the owner's first transaction. The symbolic
-      // allocator never runs more than twice (at most one store loss).
-      if (!o) {
-        if (s.issued === 2) throw new Error("nonce space exceeded");
-        s.owner = { id, nonce: ++s.issued as Nonce, serving: false };
-      }
-      send(s, ["choose", id, s.owner!.nonce]);
+      ownerReply(s, id, 0);
       break;
     case "choose":
       // Mistake an exact replay of the stage reply for an activation acknowledgement.
@@ -92,9 +100,7 @@ function deliver(s: State, [step, id, nonce]: Message, fault?: Fault) {
       else if (nonce) acknowledge(s, { ...key(id), ok: true, kind: "staged", copy: uuid(nonce) });
       break;
     case "activate":
-      if (!nonce || o?.id !== id || (o.nonce !== nonce && fault !== "ignore-nonce")) return;
-      s.owner = { ...o, serving: true };
-      send(s, ["publish", id, nonce]);
+      if (nonce) ownerReply(s, id, fault === "ignore-nonce" && o ? o.nonce : nonce);
       break;
     case "publish":
       if (nonce) acknowledge(s, { ...key(id), ok: true, kind: "activated", copy: uuid(nonce) });

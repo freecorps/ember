@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { advanceCreation, creationJournal, type CreationAck, type CreationJournal } from "../src/range-creation.ts";
+import { advanceOwner, advanceCreation, creationJournal, type CreationAck, type CreationJournal } from "../src/range-creation.ts";
 
 const key = { plan: "single-v1", shard: "org:a", schema: "a".repeat(64), id: "00000000-0000-4000-8000-000000000001" } as const;
 const copy = "00000000-0000-4000-8000-000000000002";
@@ -30,4 +30,23 @@ it("rejects invalid combinations and malformed persisted fields", () => {
   for (const patch of [{ plan: "many" }, { shard: "" }, { schema: "short" }, { id: "bad" }, { phase: "other" },
     { copy }, { phase: "activate" }, { phase: "published", copy: "bad" }])
     expect(() => creationJournal({ ...claim, ...patch } as CreationJournal)).toThrow(/Invalid range creation/);
+});
+
+it("only stage draws a storage identity and only that copy can activate", () => {
+  const noDraw = (): never => { throw new Error("unexpected copy"); };
+  const stage = advanceCreation(claim, claimed)!;
+  const activate = advanceCreation(stage, staged)!;
+  expect(advanceOwner(null, claim, noDraw)).toBeNull();
+  expect(advanceOwner(null, activate, noDraw)).toBeNull();
+  expect(() => advanceOwner(null, stage, () => "bad")).toThrow(/Invalid/);
+  const pending = advanceOwner(null, stage, () => copy)!;
+  expect(pending).toEqual({ ...key, copy, state: "staging" });
+  expect(advanceOwner(pending, stage, noDraw)).toBe(pending);
+  for (const patch of [{ copy: key.id }, { id: copy }, { shard: "org:b" }, { schema: "b".repeat(64) }])
+    expect(advanceOwner(pending, { ...activate, ...patch } as CreationJournal, noDraw)).toBeNull();
+  const serving = advanceOwner(pending, activate, noDraw)!;
+  expect(serving.state).toBe("serving");
+  expect(advanceOwner(serving, stage, noDraw)).toBe(serving);
+  expect(advanceOwner(serving, activate, noDraw)).toBe(serving);
+  expect(advanceOwner(serving, advanceCreation(activate, activated)!, noDraw)).toBeNull();
 });

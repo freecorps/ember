@@ -1,4 +1,4 @@
-// Directory side of first creation (#225). The plan name fixes generation, version,
+// Directory and owner rules for first creation (#225). The plan name fixes generation, version,
 // owner and epoch at 1 and the interval at [0, 65536). Never use this to restore.
 export type CreationKey = Readonly<{ plan: "single-v1"; shard: string; schema: string; id: string }>;
 export type CreationJournal = CreationKey & Readonly<
@@ -31,4 +31,26 @@ export function advanceCreation(j: CreationJournal, ack: CreationAck): CreationJ
   if (ack.kind === "staged") return j;
   if (ack.kind !== "activated") return null;
   return j.phase === "activate" ? { ...j, phase: "published" } : j;
+}
+
+/** The initial binding on one physical copy. A later fence, generation or plan
+ * permanently disqualifies this record from first-creation retries. */
+export type InitialOwner = CreationKey & Readonly<{ copy: string; state: "staging" | "serving" }>;
+
+/** A stage can allocate a copy only on pristine storage. Activation never creates
+ * anything. The runtime checks the full binding before passing an existing row. */
+export function advanceOwner(before: InitialOwner | null, request: CreationJournal, fresh: () => string): InitialOwner | null {
+  const { plan, shard, id, schema, phase, copy } = creationJournal(request);
+  if (phase !== "stage" && phase !== "activate") return null;
+  if (!before) {
+    if (phase !== "stage") return null;
+    const value = fresh();
+    if (!uuid(value)) throw new Error("Invalid initial owner copy");
+    return { plan, shard, id, schema, copy: value, state: "staging" };
+  }
+  if (before.plan !== plan || before.id !== id || before.schema !== schema || before.shard !== shard || !uuid(before.copy) ||
+      (before.state !== "staging" && before.state !== "serving")) return null;
+  if (phase === "stage") return before;
+  if (before.copy !== copy) return null;
+  return before.state === "serving" ? before : { ...before, state: "serving" };
 }

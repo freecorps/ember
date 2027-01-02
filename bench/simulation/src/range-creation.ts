@@ -1,27 +1,43 @@
-// Real directory turns, synthetic catalog and owner. Read the durable records from
+// Real directory and owner turns, synthetic catalog. Read the durable records from
 // outside the bundle. No unflushed response can authorize the next step.
 import type { CreationAck, CreationJournal, SqlDriver } from "@freecorps/ember-server";
 import type { RangeRuntime } from "./ranges.ts";
 import { Disk } from "./storage.ts";
 import type { World } from "./world.ts";
 
+type OwnerSchema = typeof import("./range-storage.ts").schema;
 export interface JournalRuntime {
+  ownerSchema: OwnerSchema;
+  initialOwnerTurn(db: SqlDriver, name: string, schema: OwnerSchema, request: CreationJournal, fresh: () => string): CreationAck;
   beginCreation(db: SqlDriver, name: string, shard: string, schema: string, fresh: () => string): CreationJournal;
   acknowledgeCreation(db: SqlDriver, name: string, ack: CreationAck): CreationJournal;
 }
 
 export function checkCreation(world: World, rt: RangeRuntime) {
   const disk = new Disk();
+  let owner = new Disk();
   const name = rt.rangeDirectoryName("org:new");
   const driver = () => new rt.DoSqlDriver({ sql: disk, transactionSync: disk.transactionSync.bind(disk) });
   const random = world.random("range creation");
   const cut = random.int(4);
   const uuid = (i: number) => `00000000-0000-4000-8000-${i.toString(16).padStart(12, "0")}`;
-  const key = { plan: "single-v1", shard: "org:new", schema: "a".repeat(64), id: uuid(1) } as const;
+  const key = { plan: "single-v1", shard: "org:new", schema: rt.ownerSchema.manifest.version, id: uuid(1) } as const;
   const copy = uuid(2);
   const claim = { ...key, ok: true, kind: "claimed" } as const;
   const stage = { ...key, ok: true, kind: "staged", copy } as const;
-  const active = { ...stage, kind: "activated" } as const;
+  const route = { shard: key.shard, generation: 1, version: 1, epoch: 1, owner: 1, lo: 0, hi: 65536, token: random.int(65536) };
+  const home = rt.rangeOwnerName(route);
+  const ownerDriver = () => new rt.DoSqlDriver({ sql: owner, transactionSync: owner.transactionSync.bind(owner) });
+  const onOwner = (request: CreationJournal, draw?: string) =>
+    rt.initialOwnerTurn(ownerDriver(), home, rt.ownerSchema, request, () => {
+      if (!draw) throw new Error("redrew initial owner copy");
+      return draw;
+    });
+  const checkAdmission = (serving: boolean) => {
+    let ran = false;
+    const reply = rt.runOnRange(ownerDriver(), home, route, () => { ran = true; return true; });
+    if (ran !== serving || reply.ok !== serving || owner.dirty) throw new Error("unexpected initial owner admission");
+  };
   const begin = (id: string) => rt.beginCreation(driver(), name, key.shard, key.schema, () => id);
   const ack = (reply: CreationAck) => rt.acknowledgeCreation(driver(), name, reply);
   const rejected = (reply: CreationAck, message: string) => {
@@ -47,8 +63,28 @@ export function checkCreation(world: World, rt: RangeRuntime) {
     }
   }
   try {
-    const steps = [() => begin(key.id), () => ack(claim), () => ack(stage), () => ack(active)];
-    for (const [i, step] of steps.entries()) {
+    const steps = [() => begin(key.id), () => ack(claim)];
+    const loseStage = world.seed % 32 === 0;
+    let staged: CreationJournal | undefined, activation: CreationJournal | undefined;
+    for (let i = 0; i < 4; i++) {
+      if (i >= 2) {
+        const request = begin(uuid(6));
+        if (i === 2) staged = request;
+        else activation = request;
+        if ((i === 2) === loseStage) {
+          onOwner(request, i === 2 ? uuid(7) : undefined);
+          owner.lose();
+          checkAdmission(false);
+        }
+        onOwner(request, i === 2 ? copy : undefined);
+        owner.flush(); // Lose the reply. Only the replay reaches the directory.
+        const response = onOwner(request);
+        if (response.kind === "claimed" || response.copy !== copy || owner.dirty) throw new Error("owner replay changed storage");
+        checkAdmission(i === 3);
+        steps.push(() => ack(response));
+        world.note(`initial owner ${i} ${JSON.stringify(response)}`);
+      }
+      const step = steps[i]!;
       if (cut === i) {
         if (i === 0) begin(uuid(3));
         else step();
@@ -61,12 +97,27 @@ export function checkCreation(world: World, rt: RangeRuntime) {
       disk.flush();
       inspect(i);
       if (i === 0) rejected(stage, "staged before catalog admission");
-      if (i === 2) rejected({ ...active, copy: uuid(4) }, "activated another owner copy");
+      if (i === 2) rejected({ ...stage, kind: "activated", copy: uuid(4) }, "activated another owner copy");
       const replay = i === 0 ? begin(uuid(5)) : random.pick(steps.slice(1, i + 1))();
       if (disk.dirty || replay.id !== key.id) throw new Error("creation replay changed the journal");
     }
+    // Lose the published owner entirely. A delayed stage can create a new
+    // inaccessible copy. The original activation must not let that copy serve.
+    owner.close();
+    owner = new Disk();
+    onOwner(staged!, uuid(8));
+    owner.flush();
+    let refused = false;
+    try { onOwner(activation!); } catch (e) {
+      if ((e as Error).message !== "Conflicting initial owner request") throw e;
+      refused = true;
+    }
+    if (!refused || owner.dirty) throw new Error("reactivated replacement storage");
+    checkAdmission(false);
+    world.count(loseStage ? "range lost stage" : "range lost activation");
     world.count("range creation cut " + cut);
   } finally {
+    owner.close();
     disk.close();
   }
 }

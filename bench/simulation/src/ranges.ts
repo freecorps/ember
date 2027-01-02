@@ -296,7 +296,6 @@ export async function checkRanges(world: World, rt: RangeRuntime): Promise<strin
         disk.close();
       }
     }
-    if (world.seed % 16 === 0) checkCreation(world, rt);
     checkSignals(world, rt.signals, before);
     publish(before, 1);
     if (objects.size !== 5) throw new Error("range object names collided");
@@ -343,6 +342,9 @@ export async function checkRanges(world: World, rt: RangeRuntime): Promise<strin
       const actual = disk.exec("SELECT input FROM receipts ORDER BY rowid").toArray().map((row) => row.input);
       if (JSON.stringify(actual) !== JSON.stringify(expected)) throw new Error("range receipts differ from the requested effects");
     }
+    // Both probes exercise runOnRange. Keep the stale-route witness first for
+    // controls that remove the admission check from every owner.
+    if (world.seed % 16 === 0) checkCreation(world, rt);
     world.count(epochOnly ? "range epoch change" : "range boundary change");
     return null;
   } catch (e) {
