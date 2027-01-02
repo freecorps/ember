@@ -46,6 +46,14 @@ bun run sim --seed 42                  # one, with its trace
 bun run sim --faults                   # each planted bug has to be found
 ```
 
+Each seeded routing control compiles a separate runtime variant. To bound
+the memory used by compiled code, Vitest runs the fixed, RPC and storage
+control files one at a time in separate processes. Each file shares a
+clean build. [The helper](../../bench/simulation/test/routing-controls.ts)
+requires the expected symptom, an identical replay and a clean run on
+the same seed. This restriction on test files does not change the seed
+runner or its worker count.
+
 **A run** draws its own kind first: few clients or several, a quick network or a slow one, a change log of 1, 2, 5 or 256 versions, which
 faults happen at all. With every fault in every run, nothing would get far enough to meet the rare ones. Then the clients act and the
 faults happen, for 0.2 to 60 virtual seconds. Once they stop, mutations have 15 virtual minutes to answer. Every call
@@ -165,6 +173,8 @@ or unconfirmed result fails the run.
 | `range-fixed-header` | Read through an unrelated directory stamp (seed 0) |
 | `range-fixed-directory` | Accept a different owner on an unrelated interval (seed 0) |
 | `range-fixed-read` | Skip the durable installation check on a warm query (seed 0) |
+| `range-fixed-duplicate-read` | Repeat an owner query without charging the Worker counter (seed 0) |
+| `range-fixed-generation` | Force generation one on fresh HTTP calls to every fixed tenant (seed 0) |
 | `range-fixed-cuts` | Omit owner numbers from the fixed map stamp (seed 0) |
 | `range-inspection-owner` | Accept a check from another owner of the same fixed map (seed 0) |
 | `range-inspection-epoch` | Accept an installation whose fixed stamp matches but an epoch differs (seed 0) |
@@ -676,6 +686,17 @@ Expose a renewed epoch after the first refusal. Check the registered
 query, patch and replay against the stored value and count the loads,
 deliveries and direct hits.
 
+On every 16th seed, install that map and a second tenant at generation
+seven in a shared Worker. Read the same document id through HTTP on
+both cold maps concurrently. Use the first tenant's committed mutation
+key on the second, then replay both keys. Compare responses with both
+SQLite rows and require clean disks after replay. Count peer deliveries
+independently of the Worker metrics. Each directory must see one load
+and each selected owner must see two reads. The first owner receives
+one replay between its reads, the second receives a patch and a replay.
+Check the order within each target without ordering concurrent reads
+across tenants. Count one `range fixed tenants` check.
+
 On the warm map, renew the epoch and send a query and a patch as different
 users. Hold the patch refusal until the query has read the directory.
 Hold that map reply too. Renew the epoch again and release the refusal.
@@ -753,7 +774,7 @@ coverage, run link and failing seeds in one monthly comment on #254 (`scripts/si
 or a rerun cannot replace a failed night. Every part must report one cold call, five warm calls, one stale
 call and one sparse cut check per seed in aggregate and exercise both changes. Per 40,000 seeds, each part must also
 report exactly 2,500 of each of the following checks — narrow root draws, frozen history, registered patches,
-fixed RPC, concurrent refreshes, app admission, derived query traces, HTTP query and mutation traces and local deployment checks. Each part must also report
+fixed RPC, multi-tenant fixed checks, concurrent refreshes, app admission, derived query traces, HTTP query and mutation traces and local deployment checks. Each part must also report
 exactly 1,250 each of static group checks, static group RPC checks, HTTP client traces, fixed deployment checks
 and deployment inspections. Application operations and events must each
 total at least the number of seeds in each part. Incomplete or repeated parts cannot qualify. Thirty

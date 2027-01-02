@@ -6,7 +6,7 @@ import { rangeHttp, type HttpContext } from "./range-http.ts";
 import { PlatformFailure, rpc, type PlatformCall } from "./http-call.ts";
 import { addressOf, AdmissionLimited, shardAdmission } from "./organizations.ts";
 import { shardFromArg } from "./shard-name.ts";
-import { FixedRanges } from "./range-fixed.ts";
+import { FixedInstallations, FixedRanges } from "./range-fixed.ts";
 import { parse } from "./wire.ts";
 import { CREDENTIAL_CONTROL, type EmberEnv, type EmberAuthHook, type EmberAuthVerifyOptions } from "./config.ts";
 import type { RangeInvocation } from "./range-dispatch.ts";
@@ -23,6 +23,10 @@ import { DoSqlDriver } from "./sql-driver.ts";
 type Read = Omit<RangeQueryRequest, "identity" | "publication">;
 type WorkerQuery = Omit<Read, "shard"> & { shard?: string };
 type Write = Omit<RangeInvocation, "identity">;
+// Only the private fetch adapter can mark a call as fresh. A direct RPC
+// must supply its original generation, even with an HTTP admission context.
+const fresh = Symbol("fresh HTTP call");
+type Attempt<T> = Omit<T, "generation"> & { generation: number | typeof fresh };
 type Access = Readonly<{ kind: "query" | "mutation"; fn: string; args: string; shard: string }>;
 type Context = Pick<EmberAuthVerifyOptions, "client" | "waitUntil">;
 type Admission = {
@@ -82,18 +86,18 @@ function openLocal(state: DurableObjectState, namespace: Pick<RangeNamespace, "i
   return { name, db };
 }
 
-export function fixedRangeRpc(config: App, map: RangeMap, codeVersion: string | null,
+export function fixedRangeRpc(config: App, map: RangeMap | readonly RangeMap[], codeVersion: string | null,
   allowed: Allowed, auth: Admission, now = Date.now, mode: FixedRanges["mode"] = "roots") {
   const plan = rangeMutationPlan(config);
-  const installed = new FixedRanges(plan, map, now, mode);
-  return { stamp: installed.stamp, ...transport(plan, installed, codeVersion, allowed, auth, now, config.app) };
+  const installed = new FixedInstallations(plan, map, now, mode);
+  return { get stamp() { return installed.single().stamp; }, ...transport(plan, installed, codeVersion, allowed, auth, now, config.app) };
 }
 
-function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: RangePublications | FixedRanges,
+function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: RangePublications | FixedInstallations,
   version: string | null, allowed: Allowed, auth: Admission, now: () => number, app: App["app"]) {
   if (typeof version !== "string" || !version) throw new Error("Missing range code version");
   const codeVersion = version;
-  const generation = publications instanceof FixedRanges ? publications.generation : 1;
+  const generationOf = (shard: string) => publications instanceof FixedInstallations ? publications.current(shard).generation : 1;
   const queries = new Map(allowed.queries.map(fn => [fn, rangeRootQuery(plan.config, fn, publications)]));
   const mutations = new Map(allowed.mutations.map(fn => [fn, rangeRootMutation(plan, fn, publications)]));
 
@@ -103,15 +107,17 @@ function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: Ran
     return identity.exp !== undefined && (!Number.isFinite(identity.exp) || identity.exp * 1000 <= now());
   }
 
-  async function authorize<T>(side: "worker" | "owner", credential: string, kind: Access["kind"], input: WorkerQuery,
-    context: Context | HttpContext, run: (identity: Identity, shard: string) => T, report?: PlatformCall) {
+  async function authorize<T>(side: "worker" | "owner", credential: string, kind: Access["kind"], input: Attempt<WorkerQuery>,
+    context: Context | HttpContext, run: (identity: Identity, shard: string, generation: number) => T, report?: PlatformCall) {
     const { fn, args, shard: named } = input;
     // Only a new read can select a tenant. A retry must keep its original
     // logical name even if the caller's current organization has changed.
     const http = side === "worker" && "request" in context;
+    const generation = input.generation;
+    if (generation === fresh && !http) throw new Error("Unexpected fresh range call");
     if (named === undefined) {
       if (side !== "worker" || kind !== "query") throw new Error("Missing range call shard");
-    } else if (!http) publications.get(named, input.generation);
+    } else if (!http && generation !== fresh) publications.get(named, generation);
     const access = (kind === "query" ? queries : mutations).get(fn)?.access;
     if (!access || typeof credential !== "string" || !credential || CREDENTIAL_CONTROL.test(credential) || typeof args !== "string")
       throw new Error("Unsupported range call");
@@ -160,7 +166,8 @@ function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: Ran
     const bound = checkShard(fn, access.shard, shard, fields, { identity });
     if (bound?.identity?.operator) throw new RangeDenied("shard_refused");
     // An HTTP caller must prove the binding before learning whether a tenant is installed.
-    if (http || named === undefined) publications.get(shard, input.generation);
+    const pinned = generation === fresh ? generationOf(shard) : generation;
+    if (http || named === undefined) publications.get(shard, pinned);
     // A hook may throw an EmberError with the same code as a client mistake.
     // Only our own refusals should become client errors over HTTP.
     let admitted;
@@ -186,22 +193,22 @@ function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: Ran
         throw new EmberError("shard_refused", `The app refused ${shard}`);
       if (expired(identity)) throw new EmberError("unauthenticated", "Range call denied");
     }
-    return run(identity, shard);
+    return run(identity, shard, pinned);
   }
 
   // A new deployment or publication gets a new cache. Credentials and
   // results live only for the duration of a call.
   function worker(peer: (name: string, target: RangeTarget) => RangePeer) {
     const router = new RangeRouter((name, shard) => {
-      const { stamp } = publications.get(shard, generation);
+      const { stamp } = publications.get(shard, generationOf(shard));
       return peer(name, shard).publishedMap({ codeVersion, publication: stamp });
     }, now);
     const reads = router.measured(), writes = router.measured();
     let queryOwners = 0, mutationOwners = 0;
-    async function query(input: WorkerQuery, credential: string, context: Context | HttpContext = {}, report?: PlatformCall) {
+    async function query(input: Attempt<WorkerQuery>, credential: string, context: Context | HttpContext = {}, report?: PlatformCall) {
       const call = { ...input };
-      return authorize("worker", credential, "query", call, context, (who, shard) =>
-        queries.get(call.fn)!.dispatch(reads, Object.assign(call, { shard }), who, async (name, route, request) => {
+      return authorize("worker", credential, "query", call, context, (who, shard, generation) =>
+        queries.get(call.fn)!.dispatch(reads, Object.assign(call, { shard, generation }), who, async (name, route, request) => {
           const owner = peer(name, route);
           queryOwners++;
           const reply = await deliver(owner, { codeVersion, credential, route, kind: "query", request });
@@ -211,10 +218,10 @@ function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: Ran
         }), report);
     }
 
-    async function mutation(input: Write, credential: string, context: Context | HttpContext = {}, report?: PlatformCall) {
+    async function mutation(input: Attempt<Write>, credential: string, context: Context | HttpContext = {}, report?: PlatformCall) {
       const call = { ...input };
-      return authorize("worker", credential, "mutation", call, context, who =>
-        mutations.get(call.fn)!.dispatch(writes, call, who, (name, route, request) => {
+      return authorize("worker", credential, "mutation", call, context, (who, _shard, generation) =>
+        mutations.get(call.fn)!.dispatch(writes, Object.assign(call, { generation }), who, (name, route, request) => {
           const owner = peer(name, route);
           mutationOwners++;
           return deliver(owner, { codeVersion, credential, route, kind: "mutation", request }, report);
@@ -226,20 +233,24 @@ function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: Ran
         query: { ...reads.snapshot(), ownerCalls: queryOwners },
         mutation: { ...writes.snapshot(), ownerCalls: mutationOwners },
       }),
-      query, mutation,
+      query: (input: WorkerQuery, token: string, context?: Context | HttpContext) => query(input, token, context),
+      mutation: (input: Write, token: string, context?: Context | HttpContext) => mutation(input, token, context),
       fetch: rangeHttp({
-        query: { registry: queries, dispatch: query },
+        query: {
+          registry: queries,
+          dispatch: (input, token, context, report) => query({ ...input, generation: fresh }, token, context, report),
+        },
         mutation: {
           registry: mutations,
           dispatch(input, token, context, report) {
             if (input.shard === undefined) throw new EmberError("bad_shard", "Missing range mutation shard");
             // Socket client ids are nonempty. Allocate once per POST, outside
             // the router so a pre-execution refresh keeps the same invocation.
-            return mutation({ ...input, shard: input.shard, clientId: "", mid: JSON.stringify(crypto.randomUUID()),
+            return mutation({ ...input, generation: fresh, shard: input.shard, clientId: "", mid: JSON.stringify(crypto.randomUUID()),
               seed: crypto.getRandomValues(new Uint32Array(1))[0]! }, token, context, report);
           },
         },
-      }, generation, now, app?.origins, app?.onError),
+      }, now, app?.origins, app?.onError),
     };
   }
 
@@ -314,7 +325,7 @@ function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: Ran
     // for a partial write before the first transaction can hide it.
     boot(state: DurableObjectState, namespace: Pick<RangeNamespace, "idFromName">, target: RangeTarget): RangePeer & RangeInspector {
       const directory = typeof target === "string";
-      const binding = publications.get(directory ? target : target.shard, directory ? generation : target.generation);
+      const binding = publications.get(directory ? target : target.shard, directory ? generationOf(target) : target.generation);
       if (!directory && !(binding instanceof FixedRanges ? binding.hasOwner(target.owner) : target.owner === 1))
         throw new Error("Unknown range owner");
       const { name, db } = openLocal(state, namespace, target);

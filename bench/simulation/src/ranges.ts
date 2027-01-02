@@ -68,7 +68,7 @@ export interface RangeRuntime extends JournalRuntime {
     namespace: typeof rangeNamespace & { get(id: ReturnType<typeof rangeNamespace.idFromName>): { inspectRange(): Promise<string> } }): Promise<number>;
   groupRpc: RangeRuntime["fixedRpc"];
   groupEngine: typeof import("./range-storage.ts").groupEngine;
-  fixedRpc(map: RangeMap, clock: () => number): ReturnType<RangeRuntime["rpc"]> & { stamp: string };
+  fixedRpc(map: RangeMap | readonly RangeMap[], clock: () => number): ReturnType<RangeRuntime["rpc"]> & { stamp: string };
   fixed(map: RangeMap, clock: () => number): { stamp: string; writer: RootWriter };
   writer(pin: CreationJournal, changed?: boolean): RootWriter;
   reader(pin: CreationJournal): RootQuery;
@@ -1013,6 +1013,84 @@ function gate() {
   return { wait, release };
 }
 
+// The first tenant just committed the same mutation id and has n=4.
+// The second starts at n=1 on a different generation with the same document id.
+async function checkFixedTenants(world: World, rt: RangeRuntime, map: RangeMap, selected: RangeEntry,
+  first: Disk, directory: Disk, op: Invocation) {
+  const second = new Disk(), otherDirectory = new Disk();
+  try {
+    const clock = () => world.now;
+    const other = { ...map, shard: "org:b", generation: 7,
+      entries: map.entries.map(e => ({ ...e, owner: e.owner + 100 })) };
+    const { identity, args, ...write } = op;
+    const { id } = JSON.parse(args);
+    const a = rt.fixedRpc(map, clock), b = rt.fixedRpc(other, clock);
+    const boot = rt.rangeBoot(() => [a, b]);
+    const name = rt.rangeOwnerName({ ...map, owner: selected.owner });
+    const entry = other.entries.find(e => e.lo === selected.lo)!;
+    const owner = rt.rangeOwnerName({ ...other, owner: entry.owner });
+    const driver = new rt.DoSqlDriver({ sql: second, transactionSync: second.transactionSync.bind(second) });
+    rt.writeRoot(driver, world.now, id, 1, { ...entry, draws: 8 }, "b");
+    for (const disk of [second, otherDirectory])
+      disk.exec("CREATE TABLE _ember_rt_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT");
+    second.exec("INSERT INTO _ember_rt_meta VALUES ('range:binding', ?)", JSON.stringify({
+      shard: other.shard, generation: other.generation, ...entry, state: "serving", staticStamp: b.stamp }));
+    rt.stageRangeOutcomes(driver, world.now);
+    second.flush();
+    publishFixed(otherDirectory, other, b.stamp);
+    const dirA = rt.rangeDirectoryName(map.shard), dirB = rt.rangeDirectoryName(other.shard);
+    const stores = new Map([[dirA, directory], [dirB, otherDirectory],
+      [name, first], [owner, second]]);
+    // Count actual peer methods even when a stub is reused or Worker metrics miss a send.
+    const traffic = new Map<string, string[]>();
+    const client = rt.fixedRpc([map, other], clock).worker(target => {
+      const disk = stores.get(target);
+      if (!disk) throw new Error("unexpected fixed tenant target");
+      const peer = boot(localObject(target, disk), rangeNamespace);
+      const calls = traffic.get(target) ?? [];
+      traffic.set(target, calls);
+      return {
+        publishedMap(expected) {
+          calls.push("map");
+          return peer.publishedMap(expected);
+        },
+        publishedCall(call) {
+          calls.push(call.kind);
+          return peer.publishedCall(call);
+        },
+      };
+    });
+    const read = async (shard: string, n: number) => {
+      const reply = await client.fetch(new Request("https://app.test/api/query", { method: "POST",
+        headers: { authorization: "Bearer reader" }, body: JSON.stringify({ shard, fn: "roots:get", args: { id } }),
+      }), {}, { waitUntil() { throw new Error("unexpected background work"); } });
+      if (!reply.ok || (await reply.json()).value?.n !== n) throw new Error("wrong fixed tenant read");
+    };
+    await Promise.all([read(map.shard, 4), read(other.shard, 1)]);
+    const request = { ...write, args, shard: other.shard, generation: other.generation };
+    const patch = async (input: typeof request, expected: number) => {
+      const reply = await client.mutation(input, identity);
+      if (!reply.ok || reply.value !== String(expected)) throw new Error("wrong fixed tenant replay");
+    };
+    await patch(request, 2);
+    if (!second.dirty) throw new Error("missing second tenant patch");
+    second.flush();
+    await patch({ ...write, args }, 4);
+    await patch(request, 2);
+    await Promise.all([read(other.shard, 2), read(map.shard, 4)]);
+    const { query, mutation } = client.metrics();
+    if (traffic.get(dirA)?.join() !== "map" || traffic.get(dirB)?.join() !== "map" ||
+        traffic.get(name)?.join() !== "query,mutation,query" || traffic.get(owner)?.join() !== "query,mutation,mutation,query")
+      throw new Error("wrong fixed tenant deliveries");
+    if (query.loads !== 2 || query.ownerCalls !== 4 || query.hits !== 2 || mutation.ownerCalls !== 3 ||
+        mutation.hits !== 3 || [...stores.values()].some(d => d.dirty) ||
+        first.exec("SELECT n FROM roots WHERE _id = ?", id).one().n !== 4 ||
+        second.exec("SELECT n FROM roots WHERE _id = ?", id).one().n !== 2)
+      throw new Error("wrong fixed tenant effects or traffic");
+    world.count("range fixed tenants");
+  } finally { second.close(); otherDirectory.close(); }
+}
+
 async function checkFixedRpc(world: World, rt: RangeRuntime, disk: Disk,
   map: RangeMap, updated: RangeMap, current: RangeEntry, original: Invocation, value: () => unknown) {
   const directory = new Disk();
@@ -1090,6 +1168,8 @@ async function checkFixedRpc(world: World, rt: RangeRuntime, disk: Disk,
         loads !== 4 || attempts !== 4 || counts.query.refreshes !== 1 || counts.query.ownerCalls !== 2 ||
         counts.mutation.hits !== 2 || counts.mutation.ownerCalls !== 2 || disk.dirty || directory.dirty)
       throw new Error("wrong fixed RPC replay");
+
+    await checkFixedTenants(world, rt, updated, current, disk, directory, { ...write, identity });
 
     // Start on the warm map. The owner refuses both calls for the same
     // epoch. The writer learns of its refusal only after the reader's map

@@ -1,0 +1,26 @@
+import { routingControls } from "./routing-controls.ts";
+
+routingControls([
+  ["range-client-rollback", 0], ["range-client-loss", 0],
+  ["range-client-origin", 0], ["range-client-batch", 0],
+  ["range-http-rekey", 0], ["range-http-reuse", 0], ["range-http-lost", 0],
+  ["range-http-refusal", 0], ["range-rpc-refusal", 0],
+  ["range-http-retry", 0], ["range-http-payload", 0],
+  ["range-http-owner", 0], ["range-http-scalar", 0],
+  ["range-http-tenant", 0], ["range-http-envelope", 0],
+  ["range-query-claim", 0], ["range-query-override", 0],
+  ["range-worker-fill", 0], ["range-worker-duplicate", 0], ["range-worker-tenant", 0],
+  ["range-preflight-directory", 0], ["range-preflight-placement", 0], ["range-preflight-history", 0],
+  ["range-placement-stage", 0], ["range-placement-peer", 0], ["range-placement-disk", 0],
+  ["range-child-query", 0], ["range-child-write", 0], ["range-child-home", 0],
+  ["range-app-refusal", 0], ["range-app-expiry", 0],
+  ["range-rpc-sensitive", 0], ["range-rpc-admission", 0], ["range-rpc-late-expiry", 0],
+  ["range-rpc-version", 0], ["range-rpc-expiry", 0], ["range-rpc-map", 0],
+  ["range-empty-issuer", 0], ["range-issuer-boundary", 16],
+  ["range-mutation-copy", 0], ["range-mutation-claims", 0], ["range-mutation-publication", 0],
+  ["range-directory-copy", 0], ["range-query-publication", 0], ["range-owner-copy", 0],
+  ["range-query-late", 0], ["range-query-token", 0], ["range-query-identity", 0],
+  ["range-late-copy", 0], ["range-trust-token", 0], ["range-other-generation", 0],
+  ["range-early-expiry", 0], ["range-stale-outcome", 0], ["range-incomplete-pair", 0],
+  ["range-change-answer", 0], ["range-drop-outcome", 0], ["range-ignore-outcome", 0], ["range-forward-first", 0], ["range-ignore-frozen", 0],
+]);

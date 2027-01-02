@@ -8,7 +8,7 @@ import { rangeIdentityId } from "./identity.ts";
 import { rangeDispatch, type RangeInvocation } from "./range-dispatch.ts";
 import type { rangeMutationPlan } from "./range-placement.ts";
 import { publicationsFor, checkPublishedOwner, RangePublications } from "./range-owner.ts";
-import { FixedRanges, checkFixedOwner } from "./range-fixed.ts";
+import { FixedInstallations, checkFixedOwner } from "./range-fixed.ts";
 import type { RangeAnswer, RangeCaller } from "./ranges.ts";
 import type { DoSqlDriver } from "./sql-driver.ts";
 
@@ -32,8 +32,8 @@ function principal(identity: Identity | null) {
 
 type Plan = ReturnType<typeof rangeMutationPlan>;
 
-export function rangeRootMutation(plan: Plan, fn: string, publication: CreationJournal | RangePublications | FixedRanges) {
-  if (publication instanceof FixedRanges) {
+export function rangeRootMutation(plan: Plan, fn: string, publication: CreationJournal | RangePublications | FixedInstallations) {
+  if (publication instanceof FixedInstallations) {
     if (publication.plan !== plan) throw new Error("Wrong fixed range plan");
     return registered(plan, fn, publication, publication.clock);
   }
@@ -43,12 +43,12 @@ export function rangeRootMutation(plan: Plan, fn: string, publication: CreationJ
 /** Internal fixture. Install the stamp alongside each durable binding before serving.
  * No automatic creation, publication, restore or change of cuts. */
 export function rangeStaticMutations(plan: Plan, map: RangeMap, clock: () => number = Date.now) {
-  const installed = new FixedRanges(plan, map, clock);
-  return { stamp: installed.stamp, bind: (fn: string) => rangeRootMutation(plan, fn, installed) };
+  const installed = new FixedInstallations(plan, map, clock);
+  return { stamp: installed.single().stamp, bind: (fn: string) => rangeRootMutation(plan, fn, installed) };
 }
 
 function registered({ config, mutation: lookup, placement }: Plan, fn: string,
-  publications: RangePublications | FixedRanges, clock?: () => number) {
+  publications: RangePublications | FixedInstallations, clock?: () => number) {
   const mutation = lookup(fn);
   if (!mutation) throw new Error("Expected a public root mutation");
   const app = { schema: config.schema, functions: config.functions,

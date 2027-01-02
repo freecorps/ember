@@ -11,14 +11,14 @@ import type { RangeAnswer } from "./ranges.ts";
 import { parse, stringify } from "./wire.ts";
 
 export type HttpContext = { request: Request; env: EmberEnv; ctx: ExecutionContext };
-type Input = { fn: string; args: string; shard?: string; generation: number; time: number };
+type Input = { fn: string; args: string; shard?: string; time: number };
 
 type Endpoint = {
   registry: ReadonlyMap<string, unknown>;
   dispatch(input: Input, token: string, context: HttpContext, call: PlatformCall): Promise<RangeAnswer<string | null>>;
 };
 
-export function rangeHttp(routes: Record<"query" | "mutation", Endpoint>, generation: number, now: () => number,
+export function rangeHttp(routes: Record<"query" | "mutation", Endpoint>, now: () => number,
   origins?: AppOrigins, onError?: FunctionErrorHandler) {
   return async (request: Request, env: EmberEnv, ctx: ExecutionContext): Promise<Response> => {
     const url = new URL(request.url);
@@ -65,7 +65,7 @@ export function rangeHttp(routes: Record<"query" | "mutation", Endpoint>, genera
       return error(400, "bad_shard", "shard must be <kind>:<key>");
     const call: PlatformCall = { kind, fn, shard: shard ?? null };
     try {
-      const input = { fn, args: stringify(args), ...(shard !== undefined && { shard }), time: now(), generation };
+      const input = { fn, args: stringify(args), ...(shard !== undefined && { shard }), time: now() };
       const result = await dispatch(input, token, { request, env, ctx }, call);
       if (!result.ok) return retryLater("unavailable", "range map changed, retry");
       // Only the encoded string "null" is a successful null result.

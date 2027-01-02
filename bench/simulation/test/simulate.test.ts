@@ -156,6 +156,7 @@ test.each([[64, 0], [32, 1], [16, 2], [0, 3]])("seed %i loses creation step %i b
   expect(outcome.counts[seed % 32 === 0 ? "range principal empty issuer" : "range principal separator"]).toBe(1);
   expect(outcome.counts["range root query"]).toBe(1);
   expect(outcome.counts["range registered patch"]).toBe(1);
+  expect(outcome.counts["range fixed tenants"]).toBe(1);
   expect(outcome.counts["range fixed RPC"]).toBe(1);
   expect(outcome.counts["range refresh race"]).toBe(1);
   expect(outcome.counts["range patch replay"]).toBe(1);
@@ -198,69 +199,6 @@ test.each([[0, "range cold pair"], [128, "range cold gap"]] as const)("seed %i c
   const o = await simulate(seed, programs);
   expect(o.violation).toBeNull();
   expect(o.counts).toMatchObject({ "range rate history": 1, [observation]: 1 });
-});
-
-test.each([
-  ["range-replace-sealer", 0], ["range-self-confirm", 0], ["range-trust-restart", 0],
-  ["range-drop-resident", 0], ["range-skip-previous", 0], ["range-warm-source", 0],
-  ["range-no-freeze", 0], ["range-foreign-source", 0], ["range-skip-ring", 0], ["range-skip-flagged", 0],
-  ["range-route-invalid", 0], ["range-run-invalid", 0], ["range-rejection-home", 0],
-  ["range-forward-foreign", 0], ["range-accept-foreign", 0],
-  ["range-fixed-header", 0], ["range-fixed-directory", 0], ["range-fixed-read", 0],
-  ["range-fixed-disk", 0], ["range-fixed-owner", 0], ["range-fixed-cuts", 0],
-  ["range-inspection-owner", 0], ["range-inspection-epoch", 0],
-  ["range-fixed-preflight-directory", 0], ["range-fixed-preflight-owner", 0],
-  ["range-boot-name", 0], ["range-boot-guard", 0],
-  ["range-refresh-join", 0], ["range-refresh-late", 0], ["range-refresh-revive", 0],
-  ["range-metrics-join", 0], ["range-metrics-refresh", 0], ["range-metrics-owner", 0],
-  ["range-client-rollback", 0], ["range-client-loss", 0],
-  ["range-client-origin", 0], ["range-client-batch", 0],
-  ["range-http-rekey", 0], ["range-http-reuse", 0], ["range-http-lost", 0],
-  ["range-http-refusal", 0], ["range-rpc-refusal", 0],
-  ["range-http-retry", 0], ["range-http-payload", 0],
-  ["range-http-owner", 0], ["range-http-scalar", 0],
-  ["range-http-tenant", 0], ["range-http-envelope", 0],
-  ["range-query-claim", 0], ["range-query-override", 0],
-  ["range-worker-fill", 0], ["range-worker-duplicate", 0], ["range-worker-tenant", 0],
-  ["range-preflight-directory", 0], ["range-preflight-placement", 0], ["range-preflight-history", 0],
-  ["range-placement-stage", 0], ["range-placement-peer", 0], ["range-placement-disk", 0],
-  ["range-child-query", 0], ["range-child-write", 0], ["range-child-home", 0],
-  ["range-app-refusal", 0], ["range-app-expiry", 0],
-  ["range-rpc-sensitive", 0], ["range-rpc-admission", 0], ["range-rpc-late-expiry", 0],
-  ["range-rpc-version", 0], ["range-rpc-expiry", 0], ["range-rpc-map", 0],
-  ["range-empty-issuer", 0], ["range-issuer-boundary", 16],
-  ["range-mutation-copy", 0], ["range-mutation-claims", 0], ["range-mutation-publication", 0],
-  ["range-directory-copy", 0], ["range-query-publication", 0], ["range-owner-copy", 0],
-  ["range-query-late", 0], ["range-query-token", 0], ["range-query-identity", 0],
-  ["range-late-copy", 0], ["range-trust-token", 0], ["range-other-generation", 0],
-  ["range-early-expiry", 0], ["range-stale-outcome", 0], ["range-incomplete-pair", 0],
-  ["range-change-answer", 0], ["range-drop-outcome", 0], ["range-ignore-outcome", 0], ["range-forward-first", 0], ["range-ignore-frozen", 0],
-  ["issuer-skip-pin", 0], ["issuer-repeat-preparation", 16],
-  ["issuer-first-send", 0], ["issuer-old-writers", 0], ["issuer-other-kind", 0],
-  ["wrong-first-owner", 0], ["late-stage-reply", 0],
-  ["reopen-root", 0], ["ordinary-report", 0], ["ordinary-batch", 0], ["ordinary-marker", 0],
-  ["other-claim-root", 0], ["early-claim-check", 0], ["skip-claim-group", 0],
-  ["unheld-claim", 0], ["skip-reservation-write", 0], ["skip-catalog-debt", 0],
-  ["infer-registration", 0], ["malformed-registration", 0], ["ordinary-half", 0],
-  ["skip-bucket-history", 0], ["partial-permit", 0], ["early-permit", 0], ["repin", 0], ["ignore-legacy", 0], ["stale-bucket", 0], ["missing-reservation", 0],
-  ["serve-stage", 0], ["reuse-owner", 0],
-  ["skip-claim", 0], ["wrong-copy", 0],
-  ["early-split", 0], ["early-merge", 0],
-  ["range-sparse-sliver", 0], ["range-sparse-side", 0], ["range-sparse-tie", 2],
-  ["caught-sql", 0], ["deferred-sql", 48], ["replay-sql", 96],
-  ["range-group-replay", 0], ["range-group-bounds", 0],
-  ["range-group-query", 0], ["range-group-write", 0], ["range-group-forward", 0],
-  ["range-child-miss", 0], ["range-child-caught", 0], ["range-child-proof", 0], ["range-child-remote", 0],
-  ["nonlocal-point", 0], ["leave-descendant", 0], ["lost-delete", 0],
-  ["root-narrow-token", 112],
-  ["stored-token", 0], ["hint-miss", 0], ["argument-order", 0], ["child-token", 0], ["root-outside", 1], ["skip-owner", 0], ["change-retry", 0],
-] as const)("seeded routing control %s", async (name, seed) => {
-  const fault = FAULTS[name]!;
-  const broken = programsOf(await buildCode(fault.planted));
-  const witness = await simulate(seed, broken, true);
-  expect(witness.violation).toMatch(fault.symptom);
-  expect(await simulate(seed, broken, true)).toEqual(witness);
-  expect((await simulate(seed, programs)).violation).toBeNull();
 });
 
 test("skip-epoch exposes both stale frozen replay and stale handler entry", async () => {
