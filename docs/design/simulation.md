@@ -29,7 +29,7 @@ events on the same commit, so a failure in CI is run again on a laptop with its 
 | `scenario.ts` | One seed: who does what, what breaks, then calm, then the last read and the check |
 | `checker.ts` | §4 |
 | `ranges.ts` | Linear token lookup and per-object receipts for a cold call, five warm calls and a stale route (§6) |
-| `range-creation.ts` | First directory and owner turns, synthetic catalog, loss before flush and verification from SQLite (§6) |
+| `range-creation.ts` | First directory and owner turns, old-name probe and claim decision with synthetic records, loss before flush and verification from SQLite (§6) |
 | `range-storage.ts` | Root and group writes on separate disks, including loss, reattachment and reopen (§6) |
 | `range-arguments.ts` | The declared id arguments used by the four-range routing probe (§6) |
 | `range-sql.ts` | SQL refusal in a mutation, a result getter or a batch with a conditional branch (§6) |
@@ -112,6 +112,9 @@ time (a text that must be there exactly once, so a fault that no longer fits fai
 
 | Fault | What is broken |
 |---|---|
+| `ignore-legacy` | Ignore existing SQLite state on the old physical shard (seed 0) |
+| `stale-bucket` | Keep allowing grants after the bucket storage UUID changes (seed 0) |
+| `missing-reservation` | Treat a missing registration with a surviving reservation as free (seed 0) |
 | `skip-claim` | Accept an owner stage before catalog admission (seed 0) |
 | `wrong-copy` | Publish on activation of a different owner copy (seed 0) |
 | `serve-stage` | Admit operations on a staged owner before activation (seed 0) |
@@ -194,8 +197,13 @@ out-of-order staging and wrong-copy activation, and the complete first map. A se
 runs the owner turns. Alternate between losing an unflushed stage and an unflushed activation.
 Drop both replies after flush and use only their read-only replays. Check admission before and
 after activation. After publication, lose the owner entirely, restage from a delayed request
-and check that the original activation cannot open this new copy. Catalog admission is
-synthetic. This does not test freshness of catalog membership or delivery over RPC.
+and check that the original activation cannot open this new copy.
+
+Before granting the claim, the host probes a third disk at the old logical name. Check that
+an empty database allows the first insertion and that even one table blocks it. Run the
+bucket decision on synthetic records for replay, a competing id, either missing record
+and a changed bucket storage UUID. Only the exact replay yields the acknowledgement sent
+to the directory. Enrollment, bucket persistence and delivery over RPC are outside this probe.
 
 Another probe every sixteenth seed uses one interval of the seeded four-owner map. The host
 selects one native root id inside that interval and one outside. A mutation patches the local row,

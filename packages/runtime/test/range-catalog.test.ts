@@ -1,6 +1,6 @@
 // #225. Refine the first-creation model's catalog step. One logical name, fixed
 // layout and schema. The permit issuer and legacy probe are assumptions, not RPCs.
-import { advanceCreation, type CreationJournal } from "@freecorps/ember-server";
+import { advanceCreation, bucketOf, catalogClaim, type CreationJournal } from "@freecorps/ember-server";
 import { expect, it } from "vitest";
 
 type Start = "fresh" | "registered" | "legacy" | "unknown" | "old-writers" | "uncertified";
@@ -51,15 +51,25 @@ function prepare(s: State, start: Start, fault?: Fault) {
   s.ready |= s.directory;
 }
 
+const scope = { layout: "buckets", n: 32, incarnation: "fixed", bucket: bucketOf("org:a", 32), environment: "test",
+  storage: "00000000-0000-4000-8000-000000000010", kind: "org", schema: key(1).schema } as const;
+const record = (row: Row) => row === "absent" ? null : row === "ordinary" ? row : key(row);
+
 function commit(s: State, id: Attempt, fault?: Fault) {
   if (!(s.ready & id)) return;
-  if (fault !== "early-check") {
-    if (!s.permit) return;
-    if (s.row !== s.reservation && fault !== "row-only") return;
-    if (s.row === "ordinary" && fault !== "upsert") return;
-    if (typeof s.row === "number" && s.row !== id && fault !== "replace") return;
-  }
-  if (fault !== "reply-first") s.row = s.reservation = id;
+  // Translate the symbolic reads into the inputs of the bucket decision.
+  // Faults supply stale, incomplete or deliberately incorrect observations.
+  const stale = fault === "early-check";
+  const fresh = stale || (fault === "upsert" && s.row === "ordinary") ||
+    (fault === "replace" && typeof s.row === "number" && s.row !== id);
+  const registration = fresh ? null : record(s.row);
+  const reservation = fresh ? null : record(fault === "row-only" ? s.row : s.reservation);
+  const decision = catalogClaim({ ...key(id), phase: "claim", copy: null }, {
+    local: scope, permit: stale || s.permit ? scope : null,
+    probe: { ...key(id), scope, pristine: true }, registration, reservation,
+  });
+  if (!decision) return;
+  if (decision === "insert" && fault !== "reply-first") s.row = s.reservation = id;
   s.replies |= id;
 }
 

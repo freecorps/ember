@@ -1,6 +1,6 @@
-// Real directory and owner turns, synthetic catalog. Read the durable records from
+// Real directory and owner turns, real claim rule with synthetic bucket storage. Read the durable records from
 // outside the bundle. No unflushed response can authorize the next step.
-import type { CreationAck, CreationJournal, SqlDriver } from "@freecorps/ember-server";
+import { bucketOf, type CatalogScope, type CreationAck, type CreationJournal, type LegacyProbe, type SqlDriver } from "@freecorps/ember-server";
 import type { RangeRuntime } from "./ranges.ts";
 import { Disk } from "./storage.ts";
 import type { World } from "./world.ts";
@@ -8,6 +8,8 @@ import type { World } from "./world.ts";
 type OwnerSchema = typeof import("./range-storage.ts").schema;
 export interface JournalRuntime {
   ownerSchema: OwnerSchema;
+  catalogClaim: typeof import("@freecorps/ember-server").catalogClaim;
+  probeLegacyShard(db: SqlDriver, name: string, scope: CatalogScope, request: CreationJournal): LegacyProbe | null;
   initialOwnerTurn(db: SqlDriver, name: string, schema: OwnerSchema, request: CreationJournal, fresh: () => string): CreationAck;
   beginCreation(db: SqlDriver, name: string, shard: string, schema: string, fresh: () => string): CreationJournal;
   acknowledgeCreation(db: SqlDriver, name: string, ack: CreationAck): CreationJournal;
@@ -23,7 +25,37 @@ export function checkCreation(world: World, rt: RangeRuntime) {
   const uuid = (i: number) => `00000000-0000-4000-8000-${i.toString(16).padStart(12, "0")}`;
   const key = { plan: "single-v1", shard: "org:new", schema: rt.ownerSchema.manifest.version, id: uuid(1) } as const;
   const copy = uuid(2);
-  const claim = { ...key, ok: true, kind: "claimed" } as const;
+  function claim(request: CreationJournal): CreationAck {
+    const local = { layout: "buckets", n: 32, incarnation: "one", environment: "sim", bucket: bucketOf(key.shard, 32),
+      storage: uuid(10), kind: "org", schema: key.schema } as const;
+    const old = new Disk();
+    try {
+      const db = new rt.DoSqlDriver({ sql: old, transactionSync: old.transactionSync.bind(old) });
+      const probe = rt.probeLegacyShard(db, key.shard, local, request);
+      if (old.dirty || !probe) throw new Error("invalid pristine probe");
+      const empty = { local, permit: local, probe, registration: null, reservation: null };
+      if (rt.catalogClaim(request, empty) !== "insert") throw new Error("first claim refused");
+      const pair = { ...empty, registration: key, reservation: key };
+      if (rt.catalogClaim(request, pair) !== "replay") throw new Error("lost claim reply not replayable");
+      if (rt.catalogClaim(request, { ...empty, local: { ...local, storage: uuid(11) } }) !== null)
+        throw new Error("grant after bucket reset");
+      if (rt.catalogClaim(request, { ...pair, registration: null }) !== null ||
+          rt.catalogClaim(request, { ...pair, reservation: null }) !== null) throw new Error("repaired a missing catalog half");
+      const rival = { ...request, id: uuid(12) };
+      if (rt.catalogClaim(rival, { ...pair, probe: { ...probe, id: rival.id } }) !== null)
+        throw new Error("two catalog grants");
+      // Counterfactual old-name storage. A table alone must block creation.
+      old.exec("CREATE TABLE legacy (v INTEGER)");
+      old.flush();
+      const occupied = rt.probeLegacyShard(db, key.shard, local, request);
+      if (occupied !== null || old.dirty || rt.catalogClaim(request, { ...empty, probe: occupied }) !== null)
+        throw new Error("ignored legacy storage");
+      world.count("range catalog replay");
+      return { ...key, ok: true, kind: "claimed" };
+    } finally {
+      old.close();
+    }
+  }
   const stage = { ...key, ok: true, kind: "staged", copy } as const;
   const route = { shard: key.shard, generation: 1, version: 1, epoch: 1, owner: 1, lo: 0, hi: 65536, token: random.int(65536) };
   const home = rt.rangeOwnerName(route);
@@ -63,10 +95,14 @@ export function checkCreation(world: World, rt: RangeRuntime) {
     }
   }
   try {
-    const steps = [() => begin(key.id), () => ack(claim)];
+    const steps = [() => begin(key.id)];
     const loseStage = world.seed % 32 === 0;
     let staged: CreationJournal | undefined, activation: CreationJournal | undefined;
     for (let i = 0; i < 4; i++) {
+      if (i === 1) {
+        const granted = claim(begin(uuid(6)));
+        steps.push(() => ack(granted));
+      }
       if (i >= 2) {
         const request = begin(uuid(6));
         if (i === 2) staged = request;

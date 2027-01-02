@@ -124,8 +124,8 @@ changed epoch or fence stops a retry. Never recreate the owner from the publishe
 
 The [workerd tests](../../packages/runtime/test/range-owner.test.ts) and
 [simulation](simulation.md) exercise separate directory and owner stores. The catalog reply
-is synthetic. No public route or lookup invokes these turns. Catalog admission, authenticated
-transport and boot checks must be in place before exposing them.
+uses synthetic records in simulation. No public route or lookup invokes these turns. Durable
+catalog admission, authenticated transport and boot checks must be in place before exposing them.
 
 ### When the catalog can admit a first creation
 
@@ -176,8 +176,20 @@ reset, a delayed ordinary upsert and arbitrary replay. Ten planted faults cover 
 The model assumes atomic bucket turns, trusted enrollment and an accurate old-name probe.
 It cannot detect erasure of **both** records while the permission survives. Uncertain integrity
 requires stopping grants before recovery. The model excludes restore, a second rollout and
-changes of schema or layout. The issuer, fleet exclusion, physical probe, durable
-claim, recovery procedure and authenticated transport still need implementation and evidence.
+changes of schema or layout.
+
+**Internal admission check.** The model runs the same `catalogClaim` as the simulator.
+The receiving bucket must obtain its own environment, layout, bucket number, storage UUID,
+kind and schema locally. Read the permit and both records again after occupancy, inside
+the final transaction. An absent row is explicit. Never map a read error to absence.
+The decision permits insertion or exact replay. It cannot acknowledge a write.
+
+`probeLegacyShard` checks the old object under its logical name. The caller must supply a
+trusted scope and keep old writers excluded. This read-only SQLite check refuses even empty
+guard tables on the old object. Only the new directory and owner have a reason to retry
+their own interrupted guard setup. A pristine result proves neither historical absence nor
+fleet exclusion. Enrollment, ordinary boot dispatch, durable claims, recovery and authenticated
+transport remain open. No public caller may submit a probe or permit.
 
 ## Ids, groups and storage
 

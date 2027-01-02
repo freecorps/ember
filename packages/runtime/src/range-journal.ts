@@ -1,13 +1,25 @@
-// #225. Internal directory turns only. The caller must establish fresh-tenant
+// #225. Internal directory turns and old-name probe. The caller must establish fresh-tenant
 // eligibility and obtain actual replies from the catalog and owner before use.
-import { pristineRangeStorage, advanceCreation, creationJournal, EmberError, type CreationAck, type CreationJournal } from "@freecorps/ember-server";
-import { rangeDirectoryName } from "./ranges.ts";
+import { pristineRangeStorage, advanceCreation, creationJournal, EmberError, type CatalogScope, type LegacyProbe, type CreationAck, type CreationJournal } from "@freecorps/ember-server";
+import { rangeDirectoryName, rangeLogicalName } from "./ranges.ts";
 import type { DoSqlDriver } from "./sql-driver.ts";
 
 export const rangeMetaDdl = "CREATE TABLE _ember_rt_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT";
 const key = "range:creation";
 const entry = JSON.stringify({ lo: 0, hi: 65536, owner: 1, epoch: 1 });
 const header = (shard: string) => JSON.stringify({ shard, generation: 1, version: 1 });
+
+/** Before ordinary boot, under a trusted enrollment that excludes old writers.
+ * This never initializes the old object. Even leftover guard DDL is ambiguous
+ * here: the new directory and owner live under different physical names. */
+export function probeLegacyShard(db: DoSqlDriver, name: string | undefined, scope: CatalogScope,
+  request: CreationJournal): LegacyProbe | null {
+  const { plan, shard, schema, id, phase } = creationJournal(request);
+  if (db.readOnly || phase !== "claim" || name !== rangeLogicalName(shard) ||
+      schema !== scope.schema || shard.slice(0, shard.indexOf(":")) !== scope.kind) return null;
+  if (db.exec("SELECT 1 FROM sqlite_master LIMIT 1").rows.length) return null;
+  return { plan, shard, schema, id, scope: { ...scope }, pristine: true };
+}
 
 function check(db: DoSqlDriver, name: string | undefined, shard: string) {
   if (name !== rangeDirectoryName(shard)) throw new Error("Wrong range directory");

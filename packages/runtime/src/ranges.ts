@@ -4,7 +4,7 @@ import { admitsRange, EmberError, RangeCache, RangePointReader, RangeTable, well
 import { isValidShardName } from "./shard-name.ts";
 import type { DoSqlDriver } from "./sql-driver.ts";
 
-function logical(shard: string): string {
+export function rangeLogicalName(shard: string): string {
   if (typeof shard !== "string" || !isValidShardName(shard) || wellFormed(shard) !== shard ||
       shard.startsWith("global:") || shard.startsWith("auth:")) throw new Error("Invalid logical shard for range routing");
   return shard;
@@ -12,11 +12,11 @@ function logical(shard: string): string {
 
 // Neither the app namespace nor #218's _dir:. The logical name can itself contain colons and NULs.
 // An epoch change need not change the physical object. A new generation always does.
-export const rangeDirectoryName = (shard: string): string => "_ranges:" + JSON.stringify(logical(shard));
+export const rangeDirectoryName = (shard: string): string => "_ranges:" + JSON.stringify(rangeLogicalName(shard));
 export function rangeOwnerName({ shard, generation, owner }: Pick<RangeRoute, "shard" | "generation" | "owner">): string {
   if (!Number.isSafeInteger(generation) || generation < 1 || !Number.isSafeInteger(owner) || owner < 1)
     throw new Error("Invalid range object identity");
-  return "_range:" + JSON.stringify([logical(shard), generation, owner]);
+  return "_range:" + JSON.stringify([rangeLogicalName(shard), generation, owner]);
 }
 
 // A stopped driver still permits diagnostic SELECTs. Neither role may serve from them.
@@ -81,12 +81,12 @@ export class RangeRouter {
   /** The input is the original immutable point request. Only a read may use placement hints. */
   readPoint<T>(shard: string, point: RangePoint, input: string,
     send: (name: string, route: RangeRoute, input: string, source: PointSource) => Promise<RangeAnswer<PointProof<T>>>) {
-    return this.points.read<T>(logical(shard), point, (route, source) => send(rangeOwnerName(route), route, input, source));
+    return this.points.read<T>(rangeLogicalName(shard), point, (route, source) => send(rangeOwnerName(route), route, input, source));
   }
 
   async call<T>(shard: string, token: number, input: string,
     send: (name: string, route: RangeRoute, input: string) => Promise<RangeAnswer<T>>): Promise<RangeAnswer<T>> {
-    const first = (await this.cache.get(logical(shard))).route(token);
+    const first = (await this.cache.get(rangeLogicalName(shard))).route(token);
     const answer = await send(rangeOwnerName(first), first, input);
     if (answer.ok !== false || answer.code !== "WrongRange") return answer;
     const retry = (await this.cache.refresh(shard)).route(token);
