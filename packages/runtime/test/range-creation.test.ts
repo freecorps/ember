@@ -102,7 +102,7 @@ function* successors(state: State, fault?: Fault): Generator<[string | Message, 
   }
 }
 
-function violation(prev: State, s: State, event: string | Message) {
+function observe(prev: State, s: State, event: string | Message) {
   const d = s.directory, o = s.owner;
   if (prev.directory && d && prev.directory.id !== d.id) return "concurrent creator replaced the journal";
   if (prev.directory?.chosen && d && prev.directory.chosen !== d.chosen) return "changed selected owner";
@@ -116,6 +116,8 @@ function violation(prev: State, s: State, event: string | Message) {
       (typeof event === "string" || event[0] !== "publish" || event[1] !== d.id || event[2] !== d.chosen))
     return "map without a matching acknowledgement";
   if (d?.published && s.exposed && d.id !== s.exposed) return "published a second tenant";
+  if (o?.serving) s.served = o.nonce;
+  if (d?.published) s.exposed = d.id;
 }
 
 // Drop ALL messages at each reachable healthy cut and check progress with no
@@ -153,11 +155,9 @@ function explore(start: Start, fault?: Fault) {
     if (state.lost === "directory") lostDirectory++;
     if (state.lost === "owner") lostOwner++;
     for (const [event, next] of successors(state, fault)) {
-      const error = violation(state, next, event);
+      const error = observe(state, next, event);
       const path = [...trace, typeof event === "string" ? event : event.join(" ")];
       if (error) return { error, trace: path };
-      if (next.owner?.serving) next.served = next.owner.nonce;
-      if (next.directory?.published) next.exposed = next.directory.id;
       queue.push({ state: next, trace: path });
     }
   }
@@ -179,16 +179,39 @@ it.each([
   ["change-choice", "fresh", "changed selected owner"],
   ["ignore-nonce", "fresh", "activated a different owner"],
   ["early-map", "fresh", "map before activation"],
+  ["duplicate-stage", "fresh", "map without a matching acknowledgement"],
 ] as const)("finds the %s fault", (fault, start, error) => {
   const result = explore(start, fault);
   expect(result, result.trace?.join(" → ")).toMatchObject({ error });
 });
 
-it("catches a replay of the same stage reply after activation", () => {
-  const result = explore("fresh", "duplicate-stage");
-  expect(result).toMatchObject({ error: "map without a matching acknowledgement" });
-  const [choice, activation, replay] = result.trace!.slice(-3);
-  expect(choice).toMatch(/^choose [12] [12]$/);
-  expect(activation).toBe(choice!.replace("choose", "activate"));
-  expect(replay).toBe(choice);
+// Keep this particular counterexample independent of which violation the search
+// reaches first. A second creator and a duplicate activation can intervene.
+it.each([undefined, "duplicate-stage"] as const)("replays a stage reply after an intervening join and retry (%s)", fault => {
+  let state = initial("fresh");
+  const advance = (want: string | Message) => {
+    resume(state);
+    for (const [event, next] of successors(state, fault)) {
+      if (JSON.stringify(event) !== JSON.stringify(want)) continue;
+      const error = observe(state, next, event);
+      state = next;
+      return error;
+    }
+    throw new Error("Unreachable delivery " + JSON.stringify(want));
+  };
+  const choice = ["choose", 1, 1] as const;
+  const activate = ["activate", 1, 1] as const;
+  for (const event of ["begin 1", ["claim", 1, 0], ["admit", 1, 0], ["stage", 1, 0],
+    choice, activate, "begin 2", activate] as const) {
+    expect(advance(event), JSON.stringify(event)).toBeUndefined();
+    expect(state.directory?.published).toBe(false);
+  }
+  if (fault) {
+    expect(advance(choice)).toBe("map without a matching acknowledgement");
+  } else {
+    expect(advance(choice)).toBeUndefined();
+    expect(state.directory?.published).toBe(false);
+    expect(advance(["publish", 1, 1])).toBeUndefined();
+    expect(state.directory?.published).toBe(true);
+  }
 });
