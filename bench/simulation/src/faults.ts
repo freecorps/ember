@@ -278,6 +278,17 @@ export const FAULTS: Record<string, Fault> = {
     what: "skip the authoritative session check for a sensitive mutation",
     planted: [{ file: "runtime/src/range-rpc.ts", was: "opts.sensitive = true", is: "opts.sensitive = false" }],
   },
+  "range-app-refusal": {
+    symptom: /routing: replay despite app refusal/,
+    what: "ignore app admission on a repeated mutation",
+    planted: [{ file: "runtime/src/range-rpc.ts", was: 'if (!await admit(identity, shard, "http", source))',
+      is: 'if (!await admit(identity, shard, "http", source) && kind !== "mutation")' }],
+  },
+  "range-app-expiry": {
+    symptom: /routing: replay after expiry in app admission/,
+    what: "use a credential that expired while awaiting the app",
+    planted: [{ file: "runtime/src/range-rpc.ts", was: 'if (expired(identity)) throw new Error("Range call denied");', is: "" }],
+  },
   "range-rpc-admission": {
     symptom: /routing: replay despite refusal at worker/,
     what: "ignore the logical policy decision on replay",

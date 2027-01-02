@@ -142,6 +142,7 @@ test.each([[64, 0], [32, 1], [16, 2], [0, 3]])("seed %i loses creation step %i b
   expect(outcome.counts["range activated replay"]).toBe(1);
   expect(outcome.counts["range invalid replay"]).toBe(1);
   expect(outcome.counts["range private RPC"]).toBe(1);
+  expect(outcome.counts["range app admission"]).toBe(1);
   expect(outcome.counts["range shared Worker"]).toBe(1);
   expect(outcome.counts["range derived query"]).toBe(1);
   expect(outcome.counts["range placement drift"]).toBe(1);
@@ -214,6 +215,7 @@ test.each([
   ["range-preflight-directory", 0], ["range-preflight-placement", 0], ["range-preflight-history", 0],
   ["range-placement-stage", 0], ["range-placement-peer", 0], ["range-placement-disk", 0],
   ["range-child-query", 0], ["range-child-write", 0], ["range-child-home", 0],
+  ["range-app-refusal", 0], ["range-app-expiry", 0],
   ["range-rpc-sensitive", 0], ["range-rpc-admission", 0], ["range-rpc-late-expiry", 0],
   ["range-rpc-version", 0], ["range-rpc-expiry", 0], ["range-rpc-map", 0],
   ["range-empty-issuer", 0], ["range-issuer-boundary", 16],
