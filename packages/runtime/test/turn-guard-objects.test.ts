@@ -4,7 +4,7 @@
 // it. The same sweep without the guard must fail. (The Auth object itself: packages/auth/test/cut.)
 import { env, runInDurableObject } from "cloudflare:test";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
-import { bucketOf, createEngine, defineSchema, defineTable, DIR_PROTOCOL, GIDX_SWEEP_MS, globalIndexesOf, mutation, v, type DirLayoutRecord } from "@freecorps/ember-server";
+import { bucketOf, createEngine, defineSchema, defineTable, DIR_PROTOCOL, GIDX_SWEEP_MS, globalIndexesOf, mutation, v, type CreationKey, type DirLayoutRecord } from "@freecorps/ember-server";
 import { alarmTime } from "../src/alarm-time.ts";
 import { setEmberConfig, type CronDef } from "../src/config.ts";
 import { DirBucket, DirRoot, openDirectory, type DirOccupied, type RootHost } from "../src/directory.ts";
@@ -409,12 +409,17 @@ describe("range enrollment in an adopted bucket", () => {
       const scope = prepareCatalog(b, deployment);
       const shard = Array.from({ length: 512 }, (_, i) => "org:x:\0" + i).find(name => bucketOf(name, REC.n) === b.b)!;
       const key = { plan: "single-v1", shard, schema: deployment.schema, id: "00000000-0000-4000-8000-000000000001" } as const;
-      const probe = { ...key, scope, pristine: true } as const;
-      const claim = (target = b, name = shard, id: string = key.id) =>
-        target.claimHeldRange(deployment, 2, { ...key, shard: name, id, phase: "claim", copy: null }, { ...probe, shard: name, id });
+      const rival = { ...key, id: "00000000-0000-4000-8000-000000000002" };
+      const existing = { ...key, shard: A };
+      // Claim precedes owner selection. Only the creation id exists at this point.
+      const request = (creator: CreationKey) => ({ ...creator, phase: "claim", copy: null } as const);
+      const probe = (creator: CreationKey) => ({ ...creator, scope, pristine: true } as const);
+      const claim = (target = b) => target.claimHeldRange(deployment, 2, request(key), probe(key));
       expect(claim()).toBeNull();
       expect(enableCatalog(b, deployment, scope)).toBe(true);
-      expect(claim(b, A)).toBeNull(); // existing #218 registration without a claim
+      expect(b.claimHeldRange(deployment, 2, request(existing), probe(existing))).toBeNull();
+      // The name is still free. A different creator's probe cannot authorize a first insert.
+      expect(b.claimHeldRange(deployment, 2, request(key), probe(rival))).toBeNull();
       expect(claim()).toEqual({ ...key, ok: true, kind: "claimed" });
       expect(b.stats().shards).toBe(2);
       for (const table of ["_ember_range_claims", "_ember_range_reservations"])
@@ -423,7 +428,8 @@ describe("range enrollment in an adopted bucket", () => {
       expect(await rowsWrittenBy(s.storage, async () => {
         const reopened = bucket(s);
         expect(claim(reopened)).toEqual({ ...key, ok: true, kind: "claimed" });
-        expect(claim(reopened, shard, "00000000-0000-4000-8000-000000000002")).toBeNull();
+        // Even with its own matching probe, a rival cannot replay the winner's registration.
+        expect(reopened.claimHeldRange(deployment, 2, request(rival), probe(rival))).toBeNull();
       })).toBe(0);
       for (const sql of ["DELETE FROM _ember_dir_kinds", "DELETE FROM _ember_dir_shards",
         "UPDATE _ember_dir_shards SET malformed = 1", "DELETE FROM _ember_range_claims", "DELETE FROM _ember_range_reservations",
