@@ -637,7 +637,7 @@ async function checkProvision(world: World, rt: RangeRuntime, shard: string, uui
     if (owner.dirty || dir.dirty) throw new Error("publication mismatch wrote data");
     const retry = await checkPublishedMutation(world, rt, router, owner, home, result.publication, again.publication, id);
     const after = await query();
-    if (!after.ok || after.value !== JSON.stringify({ n: 2, time: world.now, subject }) || owner.dirty || dir.dirty)
+    if (!after.ok || after.value !== JSON.stringify({ n: 3, time: world.now, subject }) || owner.dirty || dir.dirty)
       throw new Error("wrong published root after replay");
     const local = JSON.parse(String(owner.exec("SELECT v FROM _ember_rt_meta WHERE k = 'range:binding'").one().v));
     owner.exec("UPDATE _ember_rt_meta SET v = ? WHERE k = 'range:binding'", JSON.stringify({ ...local, copy: other.copy }));
@@ -669,16 +669,21 @@ async function checkPublishedMutation(world: World, rt: RangeRuntime, router: In
   owner: Disk, home: string, from: CreationJournal, to: CreationJournal, id: string) {
   const worker = rt.writer(from), receiver = rt.writer(to);
   const subject = "writer:" + world.seed;
-  const actor = (rev: number) => ({ subject, claims: { rev } });
+  // A and B have identical legacy spellings. Keep A on its original key.
+  const split = world.seed % 32 !== 0;
+  const original = split ? { subject, issuer: "sim" } : { subject };
+  const legacy = split ? "sim|" + subject : subject;
+  const alternate = split ? { subject: legacy } : { subject, issuer: "" };
   const op = { shard: from.shard, generation: 1, fn: "roots:bump", time: world.now, args: JSON.stringify({ id }),
     clientId: "tab", mid: "1", seed: world.seed };
   let sends = 0;
-  const invoke = (input: typeof op, rev: number, verified = rev, sender = worker) =>
-    sender.dispatch(router, input, actor(rev), async (target, route, request) => {
-      if (target !== home || request.op.identity !== subject) throw new Error("wrong first mutation target");
+  const invoke = (input: typeof op, rev: number, verified = rev, sender = worker, principal = original) =>
+    sender.dispatch(router, input, { ...principal, claims: { rev } }, async (target, route, request) => {
+      if (target !== home || (principal === original && request.op.identity !== legacy))
+        throw new Error("wrong first mutation target");
       sends++;
       return receiver.receive(new rt.DoSqlDriver({ sql: owner, transactionSync: owner.transactionSync.bind(owner) }),
-        target, route, request, actor(verified));
+        target, route, request, { ...principal, claims: { rev: verified } });
     });
   const count = () => owner.exec("SELECT n FROM roots WHERE _id = ?", id).one().n;
   const answer = (n: number) => JSON.stringify({ n, subject });
@@ -717,5 +722,20 @@ async function checkPublishedMutation(world: World, rt: RangeRuntime, router: In
     if ((e as Error).message !== "Mismatched published mutation") throw e;
   }
   if (owner.dirty || sends !== 6) throw new Error("wrong published mutation trace");
+
+  // Same row, client, mid, time and seed. The second principal must perform
+  // its own increment. After a restart both must replay only their own result.
+  sends = 0;
+  const secondCaller = (rev: number) => invoke(op, rev, rev, worker, alternate);
+  const expected = JSON.stringify({ n: 3, subject: alternate.subject });
+  const third = await secondCaller(1);
+  if (!third.ok || third.value !== expected || !owner.dirty || count() !== 3)
+    throw new Error(split ? "merged issuer boundary" : "merged empty issuer");
+  owner.flush();
+  owner.lose();
+  const a = await retry(), b = await secondCaller(2);
+  if (!a.ok || a.value !== answer(1) || !b.ok || b.value !== expected || count() !== 3 || owner.dirty || sends !== 3)
+    throw new Error("changed principal replay");
+  world.count(split ? "range principal separator" : "range principal empty issuer");
   return retry;
 }

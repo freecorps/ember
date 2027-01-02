@@ -1,7 +1,7 @@
 import { env, runInDurableObject } from "cloudflare:test";
 import { expect, it } from "vitest";
-import { bucketOf, defineSchema, defineShard, defineTable, DIR_PROTOCOL, fromAuth, makeIdMicros, mutationGeneric, queryGeneric, seededRandom, v,
-  type CatalogScope, type CreationJournal, type GenericId, type RangeRoute } from "@freecorps/ember-server";
+import { bucketOf, defineSchema, defineShard, defineTable, DIR_PROTOCOL, fromAuth, makeIdMicros, mutationGeneric, mutationHome, queryGeneric, seededRandom, v,
+  type CatalogScope, type CreationJournal, type GenericId, type Identity, type RangeRoute } from "@freecorps/ember-server";
 import { rangeRootMutation, type PublishedMutation } from "../src/range-mutation.ts";
 import { DirBucket, DirRoot, refuse } from "../src/directory.ts";
 import { enableCatalog, prepareCatalog } from "../src/range-enrollment.ts";
@@ -217,6 +217,7 @@ async function firstReads(publication: CreationJournal) {
   // Reuse the route after a miss. Only the map may stay cached.
   const name = rangeOwnerName({ shard, owner: 1, generation: 1 });
   const retry = await firstWrites(publication, router, id, time);
+  await principalRetries(publication, router, time);
   const found = await worker.dispatch(router, input, null, send);
   if (!found.ok) throw new Error("Refused published read");
   expect(JSON.parse(found.value)).toEqual({ _id: id, _creationTime: time, org: "first", n: { $int64: "2" } });
@@ -277,8 +278,6 @@ async function firstWrites(publication: CreationJournal, router: RangeRouter, id
       finally { if (readOnly) expect([db.rowsWritten, db.guardRows.rowsWritten]).toEqual([0, 0]); }
     });
   const answer = (n: number) => ({ ok: true, value: JSON.stringify({ n: { $int64: String(n) }, at: time, subject: "user" }) });
-  for (const ambiguous of [{ subject: "anon" }, { subject: "user", issuer: "" }, { subject: "a|b" }, { issuer: "a|b", subject: "c" }])
-    await expect(worker.dispatch(router, op, ambiguous, unused)).rejects.toThrow("Ambiguous range mutation identity");
   const mutable = { ...op };
   const first = worker.dispatch(router, mutable, actor, async (name, route, request) => {
     expect(await send(name, route, request)).toEqual(answer(1));
@@ -309,4 +308,55 @@ async function firstWrites(publication: CreationJournal, router: RangeRouter, id
   // The failed encoding ran a trigger before rollback. Neither replay nor refusal runs one.
   expect([runs, triggers, sends]).toEqual([5, 5, 10]);
   return retry;
+}
+
+// These calls share one client and mid. A different principal needs its own
+// result even when the old spelling would match another caller's exactly.
+async function principalRetries(publication: CreationJournal, router: RangeRouter, time: number) {
+  const cases: [Identity | null, string][] = [
+    [null, "anon"],
+    [{ subject: "anon" }, '||[null,"anon"]'],
+    [{ subject: "user" }, "user"],
+    [{ subject: "user", issuer: "" }, '||["","user"]'],
+    [{ subject: "b", issuer: "a" }, "a|b"],
+    [{ subject: "a|b" }, '||[null,"a|b"]'],
+    [{ subject: "c", issuer: "a|b" }, '||["a|b","c"]'],
+    [{ subject: "b|c", issuer: "a" }, '||["a","b|c"]'],
+    [{ subject: '||[null,"anon"]' }, '||[null,"||[null,\\"anon\\"]"]'],
+  ];
+  let runs = 0;
+  const fn = "notes:add";
+  const config = { schema, functions: { [fn]: mutationGeneric({ args: {}, handler: ctx => {
+    runs++;
+    return ctx.db.insert("notes", { org: "first", n: 0n });
+  } }) } };
+  const worker = rangeRootMutation(config, fn, publication);
+  const receiver = rangeRootMutation(config, fn, publication);
+  const op = { shard: publication.shard, generation: 1, fn, time, mid: "5", clientId: "tab", args: "{}", seed: 0 };
+  const calls = cases.map(([who, key], seed) => async (replay: boolean) => {
+    const identity = who && { ...who, claims: { rev: replay ? 2 : 1 } };
+    const reply = await worker.dispatch(router, { ...op, seed }, identity, (name, route, request) => turn(name, s => {
+      expect(request.op.identity).toBe(key);
+      expect(route.token).toBe(mutationHome(op.shard, key, op.clientId, op.mid));
+      const db = new DoSqlDriver(s.storage);
+      if (replay && who?.issuer === "") {
+        // A peer cannot substitute the other caller's old spelling while
+        // keeping this delivery's verified identity and publication intact.
+        const changed = { ...request, op: { ...request.op, identity: who.subject } };
+        expect(() => receiver.receive(db, s.id.name, route, changed, identity)).toThrow("Mismatched published mutation");
+      }
+      const result = receiver.receive(db, s.id.name, route, request, identity);
+      if (replay) expect([db.rowsWritten, db.guardRows.rowsWritten]).toEqual([0, 0]);
+      return result;
+    }));
+    if (!reply.ok || !reply.value) throw new Error("Missing principal result");
+    return reply.value;
+  });
+  const originals: string[] = [];
+  for (const call of calls) originals.push(await call(false));
+  expect(new Set(originals).size).toBe(cases.length);
+  for (const call of calls.reverse()) expect(await call(true)).toBe(originals.pop());
+  expect(runs).toBe(cases.length);
+  for (const invalid of [{}, { subject: 1 }, { subject: "user", issuer: null }])
+    await expect(worker.dispatch(router, op, invalid as Identity, unused)).rejects.toThrow("Invalid range mutation principal");
 }

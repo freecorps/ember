@@ -107,6 +107,16 @@ export const FAULTS: Record<string, Fault> = {
     what: "forget an effect-free socket failure still stored in the ring",
     planted: [{ file: "runtime/src/range-history.ts", was: "if (entry[0] === identity", is: "if (entry.length === 4 && entry[0] === identity" }],
   },
+  "range-empty-issuer": {
+    symptom: /routing: merged empty issuer/,
+    what: "give an explicitly empty issuer the result of an omitted issuer",
+    planted: [{ file: "runtime/src/range-mutation.ts", was: 'issuer === "" || ', is: "" }],
+  },
+  "range-issuer-boundary": {
+    symptom: /routing: merged issuer boundary/,
+    what: "use an issuer separator in a bare subject as a principal boundary",
+    planted: [{ file: "runtime/src/range-mutation.ts", was: 'subject.includes("|") || ', is: "" }],
+  },
   "range-mutation-copy": {
     symptom: /routing: replayed replacement copy/,
     what: "consult retained outcomes without checking the local publication",

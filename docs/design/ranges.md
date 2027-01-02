@@ -158,11 +158,27 @@ root. An id-less call starts at its stable mutation home. Each generated id on
 this full-width owner needs one draw from the shared 32,768 draw allowance.
 
 The logical caller authorizes each delivery and supplies a verified identity
-on each peer. Compare the full identity for that delivery. Use the existing
-issuer and subject key for retention across token refreshes. This internal
-adapter refuses an empty issuer, a signed-in key equal to `anon` and a separator in either
-field because the existing key would be ambiguous. Supporting those identities
-remains open before public activation. Never change the key of an old retry.
+on each peer. Compare the full identity for that delivery. Use a stable
+issuer and subject key for retention across token refreshes.
+
+For fresh single-v1 owners keep every key admitted by #1267 byte for byte.
+Anonymous calls use `anon`. A signed-in caller uses the subject or, with a
+nonempty issuer, the issuer and subject joined by one pipe. The following
+previously refused inputs need a separate spelling. A signed-in key equal
+to `anon`, an empty issuer or a pipe in either field uses two leading pipes
+followed by the JSON array of issuer (null for absent) and subject. Thus
+`a|b` still represents issuer `a` and subject `b`, while subject `a|b`
+alone uses `||[null,"a|b"]`. New keys cannot equal any previously admitted
+key because those contain at most one pipe. JSON preserves field boundaries
+and escapes even a subject that looks like a key.
+
+Both peers derive this key independently. Dedup and the id-less home use
+the same spelling. A #1267 peer refuses an extended identity before any
+lookup. No table rewrite or second lookup is needed. This rule only works
+for fresh tenants. Ordinary shards and frozen legacy outcomes retain their
+original encoding, which has no reserved prefix. An ambiguous legacy record
+cannot prove who made the call. Never use an extended key to infer a miss
+during an upgrade. That case remains open before public activation.
 
 Before even reading a retained outcome, verify the durable serving copy
 and apply the registered shard rule with current claims and argument defaults.

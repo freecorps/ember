@@ -17,7 +17,7 @@ type Send = (name: string, route: RangeRoute, input: string) => Promise<Reply>;
 
 type Query = Pick<Invocation, "shard" | "generation" | "fn" | "time" | "args">;
 type QueryRequest = Query & { identity: string };
-type Actor = { subject: string; claims: { rev: number } };
+type Actor = { subject: string; issuer?: string; claims: { rev: number } };
 type Published = { op: Invocation; actor: string; publication: string };
 interface RootWriter {
   dispatch(router: InstanceType<RangeRuntime["RangeRouter"]>, input: Omit<Invocation, "identity">, identity: Actor,

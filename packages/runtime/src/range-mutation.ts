@@ -14,12 +14,17 @@ type Input = Omit<RangeInvocation, "identity">;
 export type PublishedMutation = Readonly<{ op: RangeInvocation; publication: string; actor: string }>;
 type Send = (name: string, route: RangeRoute, request: PublishedMutation) => Promise<RangeAnswer<string | null>>;
 
-// Preserve the existing dedup tuple only where its encoding is unambiguous.
-// No signed-in principal can share the anonymous store or an issuer boundary.
+// Fresh single-v1 only. Every previously admitted key has at most one pipe.
+// Keep it byte-for-byte for dedup and id-less homes. Frozen shards have no
+// such invariant and must never infer a miss using this extended encoding.
 function principal(identity: Identity | null) {
+  if (identity === null) return identityKey(null);
+  if (typeof identity?.subject !== "string" || (identity.issuer !== undefined && typeof identity.issuer !== "string"))
+    throw new Error("Invalid range mutation principal");
   const key = identityKey(identity);
-  if (identity && (key === "anon" || identity.issuer === "" || identity.subject.includes("|") || identity.issuer?.includes("|")))
-    throw new Error("Ambiguous range mutation identity");
+  const { issuer, subject } = identity;
+  if (key === "anon" || issuer === "" || subject.includes("|") || issuer?.includes("|"))
+    return "||" + JSON.stringify([issuer ?? null, subject]);
   return key;
 }
 
