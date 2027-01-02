@@ -4,7 +4,7 @@ import { readCatalogPreparation, prepareCatalog, enableCatalog, catalogPermit } 
 import { verifyRangeRestart, type CreationJournal, type FrozenRange, resumeCatalogIssue, advanceCatalogIssue, catalogIssueTarget, catalogClaim, catalogIdentity, readCatalogRecords, ordinaryCatalogWrite } from "@freecorps/ember-server";
 import { createEmberWorker } from "@freecorps/ember-runtime";
 import { confirmSealedRange, sealRangeTurn, readSealedRange } from "../../../packages/runtime/src/range-history.ts";
-import { rangeRpc } from "../../../packages/runtime/src/range-rpc.ts";
+import { fixedRangeRpc, rangeRpc } from "../../../packages/runtime/src/range-rpc.ts";
 import { rangeMutationPlan } from "../../../packages/runtime/src/range-placement.ts";
 import { rangeRootMutation, rangeStaticMutations } from "../../../packages/runtime/src/range-mutation.ts";
 import { rangeRootQuery } from "../../../packages/runtime/src/range-query.ts";
@@ -42,4 +42,8 @@ const fixed = (map: Parameters<typeof rangeStaticMutations>[1], clock: () => num
   const installed = rangeStaticMutations(rangeMutationPlan({ schema: ownerSchema, functions: { [fn]: increment } }), map, clock);
   return { stamp: installed.stamp, writer: installed.bind(fn) };
 };
-export const ranges = { fixed, rpc, readPublishedRange, writer, reader, queryWorker: reader(), queryOwner: reader(), txnActivation, verifyRangeRestart, confirmSealedRange, sealRangeTurn, readSealedRange, patchRoot, patchActivation, patchDispatch: patchActivation("fresh"), resumeCatalogIssue, readCatalogPreparation, advanceCatalogIssue, catalogIssueTarget, provisionRange, DirBucket, prepareCatalog, enableCatalog, catalogPermit, catalogIdentity, readCatalogRecords, ordinaryCatalogWrite, catalogClaim, probeLegacyShard, ownerApp, changedApp, initialOwnerTurn, beginCreation, acknowledgeCreation, checkPoint, writeGroup, writeRoot, locate, signals, checkRangeSql, rangeIds, directRangeMutation, stageRangeOutcomes, RangeRouter, rangeDirectoryName, rangeOwnerName, readRangeMap, runOnRange, DoSqlDriver };
+const fixedRpc = (map: Parameters<typeof fixedRangeRpc>[1], now: () => number) =>
+  fixedRangeRpc({ schema: ownerSchema, functions: { "roots:get": getRoot, "roots:increment": increment } },
+    map, "fixed-sim", { queries: ["roots:get"], mutations: ["roots:increment"] },
+    { verifier: { async verify(subject) { return { subject }; } }, async admit() { return true; } }, now);
+export const ranges = { fixedRpc, fixed, rpc, readPublishedRange, writer, reader, queryWorker: reader(), queryOwner: reader(), txnActivation, verifyRangeRestart, confirmSealedRange, sealRangeTurn, readSealedRange, patchRoot, patchActivation, patchDispatch: patchActivation("fresh"), resumeCatalogIssue, readCatalogPreparation, advanceCatalogIssue, catalogIssueTarget, provisionRange, DirBucket, prepareCatalog, enableCatalog, catalogPermit, catalogIdentity, readCatalogRecords, ordinaryCatalogWrite, catalogClaim, probeLegacyShard, ownerApp, changedApp, initialOwnerTurn, beginCreation, acknowledgeCreation, checkPoint, writeGroup, writeRoot, locate, signals, checkRangeSql, rangeIds, directRangeMutation, stageRangeOutcomes, RangeRouter, rangeDirectoryName, rangeOwnerName, readRangeMap, runOnRange, DoSqlDriver };

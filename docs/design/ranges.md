@@ -815,7 +815,7 @@ values. The full suite, production RPC counts and cache measurements below remai
 
 For a fresh, static root-only fixture, install the same complete map and
 [placement plan](#first-owner-placement-across-deployments) independently
-on both sides. The [adapter](../../packages/runtime/src/range-mutation.ts)
+on both sides. The [installation](../../packages/runtime/src/range-fixed.ts)
 hashes the format tag, logical name, generation, placement digest and
 ordered triples of lower bound, upper bound and physical owner. Store this
 stamp in each fixture binding during setup. A map version or epoch change
@@ -841,6 +841,25 @@ sweep cuts a generated insert and its answer at every write. Only test
 fixtures install static bindings. This assumes immutable requests, intact
 storage and a single fresh installation per generation. No restore, live
 move, public dispatch or multi-owner child placement is implied.
+
+### Private RPC on fixed intervals
+
+The local fixture installs one complete map per tenant on the Worker,
+directory and owners. `fixedRangeRpc` shares the [private transport](#private-first-owner-rpc)
+and its bounded cache between registered queries and mutations. Each
+delivery repeats credential verification and logical authorization on the
+owner, including retries. The directory compares the deployment and stamp,
+reads the stamped header with the complete map and checks every interval
+and owner against its installation. An unrelated reassignment must also
+stop a fill. These checks permit epoch and version changes within one
+generation. The selected owner repeats the stamp check inside the guarded
+turn even for a warm query.
+
+Only a stale route refusal permits the one refresh and retry. Treat a
+different installation as an error. Stop the fixture and check its
+configuration and durable records before serving again. Never restamp a
+live owner to make a retry succeed. Only fresh root fixtures use this
+path. It provides no public enrollment, migration or online movement.
 
 ### One-shot native root queries
 

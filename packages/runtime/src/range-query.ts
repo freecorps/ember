@@ -2,6 +2,7 @@
 // independently authorized inputs. The string on the request grants no access.
 import { checkAnswer, checkInitialPoint, flattenFunctions, queryRootStorage, rangeQueryPoint,
   type CreateEngineOptions, type CreationJournal, type Identity, type RangeRoute } from "@freecorps/ember-server";
+import { FixedRanges, checkFixedOwner } from "./range-fixed.ts";
 import { rangeIdentityId } from "./identity.ts";
 import { publicationsFor, checkPublishedOwner, type RangePublications } from "./range-owner.ts";
 import { runOnRange, type RangeAnswer, type RangeCaller } from "./ranges.ts";
@@ -13,15 +14,17 @@ export type RangeQueryRequest = Input & Readonly<{ identity: string; publication
 type Send = (name: string, route: RangeRoute, request: RangeQueryRequest) => Promise<RangeAnswer<string>>;
 
 export function rangeRootQuery(config: Pick<CreateEngineOptions, "schema" | "functions" | "limits">, fn: string,
-  publication?: CreationJournal | RangePublications) {
-  const publications = publication === undefined ? undefined : publicationsFor(publication, config.schema.manifest.version);
+  publication?: CreationJournal | RangePublications | FixedRanges) {
+  if (publication instanceof FixedRanges && publication.plan.config !== config) throw new Error("Wrong fixed range plan");
+  const publications = publication === undefined || publication instanceof FixedRanges
+    ? publication : publicationsFor(publication, config.schema.manifest.version);
   const registry = flattenFunctions(config.functions);
   const query = registry.get(fn);
   if (query?.type !== "query" || query.visibility !== "public" || fn.startsWith("@"))
     throw new Error("Expected a public root query");
   const app = { schema: config.schema, functions: Object.fromEntries(registry),
     ...(config.limits && { limits: config.limits }) };
-  const locate = rangeQueryPoint(app.schema, fn, query.args, publications ? "single-v1" : "native-roots");
+  const locate = rangeQueryPoint(app.schema, fn, query.args, publications && !(publications instanceof FixedRanges) ? "single-v1" : "native-roots");
   function decode(request: Input) {
     const binding = publications?.get(request.shard, request.generation);
     if (request.fn !== fn || typeof request.args !== "string" || !Number.isSafeInteger(request.time) ||
@@ -29,7 +32,7 @@ export function rangeRootQuery(config: Pick<CreateEngineOptions, "schema" | "fun
       throw new Error("Invalid range query");
     const args = parse(request.args);
     const point = locate(args, request.shard);
-    if (!point) throw new Error(binding ? "Expected a native group point" : "Expected a native root point");
+    if (!point) throw new Error(binding?.pin ? "Expected a native group point" : "Expected a native root point");
     return { args, point, token: point.token, binding };
   }
 
@@ -60,6 +63,7 @@ export function rangeRootQuery(config: Pick<CreateEngineOptions, "schema" | "fun
       // A missing row can still have an application answer. Run authorization
       // and the handler inside admission even when that answer will be null.
       return runOnRange(db, name, route, () => {
+        if (binding instanceof FixedRanges) checkFixedOwner(db, binding);
         if (pin) {
           checkPublishedOwner(db, pin, null);
           checkInitialPoint(db, app.schema.manifest, point, token);

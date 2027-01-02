@@ -51,6 +51,7 @@ export interface RangeRuntime extends JournalRuntime {
       mutation(input: Omit<Invocation, "identity">, credential: string): Promise<Reply<string | null>>;
     };
   };
+  fixedRpc(map: RangeMap, clock: () => number): ReturnType<RangeRuntime["rpc"]> & { stamp: string };
   fixed(map: RangeMap, clock: () => number): { stamp: string; writer: RootWriter };
   writer(pin: CreationJournal, changed?: boolean): RootWriter;
   reader(pin: CreationJournal): RootQuery;
@@ -678,6 +679,78 @@ async function checkFixedWriter(world: World, rt: RangeRuntime, disk: Disk, driv
   }
   if (value() !== 3 || disk.dirty) throw new Error("changed fixed installation wrote data");
   world.count("range registered patch");
+  await checkFixedRpc(world, rt, disk, driver, map, updated, current, original, value);
+}
+
+async function checkFixedRpc(world: World, rt: RangeRuntime, disk: Disk, driver: () => SqlDriver,
+  map: RangeMap, updated: RangeMap, current: RangeEntry, original: Invocation, value: () => unknown) {
+  const directory = new Disk();
+  const { shard, generation, fn, args, clientId, seed, time, identity } = original;
+  const read = { shard, generation, fn: "roots:get", time, args };
+  const write = { shard, generation, fn, args, time, clientId, seed, mid: "rpc:" + original.mid };
+  const dir = rt.rangeDirectoryName(shard), name = rt.rangeOwnerName({ shard, generation, owner: current.owner });
+  const clock = () => world.now;
+  const worker = rt.fixedRpc(map, clock), peer = rt.fixedRpc(updated, clock);
+  try {
+    const db = new rt.DoSqlDriver({ sql: directory, transactionSync: directory.transactionSync.bind(directory) });
+    directory.exec("CREATE TABLE _ember_rt_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT");
+    const publish = (input: RangeMap, staticStamp = peer.stamp) => {
+      const put = (key: string, row: unknown) =>
+        directory.exec("INSERT OR REPLACE INTO _ember_rt_meta VALUES (?, ?)", key, JSON.stringify(row));
+      put("range:head", { shard, generation, version: input.version, staticStamp });
+      input.entries.forEach((row, i) => put("range:entry:" + String(i).padStart(5, "0"), row));
+      directory.flush();
+    };
+    let loads = 0, attempts = 0;
+    // Expose the current epoch only after the old route is refused.
+    const client = worker.worker(target => ({
+      publishedMap(expected) {
+        if (target !== dir) throw new Error("wrong fixed directory");
+        loads++;
+        return peer.object(db, dir).publishedMap(expected);
+      },
+      async publishedCall(delivery) {
+        if (target !== name) throw new Error("wrong fixed RPC owner");
+        const reply = await peer.object(driver(), name).publishedCall(delivery);
+        if (++attempts === 1) {
+          if (reply.ok || disk.dirty) throw new Error("missing fixed RPC refusal");
+          publish(updated);
+        }
+        return reply;
+      },
+    }));
+    const reject = async (message: string, symptom: string) => {
+      try { await client.query(read, identity); } catch (error) {
+        if ((error as Error).message === message) return;
+        throw error;
+      }
+      throw new Error(symptom);
+    };
+    publish(map, "other");
+    await reject("Wrong fixed directory installation", "read under wrong directory stamp");
+    const other = map.entries.find(e => e.owner !== current.owner)!;
+    publish({ ...map, entries: map.entries.map(e => e === other ? { ...e, owner: 999 } : e) });
+    await reject("Changed fixed range directory", "cached other fixed owner");
+    if (Number(attempts) || directory.dirty) throw new Error("bad fixed map sent a call");
+
+    publish(map);
+    const first = await client.query(read, identity);
+    if (!first.ok || first.value !== JSON.stringify({ n: 3, time, subject: identity }) || disk.dirty)
+      throw new Error("wrong fixed RPC read");
+    const changed = await client.mutation(write, identity);
+    disk.flush();
+    const replay = await client.mutation(write, identity);
+    const counts = client.metrics();
+    if (!changed.ok || !replay.ok || changed.value !== "4" || replay.value !== "4" || value() !== 4 ||
+        loads !== 4 || attempts !== 4 || counts.query.refreshes !== 1 || counts.query.ownerCalls !== 2 ||
+        counts.mutation.hits !== 2 || counts.mutation.ownerCalls !== 2 || disk.dirty || directory.dirty)
+      throw new Error("wrong fixed RPC replay");
+    disk.exec("UPDATE _ember_rt_meta SET v = ? WHERE k = 'range:binding'",
+      JSON.stringify({ shard, generation, ...current, state: "serving", staticStamp: "other" }));
+    disk.flush();
+    await reject("Wrong fixed range installation", "queried under wrong fixed owner stamp");
+    world.count("range fixed RPC");
+  } finally { directory.close(); }
 }
 
 // One real root on a seeded interval. The host owns the map, disk decisions,

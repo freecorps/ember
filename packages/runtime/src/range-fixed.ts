@@ -1,0 +1,58 @@
+// Fresh test installations only. A directory can renew epochs, never
+// reassign a token or change which owner holds its retained outcomes.
+import { RangeTable, sha256Hex, type RangeMap, type RangeRoute } from "@freecorps/ember-server";
+import type { rangeMutationPlan } from "./range-placement.ts";
+import { rangeLogicalName, readRangeMap } from "./ranges.ts";
+import type { DoSqlDriver } from "./sql-driver.ts";
+
+export class FixedRanges {
+  readonly pin = null;
+  readonly stamp: string;
+  private readonly table: RangeTable;
+
+  constructor(readonly plan: ReturnType<typeof rangeMutationPlan>, input: RangeMap, readonly clock: () => number) {
+    this.table = new RangeTable(rangeLogicalName(input.shard), input);
+    const { shard, generation, entries } = this.table.map;
+    const kind = shard.split(":")[0]!;
+    const { manifest } = plan.config.schema;
+    if (!Object.hasOwn(manifest.shards, kind) || Object.values(manifest.tables).some(t => t.within || t.shard?.name !== kind))
+      throw new Error("Expected fixed root tables");
+    this.stamp = sha256Hex(JSON.stringify(["fixed-roots-v1", shard, generation, plan.placement,
+      entries.map(({ lo, hi, owner }) => [lo, hi, owner])]));
+    Object.freeze(this);
+  }
+
+  get generation() { return this.table.map.generation; }
+
+  get(shard: string, generation: number) {
+    if (shard !== this.table.map.shard || generation !== this.generation) throw new Error("Wrong fixed range scope");
+    return this;
+  }
+
+  single() { return this; }
+
+  route(route: RangeRoute) {
+    const { shard, generation } = this.table.map;
+    const expected = this.table.route(route.token);
+    if (route.shard !== shard || route.generation !== generation || route.owner !== expected.owner ||
+        route.lo !== expected.lo || route.hi !== expected.hi) throw new Error("Changed fixed range route");
+  }
+
+  read(db: DoSqlDriver, name: string | undefined) {
+    const expected = this.table.map;
+    const map = readRangeMap(db, name, expected.shard, this.stamp);
+    this.get(map.shard, map.generation);
+    if (map.entries.length !== expected.entries.length || map.entries.some((entry, i) => {
+      const original = expected.entries[i]!;
+      return entry.lo !== original.lo || entry.hi !== original.hi || entry.owner !== original.owner;
+    })) throw new Error("Changed fixed range directory");
+    return map;
+  }
+}
+
+/** Inside guarded admission, before any query or retained outcome lookup. */
+export function checkFixedOwner(db: DoSqlDriver, binding: FixedRanges) {
+  const raw = db.exec("SELECT v FROM _ember_rt_meta WHERE k = 'range:binding'").rows[0]?.v;
+  if (typeof raw !== "string" || JSON.parse(raw)?.staticStamp !== binding.stamp)
+    throw new Error("Wrong fixed range installation");
+}
