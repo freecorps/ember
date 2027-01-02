@@ -77,11 +77,16 @@ test("only complete local evidence can answer a child point on a fixed owner", (
         if (sql.includes("_token")) return live === undefined ? [] : [{ _token: live }];
         return entry ? [{ assigned: entry.token, deleted: Number(entry.deleted) }] : [];
       } };
-      let refused = false;
-      try { access.read(tx, "items", id); } catch { /* the application catches */ }
-      try { access.check(); } catch { refused = true; }
-      const actual = refused ? "refuse" : live === undefined ? "absent" : "present";
-      if (expected !== actual) throw new Error(JSON.stringify({ home, live, entry, cut, left, expected, actual }));
+      const refused = (call: () => void) => {
+        try { call(); return false; } catch (e) {
+          if (!(e instanceof Error) || !/^Static range refused (nonlocal id|child placement)$/.test(e.message)) throw e;
+          return true;
+        }
+      };
+      const immediate = refused(() => access.read(tx, "items", id));
+      const commit = refused(() => access.check());
+      if (immediate !== (expected === "refuse") || commit !== immediate)
+        throw new Error(JSON.stringify({ home, live, entry, cut, left, expected, immediate, commit }));
       checked++;
     }
   }
