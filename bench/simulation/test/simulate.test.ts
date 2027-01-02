@@ -102,6 +102,19 @@ test.each([[0, "range boundary change"], [1, "range epoch change"]] as const)("s
   expect(o.counts["range point read"]).toBe(5);
   expect(o.counts["range argument replay"]).toBe(7);
   expect(o.counts[seed === 0 ? "root placed" : "root budget exhausted"]).toBe(1);
+  expect(o.counts["range narrow root"] ?? 0).toBe(seed === 0 ? 1 : 0);
+});
+
+test.each([
+  [0, 9856, null],
+  [112, 9664, { id: "order_01MB78QN003GYY8GF2XZEPJ7HG", token: 9679, draws: 92 }],
+] as const)("seed %i checks the first root in a narrow interval or exact exhaustion", async (seed, lo, root) => {
+  const o = await simulate(seed, programs, true);
+  expect(o.violation).toBeNull();
+  expect(o.counts["range narrow root"]).toBe(1);
+  const marker = "range narrow root ";
+  const result = o.log.find(line => line.includes(marker))?.split(marker)[1];
+  expect(result && JSON.parse(result)).toMatchObject({ lo, hi: lo + 64, root, draws: root?.draws ?? 128, budget: 128 });
 });
 
 test.each([[0, "ctx.db.sql"], [16, "ctx.sql.exec"], [32, "ctx.sql.transaction"]] as const)("seed %i checks a caught %s", async (seed, op) => {
@@ -221,6 +234,7 @@ test.each([
   ["range-group-query", 0], ["range-group-write", 0], ["range-group-forward", 0],
   ["range-child-miss", 0], ["range-child-caught", 0], ["range-child-proof", 0], ["range-child-remote", 0],
   ["nonlocal-point", 0], ["leave-descendant", 0], ["lost-delete", 0],
+  ["root-narrow-token", 112],
   ["stored-token", 0], ["hint-miss", 0], ["argument-order", 0], ["child-token", 0], ["root-outside", 1], ["skip-owner", 0], ["change-retry", 0],
 ] as const)("seeded routing control %s", async (name, seed) => {
   const fault = FAULTS[name]!;

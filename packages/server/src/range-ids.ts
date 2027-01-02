@@ -1,6 +1,7 @@
 // Placement for split tables only (#225). A token from an id is a starting point for a lookup.
 // It never authorizes a read or write. An imported or reparented child may have a forwarding entry.
 import { groupToken } from "./groups.ts";
+import { murmur3x86_32 } from "./hash.ts";
 import { CROCKFORD, makeIdMicros, parseId } from "./ids.ts";
 import type { RangeEntry } from "./range-map.ts";
 
@@ -53,6 +54,29 @@ export function drawRangeId(prefix: string, micros: number, random: () => number
     const id = makeIdMicros(prefix, micros, random);
     const token = initialLocator(id, kind);
     if (lo <= token && token < hi) return { id, token, draws };
+    // At most 1/32 of the token space. Only pay for a buffer after a miss.
+    if (draws === 1 && budget > 1 && hi - lo <= 2048 && kind === "root" && !/[^\x00-\x7f]/.test(prefix))
+      return remainingRoots(id, random, lo, hi, budget);
+  }
+  return null;
+}
+
+// Schema prefixes and Crockford digits are ASCII. Their bytes hash exactly as
+// groupToken would. Keep the clock and microsecond slot from the first id and
+// materialize only the winning string. The stream must stay aligned with makeIdMicros.
+function remainingRoots(first: string, random: () => number, lo: number, hi: number, budget: number) {
+  const bytes = new Uint8Array(first.length);
+  const start = bytes.length - 14;
+  for (let i = 0; i < start; i++) bytes[i] = first.charCodeAt(i);
+  for (let draws = 2; draws <= budget; draws++) {
+    // ulid draws 16 digits. makeIdMicros replaces the first two with the slot.
+    random();
+    random();
+    for (let i = start; i < bytes.length; i++)
+      bytes[i] = CROCKFORD.charCodeAt(Math.floor(random() * 32) & 31);
+    const token = murmur3x86_32(bytes) >>> 16;
+    if (token >= lo && token < hi)
+      return { id: first.slice(0, start) + String.fromCharCode(...bytes.subarray(start)), token, draws };
   }
   return null;
 }

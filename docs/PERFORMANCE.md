@@ -835,6 +835,39 @@ the probability of exhausting this limit is approximately `(1 − 1/65536)^32768
 Replaying a failed request with the same inputs repeats the failure. The preview still needs a way to
 handle very narrow owners before activation. This experiment sets no production budget or minimum width.
 
+### Reusing root candidate bytes on narrow intervals (#225, local)
+
+On 2027-01-02 the [same benchmark](../bench/megatenant/roots-run.ts) on the same
+Apple M3 with Node 24.22.1 compared [the original generator](../bench/megatenant/evidence/roots-before.json)
+at `2fca9f285` with [the byte buffer](../bench/megatenant/evidence/roots-after.json)
+at `e847dbc69`. Run `bun run bench:roots` in `bench/megatenant` at each revision under
+the heavy lock and save each generated `evidence/roots.json` separately. The workload,
+timer and three-round median above apply to both runs. The target was at least 25%
+less p99 time on both 1,024-owner layouts with unchanged draw summaries. These
+times cover only local root id generation.
+
+| Owners | Width ratio | Original p99 (µs) | Buffer p99 (µs) |
+|---:|:---:|---:|---:|
+| 1 | equal | 0.792 | 0.833 |
+| 4 | equal | 11.167 | 11.167 |
+| 4 | 1:3 | 20.208 | 20.792 |
+| 64 | equal | 196.875 | 66.875 |
+| 64 | 1:3 | 330.875 | 106.917 |
+| 1,024 | equal | 3,215.250 | 1,038.792 |
+| 1,024 | 1:3 | 5,356.458 | 1,718.375 |
+
+Both 1,024-owner shapes took about 68% less time at p99. All 129,024 normal
+requests per revision succeeded and every round matched on draw p50, p99 and
+maximum. In the separate single-token stress case, p99 fell from 23.16 to
+7.02 ms but **72 of 128 requests still exhausted the budget** on both builds.
+The allocator preserves the entire random stream. A narrow owner still needs
+an availability solution before activation.
+
+Small increases in some broad shapes prompted a [paired follow-up](../bench/megatenant/evidence/roots-wide.md).
+Across shapes too wide to use the buffer, the median paired p99 change ranged
+from −2.34% to +0.88%. No shape was slower in nine of ten pairs. No production
+write throughput or remote latency was measured here.
+
 ## The large tenant before and after Hyperscale 1 (#251, local)
 
 The scale harness (#233) on v0.12.4 (`78d7bdab8`) and on `69808439e`, which has key format 4 (#212 to #214), `.within()` (#224) and the archive (#222). AMD Ryzen 7 9800X3D in WSL, SQLite on disk, two runs of each in turn, all valid; both values are given. Not to be compared with the baseline above, which is of another machine. No table here has `.retain()`.

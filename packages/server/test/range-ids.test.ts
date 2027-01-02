@@ -2,7 +2,7 @@
 import { expect, test } from "vitest";
 import { groupToken } from "../src/groups.ts";
 import { idMicros, makeIdMicros, parseId, seededRandom } from "../src/ids.ts";
-import { drawRangeRoot, initialLocator, makeRangeChild, mutationHome } from "../src/range-ids.ts";
+import { drawRangeId, drawRangeRoot, initialLocator, makeRangeChild, mutationHome } from "../src/range-ids.ts";
 
 const time = 1798761967123999;
 const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -74,6 +74,40 @@ test("a one-token owner includes lo and excludes hi, with no hidden draws on exh
   expect(drawRangeRoot("o", 0, random, wrong, 3)).toBeNull();
   expect(calls).toBe(3 * 16);
   expect(drawRangeRoot("o", 0, random, { lo: token, hi: token + 1 }, 1)).toEqual({ id, token, draws: 1 });
+});
+
+test("narrow roots keep the exact candidate, cost and next random value across byte alignments", () => {
+  // Cover the four possible hash tails, a non-ASCII fallback and both sides of the threshold.
+  for (const table of ["a", "ab", "abc", "a_b4", "é"]) {
+    for (const width of [1, 64, 2048, 2049]) {
+      for (const seed of [0, 42, 229]) {
+        const micros = time + seed;
+        const reference = seededRandom(seed);
+        const ids = Array.from({ length: 128 }, () => makeIdMicros(table, micros, reference));
+        const last = groupToken(ids[127]!);
+        const lo = Math.min(last, 65536 - width);
+        const hi = lo + width;
+        const i = ids.findIndex(id => groupToken(id) >= lo && groupToken(id) < hi);
+        if (i < 0) throw new Error("Missing reference candidate");
+        for (const budget of [i, i + 1, ids.length]) {
+          const actual = seededRandom(seed), expected = seededRandom(seed);
+          const got = drawRangeRoot(table, micros, actual, { lo, hi }, budget);
+          const id = ids[i]!;
+          expect(got).toEqual(budget === i ? null : { id, token: groupToken(id), draws: i + 1 });
+          for (let n = 0; n < Math.min(budget, i + 1); n++) makeIdMicros(table, micros, expected);
+          expect(actual()).toBe(expected());
+        }
+      }
+    }
+  }
+});
+
+test("a narrow child retry still uses the embedded locator after the first miss", () => {
+  const random = seededRandom(225);
+  const id = "child_000000000100Q3WTGEXKMMKKHP";
+  expect(groupToken(id)).toBe(513);
+  expect(drawRangeId("child", 1000, random, { lo: 47353, hi: 47354 }, 2, "child"))
+    .toEqual({ id, token: 47353, draws: 2 });
 });
 
 test("invalid placement never consumes the deterministic random stream", () => {
