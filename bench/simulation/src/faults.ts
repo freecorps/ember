@@ -194,6 +194,21 @@ export const FAULTS: Record<string, Fault> = {
     what: "use the first publication for every tenant in the Worker",
     planted: [{ file: "runtime/src/range-owner.ts", was: "this.#bindings.get(shard)", is: "this.#bindings.values().next().value" }],
   },
+  "range-preflight-directory": {
+    symptom: /routing: preflight missed different directory copy/,
+    what: "skip publication validation in the local directory check",
+    planted: [{ file: "runtime/src/range-rpc.ts", was: "readPublishedRange(db, name, pin);", is: "return;" }],
+  },
+  "range-preflight-placement": {
+    symptom: /routing: preflight missed placement change/,
+    what: "ignore the candidate mutation digest during the owner check",
+    planted: [{ file: "runtime/src/range-owner.ts", was: "checkPublishedOwner(db, pin, plan.placement);", is: "checkPublishedOwner(db, pin, null);" }],
+  },
+  "range-preflight-history": {
+    symptom: /routing: preflight missed lost outcome history/,
+    what: "skip the retained outcome inspection before deployment",
+    planted: [{ file: "runtime/src/range-owner.ts", was: "inspectRangeOutcomes(db, now);", is: "" }],
+  },
   "range-placement-stage": {
     symptom: /routing: rebound staged placement/,
     what: "acknowledge an existing owner under changed placement rules",

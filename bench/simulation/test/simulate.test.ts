@@ -121,6 +121,7 @@ test.each([[64, 0], [32, 1], [16, 2], [0, 3]])("seed %i loses creation step %i b
   expect(outcome.counts["range placement drift"]).toBe(1);
   expect(outcome.counts["range published child"]).toBe(1);
   expect(outcome.counts["range published query"]).toBe(1);
+  expect(outcome.counts["range preflight"]).toBe(1);
   expect(outcome.counts["range published mutation"]).toBe(1);
   expect(outcome.counts[seed % 32 === 0 ? "range principal empty issuer" : "range principal separator"]).toBe(1);
   expect(outcome.counts["range root query"]).toBe(1);
@@ -181,6 +182,7 @@ test.each([
   ["range-refresh-join", 0], ["range-refresh-late", 0], ["range-refresh-revive", 0],
   ["range-metrics-join", 0], ["range-metrics-refresh", 0], ["range-metrics-owner", 0],
   ["range-worker-fill", 0], ["range-worker-duplicate", 0], ["range-worker-tenant", 0],
+  ["range-preflight-directory", 0], ["range-preflight-placement", 0], ["range-preflight-history", 0],
   ["range-placement-stage", 0], ["range-placement-peer", 0], ["range-placement-disk", 0],
   ["range-child-query", 0], ["range-child-write", 0], ["range-child-home", 0],
   ["range-rpc-sensitive", 0], ["range-rpc-admission", 0], ["range-rpc-late-expiry", 0],

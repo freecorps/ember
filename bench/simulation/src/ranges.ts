@@ -5,7 +5,7 @@ import { stableHash } from "../../../packages/server/src/hash.ts";
 import { makeIdMicros } from "../../../packages/server/src/ids.ts";
 import type { RangeHistory } from "../../../packages/server/src/range-signals.ts";
 import type * as RangeIds from "../../../packages/server/src/range-ids.ts";
-import { checkCreation, type JournalRuntime } from "./range-creation.ts";
+import { checkCreation, localObject, rangeNamespace, type JournalRuntime } from "./range-creation.ts";
 import { checkFrozen } from "./range-history.ts";
 import { Disk } from "./storage.ts";
 import { settled, type World } from "./world.ts";
@@ -43,7 +43,9 @@ export interface RangeRuntime extends JournalRuntime {
   rpc(pin: CreationJournal | readonly CreationJournal[], auth: {
     verifier: { verify(credential: string, opts?: { sensitive?: boolean }): Promise<{ subject: string; exp: number } | null> };
     admit(): Promise<boolean>;
-  }, now: () => number): {
+  }, now: () => number, changed?: boolean): {
+    preflight(state: ReturnType<typeof localObject>, namespace: typeof rangeNamespace,
+      target: string | { shard: string; generation: number; owner: number }): void;
     object(db: SqlDriver, name: string): Peer;
     worker(peer: (name: string) => Peer): {
       metrics(): Record<"query" | "mutation", RouteCounts & { ownerCalls: number }>;
@@ -52,11 +54,9 @@ export interface RangeRuntime extends JournalRuntime {
     };
   };
   rangeBoot(install: () => readonly ReturnType<RangeRuntime["fixedRpc"]>[]): (
-    state: { id: { toString(): string; name?: string }; storage: { sql: Disk; transactionSync: Disk["transactionSync"] };
-      waitUntil(p: Promise<unknown>): void },
-    namespace: { idFromName(name: string): { toString(): string; equals(other: unknown): boolean } },
+    state: ReturnType<typeof localObject>, namespace: typeof rangeNamespace,
   ) => Peer;
-  fixedRpc(map: RangeMap, clock: () => number): ReturnType<RangeRuntime["rpc"]> & { stamp: string };
+  fixedRpc(map: RangeMap, clock: () => number): Omit<ReturnType<RangeRuntime["rpc"]>, "preflight"> & { stamp: string };
   fixed(map: RangeMap, clock: () => number): { stamp: string; writer: RootWriter };
   writer(pin: CreationJournal, changed?: boolean): RootWriter;
   reader(pin: CreationJournal): RootQuery;
@@ -704,14 +704,9 @@ async function checkFixedRpc(world: World, rt: RangeRuntime, disk: Disk,
   const worker = rt.fixedRpc(map, clock), peer = rt.fixedRpc(updated, clock);
   try {
     // Each delivery opens a new peer. A cold id need not carry its name.
-    const namespace = { idFromName: (key: string) => ({
-      toString: () => "range:" + key, equals: (other: unknown) => String(other) === "range:" + key,
-    }) };
     const boot = rt.rangeBoot(() => [peer]);
     function reopen(key: string, sql: Disk, actual?: string) {
-      const id = { ...namespace.idFromName(key), ...(actual !== undefined && { name: actual }) };
-      return boot({ id, storage: { sql, transactionSync: sql.transactionSync.bind(sql) },
-        waitUntil() { throw new Error("unexpected range background task"); } }, namespace);
+      return boot(localObject(key, sql, actual), rangeNamespace);
     }
     directory.exec("CREATE TABLE _ember_rt_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT");
     const publish = (input: RangeMap, staticStamp = peer.stamp) => {

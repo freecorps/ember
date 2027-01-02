@@ -165,6 +165,9 @@ A missing witness, worker failure or unconfirmed result fails the run.
 | `range-worker-fill` | Start another directory read during a cold fill (seed 0) |
 | `range-worker-duplicate` | Accept a duplicate name in the Worker installation (seed 0) |
 | `range-worker-tenant` | Use the first tenant's publication for every directory (seed 0) |
+| `range-preflight-directory` | Skip the candidate directory publication check (seed 0) |
+| `range-preflight-placement` | Ignore a change in the candidate mutation shapes (seed 0) |
+| `range-preflight-history` | Accept a missing outcome generation before rollout (seed 0) |
 | `range-placement-stage` | Acknowledge a staged owner under changed placement rules (seed 0) |
 | `range-placement-peer` | Replay across different Worker and owner definitions (seed 0) |
 | `range-placement-disk` | Replay with matching peers that disagree with storage (seed 0) |
@@ -345,6 +348,12 @@ the root increment with the changed Worker, then with both peers changed.
 Its own token is unchanged, so token comparison alone cannot catch either
 case. Require distinct refusals for peer and storage disagreement and check
 that the count remains three and the disk is clean.
+
+Before counting the published mutation, run the [local preflight](ranges.md#checking-a-candidate-installation)
+on both simulated objects by physical id. Require a clean disk on success
+and on refusal. Check a different directory publication, reversed child
+placement, a replaced owner copy and the correct copy with one generation
+of retained results missing. Each case must stop for its own reason.
 
 Open a new Worker against those two disks through the private RPC adapter.
 Load the map once and check that a query returns the current count of three
@@ -578,7 +587,7 @@ coverage, run link and failing seeds in one monthly comment on #254 (`scripts/si
 or a rerun cannot replace a failed night. Every part must report one cold call, five warm calls and one stale
 call per seed in aggregate and exercise both changes. Per 100,000 seeds, each part must also
 report exactly 6,250 of each of the following checks — frozen history, registered patches,
-fixed RPC and concurrent refreshes. Application operations and events must each
+fixed RPC, concurrent refreshes and local deployment checks. Application operations and events must each
 total at least the number of seeds in each part. Incomplete or repeated parts cannot qualify. Thirty
 consecutive green nights are required for range splitting to leave preview.
 

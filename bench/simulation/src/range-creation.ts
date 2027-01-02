@@ -7,6 +7,15 @@ import type { Invocation, RangeRuntime } from "./ranges.ts";
 import { Disk } from "./storage.ts";
 import type { World } from "./world.ts";
 
+export const rangeNamespace = { idFromName: (key: string) => ({
+  toString: () => "range:" + key, equals: (other: unknown) => String(other) === "range:" + key,
+}) };
+export function localObject(key: string, sql: Disk, actual?: string) {
+  const id = { ...rangeNamespace.idFromName(key), ...(actual !== undefined && { name: actual }) };
+  return { id, storage: { sql, transactionSync: sql.transactionSync.bind(sql) },
+    waitUntil() { throw new Error("unexpected range background task"); } };
+}
+
 type OwnerSchema = typeof import("./range-storage.ts").publishedSchema;
 type Deployment = Omit<CatalogScope, "storage">;
 type Answer = { ok: boolean; reason?: string; code?: string };
@@ -650,6 +659,24 @@ async function checkProvision(world: World, rt: RangeRuntime, shard: string, uui
     const after = await query();
     if (!after.ok || after.value !== JSON.stringify({ n: 3, time: world.now, subject }) || owner.dirty || dir.dirty)
       throw new Error("wrong published root after replay");
+    const preflight = (pin: CreationJournal, changed = false) => rt.rpc(pin, {
+      verifier: { verify: unexpected }, admit: unexpected,
+    }, () => world.now, changed).preflight;
+    const target = { shard, generation: 1, owner: 1 };
+    const inspectOwner = (changed = false) => preflight(publication, changed)(localObject(home, owner), rangeNamespace, target);
+    const inspectDirectory = (pin: CreationJournal) => preflight(pin)(localObject(name, dir), rangeNamespace, shard);
+    function mustStop(check: () => void, reason: string, symptom: string) {
+      try { check(); } catch (e) {
+        if ((e as Error).message === reason && !dir.dirty && !owner.dirty) return;
+        throw e;
+      }
+      throw new Error(symptom);
+    }
+    inspectDirectory(publication);
+    inspectOwner();
+    if (owner.dirty || dir.dirty) throw new Error("deployment check wrote data");
+    mustStop(() => inspectDirectory(other), "Unexpected range publication", "preflight missed different directory copy");
+    mustStop(() => inspectOwner(true), "Wrong published mutation placement", "preflight missed placement change");
     const local = JSON.parse(String(owner.exec("SELECT v FROM _ember_rt_meta WHERE k = 'range:binding'").one().v));
     owner.exec("UPDATE _ember_rt_meta SET v = ? WHERE k = 'range:binding'", JSON.stringify({ ...local, copy: other.copy }));
     owner.flush();
@@ -666,6 +693,15 @@ async function checkProvision(world: World, rt: RangeRuntime, shard: string, uui
       if ((e as Error).message !== "Wrong published range owner") throw e;
     }
     if (owner.dirty || dir.dirty || loads !== 1 || sends !== 5) throw new Error("wrong first query trace");
+    mustStop(inspectOwner, "Wrong published range owner", "preflight missed owner replacement");
+    // Restore the correct copy but remove only one generation of retained results.
+    owner.exec("UPDATE _ember_rt_meta SET v = ? WHERE k = 'range:binding'", JSON.stringify(local));
+    const table = owner.exec("SELECT name FROM sqlite_master WHERE name GLOB '_ember_range_results_*' ORDER BY name LIMIT 1").one().name;
+    if (typeof table !== "string" || !/^_ember_range_results_[0-9]+$/.test(table)) throw new Error("missing outcome table");
+    owner.exec("DROP TABLE " + table);
+    owner.flush();
+    mustStop(inspectOwner, "Invalid outcome generations", "preflight missed lost outcome history");
+    world.count("range preflight");
     world.count("range published mutation");
     world.count("range published query");
   } finally {
