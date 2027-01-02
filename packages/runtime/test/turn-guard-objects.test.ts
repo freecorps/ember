@@ -13,7 +13,8 @@ import { INDEX_SENDER, IndexSender } from "../src/index-sender.ts";
 import { Shard } from "../src/shard.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
 import { drainReplication, enqueueReplica, ensureReplicationTables, requestSnapshot } from "../src/index.ts";
-import { createOwnerTurns, createDirectoryTurns, createRootTurn, groupTurn } from "./cut-turns.ts";
+import { catalogPermit, enableCatalog, prepareCatalog } from "../src/range-enrollment.ts";
+import { createEnrollmentTurns, createOwnerTurns, createDirectoryTurns, createRootTurn, groupTurn } from "./cut-turns.ts";
 import { freshOf, rowsWrittenBy, sweepObject, type OwnTurn } from "./cut-objects.ts";
 import { config, outbox, type OutboxBoxInstance, type SyncAuthBoxInstance } from "./worker.ts";
 
@@ -89,7 +90,14 @@ const seedReplicas = (s: DurableObjectState) => {
 const drainTo = (s: DurableObjectState, deliver: () => Promise<unknown>, more: object = {}) => drainReplication(s.storage, env as never, { source: "auth", snapshot: () => [], deliver: deliver as never, ...more });
 const applied = async () => ({ seq: 3, applied: 3, skipped: 0 });
 
+const deployment = { ...REC, bucket: 3, environment: "test", kind: "org", schema: "a".repeat(64) };
+const adoptBucket = async (s: DurableObjectState) => ok(await bucket(s, false).register({ ...L, b: 3, shard: A } as never));
+
 const turns: Record<string, OwnTurn> = {
+  "an adopted bucket prepares a range kind before enabling it": {
+    units: ["_ember_rt_meta", "_ember_rt_meta"], stub: box, setup: (_i, s) => adoptBucket(s),
+    run: (_i, s) => createEnrollmentTurns(bucket(s), deployment),
+  },
   "a range owner stages its schema and binding before activation": {
     units: ["_ember_meta _ember_rt_meta schema", "_ember_rt_meta"], stub: box, run: createOwnerTurns,
   },
@@ -379,6 +387,111 @@ describe("a turn that changes little or nothing pays for no guard", () => {
       const b = bucket(s, false);
       b.bootWatch(1, Date.now());
       expect(await rowsWrittenBy(s.storage, () => b.fireWatch(Date.now() + 60_000, 3_600_000))).toBe(1);
+    });
+  });
+});
+
+describe("range enrollment in an adopted bucket", () => {
+  it("shares a storage lifetime across kinds but never their permissions", async () => {
+    await runInDurableObject(box()(), async (_i, s) => {
+      await adoptBucket(s);
+      const b = bucket(s);
+      expect(() => catalogPermit(b, deployment)).toThrow(/Missing/);
+      const pin = prepareCatalog(b, deployment);
+      expect(catalogPermit(b, deployment)).toBeNull();
+      expect(enableCatalog(b, deployment, { ...pin, environment: "other" })).toBe(false);
+      expect(catalogPermit(b, deployment)).toBeNull();
+      expect(enableCatalog(b, deployment, pin)).toBe(true);
+      const other = { ...deployment, kind: "team" };
+      expect(enableCatalog(b, other, { ...pin, kind: other.kind })).toBe(false);
+      const noDraw = (): never => { throw new Error("redrew storage UUID"); };
+      const team = prepareCatalog(b, other, noDraw);
+      expect(team).toEqual({ ...pin, kind: other.kind });
+      expect(enableCatalog(b, other, pin)).toBe(false);
+      expect(catalogPermit(b, other)).toBeNull();
+
+      expect(await rowsWrittenBy(s.storage, async () => {
+        const again = bucket(s);
+        ok(await again.register({ ...L, b: 3, shard: A } as never));
+        expect(prepareCatalog(again, deployment, noDraw)).toEqual(pin);
+        expect(enableCatalog(again, deployment, pin)).toBe(true);
+        expect(again.db.transaction(() => catalogPermit(again, deployment))).toEqual(pin);
+        expect(catalogPermit(again, other)).toBeNull();
+      })).toBe(0);
+    });
+  });
+
+  it("refuses a delayed activation even after the same layout is adopted again", async () => {
+    const old = await runInDurableObject(box()(), async (_i, s) => {
+      await adoptBucket(s);
+      return prepareCatalog(bucket(s), deployment);
+    });
+    await runInDurableObject(box()(), async (_i, s) => {
+      await adoptBucket(s);
+      const b = bucket(s);
+      expect(() => enableCatalog(b, deployment, old)).toThrow(/Missing/);
+      const current = prepareCatalog(b, deployment);
+      expect(current.storage).not.toBe(old.storage);
+      expect(enableCatalog(b, deployment, old)).toBe(false);
+      expect(catalogPermit(b, deployment)).toBeNull();
+    });
+  });
+
+  it("checks the durable guard even if the boot report missed the history", async () => {
+    await runInDurableObject(box()(), async (_i, s) => {
+      await adoptBucket(s);
+      const b = bucket(s);
+      const pin = prepareCatalog(b, deployment);
+      expect(enableCatalog(b, deployment, pin)).toBe(true);
+      expect(b.db.savedHalfway).toBeNull();
+      for (const change of ["INSERT INTO _ember_guard (one, open) VALUES (2, NULL)", "DELETE FROM _ember_guard"]) {
+        expect(() => s.storage.transactionSync(() => {
+          s.storage.sql.exec(change);
+          expect(() => catalogPermit(b, deployment)).toThrow(/guard/);
+          expect(() => prepareCatalog(b, deployment)).toThrow(/guard/);
+          expect(() => enableCatalog(b, deployment, pin)).toThrow(/guard/);
+          throw new Error("rollback fixture");
+        })).toThrow("rollback fixture");
+      }
+      expect(catalogPermit(b, deployment)).toEqual(pin);
+    });
+  });
+
+  it("stops on a missing adoption, changed deployment or damaged metadata", async () => {
+    await runInDurableObject(box()(), async (_i, s) => {
+      const b = bucket(s, false);
+      expect(() => prepareCatalog(b, deployment)).toThrow(/adopted/);
+      ok(await b.register({ ...L, b: 3, shard: A } as never));
+      const pin = prepareCatalog(b, deployment);
+      expect(enableCatalog(b, deployment, pin)).toBe(true);
+      for (const patch of [{ bucket: 2 }, { n: 32 }, { incarnation: "new" }, { kind: "bad-kind" },
+        { environment: "other" }, { schema: "b".repeat(64) }]) {
+        expect(() => prepareCatalog(b, { ...deployment, ...patch })).toThrow();
+        expect(() => catalogPermit(b, { ...deployment, ...patch })).toThrow();
+      }
+      const stopped = { b: b.b, db: { ...b.db, savedHalfway: { first: 1, last: 1, times: 1 } } };
+      expect(() => catalogPermit(stopped, deployment)).toThrow(/Invalid/);
+      for (const [key, value] of [["dir_state", "closed"], ["dir_role", "bucket:4"], ["rt_schema", "1"],
+        ["root_do_id", pin.storage], ["range:enrollment:org", "enabled"], ["range:storage", "{}"]] as const) {
+        expect(() => s.storage.transactionSync(() => {
+          s.storage.sql.exec("INSERT OR REPLACE INTO _ember_rt_meta VALUES (?, ?)", key, value);
+          expect(() => catalogPermit(b, deployment)).toThrow();
+          expect(() => enableCatalog(b, deployment, pin)).toThrow();
+          throw new Error("rollback fixture");
+        })).toThrow("rollback fixture");
+      }
+      expect(catalogPermit(b, deployment)).toEqual(pin);
+      for (const key of ["range:prepared:org", "range:enrollment:org"]) {
+        expect(() => s.storage.transactionSync(() => {
+          s.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = ?", key);
+          expect(() => prepareCatalog(b, deployment)).toThrow(/enrollment/);
+          expect(() => enableCatalog(b, deployment, pin)).toThrow(/enrollment/);
+          expect(() => catalogPermit(b, deployment)).toThrow(/enrollment/);
+          throw new Error("rollback fixture");
+        })).toThrow("rollback fixture");
+      }
+      b.db.transaction(() => b.db.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'range:storage'"));
+      expect(() => prepareCatalog(b, { ...deployment, kind: "team" })).toThrow(/Missing/);
     });
   });
 });

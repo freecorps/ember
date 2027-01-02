@@ -1,6 +1,6 @@
 // #225. Refine the first-creation model's catalog step. One logical name, fixed
 // layout and schema. The permit issuer and legacy probe are assumptions, not RPCs.
-import { advanceCreation, bucketOf, catalogClaim, type CreationJournal } from "@freecorps/ember-server";
+import { advanceCreation, bucketOf, canEnableCatalog, catalogClaim, type CreationJournal } from "@freecorps/ember-server";
 import { expect, it } from "vitest";
 
 type Start = "fresh" | "registered" | "legacy" | "unknown" | "old-writers" | "uncertified";
@@ -36,10 +36,10 @@ function initial(start: Start): State {
 // A trusted rollout pins a bucket storage UUID once, before sending the permit.
 // Repeating that message cannot initialize a different lifetime.
 function enable(s: State, start: Start, fault?: Fault) {
-  if (s.reset && fault !== "rearm") return;
   if (start === "old-writers" && fault !== "old-fleet") return;
   if (start === "uncertified" && fault !== "trust-layout") return;
-  s.permit = true;
+  const local = s.reset ? { ...scope, storage: "00000000-0000-4000-8000-000000000011" } : scope;
+  if (canEnableCatalog(local, local, fault === "rearm" ? local : scope)) s.permit = true;
 }
 
 // End of the RPCs to probe the old physical name and establish occupancy.

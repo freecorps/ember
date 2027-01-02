@@ -1,4 +1,4 @@
-// Real directory and owner turns, real claim rule with synthetic bucket storage. Read the durable records from
+// Real directory, enrollment and owner turns. Synthetic catalog records. Read the durable records from
 // outside the bundle. No unflushed response can authorize the next step.
 import { bucketOf, type CatalogScope, type CreationAck, type CreationJournal, type LegacyProbe, type SqlDriver } from "@freecorps/ember-server";
 import type { RangeRuntime } from "./ranges.ts";
@@ -6,13 +6,49 @@ import { Disk } from "./storage.ts";
 import type { World } from "./world.ts";
 
 type OwnerSchema = typeof import("./range-storage.ts").schema;
+type Deployment = Omit<CatalogScope, "storage">;
+type Bucket = { db: { sql: Pick<Disk, "exec">; transaction<T>(run: () => T): T }; b: number };
 export interface JournalRuntime {
+  guarded(storage: { sql: Disk; transactionSync: Disk["transactionSync"] }, who: string): Bucket["db"];
+  prepareCatalog(bucket: Bucket, deployment: Deployment, fresh: () => string): CatalogScope;
+  enableCatalog(bucket: Bucket, deployment: Deployment, target: CatalogScope): boolean;
+  catalogPermit(bucket: Bucket, deployment: Deployment): CatalogScope | null;
   ownerSchema: OwnerSchema;
   catalogClaim: typeof import("@freecorps/ember-server").catalogClaim;
   probeLegacyShard(db: SqlDriver, name: string, scope: CatalogScope, request: CreationJournal): LegacyProbe | null;
   initialOwnerTurn(db: SqlDriver, name: string, schema: OwnerSchema, request: CreationJournal, fresh: () => string): CreationAck;
   beginCreation(db: SqlDriver, name: string, shard: string, schema: string, fresh: () => string): CreationJournal;
   acknowledgeCreation(db: SqlDriver, name: string, ack: CreationAck): CreationJournal;
+}
+
+// Fixture for an already adopted bucket. No rollout or occupancy traffic.
+function adopted(rt: RangeRuntime, disk: Disk, { layout, n, incarnation, bucket }: Deployment): Bucket {
+  const db = rt.guarded({ sql: disk, transactionSync: disk.transactionSync.bind(disk) }, "catalog");
+  db.transaction(() => {
+    db.sql.exec("CREATE TABLE _ember_rt_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT");
+    db.sql.exec("INSERT INTO _ember_rt_meta VALUES ('rt_schema','dir'),('dir_role',?),('dir_layout',?),('root_do_id',?)",
+      "bucket:" + bucket, JSON.stringify({ layout, n, incarnation }), "00000000-0000-4000-8000-000000000009");
+  });
+  disk.flush();
+  return { db, b: bucket };
+}
+
+function enroll(rt: RangeRuntime, disk: Disk, local: CatalogScope) {
+  const { storage, ...deployment } = local;
+  const bucket = adopted(rt, disk, deployment);
+  const read = () => bucket.db.transaction(() => rt.catalogPermit(bucket, deployment));
+  rt.prepareCatalog(bucket, deployment, () => storage);
+  disk.flush(); // Lose the reply. The second call supplies the issuer's pin.
+  const pin = rt.prepareCatalog(bucket, deployment, () => { throw new Error("redrew bucket identity"); });
+  if (pin.storage !== storage || disk.dirty) throw new Error("rewrote range preparation");
+  if (read() !== null) throw new Error("pending permit used");
+  if (!rt.enableCatalog(bucket, deployment, pin)) throw new Error("refused first activation");
+  disk.lose();
+  if (read() !== null) throw new Error("unflushed enrollment survived");
+  if (!rt.enableCatalog(bucket, deployment, pin)) throw new Error("could not replay activation");
+  disk.flush();
+  if (!rt.enableCatalog(bucket, deployment, pin) || !read() || disk.dirty) throw new Error("rewrote active permit");
+  return { bucket, deployment, pin };
 }
 
 export function checkCreation(world: World, rt: RangeRuntime) {
@@ -28,13 +64,17 @@ export function checkCreation(world: World, rt: RangeRuntime) {
   function claim(request: CreationJournal): CreationAck {
     const local = { layout: "buckets", n: 32, incarnation: "one", environment: "sim", bucket: bucketOf(key.shard, 32),
       storage: uuid(10), kind: "org", schema: key.schema } as const;
-    const old = new Disk();
+    const old = new Disk(), catalog = new Disk(), replacement = new Disk();
     try {
       const db = new rt.DoSqlDriver({ sql: old, transactionSync: old.transactionSync.bind(old) });
       const probe = rt.probeLegacyShard(db, key.shard, local, request);
       if (old.dirty || !probe) throw new Error("invalid pristine probe");
-      const empty = { local, permit: local, probe, registration: null, reservation: null };
-      if (rt.catalogClaim(request, empty) !== "insert") throw new Error("first claim refused");
+      const { bucket, deployment, pin } = enroll(rt, catalog, local);
+      const empty = bucket.db.transaction(() => {
+        const evidence = { local, permit: rt.catalogPermit(bucket, deployment), probe, registration: null, reservation: null };
+        if (rt.catalogClaim(request, evidence) !== "insert") throw new Error("first claim refused");
+        return evidence;
+      });
       const pair = { ...empty, registration: key, reservation: key };
       if (rt.catalogClaim(request, pair) !== "replay") throw new Error("lost claim reply not replayable");
       if (rt.catalogClaim(request, { ...empty, local: { ...local, storage: uuid(11) } }) !== null)
@@ -50,10 +90,37 @@ export function checkCreation(world: World, rt: RangeRuntime) {
       const occupied = rt.probeLegacyShard(db, key.shard, local, request);
       if (occupied !== null || old.dirty || rt.catalogClaim(request, { ...empty, probe: occupied }) !== null)
         throw new Error("ignored legacy storage");
+      const next = adopted(rt, replacement, deployment);
+      rt.prepareCatalog(next, deployment, () => uuid(11));
+      replacement.flush();
+      if (rt.enableCatalog(next, deployment, pin) || next.db.transaction(() => rt.catalogPermit(next, deployment)) ||
+          replacement.dirty) throw new Error("repinned replacement bucket");
+      // History that the cached boot report missed. Discard this fault
+      // before the independent selective loss below.
+      catalog.exec("INSERT INTO _ember_guard (one, open) VALUES (2, NULL)");
+      try {
+        bucket.db.transaction(() => rt.catalogPermit(bucket, deployment));
+        throw new Error("ignored bucket guard history");
+      } catch (error) {
+        if ((error as Error).message !== "Invalid range bucket guard") throw error;
+      }
+      catalog.lose();
+      catalog.exec("DELETE FROM _ember_rt_meta WHERE k = 'range:enrollment:org'");
+      catalog.flush();
+      let stopped = false;
+      try { rt.prepareCatalog(bucket, deployment, () => uuid(13)); }
+      catch (error) {
+        if ((error as Error).message !== "Incomplete range enrollment") throw error;
+        stopped = true;
+      }
+      if (!stopped || catalog.dirty) throw new Error("accepted incomplete enrollment");
+      world.count("range enrollment replay");
       world.count("range catalog replay");
       return { ...key, ok: true, kind: "claimed" };
     } finally {
       old.close();
+      catalog.close();
+      replacement.close();
     }
   }
   const stage = { ...key, ok: true, kind: "staged", copy } as const;

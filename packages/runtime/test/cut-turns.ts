@@ -5,6 +5,8 @@ import { expect } from "vitest";
 import { action, createEngine, defineApp, defineSchema, defineShard, defineTable, docDigest, DocSetHash, DUE_DDL, dueArgs, internalMutation, makeConvexId, makeIdMicros, mutationGeneric, mutation, newImportKey, query, readLine, seededRandom, unsafeRef, v, type ColdGroup, type GenericId, type ReplicaTableSpec } from "@freecorps/ember-server";
 import { rootRangeEngine } from "../../server/src/range-storage.ts";
 import { acknowledgeCreation, beginCreation } from "../src/range-journal.ts";
+import type { DirBucket } from "../src/directory.ts";
+import { enableCatalog, prepareCatalog } from "../src/range-enrollment.ts";
 import { initialOwnerTurn } from "../src/range-owner.ts";
 import { rangeDirectoryName, rangeOwnerName } from "../src/ranges.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
@@ -436,6 +438,13 @@ export function createDirectoryTurns(_i: unknown, state: DurableObjectState) {
   acknowledgeCreation(db, name, { ...key, kind: "claimed" });
   acknowledgeCreation(db, name, { ...key, kind: "staged", copy });
   acknowledgeCreation(db, name, { ...key, kind: "activated", copy });
+}
+
+// Preparation must persist the bucket identity and the pending kind together.
+// A second turn consumes the simulated issuer's pin.
+export function createEnrollmentTurns(bucket: DirBucket, deployment: Parameters<typeof prepareCatalog>[1]) {
+  const target = prepareCatalog(bucket, deployment, () => "00000000-0000-4000-8000-000000000003");
+  expect(enableCatalog(bucket, deployment, target)).toBe(true);
 }
 
 // First staging binds the copy to the new schema. Activation changes only that binding.
