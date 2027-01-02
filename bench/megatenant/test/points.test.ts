@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { checkPath, counts, reconcile } from "../points/check.ts";
+import { checkOutcome, checkPath, checkReadOnly, counts, reconcile } from "../points/check.ts";
 import { measurePoints, pointBundle } from "../points.ts";
 
 it("rejects an extra call, a missing retry and an unexpected owner", () => {
@@ -9,17 +9,32 @@ it("rejects an extra call, a missing retry and an unexpected owner", () => {
 
 it("checks recipient counters and every final value independently", () => {
   const expected = new Map([["a", 1]]);
-  for (const key of ["gets", "patches", "refused"])
+  for (const key of ["gets", "patches", "refused", "replays"])
     expect(() => reconcile(counts(), { ...counts(), [key]: 1 }, ["a"], [1], expected)).toThrow(/counters/);
   for (const values of [[], [0], [2], [1, 1]])
     expect(() => reconcile(counts(), counts(), ["a"], values, expected)).toThrow(/values/);
 });
 
+it("rejects a later result and writes during replay, including guard writes", () => {
+  expect(() => checkOutcome('{"_id":"a","n":2}', "a", 1)).toThrow(/retained response/);
+  expect(() => checkReadOnly(1, 0)).toThrow(/wrote/);
+  expect(() => checkReadOnly(0, 1)).toThrow(/wrote/);
+});
+
+const script = pointBundle();
+
 it("executes the same serial get/patch trace on ordinary and four-owner DO SQLite", async () => {
-  const script = await pointBundle();
   for (const ranges of [0, 4] as const) {
-    const result = await measurePoints(script, { ranges, operations: 512, seed: 225000 });
+    const result = await measurePoints(await script, { ranges, operations: 512, seed: 225000 });
     expect(result).toMatchObject({ verified: 1024, gets: 256, patches: 256, refused: ranges ? 1 : 0,
       direct: ranges ? 510 : 512, ownerRPCs: ranges ? 513 : 512, directoryRPCs: ranges ? 2 : 0 });
+  }
+});
+
+it("replays original patches after later increments and a stale epoch on DO SQLite", async () => {
+  for (const ranges of [0, 4] as const) {
+    const result = await measurePoints(await script, { ranges, operations: 4096, seed: 225000, retained: true });
+    expect(result).toMatchObject({ verified: 1024, gets: 2048, patches: 2048, replays: 2048, refused: ranges ? 1 : 0,
+      direct: ranges ? 4094 : 4096, ownerRPCs: ranges ? 6145 : 6144, directoryRPCs: ranges ? 2 : 0 });
   }
 });

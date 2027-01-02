@@ -2,7 +2,8 @@ import { build } from "esbuild";
 import { convertV4MiniflareOptions, Miniflare } from "miniflare";
 import type { Config, Counts } from "./points/check.ts";
 
-type Result = Counts & {
+type Result = Omit<Counts, "replays"> & {
+  replays?: number;
   completed: number; ownerRPCs: number; directoryRPCs: number; direct: number; verified: number;
   setupRPCs: number; controlRPCs: number; verificationRPCs: number;
 };
@@ -26,13 +27,17 @@ export async function measurePoints(script: string, config: Config) {
       return text;
     };
     await call("setup", JSON.stringify(config));
-    const start = performance.now();
-    for (let i = 0; i < config.operations; i += 250)
-      await call(`batch?start=${i}&end=${Math.min(i + 250, config.operations)}`);
-    const elapsedMs = Math.round(performance.now() - start);
+    const phase = async (name: string, size: number) => {
+      const start = performance.now();
+      for (let i = 0; i < size; i += 250)
+        await call(`${name}?start=${i}&end=${Math.min(i + 250, size)}`);
+      return Math.round(performance.now() - start);
+    };
+    const elapsedMs = await phase("batch", config.operations);
+    const replay = config.retained ? { replayMs: await phase("replay", config.operations / 2) } : {};
     const result = JSON.parse(await call("finish")) as Result;
     if (result.completed !== config.operations || result.verified !== 1024) throw new Error("Incomplete point run");
-    return { ...config, ...result, elapsedMs };
+    return { ...config, ...result, elapsedMs, ...replay };
   } finally {
     await mf.dispose();
   }
