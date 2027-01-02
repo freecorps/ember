@@ -2,6 +2,7 @@ import { env, runInDurableObject } from "cloudflare:test";
 import { expect, it } from "vitest";
 import { bucketOf, defineSchema, defineShard, defineTable, DIR_PROTOCOL, fromAuth, makeIdMicros, mutationGeneric, mutationHome, queryGeneric, seededRandom, v,
   type CatalogScope, type CreationJournal, type GenericId, type Identity, type RangeRoute } from "@freecorps/ember-server";
+import { input, probes } from "./worker.ts";
 import { codeVersionOf } from "../src/behind.ts";
 import { rangeRpc, type RangeDelivery, type RangePeer } from "../src/range-rpc.ts";
 import { guardAtBoot } from "../src/turn-guard.ts";
@@ -375,12 +376,13 @@ async function rpcCalls(pin: CreationJournal) {
   const { shard } = pin;
   const version = codeVersionOf(env);
   const directory = rangeDirectoryName(shard), home = rangeOwnerName({ shard, generation: 1, owner: 1 });
-  const allowed = { queries: ["notes:read"], mutations: ["notes:write"] };
+  const allowed = { queries: ["notes:read"], mutations: ["notes:write", "notes:plain"] };
   const spec = { org: fromAuth("org") };
   const app = { schema, functions: {
     "notes:read": queryGeneric({ shard: spec, args: { id: v.id("notes") },
       handler: (ctx, { id }) => ctx.db.get(id)?.n ?? null }),
-    "notes:write": mutationGeneric({ shard: spec, args: { id: v.id("notes") }, handler: (ctx, { id }) => {
+    "notes:plain": mutationGeneric({ shard: { org: "tenant" }, args: { id: v.id("notes"), tenant: v.string() }, handler: () => 4n }),
+    "notes:write": mutationGeneric({ sensitive: true, shard: spec, args: { id: v.id("notes") }, handler: (ctx, { id }) => {
       const row = ctx.db.get(id);
       const n = row ? (row.n as bigint) + 1n : 1n;
       if (row) ctx.db.patch(id, { n });
@@ -389,12 +391,25 @@ async function rpcCalls(pin: CreationJournal) {
     } }),
   } };
   const checks: string[] = [];
-  const deploy = (local: CreationJournal, side: string, code = version) => rangeRpc(app, local, code, allowed,
-    async (credential, access) => {
+  const verified: unknown[] = [];
+  const current = "org:reader:first", renewed = "org:reader:first:refresh";
+  let refuse = "";
+  const deploy = (local: CreationJournal, side: string, code = version) => rangeRpc(app, local, code, allowed, {
+    verifier: {
+      async verify(token, opts) {
+        verified.push([side, opts?.sensitive, opts?.client, !!opts?.waitUntil, opts?.renewal]);
+        if (token === "operator") return { subject: "reader", operator: { claim: "staff", value: true } };
+        const identity = await input.auth!.verify(token, opts);
+        return identity && { ...identity, claims: { ...identity.claims, rev: token === renewed ? 2 : 1 } };
+      },
+    },
+    async admit(identity, access) {
       checks.push(side + ":" + access.fn);
-      if (credential === "denied") return null;
-      return { subject: "reader", claims: { org: credential === "wrong" ? "other" : "first", rev: credential } };
-    });
+      // A policy's local edits cannot change the claims used by the handler.
+      if (identity.claims) identity.claims.org = "other";
+      return side !== refuse && access.shard === shard;
+    },
+  });
   expect(() => deploy(pin, "worker", null)).toThrow("Missing range code version");
   for (const name of [directory, home]) {
     await runInDurableObject(box(name), (instance, state) => {
@@ -402,7 +417,7 @@ async function rpcCalls(pin: CreationJournal) {
       if (boot.stop) throw boot.stop;
       const db = new DoSqlDriver(state.storage);
       db.guard.known(boot.exists);
-      instance.peer = deploy({ ...pin }, "object").object(db, state.id.name);
+      instance.peer = deploy({ ...pin }, "object").object(db, state.id.name, p => state.waitUntil(p));
     });
   }
 
@@ -429,35 +444,80 @@ async function rpcCalls(pin: CreationJournal) {
   const id = makeIdMicros(schema.manifest.tables.notes!.idPrefix, time * 1000, seededRandom(19));
   const read = { fn: "notes:read", args: JSON.stringify({ id }), time, shard, generation: 1 };
   const edit = { ...read, fn: "notes:write", mid: "11", seed: 42, clientId: "rpc" };
+  const plain = (tenant: string) => ({ ...edit, mid: "13", fn: "notes:plain", args: JSON.stringify({ id, tenant }) });
   const answer = (n: number) => ({ ok: true, value: JSON.stringify({ $int64: String(n) }) });
   const worker = deploy(pin, "worker").worker(connect);
+  for (const token of [current + "\n", current + "\0", current + "\x7f"])
+    await expect(worker.query(read, token)).rejects.toThrow("Unsupported range call");
+  expect(verified).toEqual([]);
+  await expect(worker.query(read, "org:reader:other")).rejects.toThrow("runs in the shard");
+  await expect(worker.mutation(edit, "org:reader:other")).rejects.toThrow("runs in the shard");
+  await expect(worker.mutation(plain("other"), current)).rejects.toThrow("runs in the shard");
+  await expect(worker.query(read, "operator")).rejects.toThrow("Range call denied");
+  await expect(worker.query(read, "expired:reader")).rejects.toThrow("Range call denied");
+  await expect(worker.mutation(edit, "unreachable:reader")).rejects.toThrow("lookupSession RPC failed");
+  refuse = "worker";
+  await expect(worker.query(read, current)).rejects.toThrow("Range call denied");
+  refuse = "";
   await expect(worker.query(read, "denied")).rejects.toThrow("Range call denied");
-  await expect(worker.mutation({ ...edit, fn: read.fn }, "current")).rejects.toThrow("Unsupported range call");
+  await expect(worker.mutation({ ...edit, fn: read.fn }, current)).rejects.toThrow("Unsupported range call");
   expect([loads, calls]).toEqual([0, 0]);
-  checks.length = 0;
-  expect(await worker.query(read, "current")).toEqual({ ok: true, value: "null" });
+  checks.length = verified.length = 0;
+  const context = { client: "192.0.2.1", waitUntil: unused, sensitive: true, renewal: { subject: "other", used: true } };
+  expect(await worker.query(read, current, context)).toEqual({ ok: true, value: "null" });
   const mutable = { ...edit };
-  const first = worker.mutation(mutable, "current");
+  const first = worker.mutation(mutable, current);
   mutable.mid = "12";
   await expect(first).rejects.toThrow("Lost RPC reply");
-  expect(await worker.mutation(mutable, "current")).toEqual(answer(2));
-  expect(await worker.mutation(edit, "renewed")).toEqual(answer(1));
-  expect(await worker.query(read, "renewed")).toEqual(answer(2));
+  expect(await worker.mutation(mutable, current)).toEqual(answer(2));
+  expect(await worker.mutation(edit, renewed)).toEqual(answer(1));
+  expect(await worker.query(read, renewed)).toEqual(answer(2));
   expect([loads, calls]).toEqual([1, 5]);
   expect(checks).toEqual(["read", "write", "write", "write", "read"].flatMap(fn =>
     ["worker:notes:" + fn, "object:notes:" + fn]));
 
+  expect(verified).toEqual([undefined, true, true, true, undefined].flatMap((sensitive, i) => [
+    ["worker", sensitive, i === 0 ? context.client : undefined, i === 0, undefined],
+    ["object", sensitive, undefined, true, undefined],
+  ]));
+
   change = call => ({ ...call, codeVersion: "older" });
-  await expect(worker.mutation(edit, "current")).rejects.toThrow("Wrong range owner deployment");
+  await expect(worker.mutation(edit, current)).rejects.toThrow("Wrong range owner deployment");
   change = call => ({ ...call, credential: "denied" });
-  await expect(worker.mutation(edit, "current")).rejects.toThrow("Range call denied");
-  change = call => ({ ...call, credential: "renewed" });
-  await expect(worker.mutation(edit, "current")).rejects.toThrow("Mismatched published mutation");
+  await expect(worker.mutation(edit, current)).rejects.toThrow("Range call denied");
+  change = call => ({ ...call, credential: renewed });
+  await expect(worker.mutation(edit, current)).rejects.toThrow("Mismatched published mutation");
+  change = call => ({ ...call, credential: "org:reader:other" });
+  await expect(worker.mutation(edit, current)).rejects.toThrow("runs in the shard");
   change = call => call;
-  await expect(worker.mutation(edit, "wrong")).rejects.toThrow("runs in the shard");
-  expect(await worker.query(read, "current")).toEqual(answer(2));
+  expect(await worker.query(read, current)).toEqual(answer(2));
   expect([loads, calls]).toEqual([1, 10]);
   for (const other of [deploy(pin, "worker", "older"), deploy({ ...pin, copy: crypto.randomUUID() }, "worker")])
-    await expect(other.worker(connect).query(read, "current")).rejects.toThrow("Wrong range directory deployment");
+    await expect(other.worker(connect).query(read, current)).rejects.toThrow("Wrong range directory deployment");
   expect([loads, calls]).toEqual([3, 10]);
+
+  // Recheck the session, and then policy, even on a retained result.
+  change = call => ({ ...call, credential: "unreachable:reader" });
+  await expect(worker.mutation(edit, current)).rejects.toThrow("lookupSession RPC failed");
+  change = call => {
+    probes.revoked.add("reader");
+    return call;
+  };
+  try {
+    await expect(worker.mutation(edit, current)).rejects.toThrow("Range call denied");
+  } finally {
+    probes.revoked.delete("reader");
+  }
+  change = call => call;
+  refuse = "object";
+  await expect(worker.mutation(edit, current)).rejects.toThrow("Range call denied");
+  refuse = "";
+  expect(await worker.mutation(edit, current)).toEqual(answer(1));
+  verified.length = 0;
+  expect(await worker.mutation(plain("first"), current)).toEqual(answer(4));
+  expect(verified).toEqual([
+    ["worker", undefined, undefined, false, undefined],
+    ["object", undefined, undefined, true, undefined],
+  ]);
+  expect([loads, calls]).toEqual([3, 15]);
 }

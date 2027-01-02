@@ -29,7 +29,7 @@ const patchActivation = (activation: FrozenRange | "fresh") => rangeDispatch(act
 const txnActivation = (pin: FrozenRange) => rangeDispatch(pin, schema, "app:txn", functions.app.txn.args);
 const reader = (pin?: CreationJournal) => rangeRootQuery({ schema: ownerSchema, functions: { "roots:get": getRoot } }, "roots:get", pin);
 const writer = (pin: CreationJournal) => rangeRootMutation({ schema: ownerSchema, functions: { "roots:bump": bump } }, "roots:bump", pin);
-const rpc = (pin: CreationJournal, admit: Parameters<typeof rangeRpc>[4], now: () => number) =>
+const rpc = (pin: CreationJournal, auth: Parameters<typeof rangeRpc>[4], now: () => number) =>
   rangeRpc({ schema: ownerSchema, functions: { "roots:get": getRoot, "roots:bump": bump } }, pin, "sim-v1",
-    { queries: ["roots:get"], mutations: ["roots:bump"] }, admit, now);
+    { queries: ["roots:get"], mutations: ["roots:bump"] }, auth, now);
 export const ranges = { rpc, readPublishedRange, writer, reader, queryWorker: reader(), queryOwner: reader(), txnActivation, verifyRangeRestart, confirmSealedRange, sealRangeTurn, readSealedRange, patchRoot, patchActivation, patchDispatch: patchActivation("fresh"), resumeCatalogIssue, readCatalogPreparation, advanceCatalogIssue, catalogIssueTarget, provisionRange, DirBucket, prepareCatalog, enableCatalog, catalogPermit, catalogIdentity, readCatalogRecords, ordinaryCatalogWrite, catalogClaim, probeLegacyShard, ownerSchema, initialOwnerTurn, beginCreation, acknowledgeCreation, checkPoint, writeGroup, writeRoot, locate, signals, checkRangeSql, rangeIds, directRangeMutation, stageRangeOutcomes, RangeRouter, rangeDirectoryName, rangeOwnerName, readRangeMap, runOnRange, DoSqlDriver };

@@ -148,6 +148,9 @@ A missing witness, worker failure or unconfirmed result fails the run.
 | `range-rejection-home` | Omit the encoded mid when locating a rejection (seed 0) |
 | `range-forward-foreign` | Forward a miss from another activation (seed 0) |
 | `range-accept-foreign` | Trust that miss at the owner (seed 0) |
+| `range-rpc-sensitive` | Replay a sensitive mutation after revocation (seed 0) |
+| `range-rpc-admission` | Ignore the logical policy refusal on replay (seed 0) |
+| `range-rpc-late-expiry` | Replay after the credential expires during owner admission (seed 0) |
 | `range-rpc-version` | Replay on an owner running different code (seed 0) |
 | `range-rpc-expiry` | Accept a retry at the instant its credential expires on the owner (seed 0) |
 | `range-rpc-map` | Load the directory for a different publication (seed 0) |
@@ -314,8 +317,11 @@ without a write. The query must see all three committed increments.
 
 Open a new Worker against those two disks through the private RPC adapter.
 Load the map once and check that a query returns the current count of three
-while the first retry returns one. Change just the caller's code version,
-then advance only the owner's clock to the exact expiry time. Both replays
+while the first retry returns one. Refuse replay with a different caller
+code version. Revoke the sensitive session and deny logical access
+separately at each peer. A Worker refusal must send nothing and an owner
+refusal must take one delivery. Advance only the owner's clock to exact
+expiry, first before verification and then during admission. Both replays
 must fail. Check the directory separately with a different creation id.
 The host checks that neither disk was dirtied.
 

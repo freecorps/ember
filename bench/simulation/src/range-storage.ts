@@ -9,7 +9,7 @@ export const getRoot = queryGeneric({ args: { id: v.id("roots") }, handler: (ctx
   n: ctx.db.get(id)?.n ?? null, time: ctx.now, subject: ctx.auth.getUserIdentity()?.subject ?? null,
 }) });
 
-export const bump = mutationGeneric({ args: { id: v.id("roots"), fail: v.optional(v.boolean()) },
+export const bump = mutationGeneric({ sensitive: true, args: { id: v.id("roots"), fail: v.optional(v.boolean()) },
   handler: ({ db, auth }, { id, fail }) => {
     const row = db.get(id);
     const n = row ? Number(row.n) + 1 : 1;

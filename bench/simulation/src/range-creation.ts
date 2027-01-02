@@ -748,11 +748,23 @@ async function checkRpc(world: World, rt: RangeRuntime, pin: CreationJournal, di
   original: { subject: string; issuer?: string }) {
   const exp = Math.floor(world.now / 1000) + 10;
   let clock = world.now, loads = 0, sends = 0;
-  const admit = async (credential: string) => credential === "live" ? { ...original, exp } : null;
-  const remote = rt.rpc({ ...pin }, admit, () => clock);
+  let revoked = "", refused = "", expireDuringAdmission = false;
+  const auth = (side: "worker" | "owner") => ({
+    verifier: {
+      async verify(credential: string, opts?: { sensitive?: boolean }) {
+        if (credential !== "live" || (opts?.sensitive && revoked === side)) return null;
+        return { ...original, exp };
+      },
+    },
+    async admit() {
+      if (side === "owner" && expireDuringAdmission) clock = exp * 1000;
+      return refused !== side;
+    },
+  });
+  const remote = rt.rpc({ ...pin }, auth("owner"), () => clock);
   const maps = remote.object(dir, directory), data = remote.object(owner, home);
   let skew = false;
-  const client = rt.rpc(pin, admit, () => world.now).worker(target => ({
+  const client = rt.rpc(pin, auth("worker"), () => world.now).worker(target => ({
     publishedMap(expected) {
       if (target !== directory) throw new Error("wrong RPC directory");
       loads++;
@@ -786,13 +798,30 @@ async function checkRpc(world: World, rt: RangeRuntime, pin: CreationJournal, di
   const reply = await retry();
   if (!reply.ok || reply.value !== JSON.stringify({ n: 1, subject: original.subject }))
     throw new Error("wrong RPC replay");
-  clock = exp * 1000;
-  try {
-    await retry();
-    throw new Error("replay at credential expiry");
-  } catch (e) {
-    if ((e as Error).message !== "Range call denied") throw e;
+  async function denied(symptom: string, deliveries: number) {
+    const before = sends;
+    try {
+      await retry();
+      throw new Error(symptom);
+    } catch (e) {
+      if ((e as Error).message !== "Range call denied") throw e;
+    }
+    if (sends !== before + deliveries) throw new Error("wrong RPC refusal site");
   }
-  if (loads !== 1 || sends !== 4) throw new Error("wrong RPC trace");
+  for (const side of ["worker", "owner"]) {
+    const deliveries = side === "worker" ? 0 : 1;
+    revoked = side;
+    await denied("replay after revocation at " + side, deliveries);
+    revoked = "";
+    refused = side;
+    await denied("replay despite refusal at " + side, deliveries);
+    refused = "";
+  }
+  clock = exp * 1000;
+  await denied("replay at credential expiry", 1);
+  clock = world.now;
+  expireDuringAdmission = true;
+  await denied("replay after slow admission", 1);
+  if (loads !== 1 || sends !== 7) throw new Error("wrong RPC trace");
   world.count("range private RPC");
 }

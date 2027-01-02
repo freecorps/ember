@@ -4,7 +4,7 @@ import { unverifiedJwtPayload, type ShardSpec } from "@freecorps/ember-values";
 import { actionDispatch, ActionRunner, DO_RPC_CAP_ERROR, runHandler, type ShardApi } from "./actions.ts";
 import type { AdminShardRpc } from "./admin-api.ts";
 import { ADMIN_MODULE, adminDataFunctions } from "./admin-data.ts";
-import { appEnv, blobGraceOf, compactFormatOf, indexBuildBudgetOf, indexEnv, isValidShardName, resolvedCrons, setEmberConfig, type ActionJobMessage, type EmberAuthVerifyOptions, type EmberConfig, type EmberEnv, type ReplicationSourceRpc } from "./config.ts";
+import { CREDENTIAL_CONTROL, appEnv, blobGraceOf, compactFormatOf, indexBuildBudgetOf, indexEnv, isValidShardName, resolvedCrons, setEmberConfig, type ActionJobMessage, type EmberAuthVerifyOptions, type EmberConfig, type EmberEnv, type ReplicationSourceRpc } from "./config.ts";
 import type { Identity } from "./engine-types.ts";
 import { actionStorage, r2BucketOf, isR2Event, type FileRpc, type R2EventMessage, type StorageDeps } from "./files.ts";
 import { deliverIndexBatch, isIndexMessage, type ExternalIndexRpc, type IndexMessage } from "./ai-indexes.ts";
@@ -192,9 +192,6 @@ const ADMISSION_RETRY_S = 10;
 
 /** The address that a request comes from: Cloudflare's to write, on every request over the internet. */
 const addressOf = (request: Request): string | null => request.headers.get("cf-connecting-ip");
-
-/** A C0 control character or DEL: in no credential, and never written to a log line as is. */
-const CONTROL_CHAR = /[\x00-\x1f\x7f]/;
 
 /** A request's path for a log line (`failed`), never its query; "?" for a URL that does not parse. */
 function pathOf(request: Request): string {
@@ -523,7 +520,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     if (!config.auth) return null;
     // A control character (a newline or NUL in `?token=`; no header carries one) is in no credential: invalid, before
     // any hook, so a caller's malformed token is a 401, never a lookup that throws (503 + `onError`; #424).
-    if (CONTROL_CHAR.test(token)) return null;
+    if (CREDENTIAL_CONTROL.test(token)) return null;
     const opts: EmberAuthVerifyOptions = sensitive ? { sensitive: true } : {};
     if (typeof ctx?.waitUntil === "function") opts.waitUntil = (p) => ctx.waitUntil(p);
     if (client) opts.client = client;
