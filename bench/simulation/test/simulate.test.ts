@@ -159,7 +159,7 @@ test.each([
   ["early-split", 0], ["early-merge", 0],
   ["caught-sql", 0], ["deferred-sql", 48], ["replay-sql", 96],
   ["nonlocal-point", 0], ["leave-descendant", 0], ["lost-delete", 0],
-  ["stored-token", 0], ["hint-miss", 0], ["argument-order", 0], ["child-token", 0], ["root-outside", 1], ["skip-owner", 0], ["skip-epoch", 1], ["change-retry", 0],
+  ["stored-token", 0], ["hint-miss", 0], ["argument-order", 0], ["child-token", 0], ["root-outside", 1], ["skip-owner", 0], ["change-retry", 0],
 ] as const)("seeded routing control %s", async (name, seed) => {
   const fault = FAULTS[name]!;
   const broken = programsOf(await buildCode(fault.planted));
@@ -167,6 +167,21 @@ test.each([
   expect(witness.violation).toMatch(fault.symptom);
   expect(await simulate(seed, broken, true)).toEqual(witness);
   expect((await simulate(seed, programs)).violation).toBeNull();
+});
+
+test("skip-epoch exposes both stale frozen replay and stale handler entry", async () => {
+  const fault = FAULTS["skip-epoch"]!;
+  const broken = programsOf(await buildCode(fault.planted));
+  for (const [seed, symptom] of [
+    [0, "routing: stale range replayed a frozen hit"],
+    [1, "routing: stale range entered the handler"],
+  ] as const) {
+    const witness = await simulate(seed, broken, true);
+    expect(witness.violation).toBe(symptom);
+    expect(witness.violation).toMatch(fault.symptom);
+    expect(await simulate(seed, broken, true)).toEqual(witness);
+    expect((await simulate(seed, programs)).violation).toBeNull();
+  }
 });
 
 test.each([

@@ -175,7 +175,7 @@ time (a text that must be there exactly once, so a fault that no longer fits fai
 | `child-token` | A child encodes the wrong low bit of its assigned token (seed 0) |
 | `root-outside` | A new root accepts a candidate outside the request's owner (seed 1) |
 | `skip-owner` | The handler runs without checking the receiving object's binding (seed 0) |
-| `skip-epoch` | An outdated epoch is accepted when the owner and bounds are unchanged (seed 1) |
+| `skip-epoch` | With unchanged owner and bounds, a stale epoch returns a frozen hit (seed 0) or enters the handler (seed 1) |
 | `detached-retry` | A background task rejects during refresh. The same seed must report the failure (seed 0) |
 | `change-retry` | The retry sends a different operation (seed 0) |
 | `drop-pending` | A restart discards the pending queue |
@@ -343,8 +343,10 @@ Then supply an independently constructed frozen hit for another mid on that root
 A lost lookup or a miss from a different activation must stop before sending.
 Deliver the foreign miss directly to the owner and also try fresh, missing and
 wrong-token evidence. None may reach placement. Advance the owner epoch and
-replay the valid hit through a stale route. Require one lookup, two map loads,
-two sends, the original bytes and an unchanged disk. Repeat with a verified
+replay the valid hit through a stale route. Check both route stamps and require
+the first owner reply to be a read-only `WrongRange` before the router sees it.
+Serving the correct bytes at the old epoch still violates admission. Require
+one lookup, two map loads, two sends, the original bytes and an unchanged disk. Repeat with a verified
 miss for a new mid and a different activation at the second receiver. Require
 a final refusal without placement, writes or another send.
 

@@ -631,7 +631,18 @@ async function checkDispatch(world: World, rt: RangeRuntime, entries: RangeEntry
         deliveries++;
         if (to !== name || reply === "fresh" || reply.marker !== proof.marker || reply.result !== proof.result)
           throw new Error("lost activation on refresh");
-        return receive(ask, request, reply, changed && deliveries === 2 ? replacement : receiver);
+        const expected = deliveries === 1 ? entry : current;
+        if (ask.shard !== head.shard || ask.generation !== head.generation || ask.version !== deliveries ||
+            ask.owner !== expected.owner || ask.epoch !== expected.epoch || ask.lo !== expected.lo ||
+            ask.hi !== expected.hi || ask.token !== token) throw new Error("wrong activation route");
+        const result = receive(ask, request, reply, changed && deliveries === 2 ? replacement : receiver);
+        // Check the first answer before the router can decide whether to refresh.
+        if (deliveries === 1) {
+          if (disk.dirty) throw new Error("stale activation wrote data");
+          if (!changed && result.ok && result.value === bytes) throw new Error("stale range replayed a frozen hit");
+          if (result.ok || result.code !== "WrongRange") throw new Error("missing stale activation refusal");
+        }
+        return result;
       }, async (source, home, request) => {
         lookups++;
         if (source.activation !== pin.activation || home !== token || request.mid !== op.mid) throw new Error("changed history lookup");

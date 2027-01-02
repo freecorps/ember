@@ -331,7 +331,7 @@ export const FAULTS: Record<string, Fault> = {
     planted: [{ file: "runtime/src/ranges.ts", was: "!admitsRange(JSON.parse(raw) as RangeBinding, route)", is: "false" }],
   },
   "skip-epoch": {
-    symptom: /routing: stale range entered the handler/,
+    symptom: /^routing: stale range (?:replayed a frozen hit|entered the handler)$/,
     what: "a range ignores a change of epoch with unchanged boundaries",
     planted: [{ file: "server/src/range-map.ts", was: "local.epoch === ask.epoch &&", is: "" }],
   },
