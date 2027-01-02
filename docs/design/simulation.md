@@ -29,7 +29,7 @@ events on the same commit, so a failure in CI is run again on a laptop with its 
 | `scenario.ts` | One seed: who does what, what breaks, then calm, then the last read and the check |
 | `checker.ts` | §4 |
 | `ranges.ts` | Linear token lookup and per-object receipts for a cold call, five warm calls and a stale route (§6) |
-| `range-creation.ts` | First directory journal, replies from synthetic peers, loss before flush and verification from SQLite (§6) |
+| `range-creation.ts` | First directory and owner turns, synthetic catalog, loss before flush and verification from SQLite (§6) |
 | `range-storage.ts` | Root and group writes on separate disks, including loss, reattachment and reopen (§6) |
 | `range-arguments.ts` | The declared id arguments used by the four-range routing probe (§6) |
 | `range-sql.ts` | SQL refusal in a mutation, a result getter or a batch with a conditional branch (§6) |
@@ -114,6 +114,8 @@ time (a text that must be there exactly once, so a fault that no longer fits fai
 |---|---|
 | `skip-claim` | Accept an owner stage before catalog admission (seed 0) |
 | `wrong-copy` | Publish on activation of a different owner copy (seed 0) |
+| `serve-stage` | Admit operations on a staged owner before activation (seed 0) |
+| `reuse-owner` | Accept an old activation on replacement storage (seed 0) |
 | `early-split` | Four hot minutes trigger a proposal (seed 0) |
 | `early-merge` | A cold pair can merge after 1,439 minutes (seed 0) |
 | `caught-sql` | A caught SQL refusal lets a range commit both writes (seed 0) |
@@ -188,9 +190,12 @@ Every sixteenth seed also exercises the first directory journal on its own simul
 Seeds 64, 32, 16 and 0 lose the unflushed begin, catalog acknowledgement, owner choice and
 publication respectively. Reopen with a fresh driver, verify the preceding durable phase and
 replay. The host checks the stored identity, phase and copy, read-only retries, rejection of
-out-of-order staging and wrong-copy activation, and the complete first map. Only the directory
-runs its implementation. The catalog and owner supply synthetic replies. This does not test
-freshness of catalog membership or delivery over RPC.
+out-of-order staging and wrong-copy activation, and the complete first map. A second disk
+runs the owner turns. Alternate between losing an unflushed stage and an unflushed activation.
+Drop both replies after flush and use only their read-only replays. Check admission before and
+after activation. After publication, lose the owner entirely, restage from a delayed request
+and check that the original activation cannot open this new copy. Catalog admission is
+synthetic. This does not test freshness of catalog membership or delivery over RPC.
 
 Another probe every sixteenth seed uses one interval of the seeded four-owner map. The host
 selects one native root id inside that interval and one outside. A mutation patches the local row,

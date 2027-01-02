@@ -5,7 +5,8 @@ import { expect } from "vitest";
 import { action, createEngine, defineApp, defineSchema, defineShard, defineTable, docDigest, DocSetHash, DUE_DDL, dueArgs, internalMutation, makeConvexId, makeIdMicros, mutationGeneric, mutation, newImportKey, query, readLine, seededRandom, unsafeRef, v, type ColdGroup, type GenericId, type ReplicaTableSpec } from "@freecorps/ember-server";
 import { rootRangeEngine } from "../../server/src/range-storage.ts";
 import { acknowledgeCreation, beginCreation } from "../src/range-journal.ts";
-import { rangeDirectoryName } from "../src/ranges.ts";
+import { initialOwnerTurn } from "../src/range-owner.ts";
+import { rangeDirectoryName, rangeOwnerName } from "../src/ranges.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
 import { ADMIN_MODULE } from "../src/admin-data.ts";
 import { getEmberConfig } from "../src/config.ts";
@@ -435,6 +436,18 @@ export function createDirectoryTurns(_i: unknown, state: DurableObjectState) {
   acknowledgeCreation(db, name, { ...key, kind: "claimed" });
   acknowledgeCreation(db, name, { ...key, kind: "staged", copy });
   acknowledgeCreation(db, name, { ...key, kind: "activated", copy });
+}
+
+// First staging binds the copy to the new schema. Activation changes only that binding.
+export function createOwnerTurns(_i: unknown, state: DurableObjectState) {
+  const db = new DoSqlDriver(state.storage);
+  const shard = "org:a", name = rangeOwnerName({ shard, generation: 1, owner: 1 });
+  const schema = defineSchema({ shards: { org: defineShard({ key: v.string() }) },
+    tables: { notes: defineTable({ org: v.string() }).shard("org", "org") } });
+  const key = { plan: "single-v1", shard, schema: schema.manifest.version, id: "00000000-0000-4000-8000-000000000001" } as const;
+  const copy = "00000000-0000-4000-8000-000000000002";
+  initialOwnerTurn(db, name, schema, { ...key, phase: "stage", copy: null }, () => copy);
+  initialOwnerTurn(db, name, schema, { ...key, phase: "activate", copy });
 }
 
 // A parent field, its index keys, the descendant tokens and their forwards are one change.

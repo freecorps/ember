@@ -15,6 +15,16 @@ const client = "client/src/client.ts";
 const shard = "runtime/src/shard.ts";
 
 export const FAULTS: Record<string, Fault> = {
+  "serve-stage": {
+    symptom: /routing: unexpected initial owner admission/,
+    what: "an owner begins serving before activation",
+    planted: [{ file: "server/src/range-creation.ts", was: 'copy: value, state: "staging"', is: 'copy: value, state: "serving"' }],
+  },
+  "reuse-owner": {
+    symptom: /routing: reactivated replacement storage/,
+    what: "a delayed activation admits a new copy after storage loss",
+    planted: [{ file: "server/src/range-creation.ts", was: "if (before.copy !== copy) return null;", is: "" }],
+  },
   "skip-claim": {
     symptom: /routing: staged before catalog admission/,
     what: "an owner reply bypasses catalog admission",

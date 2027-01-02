@@ -96,7 +96,8 @@ catalog loss, define how to detect pre-existing uncatalogued data, and bind each
 logical name, schema, generation and initial plan. The model abstracts those checks and assumes
 fresh unique values. It excludes catalog loss during creation, restore and online movement.
 Run `bunx vitest run test/range-creation.test.ts test/ranges.test.ts` in `packages/runtime`
-under the heavy lock. The first test runs the directory rule with symbolic peers. The lookup tests exercise missing state in workerd.
+under the heavy lock. The first test runs the directory and owner rules with a symbolic catalog.
+The lookup tests exercise missing state in workerd.
 
 **Internal directory journal.** The directory now stores `range:creation` in its own
 `_ember_rt_meta`. Only an explicit begin on a pristine object draws a creation UUID. A second
@@ -114,9 +115,17 @@ those tables from its snapshots. Separate restart tests cover both prefixes of t
 Only the exact empty tables, with no other schema objects, count as pristine after this cut.
 The caller must still perform the normal guard check at boot.
 
-The workerd tests and [simulation](simulation.md) supply the acknowledgements. No public route
-or lookup invokes these turns. The catalog and owner still need their own durable decisions
-and authenticated transport before any caller can use this path.
+**Internal first owner.** The owner checks its physical name and schema, then commits the
+root storage and a staging `range:binding` together. A stage retry returns the same copy UUID
+even after activation. Only the selected copy can change from staging to serving. Reopening
+must succeed with reads alone. Check the SQL of every index object, including aggregate tables
+and search triggers. A missing binding on nonempty storage, different creation id,
+changed epoch or fence stops a retry. Never recreate the owner from the published map.
+
+The [workerd tests](../../packages/runtime/test/range-owner.test.ts) and
+[simulation](simulation.md) exercise separate directory and owner stores. The catalog reply
+is synthetic. No public route or lookup invokes these turns. Catalog admission, authenticated
+transport and boot checks must be in place before exposing them.
 
 ## Ids, groups and storage
 
