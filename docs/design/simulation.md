@@ -258,6 +258,9 @@ or unconfirmed result fails the run.
 | `other-claim-root` | Use another root's occupancy answer on the same layout (seed 0) |
 | `early-claim-check` | Reuse a decision after losing the permit during occupancy (seed 0) |
 | `skip-claim-group` | Commit the split registration without the group (seed 0) |
+| `inventory-occupancy` | Accept a local hold missing from root occupancy (seed 0) |
+| `inventory-root` | Accept occupancy from a replacement root (seed 0) |
+| `inventory-bucket-root` | Ignore an empty bucket remembering a different root (seed 0) |
 | `inventory-missing` | Accept a catalog missing an installed publication (seed 0) |
 | `inventory-rival` | Accept a different creator of the same name (seed 0) |
 | `inventory-copy` | Accept disagreement between the claim and reservation (seed 0) |
@@ -397,7 +400,9 @@ or activation reply must leave the owner staging or serving respectively.
 
 After publication, compare the Worker's inventory with the real populated
 bucket and 31 synthetic empty peers. Require all buckets to be visited,
-one split name, no ordinary names and no write. Remove the name, each
+one split name, no ordinary names and no write. Simulate the root's reply,
+remove the populated bucket from occupancy, change the root identity and
+substitute an old root on empty pages in separate trials. Remove the name, each
 physical record and the group hold in turn. Substitute a different creator
 in one copy, then both. Require each damaged image to fail for its own
 reason. Count one `range catalog inventory` per sixteenth seed. A nightly

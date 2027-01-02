@@ -84,8 +84,8 @@ const receiptPage = `SELECT bucket, record FROM range_issue
 /** Inspect a stationary deployment under continuous external writer exclusion.
  * Receipts alone cannot establish the current health of a bucket. */
 export async function inspectRangeEnrollment<T>(exec: RegistryExec, input: RangeInspection,
-  inspect: (pins: readonly CatalogScope[]) => Promise<T>): Promise<T> {
-  const { project, env, kinds, storage, deployment: { n } } = input;
+  inspect: (pins: readonly CatalogScope[], root: string) => Promise<T>): Promise<T> {
+  const { project, env, root, kinds, storage, deployment: { n } } = input;
   if (input.writersExcluded !== true || !identified(input) || !kinds.length ||
       new Set(kinds).size !== kinds.length || !isDirBuckets(n) || storage.length !== n)
     throw new Error("Incomplete range enrollment evidence");
@@ -121,7 +121,7 @@ export async function inspectRangeEnrollment<T>(exec: RegistryExec, input: Range
   }
 
   await verify();
-  const result = await inspect(pins);
+  const result = await inspect(pins, root);
   await verify();
   return result;
 }

@@ -426,10 +426,13 @@ it("checks the enrolled catalog with 32 local workerd buckets including 31 empty
         { inventory: scope, writersExcluded: true }, peer)).toBe(true);
     }
     const publication = { plan: "single-v1", shard: "org:a", schema, id: storage, phase: "published", copy: replacement } as const;
-    const inspect = () => inspectRangeEnrollment(exec, input, scopes => fleet.inspect(publication, scopes));
+    const b = bucketOf(publication.shard, 32);
+    const inspect = (occupied: number[] = []) => inspectRangeEnrollment(exec, input,
+      (scopes, root) => fleet.inspect(publication, scopes, root, occupied));
     await expect(inspect()).rejects.toThrow("Missing range catalog claim");
-    await fleet.at(bucketOf(publication.shard, 32)).claim(publication);
-    expect(await inspect()).toEqual({ split: 1, ordinary: 0, pages: 32 });
+    await fleet.at(b).claim(publication);
+    await expect(inspect()).rejects.toThrow("Missing range root occupancy");
+    expect(await inspect([b])).toEqual({ split: 1, ordinary: 0, pages: 32 });
   } finally {
     await fleet.dispose();
   }
@@ -445,9 +448,11 @@ it("pins both kinds and the original authority across bounded read-only passes",
     input.kinds.pop();
     input.storage.fill(replacement);
     input.holder = "other";
+    input.root = "replacement";
     return rows;
   };
-  const result = await inspectRangeEnrollment(read, input, async scopes => {
+  const result = await inspectRangeEnrollment(read, input, async (scopes, root) => {
+    expect(root).toBe("root");
     expect(scopes).toEqual(pins);
     expect(Object.isFrozen(scopes) && scopes.every(Object.isFrozen)).toBe(true);
     return 42;

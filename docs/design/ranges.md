@@ -708,7 +708,7 @@ in turn. This transport exists only in the test.
 complete list of kinds and independently recorded storage UUID for each
 bucket. Keep all registry, enrollment and catalog writers excluded for the
 whole attempt. The adapter builds one immutable scope per kind and bucket.
-Pass those scopes to [catalog inspection](#checking-the-published-tenant-list-against-the-catalog)
+Pass those scopes and the captured root ID to [catalog inspection](#checking-the-published-tenant-list-against-the-catalog)
 through the trusted read-only callback.
 
 Before calling the reader and again before returning its result, count **all**
@@ -1306,7 +1306,23 @@ Hold creation, registration, imports, enrollment and recovery still
 throughout this inspection. An ordinary list of tenant names would miss
 orphan reservations and could accept a different creator of the same name.
 
-Call `inspectCatalog(pins, read)` on the transport returned by `rangeRpc`.
+Call `inspectCatalog(pins, read, root)` on the transport returned by `rangeRpc`.
+Supply the expected root ID from the rollout. For each enrolled kind,
+`root.read(kind)` calls `DirRoot.rangeOccupancy` once. This private diagnostic
+requires an existing root with a completed boot check, a clean guard, an open
+layout and no recorded loss or outstanding reset. Older roots without the
+completed marker require separate verification before enrollment. The usual
+listing call can decide a pending boot or initialize storage, so inspection
+reads the existing occupancy rows directly. Check the root ID, kind, layout
+and distinct, in-bounds bucket numbers before visiting the buckets.
+
+Every bucket page, even an empty one, must remember the expected root ID.
+Every local hold must appear in the root's occupancy for that kind. A missing
+entry hides the bucket from logical shard listing. Fail the inspection and
+reconcile separately. The reverse is safe because the root can acknowledge
+occupancy just before the bucket loses the local commit. Continue reading
+every pinned bucket regardless of occupancy.
+
 The trusted reader calls `DirBucket.rangeInventory` on the pinned bucket.
 Each page checks the local deployment, guard, open layout, storage identity,
 enabled permit and table definitions again. Each nonempty page requires the

@@ -60,7 +60,8 @@ export class Bucket extends DurableObject {
 export default { async fetch(request, env) {
   const url = new URL(request.url);
   if (url.pathname !== "/inspect") return env.CATALOG.getByName(url.searchParams.get("b")).fetch(request);
-  const { publication, pins } = await request.json();
+  const { publication, pins, root, occupied } = await request.json();
+  const { layout, n, incarnation } = fleet.values().next().value;
   const publications = new RangePublications(publication.schema, publication);
   const result = await inspectRangeCatalog(publications, pins, async (pin, after) => {
     const response = await env.CATALOG.getByName(String(pin.bucket)).fetch("http://local/inventory", {
@@ -68,7 +69,7 @@ export default { async fetch(request, env) {
     });
     if (!response.ok) throw new Error("Inventory failed");
     return response.json();
-  });
+  }, { id: root, read: async kind => ({ id: "root", kind, record: { layout, n, incarnation }, buckets: occupied }) });
   return Response.json(result);
 } };
 `;
@@ -95,6 +96,7 @@ export default { async fetch(request, env) {
   }
   return {
     ...at(first.bucket), at, dispose: () => mf.dispose(),
-    inspect: (publication: CreationJournal, pins: readonly CatalogScope[]) => send("inspect", first.bucket, { publication, pins }),
+    inspect: (publication: CreationJournal, pins: readonly CatalogScope[], root: string, occupied: number[]) =>
+      send("inspect", first.bucket, { publication, pins, root, occupied }),
   };
 }

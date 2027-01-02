@@ -59,7 +59,9 @@ export interface RangeRuntime extends JournalRuntime {
     admit(): Promise<boolean>;
   }, now: () => number, changed?: boolean, admitShard?: import("@freecorps/ember-server").AdmitShard): Installation & {
     inspectCatalog(pins: readonly CatalogScope[], read: (scope: CatalogScope, after: string | null) =>
-      Promise<InventoryPage>): Promise<{ split: number; ordinary: number; pages: number }>;
+      Promise<InventoryPage>, root: { id: string; read(kind: string): Promise<{
+        id: string; kind: string; record: CatalogScope; buckets: number[];
+      }> }): Promise<{ split: number; ordinary: number; pages: number }>;
     installations(): Installation[];
     preflight(state: ReturnType<typeof localObject>, namespace: typeof rangeNamespace,
       target: Target): void;

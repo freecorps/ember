@@ -20,7 +20,7 @@ type OwnerSchema = typeof import("./range-storage.ts").publishedSchema;
 type Deployment = Omit<CatalogScope, "storage">;
 type Answer = { ok: boolean; reason?: string; code?: string };
 type Layout = { p: number; b: number; n: number; incarnation: string };
-export type InventoryPage = { scope: CatalogScope; after: string | null; rows: (CreationKey | { shard: string; plan: "ordinary" })[] };
+export type InventoryPage = { root: string; held: boolean; scope: CatalogScope; after: string | null; rows: (CreationKey | { shard: string; plan: "ordinary" })[] };
 type Bucket = { db: { sql: Pick<Disk, "exec">; transaction<T>(run: () => T): T }; b: number;
   rangeInventory(pin: CatalogScope, after: string | null): InventoryPage;
   claimRange(gen: number, request: CreationJournal, probe: LegacyProbe | null): Promise<CreationAck | { ok: false; reason: string }>;
@@ -516,9 +516,13 @@ async function checkCatalogInventory(world: World, rt: RangeRuntime, bucket: Buc
   const read = async (scope: CatalogScope, after: string | null): Promise<InventoryPage> => {
     if (after !== null) throw new Error("unexpected inventory continuation");
     seen.add(scope.bucket);
-    return scope.bucket === pin.bucket ? bucket.rangeInventory(scope, after) : { scope, after, rows: [] };
+    return scope.bucket === pin.bucket ? bucket.rangeInventory(scope, after) : { scope, after, root: originalRoot, held: false, rows: [] };
   };
-  const stats = await inspectCatalog(pins, read);
+  const root = (buckets: number[], id = originalRoot) => ({
+    id: originalRoot, read: async (kind: string) => ({ id, kind, record: pin, buckets }),
+  });
+  const authority = root([pin.bucket]);
+  const stats = await inspectCatalog(pins, read, authority);
   if (stats.split !== 1 || stats.ordinary !== 0 || stats.pages !== pin.n || seen.size !== pin.n || disk.dirty)
     throw new Error("incomplete range catalog inspection");
   async function reject(check: () => Promise<unknown>, expected: string, failure: string) {
@@ -528,19 +532,26 @@ async function checkCatalogInventory(world: World, rt: RangeRuntime, bucket: Buc
     }
     throw new Error(failure);
   }
-  await reject(() => inspectCatalog(pins, async (scope, after) => ({ scope, after, rows: [] })),
+  await reject(() => inspectCatalog(pins, async (scope, after) => ({ scope, after, root: originalRoot, held: false, rows: [] }), authority),
     "Missing range catalog claim", "inventory accepted missing tenant");
+  await reject(() => inspectCatalog(pins, read, root([])),
+    "Missing range root occupancy", "inventory accepted hidden hold");
+  await reject(() => inspectCatalog(pins, read, root([pin.bucket], otherRoot)),
+    "Wrong range inventory root", "inventory accepted replacement root");
+  await reject(() => inspectCatalog(pins, async (scope, after) => ({
+    ...await read(scope, after), root: scope.bucket === pin.bucket ? originalRoot : otherRoot,
+  }), authority), "Wrong range inventory bucket evidence", "inventory accepted stale bucket root");
   for (const table of ["_ember_dir_shards", "_ember_range_claims", "_ember_range_reservations", "_ember_dir_kinds"]) {
     disk.exec("DELETE FROM " + table);
-    await reject(() => inspectCatalog(pins, read), table === "_ember_dir_kinds" ?
+    await reject(() => inspectCatalog(pins, read, authority), table === "_ember_dir_kinds" ?
       "Missing range inventory hold" : "Incomplete range inventory records", "inventory accepted missing record");
     disk.lose();
   }
   const rival = rt.catalogIdentity({ ...publication, id: uuid(25) });
   disk.exec("UPDATE _ember_range_reservations SET identity = ?", rival);
-  await reject(() => inspectCatalog(pins, read), "Invalid range inventory records", "inventory accepted rival copy");
+  await reject(() => inspectCatalog(pins, read, authority), "Invalid range inventory records", "inventory accepted rival copy");
   disk.exec("UPDATE _ember_range_claims SET identity = ?", rival);
-  await reject(() => inspectCatalog(pins, read), "Unexpected range catalog claim", "inventory accepted rival claim");
+  await reject(() => inspectCatalog(pins, read, authority), "Unexpected range catalog claim", "inventory accepted rival claim");
   disk.lose();
   world.count("range catalog inventory");
 }
