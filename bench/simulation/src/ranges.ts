@@ -603,16 +603,26 @@ async function checkStaticGroupRpc(world: World, rt: RangeRuntime, entries: Rang
 
     // A retained outcome precedes placement. A new mid and a query must
     // prove placement even when their handlers would skip the child.
-    disk.exec("DELETE FROM _ember_range_forwards WHERE tbl = 'items'");
+    const checkReplay = async () => {
+      const replay = await attach("local", b).catch(error => {
+        throw new Error("fixed child replay rejected: " + error.message);
+      });
+      if (!replay.ok || replay.value !== lost.value || disk.dirty) throw new Error("wrong fixed child replay");
+    };
+    const removed = disk.exec("DELETE FROM _ember_range_forwards WHERE tbl = 'items' AND id = ?", item);
     disk.flush();
-    const replay = await attach("local", b);
-    if (!replay.ok || replay.value !== lost.value || disk.dirty) throw new Error("wrong fixed child replay");
+    if (removed.rowsWritten !== 1 || disk.exec("SELECT _token FROM items WHERE _id = ?", item).one()._token !== token ||
+        disk.exec("SELECT 1 FROM _ember_range_forwards WHERE tbl = 'items' AND id = ?", item).rowsRead !== 0)
+      throw new Error("missing-forward fixture did not keep the reattached child alone");
+    await checkReplay();
     await refuse(query(item, true), "Inconsistent initial child placement", "ignored fixed child proof on query");
     await refuse(attach("fresh", b, true), "Inconsistent initial child placement", "ignored fixed child proof on mutation");
     disk.exec("UPDATE items SET _token = ?", remote);
     disk.exec("INSERT INTO _ember_range_forwards VALUES ('items', ?, ?, 0)", item, remote);
+    disk.flush();
+    await checkReplay();
     await refuse(query(item, true), "Nonlocal child placement", "accepted remote fixed child forward");
-    disk.lose();
+    await refuse(attach("remote-proof", b, true), "Nonlocal child placement", "accepted remote fixed child mutation");
     world.count("range static group RPC");
   } finally {
     directory.close();

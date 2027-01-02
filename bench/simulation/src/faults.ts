@@ -569,6 +569,17 @@ export const FAULTS: Record<string, Fault> = {
     what: "the point guard lets an out-of-interval id through",
     planted: [{ file: "server/src/range-access.ts", was: "token < this.interval.lo || token >= this.interval.hi", is: "false" }],
   },
+  "range-group-replay": {
+    symptom: /routing: fixed child replay rejected: Inconsistent initial child placement/,
+    what: "recheck fixed child placement in admission before looking up a retained result",
+    planted: [{ file: "runtime/src/range-dispatch.ts", was: "admit: () => turn.admit?.(args),",
+      is: 'admit: () => { turn.admit?.(args); if (definition[3] === "fixed-groups") turn.local(point); },' }],
+  },
+  "range-group-bounds": {
+    symptom: /routing: accepted remote fixed child mutation/,
+    what: "omit the fixed interval on a fresh mutation while still checking the forward",
+    planted: [{ file: "runtime/src/range-mutation.ts", was: "point, route.token, route);", is: "point, route.token);" }],
+  },
   "range-group-query": {
     symptom: /routing: ignored fixed child proof on query/,
     what: "admit a fixed child query without checking the first point",

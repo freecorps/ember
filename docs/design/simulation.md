@@ -243,6 +243,8 @@ or unconfirmed result fails the run.
 | `deferred-sql` | A getter catches a refusal during answer encoding after the last check (seed 48) |
 | `replay-sql` | A batch retries a refused item with a fresh random stream and skips SQL (seed 96) |
 | `nonlocal-point` | Let a mutation insert a root outside its interval and commit its earlier patch (seed 0) |
+| `range-group-replay` | Recheck the current child placement before consulting retained results (seed 0) |
+| `range-group-bounds` | Let a fresh mutation accept a consistent forward outside the interval (seed 0) |
 | `range-group-query` | Admit a fixed query despite a missing child forward (seed 0) |
 | `range-group-write` | Admit a new fixed mutation despite a missing child forward (seed 0) |
 | `range-group-forward` | Accept a child and forward that agree on an assignment outside the interval (seed 0) |
@@ -478,9 +480,10 @@ Give each owner its own disk and reopen it for each delivery. Query a child on e
 of the four intervals, checking the exact locator and owner, the local forward and the
 three misses. Refuse a remote parent, reattach locally and check the new parent,
 both tokens and both forwards. Remove the child's forward and flush the damage.
-The original request must still replay the old parent without a write. A fresh mutation and a query
-must refuse even when their handlers skip the child. Restore the forward and change
-it and the child to agree on a remote token. Require refusal before counting one
+Verify that the child still has its new token and the forward is absent. Then
+repeat with a child and forward that agree on a remote token. In both states,
+the original request must replay the old parent without a write. A fresh mutation
+and a query must refuse even when their handlers skip the child. Only then count one
 `range static group RPC`.
 
 Every sixteenth seed also checks a [frozen lookup](ranges.md#reading-the-pinned-source)

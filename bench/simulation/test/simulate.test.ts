@@ -208,6 +208,7 @@ test.each([
   ["skip-claim", 0], ["wrong-copy", 0],
   ["early-split", 0], ["early-merge", 0],
   ["caught-sql", 0], ["deferred-sql", 48], ["replay-sql", 96],
+  ["range-group-replay", 0], ["range-group-bounds", 0],
   ["range-group-query", 0], ["range-group-write", 0], ["range-group-forward", 0],
   ["range-child-miss", 0], ["range-child-caught", 0], ["range-child-proof", 0], ["range-child-remote", 0],
   ["nonlocal-point", 0], ["leave-descendant", 0], ["lost-delete", 0],
