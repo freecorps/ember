@@ -2,7 +2,7 @@
 // (turn-guard.test.ts) and the sweep of what an operator accepts (accept-sweep.ts) run the same ones.
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { expect } from "vitest";
-import { action, createEngine, defineApp, defineSchema, defineShard, defineTable, docDigest, DocSetHash, DUE_DDL, dueArgs, internalMutation, makeConvexId, makeIdMicros, mutationGeneric, mutation, newImportKey, query, readLine, seededRandom, unsafeRef, v, type ColdGroup, type GenericId, type ReplicaTableSpec } from "@freecorps/ember-server";
+import { action, createEngine, defineApp, defineSchema, defineShard, defineTable, DIR_PROTOCOL, docDigest, DocSetHash, DUE_DDL, dueArgs, internalMutation, makeConvexId, makeIdMicros, mutationGeneric, mutation, newImportKey, query, readLine, seededRandom, unsafeRef, v, type ColdGroup, type GenericId, type ReplicaTableSpec } from "@freecorps/ember-server";
 import { rootRangeEngine } from "../../server/src/range-storage.ts";
 import { acknowledgeCreation, beginCreation } from "../src/range-journal.ts";
 import type { DirBucket } from "../src/directory.ts";
@@ -451,8 +451,16 @@ export function createEnrollmentTurns(bucket: DirBucket, deployment: Parameters<
 export function createCatalogTurn(bucket: DirBucket, deployment: Parameters<typeof prepareCatalog>[1], shard: string) {
   const key = { plan: "single-v1", shard, schema: deployment.schema, id: "00000000-0000-4000-8000-000000000001" } as const;
   const scope = { ...deployment, storage: "00000000-0000-4000-8000-000000000003" };
-  expect(bucket.claimHeldRange(deployment, 2, { ...key, phase: "claim", copy: null }, { ...key, pristine: true, scope }))
+  expect(bucket.claimHeldRange(2, { ...key, phase: "claim", copy: null }, { ...key, pristine: true, scope }))
     .toEqual({ ...key, ok: true, kind: "claimed" });
+}
+
+// Each distinct ordinary name needs two markers in the registration turn.
+export async function ordinaryCatalogTurn(bucket: DirBucket, deployment: Parameters<typeof prepareCatalog>[1], shards: string[]) {
+  const { n, incarnation } = deployment;
+  const rows = shards.map((shard, i) => ({ shard, registeredAt: i + 1 }));
+  expect(await bucket.import({ p: DIR_PROTOCOL, b: bucket.b, n, incarnation, rows }))
+    .toMatchObject({ ok: true, inserted: new Set(shards).size });
 }
 
 // First staging binds the copy to the new schema. Activation changes only that binding.

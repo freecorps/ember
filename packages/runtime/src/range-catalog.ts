@@ -35,9 +35,9 @@ export function catalogRecords(db: Db, shard: string) {
 }
 
 /** Only after the writer rule authorized insertion. Never replace or repair. */
-export function insertCatalogCopies(db: Db, key: CreationKey) {
-  const args = canonicalId(key.shard);
-  const identity = catalogIdentity(key);
+export function insertCatalogCopies(db: Db, key: CreationKey | { ordinary: string }) {
+  const args = canonicalId("ordinary" in key ? key.ordinary : key.shard);
+  const identity = catalogIdentity("ordinary" in key ? "ordinary" : key);
   for (const table of tables)
     db.sql.exec(`INSERT INTO ${table} (kind, key, identity) VALUES (?, ?, ?)`, ...args, identity);
 }

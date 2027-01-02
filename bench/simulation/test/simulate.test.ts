@@ -110,11 +110,18 @@ test.each([[64, 0], [32, 1], [16, 2], [0, 3]])("seed %i loses creation step %i b
   const outcome = await simulate(seed, programs);
   expect(outcome.violation).toBeNull();
   expect(outcome.counts["range held claim"]).toBe(1);
+  expect(outcome.counts[seed < 32 ? "range ordinary fence" : "range ordinary import"]).toBe(1);
   expect(outcome.counts["range catalog identity"]).toBe(1);
   expect(outcome.counts["range enrollment replay"]).toBe(1);
   expect(outcome.counts["range catalog replay"]).toBe(1);
   expect(outcome.counts["range creation cut " + cut]).toBe(1);
   expect(outcome.counts[seed % 32 === 0 ? "range lost stage" : "range lost activation"]).toBe(1);
+});
+
+test("a delayed ordinary registration wins a different name", async () => {
+  const o = await simulate(112, programs);
+  expect(o.violation).toBeNull();
+  expect(o.counts["range ordinary register"]).toBe(1);
 });
 
 test.each([[0, "range cold pair"], [128, "range cold gap"]] as const)("seed %i checks %s", async (seed, observation) => {
@@ -124,6 +131,7 @@ test.each([[0, "range cold pair"], [128, "range cold gap"]] as const)("seed %i c
 });
 
 test.each([
+  ["reopen-root", 0], ["ordinary-report", 0], ["ordinary-batch", 0], ["ordinary-marker", 0],
   ["unheld-claim", 0], ["skip-reservation-write", 0], ["skip-catalog-debt", 0],
   ["infer-registration", 0], ["malformed-registration", 0], ["ordinary-half", 0],
   ["skip-bucket-history", 0], ["partial-permit", 0], ["early-permit", 0], ["repin", 0], ["ignore-legacy", 0], ["stale-bucket", 0], ["missing-reservation", 0],

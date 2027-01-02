@@ -115,6 +115,10 @@ time (a text that must be there exactly once, so a fault that no longer fits fai
 | `ignore-legacy` | Ignore existing SQLite state on the old physical shard (seed 0) |
 | `early-permit` | Admit a pending kind before activation (seed 0) |
 | `repin` | Let a delayed activation adopt the replacement storage UUID (seed 0) |
+| `reopen-root` | Reopen a closed bucket on an answer from a different root (seed 0) |
+| `ordinary-report` | Let a newer ordinary report update a split name (seed 0) |
+| `ordinary-batch` | Inspect only the first name in an import (seed 0) |
+| `ordinary-marker` | Omit the ordinary identity markers (seed 0) |
 | `unheld-claim` | Admit a claim after losing the held group (seed 0) |
 | `skip-reservation-write` | Commit the claim without its reservation (seed 0) |
 | `skip-catalog-debt` | Omit the aggregate update after registration (seed 0) |
@@ -222,8 +226,17 @@ Remove or damage one stored record at a time and retry the claim. The turn must 
 Separately probe the rules for a competing id, either missing record, a changed bucket
 storage UUID, a malformed registration and ordinary replay without its reservation.
 Attempt the old activation against fresh storage. Inject guard history missed at boot,
-then separately remove the activation record. Each case must stop. The issuer, ordinary
-writer integration, occupancy traffic and delivery over RPC are outside this probe.
+then separately remove the activation record. Each case must stop.
+
+On the configured bucket, try ordinary registration, fence, report and an import with
+the split name last. Each must refuse with no writes. Simulate a closed bucket and an open
+reply from a replacement root on the same layout. A fence must still report a closed bucket.
+Discard that change. A second free name in that bucket
+can be won by an ordinary registration (seed 112), fence (0) or duplicate import (32).
+Lose the first write before flush, retry, check both zero markers, apply one report and
+replay it without writes. Remove the reservation and try a newer report and registration.
+Both must refuse. The issuer, deployment distribution, occupancy traffic and delivery over
+RPC are outside this probe.
 
 Another probe every sixteenth seed uses one interval of the seeded four-owner map. The host
 selects one native root id inside that interval and one outside. A mutation patches the local row,

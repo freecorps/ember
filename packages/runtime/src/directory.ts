@@ -10,7 +10,7 @@
 // refusal of catalog §4.1 (W13): a caller that cannot recover maps it to `Unavailable` with `reason: "protocol"`.
 
 import { bucketOf, compareCodePoints, DIR_MAX_BUCKETS, DIR_PROTOCOL, DocSetHash, isDirBuckets, isDirIncarnation, negotiateDirProtocol, parseDirGen, parseDirLayout, REPLICATED_SOURCE, sameDirLayout, wellFormed, type DirGen, type DirLayout, type DirLayoutRecord } from "@freecorps/ember-server";
-import { catalogClaim, creationJournal, type CatalogScope, type CreationAck, type CreationJournal, type LegacyProbe } from "@freecorps/ember-server";
+import { catalogClaim, creationJournal, ordinaryCatalogWrite, type CatalogScope, type CreationAck, type CreationJournal, type LegacyProbe } from "@freecorps/ember-server";
 import { canonicalId, DIR_MARKER } from "./directory-identity.ts";
 import { catalogRecords, insertCatalogCopies } from "./range-catalog.ts";
 import { catalogPermit } from "./range-enrollment.ts";
@@ -553,7 +553,12 @@ export interface DirBucketStatus {
   savedHalfway?: SavedHalfway;
 }
 
+type RangeDeployment = Omit<CatalogScope, "storage">;
+const rangeConflict = () => refuse("DirectoryMismatch", "range-identity", "The catalog cannot confirm ordinary ownership of this shard");
+
 export class DirBucket extends DirectoryObject {
+  // Local rollout data, never an RPC argument. No range reads on ordinary deployments.
+  private readonly rangeKinds?: ReadonlyMap<string, RangeDeployment>;
   /** Single flight per (ns, grp) (V8): the root's first contact in flight, or done, for this instance. */
   private readonly occupying = new Map<string, Promise<DirOccupied>>();
   /** Admission control (§2, V16; slice 6a′). */
@@ -568,8 +573,17 @@ export class DirBucket extends DirectoryObject {
     role: { kind: "bucket"; b: number },
     persisted: boolean,
     private readonly callRoot: OccupyCall,
+    deployments?: readonly RangeDeployment[],
   ) {
     super(storage, role, persisted);
+    if (deployments?.length) {
+      const kinds = new Map<string, RangeDeployment>();
+      for (const d of deployments) {
+        if (d.bucket !== role.b || kinds.has(d.kind)) throw new Error("Invalid range catalog deployment");
+        kinds.set(d.kind, { ...d });
+      }
+      this.rangeKinds = kinds;
+    }
     // A bucket is persisted before anything else runs (§2.1): its first transaction runs at boot.
     this.firstTransaction(BUCKET_DDL);
     this.db.sql.exec(SHED_DDL);
@@ -785,7 +799,9 @@ export class DirBucket extends DirectoryObject {
         this.closedAt = Date.now();
         const ans = await this.callRoot({ p: DIR_PROTOCOL, b: this.b, pairs: [], layout: { n: a.n, incarnation: a.incarnation } }).catch(() => null);
         if (ans?.ok && ans.adopted && sameDirLayout(ans.record, { layout: "buckets", n: a.n, incarnation: a.incarnation })) {
-          closed = ans.state === "closed";
+          // This recheck has no occupancy ack for the final transaction.
+          // A replacement root cannot reopen an enrolled bucket on the old pin.
+          closed = ans.state === "closed" || (!!this.rangeKinds && ans.dirDoId !== this.meta("root_do_id"));
           this.db.transaction(() => this.noteState(closed ? "closed" : "open"));
         }
       }
@@ -809,6 +825,7 @@ export class DirBucket extends DirectoryObject {
    * (a bucketed environment whose root lost its storage, §4.5: never this path). Idempotent.
    */
   async wipe(): Promise<DirAnswer<{ wiped: number }>> {
+    if (this.rangeKinds) return rangeConflict();
     const ans = await this.callRoot({ p: DIR_PROTOCOL, b: this.b, pairs: [] }).catch(() => null);
     if (!ans?.ok || ans.adopted) return refuse("DirectoryMismatch", "adopted", `bucket ${this.b}: the directory root ${ans?.ok ? "holds a layout" : "could not be read"}: abort the root first`);
     if (Number(this.rows("SELECT n FROM _ember_dir_origin_counts WHERE origin = 'shard'")[0]?.n ?? 0) > 0) return refuse("DirectoryMismatch", "registered", `bucket ${this.b} holds registered shards: it is not an aborted migration's`);
@@ -903,14 +920,41 @@ export class DirBucket extends DirectoryObject {
     return out;
   }
 
-  /** Internal final turn only (#225). The caller supplies local deployment and
-   * catalog generation after admission and occupancy. Never accept either from
-   * the creator. No RPC or ordinary registration calls this turn. */
-  claimHeldRange(deployment: Omit<CatalogScope, "storage">, gen: number, request: CreationJournal,
-    probe: LegacyProbe | null): CreationAck | null {
+  /** Inside the final transaction, after occupancy. Check the entire batch
+   * before opening the write guard, including every affected kind's permit.
+   * The caller commits the #218 rows and counters in this same transaction. */
+  private ordinaryNames(shards: readonly string[], acks: readonly Occupied[], report = false): boolean {
+    const checked = new Set<string>(), insert = new Set<string>();
+    for (const shard of shards) {
+      const kind = shard.slice(0, shard.indexOf(":"));
+      const deployment = this.rangeKinds?.get(kind);
+      if (!deployment || insert.has(shard)) continue;
+      if (!checked.has(kind)) {
+        if (!catalogPermit(this, deployment)) return false;
+        // commitOccupied must not replace the root or close the bucket
+        // underneath the permission we just read.
+        if (!checked.size && acks.length) {
+          const root = this.meta("root_do_id");
+          if (acks.some(ack => ack.dirDoId !== root || ack.state !== "open")) return false;
+        }
+        checked.add(kind);
+      }
+      const pair = catalogRecords(this.db, shard);
+      const decision = pair && ordinaryCatalogWrite(pair);
+      if (!decision || (report && decision !== "replay")) return false;
+      if (decision === "insert") insert.add(shard);
+    }
+    for (const ordinary of insert) insertCatalogCopies(this.db, { ordinary });
+    return true;
+  }
+
+  /** Internal final turn only (#225). The caller supplies the local catalog
+   * generation after admission and occupancy. No RPC invokes this turn. */
+  claimHeldRange(gen: number, request: CreationJournal, probe: LegacyProbe | null): CreationAck | null {
     const j = creationJournal(request);
     const { plan, shard, schema, id } = j;
-    if (!isValidShardName(shard) || !Number.isSafeInteger(gen) || gen < 0) return null;
+    const deployment = this.rangeKinds?.get(shard.slice(0, shard.indexOf(":")));
+    if (!deployment || !isValidShardName(shard) || !Number.isSafeInteger(gen) || gen < 0) return null;
     const granted = this.db.transaction(() => {
       const permit = catalogPermit(this, deployment);
       if (!permit || !this.rows("SELECT 1 FROM _ember_dir_kinds WHERE ns = ? AND grp = ?", SHARDS, permit.kind).length)
@@ -948,6 +992,7 @@ export class DirBucket extends DirectoryObject {
     if (closed) return closed;
     const now = dirNow();
     const r = this.db.transaction(() => {
+      if (this.rangeKinds && !this.ordinaryNames([a.shard], acks)) return null;
       this.commitOccupied(acks);
       this.holdKinds([kind], now);
       // A late re-registration (CR3) counts exactly like a shed, in the registration's transaction.
@@ -959,6 +1004,7 @@ export class DirBucket extends DirectoryObject {
       const rep = a.report ? this.applyReport(a.shard, a.report.epoch, a.report.seq, a.report, now) : null;
       return { ...up, rep: rep && "applied" in rep ? rep : null };
     });
+    if (!r) return rangeConflict();
     return { ok: true, registeredAt: r.registeredAt, gen: r.gen, p: DIR_PROTOCOL, layout: this.record()!, ...(r.rep ? { report: r.rep } : {}) };
   }
 
@@ -974,8 +1020,11 @@ export class DirBucket extends DirectoryObject {
     const now = dirNow();
     const wait = this.admission.admit("report", now, dirRandom());
     if (wait !== null) return { ...refuse("DirectoryBusy", "admission", `bucket ${this.b} is above its report threshold; retry in ${wait} ms`), retryAfterMs: wait };
-    const ans = this.db.transaction(() => this.applyReport(a.shard, a.epoch, a.seq, a.report, now));
-    return { ok: true, ...ans };
+    const ans = this.db.transaction(() => {
+      if (this.rangeKinds && !this.ordinaryNames([a.shard], [], true)) return null;
+      return this.applyReport(a.shard, a.epoch, a.seq, a.report, now);
+    });
+    return ans ? { ok: true, ...ans } : rangeConflict();
   }
 
   /**
@@ -998,13 +1047,14 @@ export class DirBucket extends DirectoryObject {
     if (closed) return closed;
     const now = dirNow();
     const epoch = this.db.transaction(() => {
+      if (this.rangeKinds && !this.ordinaryNames([a.shard], acks)) return null;
       this.commitOccupied(acks);
       this.holdKinds([kind], now);
       if (this.upsert(a.shard, now, gen, "shard").inserted) this.markAggregates(now);
       const [k, key] = canonicalId(a.shard);
       return Number(this.rows("UPDATE _ember_dir_shards SET report_epoch = COALESCE(report_epoch, 0) + 1, report_seq = 0 WHERE kind = ? AND key = ? RETURNING report_epoch", k, key)[0]!.report_epoch);
     });
-    return { ok: true, epoch, seq: 0 };
+    return epoch === null ? rangeConflict() : { ok: true, epoch, seq: 0 };
   }
 
   /** A schema version's id in `_ember_dir_schemas` (§2), inserted on first use. */
@@ -1158,13 +1208,16 @@ export class DirBucket extends DirectoryObject {
     const acks = await this.occupyAll(a, kinds);
     if (!Array.isArray(acks)) return acks;
     const now = Date.now();
-    let inserted = 0;
-    this.db.transaction(() => {
+    const inserted = this.db.transaction(() => {
+      if (this.rangeKinds && !this.ordinaryNames(a.rows.map(r => r.shard), acks)) return null;
+      let inserted = 0;
       this.commitOccupied(acks);
       this.holdKinds(kinds, now);
       for (const r of a.rows) if (this.upsert(r.shard, r.registeredAt, 0, "legacy").inserted) inserted++;
       if (inserted) this.markAggregates(dirNow());
+      return inserted;
     });
+    if (inserted === null) return rangeConflict();
     return { ok: true, p: DIR_PROTOCOL, inserted, existing: a.rows.length - inserted };
   }
 
