@@ -168,6 +168,14 @@ it("runs the app's message mutations through a directory and four bound owners, 
     const rows = () => runInDurableObject(box(name), (_, state) =>
       state.storage.sql.exec("SELECT _id, _token, channel, body, author FROM messages").toArray());
     expect(await rows()).toEqual([{ _id: id, _token: groupToken(id), channel, body, author: actor }]);
+    const edited = body + " over HTTP";
+    const response = await http.fetchMutation(new Request("https://app.test/api/mutation/messages%3Aedit", {
+      method: "POST", headers: { authorization: "Bearer " + actor, "x-ember-shard": shard },
+      body: stringify({ id, body: edited }),
+    }), { SHARD: env.SHARD }, createExecutionContext());
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true, value: null });
+    expect(await rows()).toEqual([{ _id: id, _token: groupToken(id), channel, body: edited, author: actor }]);
     expect(await client.mutation({ ...call, fn: "messages:remove", mid: "remove" + mid, args: stringify({ id }) }, actor))
       .toEqual({ ok: true, value: "null" });
     const before = await box(name).instanceId();
@@ -181,6 +189,7 @@ it("runs the app's message mutations through a directory and four bound owners, 
   }
   expect(client.metrics().mutation).toMatchObject({ loads: 1, hits: 15, ownerCalls: 16, lastRanges: 4 });
   expect(client.metrics().query).toMatchObject({ loads: 0, hits: 8, ownerCalls: 8 });
+  expect(http.metrics().mutation).toMatchObject({ calls: 4, loads: 0, hits: 4, ownerCalls: 4, refreshes: 0 });
   expect(http.metrics().query).toMatchObject({ loads: 1, hits: 7, ownerCalls: 8, lastRanges: 4 });
 
   const before = await box(directory).instanceId();

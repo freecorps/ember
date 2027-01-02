@@ -19,7 +19,7 @@ export const isKnownShard = (kinds: ReadonlySet<string> | null, name: string): b
 /**
  * The shard a `shard: { kind: "argName" }` function derives from its arguments: `<kind>:<value>` for a string, number,
  * bigint or boolean value, undefined without the argument (or without `fromArg`), null for any other value (an object,
- * an array: never coerced, the caller gets a 400). Private range queries also validate this argument when the caller names a shard.
+ * an array: never coerced, the caller gets a 400). Private range calls also validate this argument when the caller names a shard.
  */
 export function shardFromArg(spec: ShardSpec | undefined, args: Record<string, unknown>): string | undefined | null {
   if (spec?.fromArg === undefined) return undefined;

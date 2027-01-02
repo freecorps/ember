@@ -202,6 +202,23 @@ export const FAULTS: Record<string, Fault> = {
     what: "omit attempted mutation deliveries from the Worker snapshot",
     planted: [{ file: "runtime/src/range-rpc.ts", was: "mutationOwners++;", is: "" }],
   },
+  "range-http-rekey": {
+    symptom: /routing: HTTP changed the invocation during refresh/,
+    what: "allocate a new mutation id on each delivery of the same HTTP request",
+    planted: [{ file: "runtime/src/range-rpc.ts", was: 'kind: "mutation", request }, report',
+      is: 'kind: "mutation", request: report ? { ...request, op: { ...request.op, mid: JSON.stringify(crypto.randomUUID()) } } : request }, report' }],
+  },
+  "range-http-reuse": {
+    symptom: /routing: HTTP reused a previous POST/,
+    what: "reuse a retained result across independent HTTP mutations",
+    planted: [{ file: "runtime/src/range-rpc.ts", was: 'mid: JSON.stringify(crypto.randomUUID())', is: 'mid: JSON.stringify("fixed")' }],
+  },
+  "range-http-lost": {
+    symptom: /routing: HTTP mishandled a lost mutation reply/,
+    what: "redirect a mutation after the owner committed and the answer disappeared",
+    planted: [{ file: "runtime/src/range-rpc.ts", was: 'rpc(report, () => peer.publishedCall(delivery))',
+      is: 'rpc(report, () => peer.publishedCall(delivery)).catch(() => ({ ok: false, code: "WrongRange" }))' }],
+  },
   "range-http-refusal": {
     symptom: /routing: HTTP lost range refusal/,
     what: "hide a typed range refusal behind a generic HTTP failure",

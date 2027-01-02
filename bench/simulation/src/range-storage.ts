@@ -52,6 +52,15 @@ export const byClaim = queryGeneric({ shard: { org: fromAuth("org") }, args: { i
 export const byArgument = queryGeneric({ shard: { org: "tenant" }, args: { id: v.id("roots"), tenant: v.string() },
   handler: (ctx, { id }) => ctx.db.get(id)?.n ?? null });
 
+export const postRoot = mutationGeneric({ sensitive: true, shard: { org: fromAuth("org") },
+  args: { id: v.id("roots") }, handler: ({ db }, { id }) => {
+    const row = db.get(id);
+    const n = Number(row?.n ?? 0) + 1;
+    if (row) db.patch(id, { n });
+    else db.insert("roots", { org: "empty", n }, { id });
+    return n;
+  } });
+
 export const bump = mutationGeneric({ sensitive: true, args: { id: v.id("roots"), fail: v.optional(v.boolean()) },
   handler: ({ db, auth }, { id, fail }) => {
     const row = db.get(id);

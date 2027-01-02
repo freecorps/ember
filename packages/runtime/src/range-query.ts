@@ -15,19 +15,19 @@ type Send = (name: string, route: RangeRoute, request: RangeQueryRequest) => Pro
 
 export type OperationFailure = { ok: false } & (
   | { code: "RangeRefused"; refusal: RangeRefusal }
-  | { code: "QueryError"; error: WireError }
+  | { code: "QueryError" | "MutationError"; error: WireError }
 );
 
 // Only after peer admission. Let the guarded turn unwind before copying
 // data. A refused mutation must roll back the effect and the outcome.
-export function rangeReply<T>(run: () => RangeAnswer<T>, query?: string): RangeAnswer<T> | OperationFailure {
+export function rangeReply<T>(run: () => RangeAnswer<T>, code: "QueryError" | "MutationError", fn: string): RangeAnswer<T> | OperationFailure {
   try {
     return run();
   } catch (e) {
     const refusal = rangeRefusal(e);
     if (refusal) return { ok: false, code: "RangeRefused", refusal };
-    if (query === undefined || !(e instanceof AppError)) throw e;
-    return { ok: false, code: "QueryError", error: sendableError(errorInfo(e), query) };
+    if (!(e instanceof AppError)) throw e;
+    return { ok: false, code, error: sendableError(errorInfo(e), fn) };
   }
 }
 
@@ -47,7 +47,7 @@ export class RangeOperationError extends EmberError<RangeRefusal["code"]> {
 export class RangeAppError extends AppError {
   constructor(error: WireError) {
     if (error.kind !== "app" || typeof error.code !== "string" || typeof error.message !== "string")
-      throw new Error("Invalid range query error");
+      throw new Error("Invalid range application error");
     super(error.code, error.message, error.data, error.status);
   }
 }

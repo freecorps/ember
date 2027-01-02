@@ -36,9 +36,11 @@ type RouteCounts = { calls: number; loads: number; joins: number; hits: number;
 
 interface Peer {
   publishedMap(expected: { codeVersion: string; publication: string }): Promise<RangeMap>;
-  publishedCall(call: { codeVersion: string; credential: string; route: RangeRoute }): Promise<Reply<string | null>
+  publishedCall(call: { codeVersion: string; credential: string; route: RangeRoute } & (
+    | { kind: "mutation"; request: Published } | { kind: "query"; request: QueryRequest })): Promise<Reply<string | null>
     | { ok: false; code: "unauthenticated" | "shard_refused" }
-    | { ok: false; code: "QueryError"; error: import("@freecorps/ember-server").WireError }>;
+    | { ok: false; code: "RangeRefused"; refusal: import("@freecorps/ember-server").RangeRefusal }
+    | { ok: false; code: "QueryError" | "MutationError"; error: import("@freecorps/ember-server").WireError }>;
 }
 
 // Only the bundle sees Worker types (entry-runtime.ts).
@@ -52,6 +54,7 @@ export interface RangeRuntime extends JournalRuntime {
     object(db: SqlDriver, name: string): Peer;
     worker(peer: (name: string) => Peer): {
       metrics(): Record<"query" | "mutation", RouteCounts & { ownerCalls: number }>;
+      fetchMutation(request: Request, env: object, ctx: HttpCall["ctx"]): Promise<Response>;
       fetchQuery(request: Request, env: object, ctx: HttpCall["ctx"]): Promise<Response>;
       query(input: Omit<Query, "shard"> & { shard?: string }, credential: string, http?: HttpCall): Promise<Reply>;
       mutation(input: Omit<Invocation, "identity">, credential: string, http?: HttpCall): Promise<Reply<string | null>>;

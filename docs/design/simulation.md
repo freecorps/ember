@@ -177,6 +177,9 @@ or unconfirmed result fails the run.
 | `range-metrics-join` | Count a pending caller as a resident hit (seed 0) |
 | `range-metrics-refresh` | Credit a stale route as a hit (seed 0) |
 | `range-metrics-owner` | Omit attempted mutation RPCs from the Worker snapshot (seed 0) |
+| `range-http-rekey` | Change the invocation id during a stale HTTP mutation retry (seed 0) |
+| `range-http-reuse` | Reuse an invocation id across independent POSTs (seed 0) |
+| `range-http-lost` | Treat loss after commit as permission to refresh and resend (seed 0) |
 | `range-http-refusal` | Hide the guard's typed refusal on HTTP (seed 0) |
 | `range-rpc-refusal` | Keep only the message of a nonlocal mutation refusal (seed 0) |
 | `range-http-retry` | Refresh on an application error named WrongRange (seed 0) |
@@ -464,6 +467,15 @@ answer. Require the corresponding system code and operation with HTTP 400.
 Count one `range HTTP query` only after checking both successful answers,
 two more cache hits, six owner deliveries including the policy refusal,
 app error and both guard refusals, no refresh or extra directory load and clean disks.
+
+Send three identical mutation POSTs to the empty tenant. Refuse the first
+delivery before execution and compare the original invocation with the
+retry. Expect one, then two under a new id. Drop the third answer after
+flushing the owner's writes. Require HTTP 503 with `unavailable`, one
+refresh, four total owner calls and exactly three flushes. Read back
+three using the verified tenant claim. Count one `range HTTP mutation`
+after the read. A qualifying nightly part requires one such trace per
+sixteen seeds.
 
 Use another cold router for a child whose locator differs from the
 parent token by one bit. Start with a miss, commit two edits across

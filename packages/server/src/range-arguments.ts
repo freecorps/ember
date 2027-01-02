@@ -2,6 +2,7 @@
 // placement schema frozen at activation. No directory hints, current map or row reads.
 import { validate, type ObjectShape, type Shape, type ValidateOptions } from "@freecorps/ember-values";
 import { scopesOf } from "./components.ts";
+import { EmberError } from "./errors.ts";
 import { parseId } from "./ids.ts";
 import { isForeignId } from "./foreignIds.ts";
 import { initialLocator, mutationHome } from "./range-ids.ts";
@@ -75,7 +76,7 @@ export function rangeArguments(schema: Parameters<typeof scopesOf>[0], name: str
     const table = scope.tables.get(found.table);
     if (!table) throw new Error("Unknown range argument table");
     if (mode && mutation && !nativePoint(schema, table, found.id, mutation.shard, mode))
-      throw new Error(mode === "native-roots" ? "Expected a native root point" : "Expected a native group point");
+      throw new EmberError("bad_request", mode === "native-roots" ? "Expected a native root point" : "Expected a native group point");
     const token = initialLocator(found.id, schema.manifest.tables[table]!.within ? "child" : "root");
     return { ok: true, token, point: { table, id: found.id } } as const;
   };

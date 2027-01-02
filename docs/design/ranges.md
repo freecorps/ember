@@ -351,14 +351,43 @@ when the stored token points to another range. Raw SQL carries
 `SplitSql` with the SQL entry point. A nonlocal id, scan or aggregate carries
 the private code `RangeCoordinatorRequired` with the operation. Until #227,
 #229 and #230 provide those paths, stop the call. A refused mutation leaves
-neither its writes nor a retained result. A private HTTP read returns 400.
+neither its writes nor a retained result. Both private HTTP adapters return 400.
 These refusals earn no cache hit and trigger no map refresh. Inconsistent
 placement, draw exhaustion and other internal failures stay private.
 
-This entry is internal. It has no public mount, origin or CORS integration,
-batch, GET, mutation or resumption support. The [four-owner fixture](../../packages/runtime/test/range-dispatch.test.ts)
-checks eight POSTs with one directory load and eight owner calls. This is
-a traffic assertion across local owner restarts. Fleet hit rate remains open.
+#### Private HTTP point mutations
+
+The private Worker's `fetchMutation` accepts a signed-in POST for an installed
+mutation. Use `/api/mutation` with `{fn, args?, shard}` or
+`/api/mutation/<fn>` with the argument object and a logical tenant in
+`?shard=` or `x-ember-shard`. Require the name even for a claim-bound
+mutation. Apply the same body limits, scalar routing checks, admission
+and tagged success format as for reads. A missing or unsupported point
+in a required id argument fails before routing. A registered function
+without an id can use its mutation home.
+
+For each POST, the Worker allocates a fresh UUID encoded as a string
+mutation id, a seed and a timestamp. Use an empty client id, which a
+[socket hello](../../packages/runtime/src/protocol.ts) cannot supply.
+Only an explicit pre-execution `WrongRange` allows one more delivery.
+Keep all fields unchanged through that refresh. Two identical POSTs
+are separate writes, even if the first answer went missing. A thrown
+owner RPC can follow a commit. Report a platform failure with unknown
+outcome, even if the exception resembles a credential refusal. Never
+resend it automatically. Only an explicit credential rejection can
+authorize the client's token retry.
+
+After rollback an admitted mutation may return `MutationError` with
+the same application error limits as a query. An application code named
+`WrongRange` is final. A refused or aborted turn retains no answer.
+A raw null from the outcome check is an internal refusal. Only the
+encoded string `"null"` means a successful null result.
+
+Both entries are internal. They have no public mount, origin or CORS
+integration, batch, GET or resumption support. The
+[four-owner fixture](../../packages/runtime/test/range-dispatch.test.ts)
+checks eight reads and four patches with one directory load and twelve
+owner calls across local restarts. Fleet hit rate remains open.
 
 #### One Worker for several tenants
 
