@@ -1,13 +1,15 @@
 // #225. Direct outcomes only. One clock, two mids and every order of
 // deliveries at nine instants. No client clock or socket ring.
-import { seededRandom } from "@freecorps/ember-server";
+import { seededRandom, rangeOutcomePlan } from "@freecorps/ember-server";
 import { env, runInDurableObject } from "cloudflare:test";
-import { direct, effect, fixture, plan, route, stageResults } from "./range-retention.ts";
+import { stageRangeOutcomes as stageResults } from "../src/range-outcomes.ts";
+import { direct, effect, fixture, route } from "./range-retention.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
 import { rangeOwnerName } from "../src/ranges.ts";
 import { expect, it } from "vitest";
 import { DEDUP_RETENTION_MS as week } from "../src/shard.ts";
 
+const plan = (pair: number[], now: number) => rangeOutcomePlan(pair, now, week);
 const keys = ["a", "b"] as const;
 type Key = typeof keys[number];
 type Fault = "early" | "stale" | "lose-previous" | "renew" | "torn" | "lost-result";
@@ -195,6 +197,17 @@ it.each(["missing", "extra", "schema", "duplicate"] as const)("refuses %s storag
     expect(() => direct(db, target, at, "1", 0, () => effect(db))).toThrow(/Invalid (direct )?outcome/);
     expect(() => stageResults(db, 0)).toThrow("Existing outcome storage");
     expect(db.rowsWritten).toBe(writes);
+  }, target);
+});
+
+it("refuses an unexpected trigger that could suppress the result after an effect", async () => {
+  const at = { ...route, shard: route.shard + ":trigger" };
+  const target = rangeOwnerName(at);
+  await turn(db => {
+    fixture(db, at);
+    db.transaction(() => db.exec("CREATE TRIGGER suppress BEFORE INSERT ON _ember_range_results_1 BEGIN SELECT RAISE(IGNORE); END"));
+    expect(() => direct(db, target, at, "1", 0, () => effect(db))).toThrow(/Invalid outcome/);
+    expect(db.exec("SELECT n FROM effects").rows).toEqual([{ n: 0 }]);
   }, target);
 });
 

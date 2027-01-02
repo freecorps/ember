@@ -5,6 +5,7 @@ import { GUARD_DDL, NEVER_DDL } from "@freecorps/ember-server/turn-guard";
 import { groupToken } from "../../server/src/groups.ts";
 import { rootRangeEngine } from "../../server/src/range-storage.ts";
 import { acknowledgeCreation, beginCreation } from "../src/range-journal.ts";
+import { directRangeMutation } from "../src/range-outcomes.ts";
 import { initialOwnerTurn } from "../src/range-owner.ts";
 import { rangeDirectoryName, rangeOwnerName, readRangeMap, runOnRange } from "../src/ranges.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
@@ -89,13 +90,17 @@ it("rejects activation on missing storage, an old copy and conflicting identitie
   });
 });
 
-it.each(["fenced", "retired", "epoch", "missing", "index", "creation-time", "metadata", "aggregate", "trigger"])("never reactivates or repairs %s storage", async kind => {
+it.each(["fenced", "retired", "epoch", "missing", "index", "creation-time", "metadata", "aggregate", "trigger", "outcomes"])("never reactivates or repairs %s storage", async kind => {
   const shard = "org:" + kind, request = stage(shard);
   await turn(owner(shard), (db, own) => {
     initialOwnerTurn(db, own, schema, request, () => copy);
     db.transaction(() => {
       if (kind === "missing") db.exec("DELETE FROM _ember_rt_meta");
-      else if (kind === "index") db.exec("DROP INDEX _ember_range_token_notes");
+      else if (kind === "outcomes") {
+        const table = db.exec("SELECT name FROM sqlite_master WHERE name GLOB '_ember_range_results_*' LIMIT 1").rows[0]?.name;
+        if (typeof table !== "string" || !/^_ember_range_results_[0-9]+$/.test(table)) throw new Error("Missing staged results");
+        db.exec("DROP TABLE " + table);
+      } else if (kind === "index") db.exec("DROP INDEX _ember_range_token_notes");
       else if (kind === "creation-time") db.exec("DROP INDEX notes__by_creation_time");
       else if (kind === "aggregate") db.exec("DROP TABLE notes__total");
       else if (kind === "trigger") db.exec("DROP TRIGGER notes__find__ai");
@@ -109,7 +114,55 @@ it.each(["fenced", "retired", "epoch", "missing", "index", "creation-time", "met
     });
     const writes = db.rowsWritten;
     expect(() => initialOwnerTurn(db, own, schema, { ...request, phase: "activate", copy }, noDraw))
-      .toThrow(/Conflicting|Unexpected|Missing|repair/);
+      .toThrow(kind === "outcomes" ? /Invalid outcome generations/ : /Conflicting|Unexpected|Missing|repair/);
     expect(db.rowsWritten).toBe(writes);
+  });
+});
+
+it("retains the exact patch result across owner and activation replay, then refuses missing history", async () => {
+  const shard = "org:patch", name = owner(shard);
+  const request = stage(shard);
+  const activate = { ...request, phase: "activate", copy } as const;
+  const route = { shard, generation: 1, version: 1, owner: 1, epoch: 1, lo: 0, hi: 65536, token: 0 };
+  const id = await turn(name, (db, own) => {
+    initialOwnerTurn(db, own, schema, request, () => copy);
+    initialOwnerTurn(db, own, schema, activate, noDraw);
+    const e = rootRangeEngine({ driver: db, schema }, shard, "open");
+    return e.runMutation(mutationGeneric({ handler: ctx => ctx.db.insert("notes", { org: "patch", n: 0 }) }), {}).value as GenericId<"notes">;
+  });
+  const ask = { ...route, token: groupToken(id) };
+  const who = { identity: "ann", clientId: "device", mid: "9", token: ask.token };
+  const again = { local: noDraw, apply: noDraw };
+  const reply = await turn(name, (db, own) => directRangeMutation(db, own, ask, who, "fresh", {
+    local: () => true,
+    apply() {
+      const e = rootRangeEngine({ driver: db, schema }, shard, "open");
+      const { value } = e.runMutation(mutationGeneric({ handler: ctx => {
+        const n = Number(ctx.db.get(id)!.n) + 1;
+        ctx.db.patch(id, { n });
+        return n;
+      } }), {});
+      return JSON.stringify({ value, version: 2 });
+    },
+  }));
+  expect(reply).toEqual({ ok: true, value: '{"value":1,"version":2}' });
+  await turn(name, (db, own) => {
+    const writes = db.rowsWritten;
+    initialOwnerTurn(db, own, schema, activate, noDraw);
+    expect(directRangeMutation(db, own, ask, who, "fresh", again)).toEqual(reply);
+    expect(directRangeMutation(db, own, { ...ask, epoch: 2 }, who, "fresh", again, noDraw))
+      .toEqual({ ok: false, code: "WrongRange" });
+    expect(db.rowsWritten).toBe(writes);
+    const engine = rootRangeEngine({ driver: db, schema }, shard, "open");
+    expect(engine.runQuery(queryGeneric({ handler: ctx => ctx.db.get(id)!.n })).value).toBe(1);
+    const tables = db.exec("SELECT name FROM sqlite_master WHERE name GLOB '_ember_range_results_*'").rows;
+    expect(tables).toHaveLength(2);
+    db.transaction(() => {
+      for (const { name } of tables) db.exec('DROP TABLE "' + name + '"');
+    });
+    const after = db.rowsWritten;
+    expect(() => initialOwnerTurn(db, own, schema, request, noDraw)).toThrow("Invalid outcome generations");
+    expect(() => directRangeMutation(db, own, ask, who, "fresh", again)).toThrow("Invalid outcome generations");
+    expect(db.rowsWritten).toBe(after);
   });
 });

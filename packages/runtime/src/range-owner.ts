@@ -2,6 +2,7 @@
 // requests only from the admitted directory. No public RPC or implicit creation.
 import { advanceOwner, creationJournal, EmberError, prepareRootStorage, pristineRangeStorage,
   type CreationAck, type CreationJournal, type CreateEngineOptions, type InitialOwner, type RangeBinding } from "@freecorps/ember-server";
+import { inspectRangeOutcomes, stageRangeOutcomes } from "./range-outcomes.ts";
 import { rangeMetaDdl } from "./range-journal.ts";
 import { rangeOwnerName } from "./ranges.ts";
 import type { DoSqlDriver } from "./sql-driver.ts";
@@ -35,10 +36,13 @@ export function initialOwnerTurn(db: DoSqlDriver, name: string | undefined, sche
     if (!next) throw new Error("Conflicting initial owner request");
     prepareRootStorage(db, schema, shard, before ? "open" : "create");
     if (!before) {
+      stageRangeOutcomes(db, Date.now());
       db.exec(rangeMetaDdl);
       db.exec("INSERT INTO _ember_rt_meta VALUES ('range:binding', ?)", JSON.stringify(binding(next)));
-    } else if (before !== next) {
-      db.exec("UPDATE _ember_rt_meta SET v = ? WHERE k = 'range:binding'", JSON.stringify(binding(next)));
+    } else {
+      inspectRangeOutcomes(db, Date.now());
+      if (before !== next)
+        db.exec("UPDATE _ember_rt_meta SET v = ? WHERE k = 'range:binding'", JSON.stringify(binding(next)));
     }
     return { ok: true, plan, shard, schema: j.schema, id, kind: j.phase === "stage" ? "staged" : "activated", copy: next.copy };
   });

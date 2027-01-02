@@ -15,6 +15,21 @@ const client = "client/src/client.ts";
 const shard = "runtime/src/shard.ts";
 
 export const FAULTS: Record<string, Fault> = {
+  "range-early-expiry": {
+    symptom: /routing: premature range expiry/,
+    what: "ignore a live result in the preceding week",
+    planted: [{ file: "server/src/range-retry.ts", was: "read: pair.filter(n => live.includes(n))", is: "read: pair.filter(n => n === current)" }],
+  },
+  "range-stale-outcome": {
+    symptom: /routing: stale range outcome/,
+    what: "read an expired result before physical rotation",
+    planted: [{ file: "server/src/range-retry.ts", was: "read: pair.filter(n => live.includes(n))", is: "read: pair" }],
+  },
+  "range-incomplete-pair": {
+    symptom: /routing: incomplete range outcome pair/,
+    what: "omit the empty predecessor when replacing both generations after idle",
+    planted: [{ file: "server/src/range-retry.ts", was: "create: live.filter(n => !pair.includes(n))", is: "create: live.filter(n => n === current && !pair.includes(n))" }],
+  },
   "range-change-answer": {
     symptom: /routing: wrong first range answer/,
     what: "return different bytes on the first delivery than on replay",
@@ -28,7 +43,7 @@ export const FAULTS: Record<string, Fault> = {
   "range-ignore-outcome": {
     symptom: /routing: duplicate range effect/,
     what: "run the same mutation after losing its committed reply",
-    planted: [{ file: "runtime/src/ranges.ts", was: "turn.load(key.key)", is: "null" }],
+    planted: [{ file: "runtime/src/range-outcomes.ts", was: "return found;", is: "return null;" }],
   },
   "range-forward-first": {
     symptom: /routing: consulted placement before replay/,

@@ -119,6 +119,9 @@ time (a text that must be there exactly once, so a fault that no longer fits fai
 | `ordinary-report` | Let a newer ordinary report update a split name (seed 0) |
 | `ordinary-batch` | Inspect only the first name in an import (seed 0) |
 | `ordinary-marker` | Omit the ordinary identity markers (seed 0) |
+| `range-early-expiry` | Ignore the live previous week's result (seed 0) |
+| `range-stale-outcome` | Replay an expired result before removing its table (seed 0) |
+| `range-incomplete-pair` | Leave only one table after an idle gap (seed 0) |
 | `range-change-answer` | Change the first answer after recording it (seed 0) |
 | `range-drop-outcome` | Commit an effect without its retry result (seed 0) |
 | `range-ignore-outcome` | Execute again after losing the first reply (seed 0) |
@@ -301,8 +304,13 @@ on a static owner's simulated disk. Check an unavailable lookup and a frozen ans
 for a restored call. For a different mid, refuse a new nonlocal effect, discard an
 unflushed turn, commit and lose its reply. Repeat with local and nonlocal placement.
 Check the exact key, token, answer and single durable effect from outside the bundle.
-No replay may ask for current placement or dirty the disk. The host supplies the
-outcome tables and prior history. This does not test retention or movement.
+No replay may ask for current placement or dirty the disk. The host supplies prior
+history and the clock. The runtime stages and rotates its own result tables.
+Write in the last millisecond of a week and require a hit through the next week's
+last millisecond, then a new effect at expiry. Lose an unflushed rotation, retry,
+flush and lose the reply, both at the next boundary and after a seeded idle gap.
+Check the exact pair of tables, ordered effects and replay after each recovery.
+These calls do not move data between owners.
 
 Every sixteenth seed also runs a mutation on a separate range engine and simulated disk
 (`range-sql.ts`). Seeds 0, 16 and 32 try `ctx.db.sql`, `ctx.sql.exec` and `ctx.sql.transaction`

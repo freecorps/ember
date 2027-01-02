@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { rangeRetry, rangeRetryKey } from "../src/range-retry.ts";
+import { rangeOutcomeGeneration, rangeOutcomePlan, rangeRetry, rangeRetryKey } from "../src/range-retry.ts";
 
 const route = { shard: "org:x", generation: 3, token: 22 };
 const request = { identity: "a\nb", clientId: "c", mid: "42" };
@@ -44,4 +44,15 @@ it("replays either result before placement and refuses uncertainty, disagreement
 it("rejects malformed placement before constructing the key", () => {
   for (const patch of [{ shard: "" }, { generation: 0 }, { token: -1 }, { token: 65536 }, { token: NaN }])
     expect(() => rangeRetryKey({ ...route, ...patch }, request)).toThrow("Invalid range mutation identity");
+});
+
+it("selects only live generations and plans at most two replacements after an idle gap", () => {
+  expect(rangeOutcomeGeneration(0, 10)).toBe(1);
+  expect(rangeOutcomePlan([0, 1], 9, 10)).toEqual({ current: 1, read: [0, 1], drop: [], create: [] });
+  expect(rangeOutcomePlan([0, 1], 10, 10)).toEqual({ current: 2, read: [1], drop: [0], create: [2] });
+  expect(rangeOutcomePlan([0, 1], 9999, 10)).toEqual({ current: 1000, read: [], drop: [0, 1], create: [999, 1000] });
+  expect(() => rangeOutcomePlan([2, 3], 19, 10)).toThrow("Invalid outcome generations");
+  for (const period of [0, -1, NaN, 2.5, Infinity])
+    expect(() => rangeOutcomeGeneration(0, period)).toThrow("Invalid outcome clock");
+  expect(() => rangeOutcomeGeneration(Number.MAX_SAFE_INTEGER, 1)).toThrow("Invalid outcome clock");
 });
