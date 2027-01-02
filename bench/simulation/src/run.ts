@@ -6,6 +6,7 @@ import { availableParallelism } from "node:os";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { buildCode } from "./build.ts";
+import { faultSearch } from "./fault-search.ts";
 import { FAULTS } from "./faults.ts";
 import { programsOf, simulate, unhandled, type Programs } from "./scenario.ts";
 
@@ -36,10 +37,12 @@ const programs = async (fault?: string): Promise<Programs> => {
 };
 
 async function child(): Promise<void> {
-  const built = new Map<string, Promise<Programs>>();
+  // Keep only the current bundle when a worker switches faults.
+  let built: { key: string; programs: Programs } | undefined;
   async function run({ from, to, fault }: Task) {
     const key = fault ?? "";
-    const p = await (built.get(key) ?? built.set(key, programs(fault)).get(key)!);
+    if (built?.key !== key) built = { key, programs: await programs(fault) };
+    const p = built.programs;
     const done: Done = { seeds: 0, events: 0, ops: 0, counts: {}, bad: [] };
     for (let seed = from; seed < to; seed++) {
       process.send!(seed);
@@ -66,14 +69,14 @@ async function child(): Promise<void> {
 }
 
 /** Gives `next()` to the children until it has none, and `took` what each gave. A child that dies fails the run. */
-async function spread(jobs: number, next: () => Task | null, took: (t: Task, d: Done) => void): Promise<void> {
+async function spread<T extends Task>(jobs: number, next: () => T | null, took: (t: T, d: Done) => void): Promise<void> {
   await Promise.all(
     Array.from(
       { length: jobs },
       () =>
         new Promise<void>((resolve, reject) => {
           const p = fork(fileURLToPath(import.meta.url), ["--child"], { stdio: ["ignore", "inherit", "inherit", "ipc"] });
-          let task: Task | null = null;
+          let task: T | null = null;
           let at = -1;
           let ready = false;
           let watch: NodeJS.Timeout | undefined;
@@ -99,7 +102,7 @@ async function spread(jobs: number, next: () => Task | null, took: (t: Task, d: 
             clearTimeout(watch);
             if (ready && code === 0 && !task) return resolve();
             const where = at < 0 ? "before starting a seed" : `at seed ${at}`;
-            reject(new Error(`simulation worker died (${signal ?? code}) ${where}`));
+            reject(new Error(`simulation worker died (${signal ?? code}) ${where}${task?.fault ? " for " + task.fault : ""}`));
           });
         }),
     ),
@@ -135,18 +138,9 @@ async function main(): Promise<void> {
   }
 
   if (o.faults) {
-    const names = o.faults.split(",");
-    for (const fault of names) {
-      let at = from;
-      let first: { seed: number; violation: string } | null = null;
-      await spread(
-        jobs,
-        () => (first || at >= from + seeds ? null : { from: at, to: Math.min((at += CHUNK), from + seeds), fault }),
-        (_t, d) => {
-          for (const b of d.bad) if (!first || b.seed < first.seed) first = b;
-        },
-      );
-      const f = first as { seed: number; violation: string } | null;
+    const search = faultSearch(o.faults.split(","), from, seeds, CHUNK);
+    await spread(jobs, search.next, search.took);
+    for (const { fault, first: f } of search.searches) {
       console.log(f ? `${fault}: found at seed ${f.seed}\n    ${f.violation.split("\n").slice(0, 4).join("\n    ").slice(0, 700)}` : `${fault}: NOT FOUND in ${seeds} seeds`);
       if (!f) process.exitCode = 1;
       else {
