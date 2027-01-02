@@ -107,6 +107,21 @@ export const FAULTS: Record<string, Fault> = {
     what: "forget an effect-free socket failure still stored in the ring",
     planted: [{ file: "runtime/src/range-history.ts", was: "if (entry[0] === identity", is: "if (entry.length === 4 && entry[0] === identity" }],
   },
+  "range-mutation-copy": {
+    symptom: /routing: replayed replacement copy/,
+    what: "consult retained outcomes without checking the local publication",
+    planted: [{ file: "runtime/src/range-mutation.ts", was: "checkPublishedOwner(db, binding.pin);", is: "" }],
+  },
+  "range-mutation-claims": {
+    symptom: /routing: accepted different mutation claims/,
+    what: "compare only the stable subject when receiving a mutation",
+    planted: [{ file: "runtime/src/range-mutation.ts", was: "request.actor !== rangeIdentityId(identity)", is: "false" }],
+  },
+  "range-mutation-publication": {
+    symptom: /routing: accepted different mutation publication/,
+    what: "return retained results to a caller pinned to a different creation",
+    planted: [{ file: "runtime/src/range-mutation.ts", was: "request.publication !== binding.stamp || ", is: "" }],
+  },
   "range-directory-copy": {
     symptom: /routing: directory accepted different copy/,
     what: "read the first map with another publication's copy",

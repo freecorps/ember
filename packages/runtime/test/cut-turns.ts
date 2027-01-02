@@ -9,7 +9,8 @@ import type { DirBucket } from "../src/directory.ts";
 import { enableCatalog, prepareCatalog } from "../src/range-enrollment.ts";
 import { sealRangeTurn } from "../src/range-history.ts";
 import { initialOwnerTurn } from "../src/range-owner.ts";
-import { rangeDirectoryName, rangeMutationTurn, rangeOwnerName } from "../src/ranges.ts";
+import { rangeRootMutation } from "../src/range-mutation.ts";
+import { RangeRouter, rangeDirectoryName, rangeMutationTurn, rangeOwnerName } from "../src/ranges.ts";
 import { stageRangeOutcomes as stageResults } from "../src/range-outcomes.ts";
 import { direct, effect, fixture as retentionFixture, route as retentionRoute } from "./range-retention.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
@@ -466,16 +467,43 @@ export async function ordinaryCatalogTurn(bucket: DirBucket, deployment: Paramet
     .toMatchObject({ ok: true, inserted: new Set(shards).size });
 }
 
-// First staging binds the copy to the new schema. Activation changes only that binding.
-export function createOwnerTurns(_i: unknown, state: DurableObjectState) {
-  const db = new DoSqlDriver(state.storage);
-  const shard = "org:a", name = rangeOwnerName({ shard, generation: 1, owner: 1 });
+function initialFixture() {
+  const shard = "org:a";
   const schema = defineSchema({ shards: { org: defineShard({ key: v.string() }) },
     tables: { notes: defineTable({ org: v.string() }).shard("org", "org") } });
   const key = { plan: "single-v1", shard, schema: schema.manifest.version, id: "00000000-0000-4000-8000-000000000001" } as const;
-  const copy = "00000000-0000-4000-8000-000000000002";
+  return { shard, schema, key, copy: "00000000-0000-4000-8000-000000000002" };
+}
+
+// First staging binds the copy to the new schema. Activation changes only that binding.
+export function createOwnerTurns(_i: unknown, state: DurableObjectState) {
+  const db = new DoSqlDriver(state.storage);
+  const { shard, schema, key, copy } = initialFixture();
+  const name = rangeOwnerName({ shard, generation: 1, owner: 1 });
   initialOwnerTurn(db, name, schema, { ...key, phase: "stage", copy: null }, () => copy);
   initialOwnerTurn(db, name, schema, { ...key, phase: "activate", copy });
+}
+
+// A real engine insert and its retained answer share one write turn.
+// Hold the owner's clock fixed so the table name cannot roll during the sweep.
+export function publishedTurn(setup: boolean) {
+  const { shard, schema, key, copy } = initialFixture();
+  const fn = "notes:add", publication = { ...key, phase: "published", copy } as const;
+  const add = mutationGeneric({ args: {}, handler: ctx => ctx.db.insert("notes", { org: "a" }) });
+  const writer = rangeRootMutation({ schema, functions: { [fn]: add } }, fn, publication);
+  return async (i: unknown, state: DurableObjectState) => {
+    const now = Date.now;
+    Date.now = () => week;
+    try {
+      if (setup) return createOwnerTurns(i, state);
+      const router = new RangeRouter(async () => ({ shard, generation: 1, version: 1,
+        entries: [{ lo: 0, hi: 65536, epoch: 1, owner: 1 }] }), Date.now);
+      const op = { shard, fn, args: "{}", seed: 17, time: 1800000000000, generation: 1, clientId: "tab", mid: "1" };
+      const answer = await writer.dispatch(router, op, null, async (name, route, request) =>
+        writer.receive(new DoSqlDriver(state.storage), name, route, request, null));
+      expect(answer.ok && typeof answer.value === "string").toBe(true);
+    } finally { Date.now = now; }
+  };
 }
 
 // Local #225 prototype. Initial creation and an idle rollover each have

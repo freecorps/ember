@@ -16,6 +16,7 @@ type Send = (name: string, route: RangeRoute, request: RangeInvocation, history:
 type Lookup = (pin: FrozenRange, token: number, request: RangeInvocation) => Promise<FrozenReply | null>;
 const refuse = Object.freeze({ ok: true, value: null } as const);
 type Turn = {
+  admit?(args: unknown): void;
   local(point: { table: string; id: string } | null): boolean;
   apply(args: unknown, request: RangeInvocation): string;
 };
@@ -71,6 +72,7 @@ export function rangeDispatch(activation: "fresh" | FrozenRange, ...definition: 
       const prior = verifyRangeHistory(source, { ...route, token }, request, history, mode);
       if (!prior) return refuse;
       return directRangeMutation(db, name, route, { ...request, token }, prior, {
+        admit: () => turn.admit?.(args),
         local: () => turn.local(point),
         apply: () => turn.apply(args, request),
       }, clock);

@@ -149,6 +149,36 @@ starts with lost creation replies and ends by replacing the copy under a warm ro
 The fixture supplies trusted publication delivery. Distribution, cache invalidation on
 deployment changes, grouped schemas and public transport remain open.
 
+### Mutations on the published first owner
+
+The [internal mutation adapter](../../packages/runtime/src/range-mutation.ts) binds
+one registered public mutation to the same fresh publication as the query.
+Both ends check the scope and fixed route. The first declared id must be a native
+root. An id-less call starts at its stable mutation home. Each generated id on
+this full-width owner needs one draw from the shared 32,768 draw allowance.
+
+The logical caller authorizes each delivery and supplies a verified identity
+on each peer. Compare the full identity for that delivery. Use the existing
+issuer and subject key for retention across token refreshes. This internal
+adapter refuses an empty issuer, a signed-in key equal to `anon` and a separator in either
+field because the existing key would be ambiguous. Supporting those identities
+remains open before public activation. Never change the key of an old retry.
+
+Before even reading a retained outcome, verify the durable serving copy
+and apply the registered shard rule with current claims and argument defaults.
+A hit returns the stored bytes without opening the engine. On a miss run
+the mutation synchronously with the request time and seed, point restrictions,
+the configured triggers, id age limit and bounded answer encoding. The owner clock governs retention. The effect and
+answer share the existing guarded transaction. A throw or an encoding failure
+rolls back both. This only retains successful results of immutable calls.
+The [workerd test](../../packages/runtime/test/range-provision.test.ts) shares
+a map between queries and mutations. The [cut sweep](../../packages/runtime/test/turn-guard-objects.test.ts)
+stops a generated insert at every write and repeats with the guard disabled.
+
+This is a test transport. It does not handle sockets, application-level error
+replay, upgrades, operator access, grouped placement, encrypted arguments,
+public admission or delivery of the publication.
+
 ### When the catalog can admit a first creation
 
 The [catalog model](../../packages/runtime/test/range-catalog.test.ts) refines step 2 above.

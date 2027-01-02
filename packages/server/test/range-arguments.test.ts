@@ -100,6 +100,12 @@ test("a direct query requires the first declared point to be a native root of th
     child: v.optional(v.id("lines")), root: v.optional(v.id("orders")), n: v.number(),
   }, handler: () => null }).args;
   const locate = rangeRootArguments(placed, "t:get", shape);
+  const mutate = rangeArguments(placed, "t:write", shape, "native-roots");
+  expect(mutate({ n: 1 }, request)).toMatchObject({ ok: true, point: null });
+  expect(mutate({ n: 1, root: order }, request)).toEqual(root);
+  for (const bad of [{ child: line, root: order }, { root: makeConvexId(7, seededRandom(33)) }])
+    expect(() => mutate({ n: 1, ...bad }, request)).toThrow("Expected a native root point");
+  expect(() => mutate({ n: 1, root: order }, { ...request, shard: "team:a" })).toThrow("Expected a native root point");
   for (const shard of ["org:a", "team:a"]) for (const child of [undefined, line])
     for (const id of [undefined, order, makeConvexId(7, seededRandom(33))]) for (const n of [0, "bad"]) {
       const args = { n, ...(id && { root: id }), ...(child && { child }) };

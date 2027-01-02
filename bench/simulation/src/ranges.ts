@@ -17,6 +17,13 @@ type Send = (name: string, route: RangeRoute, input: string) => Promise<Reply>;
 
 type Query = Pick<Invocation, "shard" | "generation" | "fn" | "time" | "args">;
 type QueryRequest = Query & { identity: string };
+type Actor = { subject: string; claims: { rev: number } };
+type Published = { op: Invocation; actor: string; publication: string };
+interface RootWriter {
+  dispatch(router: InstanceType<RangeRuntime["RangeRouter"]>, input: Omit<Invocation, "identity">, identity: Actor,
+    send: (name: string, route: RangeRoute, request: Published) => Promise<Reply<string | null>>): Promise<Reply<string | null>>;
+  receive(db: SqlDriver, name: string, route: RangeRoute, request: Published, verified: Actor): Reply<string | null>;
+}
 interface RootQuery {
   dispatch(router: InstanceType<RangeRuntime["RangeRouter"]>, input: Query, identity: { subject: string },
     send: (name: string, route: RangeRoute, request: QueryRequest) => Promise<Reply>): Promise<Reply>;
@@ -25,6 +32,7 @@ interface RootQuery {
 
 // Only the bundle sees Worker types (entry-runtime.ts).
 export interface RangeRuntime extends JournalRuntime {
+  writer(pin: CreationJournal): RootWriter;
   reader(pin: CreationJournal): RootQuery;
   queryWorker: RootQuery;
   queryOwner: RootQuery;

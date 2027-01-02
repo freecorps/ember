@@ -635,6 +635,10 @@ async function checkProvision(world: World, rt: RangeRuntime, shard: string, uui
       if ((e as Error).message !== "Mismatched range query") throw e;
     }
     if (owner.dirty || dir.dirty) throw new Error("publication mismatch wrote data");
+    const retry = await checkPublishedMutation(world, rt, router, owner, home, result.publication, again.publication, id);
+    const after = await query();
+    if (!after.ok || after.value !== JSON.stringify({ n: 2, time: world.now, subject }) || owner.dirty || dir.dirty)
+      throw new Error("wrong published root after replay");
     const local = JSON.parse(String(owner.exec("SELECT v FROM _ember_rt_meta WHERE k = 'range:binding'").one().v));
     owner.exec("UPDATE _ember_rt_meta SET v = ? WHERE k = 'range:binding'", JSON.stringify({ ...local, copy: other.copy }));
     owner.flush();
@@ -644,10 +648,74 @@ async function checkProvision(world: World, rt: RangeRuntime, shard: string, uui
     } catch (e) {
       if ((e as Error).message !== "Wrong published range owner") throw e;
     }
-    if (owner.dirty || dir.dirty || loads !== 1 || sends !== 4) throw new Error("wrong first query trace");
+    try {
+      await retry();
+      throw new Error("replayed replacement copy");
+    } catch (e) {
+      if ((e as Error).message !== "Wrong published range owner") throw e;
+    }
+    if (owner.dirty || dir.dirty || loads !== 1 || sends !== 5) throw new Error("wrong first query trace");
+    world.count("range published mutation");
     world.count("range published query");
   } finally {
     for (const disk of [dir, catalog, old, owner]) disk.close();
   }
   function unexpected(): never { throw new Error("unexpected provision retry"); }
+}
+
+// The caller loses a committed response, then a later edit changes the row.
+// Read the disk independently and require the first bytes after a token refresh.
+async function checkPublishedMutation(world: World, rt: RangeRuntime, router: InstanceType<RangeRuntime["RangeRouter"]>,
+  owner: Disk, home: string, from: CreationJournal, to: CreationJournal, id: string) {
+  const worker = rt.writer(from), receiver = rt.writer(to);
+  const subject = "writer:" + world.seed;
+  const actor = (rev: number) => ({ subject, claims: { rev } });
+  const op = { shard: from.shard, generation: 1, fn: "roots:bump", time: world.now, args: JSON.stringify({ id }),
+    clientId: "tab", mid: "1", seed: world.seed };
+  let sends = 0;
+  const invoke = (input: typeof op, rev: number, verified = rev, sender = worker) =>
+    sender.dispatch(router, input, actor(rev), async (target, route, request) => {
+      if (target !== home || request.op.identity !== subject) throw new Error("wrong first mutation target");
+      sends++;
+      return receiver.receive(new rt.DoSqlDriver({ sql: owner, transactionSync: owner.transactionSync.bind(owner) }),
+        target, route, request, actor(verified));
+    });
+  const count = () => owner.exec("SELECT n FROM roots WHERE _id = ?", id).one().n;
+  const answer = (n: number) => JSON.stringify({ n, subject });
+  const first = await invoke(op, 1);
+  if (!first.ok || first.value !== answer(1) || !owner.dirty) throw new Error("wrong published insert");
+  owner.flush();
+  owner.lose();
+  if (count() !== 1) throw new Error("lost published insert");
+  const next = { ...op, mid: "2" };
+  try {
+    await invoke({ ...op, mid: "3", args: JSON.stringify({ id, fail: true }) }, 1);
+    throw new Error("published abort returned");
+  } catch (e) {
+    if ((e as Error).message !== "abort published patch") throw e;
+  }
+  if (count() !== 1) throw new Error("published abort kept patch");
+  const second = await invoke(next, 1);
+  if (!second.ok || second.value !== answer(2)) throw new Error("wrong published patch");
+  owner.flush();
+  owner.lose();
+  const retry = () => invoke(op, 2);
+  const replay = await retry();
+  if (!replay.ok || replay.value !== answer(1) || count() !== 2 || owner.dirty)
+    throw new Error("wrong published replay");
+  try {
+    await invoke(op, 2, 1);
+    throw new Error("accepted different mutation claims");
+  } catch (e) {
+    if ((e as Error).message !== "Mismatched published mutation") throw e;
+  }
+  const other = rt.writer({ ...from, id: "00000000-0000-4000-8000-000000000099" });
+  try {
+    await invoke(op, 2, 2, other);
+    throw new Error("accepted different mutation publication");
+  } catch (e) {
+    if ((e as Error).message !== "Mismatched published mutation") throw e;
+  }
+  if (owner.dirty || sends !== 6) throw new Error("wrong published mutation trace");
+  return retry;
 }

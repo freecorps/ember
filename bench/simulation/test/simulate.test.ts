@@ -117,6 +117,7 @@ test.each([[64, 0], [32, 1], [16, 2], [0, 3]])("seed %i loses creation step %i b
   expect(outcome.counts["range activated replay"]).toBe(1);
   expect(outcome.counts["range invalid replay"]).toBe(1);
   expect(outcome.counts["range published query"]).toBe(1);
+  expect(outcome.counts["range published mutation"]).toBe(1);
   expect(outcome.counts["range root query"]).toBe(1);
   expect(outcome.counts["range patch replay"]).toBe(1);
   expect(outcome.counts["range cold claim"]).toBe(1);
@@ -166,6 +167,7 @@ test.each([
   ["range-no-freeze", 0], ["range-foreign-source", 0], ["range-skip-ring", 0], ["range-skip-flagged", 0],
   ["range-route-invalid", 0], ["range-run-invalid", 0], ["range-rejection-home", 0],
   ["range-forward-foreign", 0], ["range-accept-foreign", 0],
+  ["range-mutation-copy", 0], ["range-mutation-claims", 0], ["range-mutation-publication", 0],
   ["range-directory-copy", 0], ["range-query-publication", 0], ["range-owner-copy", 0],
   ["range-query-late", 0], ["range-query-token", 0], ["range-query-identity", 0],
   ["range-late-copy", 0], ["range-trust-token", 0], ["range-other-generation", 0],

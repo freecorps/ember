@@ -1,8 +1,8 @@
 import { env, runInDurableObject } from "cloudflare:test";
 import { expect, it } from "vitest";
-import { bucketOf, defineSchema, defineShard, defineTable, DIR_PROTOCOL, makeIdMicros, mutationGeneric, queryGeneric, seededRandom, v,
+import { bucketOf, defineSchema, defineShard, defineTable, DIR_PROTOCOL, fromAuth, makeIdMicros, mutationGeneric, queryGeneric, seededRandom, v,
   type CatalogScope, type CreationJournal, type GenericId, type RangeRoute } from "@freecorps/ember-server";
-import { rootRangeEngine } from "../../server/src/range-storage.ts";
+import { rangeRootMutation, type PublishedMutation } from "../src/range-mutation.ts";
 import { DirBucket, DirRoot, refuse } from "../src/directory.ts";
 import { enableCatalog, prepareCatalog } from "../src/range-enrollment.ts";
 import { beginCreation, probeLegacyShard, readPublishedRange } from "../src/range-journal.ts";
@@ -13,7 +13,7 @@ import { RangeRouter, rangeDirectoryName, rangeOwnerName, readRangeMap } from ".
 import { DoSqlDriver } from "../src/sql-driver.ts";
 
 const schema = defineSchema({ shards: { org: defineShard({ key: v.string() }) }, tables: {
-  notes: defineTable({ org: v.string() }).shard("org", "org"),
+  notes: defineTable({ org: v.string(), n: v.int64() }).shard("org", "org"),
 } });
 const record = { layout: "buckets", n: 16, incarnation: "0123456789abcdef" } as const;
 const unused = (): never => { throw new Error("Unexpected call"); };
@@ -216,15 +216,10 @@ async function firstReads(publication: CreationJournal) {
   expect([runs, loads, sends]).toEqual([2, 1, 2]);
   // Reuse the route after a miss. Only the map may stay cached.
   const name = rangeOwnerName({ shard, owner: 1, generation: 1 });
-  await turn(name, s => {
-    const engine = rootRangeEngine({ driver: new DoSqlDriver(s.storage), schema, now: () => time }, shard, "open");
-    engine.runMutation(mutationGeneric({
-      handler: ctx => ctx.db.insert("notes", { org: "first" }, { id: id as GenericId<"notes"> }),
-    }), {});
-  });
+  const retry = await firstWrites(publication, router, id, time);
   const found = await worker.dispatch(router, input, null, send);
   if (!found.ok) throw new Error("Refused published read");
-  expect(JSON.parse(found.value)).toEqual({ _id: id, _creationTime: time, org: "first" });
+  expect(JSON.parse(found.value)).toEqual({ _id: id, _creationTime: time, org: "first", n: { $int64: "2" } });
   expect([runs, loads, sends]).toEqual([3, 1, 3]);
   await expect(worker.dispatch(router, { ...input, args: JSON.stringify({ id, scan: true }) }, null, send))
     .rejects.toThrow("Static range refused scan");
@@ -247,4 +242,71 @@ async function firstReads(publication: CreationJournal) {
   });
   await expect(worker.dispatch(router, input, null, send)).rejects.toThrow("Wrong published range owner");
   expect([runs, loads, sends]).toEqual([4, 1, 8]);
+  await expect(retry()).rejects.toThrow("Wrong published range owner");
+}
+
+async function firstWrites(publication: CreationJournal, router: RangeRouter, id: string, time: number) {
+  let runs = 0, sends = 0, triggers = 0;
+  const fn = "notes:increment";
+  const notes = (_ctx: unknown, change: { newDoc: { n: bigint } }) => {
+    triggers++;
+    if (change.newDoc.n === -1n) throw new Error("Rejected by trigger");
+  };
+  const config = { schema, triggers: { notes }, functions: { [fn]: mutationGeneric({
+    args: { id: v.id("notes"), invalid: v.optional(v.union(v.literal("trigger"), v.literal("answer"))) },
+    shard: { org: fromAuth("org") },
+    handler: (ctx, { id, invalid }) => {
+      runs++;
+      const row = ctx.db.get(id);
+      const n = invalid === "trigger" ? -1n : row ? (row.n as bigint) + 1n : 1n;
+      if (row) ctx.db.patch(id, { n });
+      else ctx.db.insert("notes", { org: "first", n }, { id: id as GenericId<"notes"> });
+      if (invalid === "answer") return new Date() as never;
+      return { n, at: ctx.now, subject: ctx.auth.getUserIdentity()?.subject };
+    },
+  }) } };
+  const worker = rangeRootMutation(config, fn, publication);
+  const receiver = rangeRootMutation(config, fn, { ...publication });
+  const op = { shard: publication.shard, generation: 1, fn, time, seed: 17, mid: "1", clientId: "tab", args: JSON.stringify({ id }) };
+  const actor = { subject: "user", claims: { org: "first", rev: 1 } };
+  const send = (name: string, route: RangeRoute, request: PublishedMutation, verified = actor, readOnly = false) =>
+    turn(name, s => {
+      sends++;
+      const db = new DoSqlDriver(s.storage);
+      try { return receiver.receive(db, s.id.name, route, request, verified); }
+      finally { if (readOnly) expect([db.rowsWritten, db.guardRows.rowsWritten]).toEqual([0, 0]); }
+    });
+  const answer = (n: number) => ({ ok: true, value: JSON.stringify({ n: { $int64: String(n) }, at: time, subject: "user" }) });
+  for (const ambiguous of [{ subject: "anon" }, { subject: "user", issuer: "" }, { subject: "a|b" }, { issuer: "a|b", subject: "c" }])
+    await expect(worker.dispatch(router, op, ambiguous, unused)).rejects.toThrow("Ambiguous range mutation identity");
+  const mutable = { ...op };
+  const first = worker.dispatch(router, mutable, actor, async (name, route, request) => {
+    expect(await send(name, route, request)).toEqual(answer(1));
+    throw new Error("Lost committed mutation");
+  });
+  mutable.mid = "2";
+  await expect(first).rejects.toThrow("Lost committed mutation");
+  for (let i = 0; i < 2; i++)
+    await expect(worker.dispatch(router, { ...op, mid: "4", args: JSON.stringify({ id, invalid: "trigger" }) }, actor, send))
+      .rejects.toThrow("Rejected by trigger");
+  await expect(worker.dispatch(router, { ...op, mid: "3", args: JSON.stringify({ id, invalid: "answer" }) }, actor, send))
+    .rejects.toThrow("cannot be encoded");
+  expect(await worker.dispatch(router, mutable, actor, send)).toEqual(answer(2));
+  const fresh = { ...actor, claims: { ...actor.claims, rev: 2 } };
+  const retry = () => worker.dispatch(router, op, fresh, (n, r, q) => send(n, r, q, fresh, true));
+  expect(await retry()).toEqual(answer(1));
+  expect([runs, sends]).toEqual([5, 6]);
+  await expect(worker.dispatch(router, op, fresh, (n, r, q) => send(n, r, q, actor, true)))
+    .rejects.toThrow("Mismatched published mutation");
+  const wrong = { ...actor, claims: { org: "elsewhere", rev: 2 } };
+  await expect(worker.dispatch(router, op, wrong, (n, r, q) => send(n, r, q, wrong, true)))
+    .rejects.toThrow("runs in the shard");
+  await expect(worker.dispatch(router, op, actor, (n, r, q) => send(n, r, { ...q, publication: "" }, actor, true)))
+    .rejects.toThrow("Mismatched published mutation");
+  await expect(worker.dispatch(router, op, actor, (n, r, q) => send(n, r, { ...q, op: { ...q.op, identity: "other" } }, actor, true)))
+    .rejects.toThrow("Mismatched published mutation");
+  await expect(worker.dispatch(router, { ...op, generation: 2 }, actor, unused)).rejects.toThrow("Wrong published range scope");
+  // The failed encoding ran a trigger before rollback. Neither replay nor refusal runs one.
+  expect([runs, triggers, sends]).toEqual([5, 5, 10]);
+  return retry;
 }

@@ -5,6 +5,8 @@ import type { Identity } from "./types.ts";
 import { GUARD_DDL } from "./turn-guard.ts";
 import { q, type SqlDriver } from "./driver.ts";
 import { createEngine, type CreateEngineOptions, type Engine } from "./engine.ts";
+import { answerText } from "./answer.ts";
+import { seededRandom } from "./ids.ts";
 import { PointAccess, pointInterval, type PointInterval } from "./range-access.ts";
 import { forwardSql, forwardTable, RangeGroups } from "./range-groups.ts";
 import { RANGE_ENGINE } from "./range-sql.ts";
@@ -31,7 +33,7 @@ export class RootLayout {
   private readonly triggers = new Map<string, string>();
   private readonly indexes = new Map<string, string>();
   private readonly tables = new Map<string, string>();
-  constructor(shard: string, { manifest, privateSql, indexKinds }: CreateEngineOptions["schema"], interval?: PointInterval | "initial-read") {
+  constructor(shard: string, { manifest, privateSql, indexKinds }: CreateEngineOptions["schema"], interval?: PointInterval | "initial-points") {
     const kind = shard.split(":")[0]!;
     const names = Object.keys(manifest.tables);
     if (!kind || !shard.startsWith(kind + ":") || !shard.slice(kind.length + 1) || kind === "global" || kind === "auth" ||
@@ -54,9 +56,9 @@ export class RootLayout {
     }
     if (interval) {
       if (this.groups) throw new Error("Static point intervals do not support child placement");
-      const bounds = pointInterval(interval === "initial-read" ? { lo: 0, hi: 65536, draws: 1 } : interval);
+      const bounds = pointInterval(interval === "initial-points" ? { lo: 0, hi: 65536, draws: 32768 } : interval);
       this.access = () => new PointAccess(bounds);
-      if (interval !== "initial-read") {
+      if (interval !== "initial-points") {
         this.marker = "range-points-v1:" + JSON.stringify([shard, bounds.lo, bounds.hi]);
         return;
       }
@@ -111,7 +113,7 @@ export function rootRangeEngine(options: CreateEngineOptions, shard: string, mod
   return openRoot(options, shard, mode, interval);
 }
 
-function openRoot(options: CreateEngineOptions, shard: string, mode: "create" | "open", interval?: PointInterval | "initial-read"): Engine {
+function openRoot(options: CreateEngineOptions, shard: string, mode: "create" | "open", interval?: PointInterval | "initial-points"): Engine {
   const layout = new RootLayout(shard, options.schema, interval);
   const { driver } = options;
   const base = { ...options, tableStorage: "classic" as const, shardName: () => shard, bornAs: shard,
@@ -157,6 +159,17 @@ export function queryRootStorage(options: Pick<CreateEngineOptions, "schema" | "
   name: string, args: unknown, identity: Identity | null, plan?: "single-v1") {
   if (plan && (lo !== 0 || hi !== 65536)) throw new Error("Initial range must cover all tokens");
   const engine = openRoot({ ...options, now: () => time, driver: readOnly(options.driver) },
-    shard, "open", plan === "single-v1" ? "initial-read" : { lo, hi, draws: 1 });
+    shard, "open", plan === "single-v1" ? "initial-points" : { lo, hi, draws: 1 });
   return engine.runQuery(name, args, { identity }).value;
+}
+
+/** @internal A fresh single-v1 owner. The outer guarded turn retains these exact
+ * bytes together with the effect. Encoding failures roll the mutation back. */
+export function mutateRootStorage(options: Pick<CreateEngineOptions, "schema" | "driver" | "functions" | "limits" | "triggers" | "maxIdAgeMs">,
+  request: { shard: string; time: number; seed: number; fn: string }, args: unknown, identity: Identity | null): string {
+  const engine = openRoot({ ...options, now: () => request.time, random: seededRandom(request.seed) },
+    request.shard, "open", "initial-points");
+  const result = engine.runMutation(request.fn, args, { identity }, { answer: answerText });
+  if (typeof result.value !== "string") throw new Error("Expected encoded range outcome");
+  return result.value;
 }
