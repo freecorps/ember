@@ -1,7 +1,8 @@
 // Private, signed-in first-owner or fixed interval transport. Each peer gets its own installed
 // publication set and admission hook. Never accept either from an RPC argument.
-import { checkShard, sha256Hex, type CreationJournal, type Identity, type RangeMap, type RangeRoute } from "@freecorps/ember-server";
+import { checkShard, claimShardOf, sha256Hex, type CreationJournal, type Identity, type RangeMap, type RangeRoute } from "@freecorps/ember-server";
 import { withDefaults } from "@freecorps/ember-values";
+import { shardFromArg } from "./shard-name.ts";
 import { FixedRanges } from "./range-fixed.ts";
 import { parse } from "./wire.ts";
 import { CREDENTIAL_CONTROL, type EmberEnv, type EmberAuthHook, type EmberAuthVerifyOptions } from "./config.ts";
@@ -17,6 +18,7 @@ import { guardAtBoot } from "./turn-guard.ts";
 import { DoSqlDriver } from "./sql-driver.ts";
 
 type Read = Omit<RangeQueryRequest, "identity" | "publication">;
+type WorkerQuery = Omit<Read, "shard"> & { shard?: string };
 type Write = Omit<RangeInvocation, "identity">;
 type Access = Readonly<{ kind: "query" | "mutation"; fn: string; args: string; shard: string }>;
 type Context = Pick<EmberAuthVerifyOptions, "client" | "waitUntil">;
@@ -76,10 +78,13 @@ function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: Ran
     return identity.exp !== undefined && (!Number.isFinite(identity.exp) || identity.exp * 1000 <= now());
   }
 
-  async function authorize<T>(credential: string, kind: Access["kind"], input: Read, context: Context,
-    run: (identity: Identity) => T) {
-    publications.get(input.shard, input.generation);
-    const { fn, args, shard } = input;
+  async function authorize<T>(side: "worker" | "owner", credential: string, kind: Access["kind"], input: WorkerQuery,
+    context: Context, run: (identity: Identity, shard: string) => T) {
+    const { fn, args, shard: named } = input;
+    // Only a new read can select a tenant. A retry must keep its original
+    // logical name even if the caller's current organization has changed.
+    if (named !== undefined) publications.get(named, input.generation);
+    else if (side !== "worker" || kind !== "query") throw new Error("Missing range call shard");
     const access = (kind === "query" ? queries : mutations).get(fn)?.access;
     if (!access || typeof credential !== "string" || !credential || CREDENTIAL_CONTROL.test(credential) || typeof args !== "string")
       throw new Error("Unsupported range call");
@@ -95,12 +100,23 @@ function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: Ran
       throw new Error("Range call denied");
     // Check the registered binding before any map lookup. Only an argument
     // binding needs the decoded wire value here. The owner repeats the check.
-    const fields = access.shard?.fromArg === undefined ? undefined : withDefaults(access.args, parse(args));
+    const supplied = access.shard?.fromArg === undefined ? undefined : parse(args);
+    let shard = named;
+    if (shard === undefined) {
+      let routed: string | null | undefined;
+      if (access.shard?.fromArg === undefined) routed = claimShardOf(access.shard, identity);
+      else if (supplied && typeof supplied === "object" && !Array.isArray(supplied))
+        routed = shardFromArg(access.shard, supplied as Record<string, unknown>);
+      if (!routed) throw new Error("Missing range query shard");
+      publications.get(routed, input.generation);
+      shard = routed;
+    }
+    const fields = access.shard?.fromArg === undefined ? undefined : withDefaults(access.args, supplied);
     const bound = checkShard(fn, access.shard, shard, fields, { identity });
     if (bound?.identity?.operator) throw new Error("Range call denied");
     const admitted = await auth.admit(structuredClone(identity), Object.freeze({ kind, fn, args, shard }));
     if (admitted !== true || expired(identity)) throw new Error("Range call denied");
-    return run(identity);
+    return run(identity, shard);
   }
 
   // A new deployment or publication gets a new cache. Credentials and
@@ -117,10 +133,10 @@ function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: Ran
         query: { ...reads.snapshot(), ownerCalls: queryOwners },
         mutation: { ...writes.snapshot(), ownerCalls: mutationOwners },
       }),
-      async query(input: Read, credential: string, context: Context = {}) {
+      async query(input: WorkerQuery, credential: string, context: Context = {}) {
         const call = { ...input };
-        return authorize(credential, "query", call, context, who =>
-          queries.get(call.fn)!.dispatch(reads, call, who, async (name, route, request) => {
+        return authorize("worker", credential, "query", call, context, (who, shard) =>
+          queries.get(call.fn)!.dispatch(reads, Object.assign(call, { shard }), who, async (name, route, request) => {
             const owner = peer(name, route);
             queryOwners++;
             const reply = await owner.publishedCall({ codeVersion, credential, route, kind: "query", request });
@@ -131,7 +147,7 @@ function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: Ran
       },
       async mutation(input: Write, credential: string, context: Context = {}) {
         const call = { ...input };
-        return authorize(credential, "mutation", call, context, who =>
+        return authorize("worker", credential, "mutation", call, context, who =>
           mutations.get(call.fn)!.dispatch(writes, call, who, (name, route, request) => {
             const owner = peer(name, route);
             mutationOwners++;
@@ -155,10 +171,10 @@ function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: Ran
         const call = structuredClone(delivery);
         if (call.codeVersion !== codeVersion) throw new Error("Wrong range owner deployment");
         if (call.kind === "query")
-          return authorize(call.credential, call.kind, call.request, context, who =>
+          return authorize("owner", call.credential, call.kind, call.request, context, who =>
             queries.get(call.request.fn)!.receive(db, name, call.route, call.request, who));
         if (call.kind !== "mutation") throw new Error("Unsupported range call");
-        return authorize(call.credential, call.kind, call.request.op, context, who =>
+        return authorize("owner", call.credential, call.kind, call.request.op, context, who =>
           mutations.get(call.request.op.fn)!.receive(db, name, call.route, call.request, who));
       },
     };

@@ -398,6 +398,9 @@ function installed(ran: () => void = unused, reverse = false) {
       handler: ({ db }, { id }) => { db.delete(id); return null; } }),
     "notes:read": queryGeneric({ shard: spec, args: { id: v.id("notes") },
       handler: (ctx, { id }) => ctx.db.get(id)?.n ?? null }),
+    "notes:byTenant": queryGeneric({ shard: { org: "tenant" },
+      args: { id: v.id("notes"), tenant: v.string() },
+      handler: (ctx, { id }) => ctx.db.get(id)?.n ?? null }),
     "notes:plain": mutationGeneric({ shard: { org: "tenant" }, args: { id: v.id("notes"), tenant: v.string() }, handler: () => 4n }),
     "notes:write": mutationGeneric({ sensitive: true, shard: spec, args: { id: v.id("notes") }, handler: (ctx, { id }) => {
       const row = ctx.db.get(id);
@@ -416,11 +419,11 @@ async function rpcCalls(pin: CreationJournal) {
   const { shard } = pin;
   const version = codeVersionOf(env);
   const directory = rangeDirectoryName(shard), home = rangeOwnerName({ shard, generation: 1, owner: 1 });
-  const allowed = { queries: ["notes:read", "replies:read"],
+  const allowed = { queries: ["notes:read", "replies:read", "notes:byTenant"],
     mutations: ["notes:write", "notes:plain", "replies:add", "replies:attach", "replies:delete"] };
   let app = installed();
   const checks: string[] = [];
-  const verified: unknown[] = [];
+  const verified: [string, ...unknown[]][] = [];
   const current = "org:reader:first", renewed = "org:reader:first:refresh";
   let refuse = "";
   const deploy = (local: CreationJournal, side: string, code = version) => rangeRpc(app, local, code, allowed, {
@@ -603,6 +606,42 @@ async function rpcCalls(pin: CreationJournal) {
   await install(home);
   expect(await attach(false)).toEqual(value(next));
   expect(await worker.query({ ...read, args: JSON.stringify({ id: next }) }, current)).toEqual(answer(1));
+
+  // Resolve before the Worker policy. A missing argument cannot pick a tenant. The
+  // receiving object always needs the name, even with a matching credential.
+  const implicit = { fn: read.fn, time, generation: 1, args: JSON.stringify({ id: next }) };
+  const byArg = (tenant?: unknown) => ({ ...implicit, fn: "notes:byTenant", args: JSON.stringify({ id: next, tenant }) });
+  const inferred = deploy(pin, "worker").worker(connect);
+  const before = [loads, calls, checks.length];
+  for (const key of [undefined, null, ["first"], { key: "first" }])
+    await expect(inferred.query(byArg(key), current)).rejects.toThrow("Missing range query shard");
+  await expect(inferred.query(byArg("other"), current)).rejects.toThrow("Wrong published range scope");
+  await expect(inferred.query({ ...byArg("other"), shard }, current)).rejects.toThrow("runs in the shard");
+  await expect(inferred.query(implicit, "good:reader")).rejects.toThrow("Missing range query shard");
+  await expect(inferred.query(implicit, "operator")).rejects.toThrow("Range call denied");
+  const unbound = { ...edit };
+  Reflect.deleteProperty(unbound, "shard");
+  await expect(inferred.mutation(unbound, current)).rejects.toThrow("Missing range call shard");
+  expect([loads, calls, checks.length]).toEqual(before);
+
+  verified.length = 0;
+  const inputByArg = byArg("first");
+  const pending = inferred.query(inputByArg, current);
+  inputByArg.args = byArg("other").args;
+  expect(await pending).toEqual(answer(1));
+  expect(await inferred.query(implicit, current)).toEqual(answer(1));
+  expect(verified.map(([side]) => side)).toEqual(["worker", "object", "worker", "object"]);
+  expect(checks.slice(-4)).toEqual(["worker:notes:byTenant", "object:notes:byTenant", "worker:notes:read", "object:notes:read"]);
+  expect(inferred.metrics().query).toMatchObject({ calls: 2, loads: 1, hits: 1, ownerCalls: 2 });
+  change = call => {
+    const delivery = structuredClone(call);
+    expect(Reflect.deleteProperty(delivery.request, "shard")).toBe(true);
+    return delivery;
+  };
+  await expect(inferred.query(implicit, current)).rejects.toThrow("Missing range call shard");
+  change = call => ({ ...call, credential: "org:reader:other" });
+  await expect(inferred.query(implicit, current)).rejects.toThrow("runs in the shard");
+  change = call => call;
 }
 
 // Only the catalog acknowledgement is synthetic. Install each real directory
