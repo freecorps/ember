@@ -50,6 +50,7 @@ export interface RangeRuntime extends JournalRuntime {
     object(db: SqlDriver, name: string): Peer;
     worker(peer: (name: string) => Peer): {
       metrics(): Record<"query" | "mutation", RouteCounts & { ownerCalls: number }>;
+      fetchQuery(request: Request, env: object, ctx: HttpCall["ctx"]): Promise<Response>;
       query(input: Omit<Query, "shard"> & { shard?: string }, credential: string, http?: HttpCall): Promise<Reply>;
       mutation(input: Omit<Invocation, "identity">, credential: string, http?: HttpCall): Promise<Reply<string | null>>;
     };

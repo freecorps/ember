@@ -202,6 +202,16 @@ export const FAULTS: Record<string, Fault> = {
     what: "omit attempted mutation deliveries from the Worker snapshot",
     planted: [{ file: "runtime/src/range-rpc.ts", was: "mutationOwners++;", is: "" }],
   },
+  "range-http-tenant": {
+    symptom: /routing: HTTP ignored conflicting tenant/,
+    what: "discard the explicit tenant on an HTTP query",
+    planted: [{ file: "runtime/src/range-http.ts", was: "...(shard !== undefined && { shard }),", is: "" }],
+  },
+  "range-http-envelope": {
+    symptom: /routing: HTTP accepted caller generation/,
+    what: "accept a caller generation on HTTP",
+    planted: [{ file: "runtime/src/range-http.ts", was: 'k !== "args" && k !== "shard"', is: 'k !== "args" && k !== "shard" && k !== "generation"' }],
+  },
   "range-query-claim": {
     symptom: /routing: derived query disagreed with verified binding/,
     what: "use the credential string instead of the verified tenant claim",
@@ -281,13 +291,13 @@ export const FAULTS: Record<string, Fault> = {
   "range-app-refusal": {
     symptom: /routing: replay despite app refusal/,
     what: "ignore app admission on a repeated mutation",
-    planted: [{ file: "runtime/src/range-rpc.ts", was: 'if (!await admit(identity, shard, "http", source))',
-      is: 'if (!await admit(identity, shard, "http", source) && kind !== "mutation")' }],
+    planted: [{ file: "runtime/src/range-rpc.ts", was: 'if (!accepted)',
+      is: 'if (!accepted && kind !== "mutation")' }],
   },
   "range-app-expiry": {
     symptom: /routing: replay after expiry in app admission/,
     what: "use a credential that expired while awaiting the app",
-    planted: [{ file: "runtime/src/range-rpc.ts", was: 'if (expired(identity)) throw new Error("Range call denied");', is: "" }],
+    planted: [{ file: "runtime/src/range-rpc.ts", was: 'if (expired(identity)) throw new EmberError("unauthenticated", "Range call denied");', is: "" }],
   },
   "range-rpc-admission": {
     symptom: /routing: replay despite refusal at worker/,

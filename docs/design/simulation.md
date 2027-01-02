@@ -177,6 +177,8 @@ or unconfirmed result fails the run.
 | `range-metrics-join` | Count a pending caller as a resident hit (seed 0) |
 | `range-metrics-refresh` | Credit a stale route as a hit (seed 0) |
 | `range-metrics-owner` | Omit attempted mutation RPCs from the Worker snapshot (seed 0) |
+| `range-http-tenant` | Drop the explicit logical name on a POST that conflicts with the verified claim (seed 0) |
+| `range-http-envelope` | Accept a caller-supplied generation in the query envelope (seed 0) |
 | `range-query-claim` | Derive a query tenant from the credential text instead of its verified claim (seed 0) |
 | `range-query-override` | Silently replace a conflicting explicit tenant with the derived one (seed 0) |
 | `range-worker-fill` | Start another directory read during a cold fill (seed 0) |
@@ -445,6 +447,12 @@ by claim and the empty answer by argument. Change the credential and require
 absence by claim. Check three additional hits and owner calls with no new
 directory load before counting one `range derived query`.
 
+Send both POST forms through the private HTTP adapter. Refuse a conflicting
+explicit name and an injected generation. Read the populated tenant by
+claim and the empty tenant by argument. Count one `range HTTP query` only
+after checking both answers, two more cache hits and owner deliveries,
+no extra directory load and clean disks.
+
 Use another cold router for a child whose locator differs from the
 parent token by one bit. Start with a miss, commit two edits across
 restarts and check the assigned token and forward directly in SQLite.
@@ -698,7 +706,7 @@ coverage, run link and failing seeds in one monthly comment on #254 (`scripts/si
 or a rerun cannot replace a failed night. Every part must report one cold call, five warm calls, one stale
 call and one sparse cut check per seed in aggregate and exercise both changes. Per 40,000 seeds, each part must also
 report exactly 2,500 of each of the following checks — narrow root draws, frozen history, registered patches,
-fixed RPC, concurrent refreshes, app admission, derived query traces and local deployment checks. Each part must also report
+fixed RPC, concurrent refreshes, app admission, derived query traces, HTTP query traces and local deployment checks. Each part must also report
 exactly 1,250 each of static group checks, static group RPC checks, fixed deployment checks
 and deployment inspections. Application operations and events must each
 total at least the number of seeds in each part. Incomplete or repeated parts cannot qualify. Thirty
