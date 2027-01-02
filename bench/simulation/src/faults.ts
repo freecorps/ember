@@ -25,6 +25,21 @@ export const FAULTS: Record<string, Fault> = {
     what: "trust a delayed miss instead of checking the owner's own activation",
     planted: [{ file: "runtime/src/range-dispatch.ts", was: "const prior = verifyRangeHistory(source, { ...route, token }, request, history);", is: "const prior = history;" }],
   },
+  "range-drop-resident": {
+    symptom: /routing: lost resident result/,
+    what: "leave out the first resident answer at seal time",
+    planted: [{ file: "runtime/src/range-history.ts", was: "of pending.values()", is: "of [...pending.values()].slice(1)" }],
+  },
+  "range-skip-previous": {
+    symptom: /routing: accepted previous generation conflict/,
+    what: "allow the same result to be present in both generations after sealing",
+    planted: [{ file: "runtime/src/range-history.ts", was: "of source.tables)", is: "of source.tables.slice(0, 1))" }],
+  },
+  "range-warm-source": {
+    symptom: /routing: accepted frozen warm source/,
+    what: "allow a warm object to answer before the boot refusal",
+    planted: [{ file: "runtime/src/range-history.ts", was: 'db.readOnly?.code !== "RuntimeSchemaTooNew"', is: "false" }],
+  },
   "range-no-freeze": {
     symptom: /routing: accepted frozen lost marker/,
     what: "accept a missing freeze confirmation as authority for a miss",
@@ -33,7 +48,7 @@ export const FAULTS: Record<string, Fault> = {
   "range-foreign-source": {
     symptom: /routing: accepted frozen wrong name/,
     what: "accept an answer from the wrong physical object",
-    planted: [{ file: "runtime/src/range-history.ts", was: "name !== rangeLogicalName(pin.shard)", is: "false" }],
+    planted: [{ file: "runtime/src/range-history.ts", was: 'db.readOnly?.code !== "RuntimeSchemaTooNew" || name !== rangeLogicalName(pin.shard)', is: 'db.readOnly?.code !== "RuntimeSchemaTooNew"' }],
   },
   "range-skip-ring": {
     symptom: /routing: wrong frozen answer 2/,

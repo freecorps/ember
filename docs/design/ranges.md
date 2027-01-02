@@ -670,10 +670,10 @@ repeats the old socket calls using the dispatcher's derived tokens. A new
 request delivered twice through the dispatcher increments the counter once.
 
 This checks compatibility with persisted outcomes on an intact shard. The test
-uses the ordinary boot path before measuring reads. Production must exclude old
+compares an ordinary boot with a second boot after sealing. Production must exclude old
 writers, maintenance and boot-time changes throughout the freeze. It still needs
 durable activation records, authenticated reads pinned to the original source,
-coverage of volatile results, a retirement rule and a tested restore procedure.
+a retirement rule and a tested restore procedure.
 No upgrade runs here. This pause does not apply to online movement under #226.
 
 #### Stopping the old shard
@@ -729,17 +729,27 @@ or a lost durable answer. Two more block recovery by omitting the boot stop
 or issuing confirmation just once. This models atomic storage success or
 rollback. It does not model a torn SQLite image.
 
-In [workerd](../../packages/runtime/test/dedup-ring.test.ts) a fixture copies
+The internal [seal turn](../../packages/runtime/src/range-history.ts) takes
+the complete resident set from the paused instance. The caller must supply
+that set and keep the pause. The turn cannot detect an omitted RAM entry.
+It validates the encoded replies against the pinned version, enforces the
+ordinary count and size limits, and refuses a second seal. Check the guard
+definition and enforcement before writing. Scan the ring once for conflicts
+and check both generations for each pending key, even for identical results.
+A conflict after a previous insert rolls back the entire turn.
+The [cut sweep](../../packages/runtime/test/turn-guard-objects.test.ts) stops
+each write, including the two markers. Its unguarded control must tear.
+
+In [workerd](../../packages/runtime/test/dedup-ring.test.ts) the turn copies
 a no-op and a failed socket call. A late ack and a write on the original socket
 after each of two evictions leave both copies and the ring result unchanged.
 Even a retry of the committed mid gets a refusal on that socket. This tests
 storage exclusion only. Client recovery through the proxy remains open.
 The [entry point tests](../../packages/runtime/test/ops.test.ts) compare all
 application and runtime SQL rows before and after refusal. Neither test installs
-the external pause. The current pinned reader requires schema `5` and refuses
-a stopped driver. Serving a sealed image still needs a dedicated read path
-before ordinary boot, cut tests of the production turn, a verified restart
-and restore procedure, and measurements at the resident limit. No operator
+the external pause. Production still needs durable activation, authenticated
+transport, a verified restart and restore procedure, and measurements at
+the resident limit. No operator
 command or online move uses this experiment.
 
 #### Reading the pinned source
@@ -749,18 +759,19 @@ trusted inventory from outside the old object. Bind the logical shard and target
 generation to one activation UUID, the old application schema, epoch, version,
 current dedup generation, presence of its predecessor and number of change-log
 rows carrying outcomes. The [server rule](../../packages/server/src/range-history.ts)
-encodes those fields in a fixed order. Only a fixture writes that value under
-`range:frozen` today. The marker alone cannot stop writers or authorize a lookup.
+encodes those fields in a fixed order. The seal turn writes the result under
+`range:frozen` alongside the boot refusal. The marker alone cannot stop writers or authorize a lookup.
 
-After logical authorization and before ordinary boot in a serving implementation,
-compare the physical name, stored metadata and exact marker with that inventory.
-Require runtime schema 5, both guard locations present and clear, and the pinned
+After logical authorization, use the driver that refused ordinary startup
+with `RuntimeSchemaTooNew`. Keep its single-SELECT restriction. Compare the
+physical name, stored metadata and exact marker with that inventory.
+Require `5+range-frozen`, both guard locations present and clear, and the pinned
 set of generation tables. Some valid schema-5 shards have yet to create the
 ring guard column on their first guarded commit. This experiment refuses those
 sources even if all results are in generation tables. Generation one can have
 the original `_ember_dedup` as its predecessor. Use the greater of the metadata version and the newest logged
 version, as at ordinary boot. Read everything in one synchronous transaction.
-A stopped driver or nested call cannot serve this read.
+A warm driver, any other stop or a nested call cannot serve this read.
 
 Capture identity, client and encoded mid once for both the reply key and
 the lookup. Search both generations when present. Walk the ring one

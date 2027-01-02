@@ -7,7 +7,7 @@
 // `rt_schema` (older runtimes ignore both), and the guard of every other object are in the server package's turn-guard.ts.
 // If the platform's behaviour changes, both files go.
 
-import { EmberError, type EmberErrorCode } from "@freecorps/ember-server";
+import { EmberError, type EmberErrorCode, type SqlDriver } from "@freecorps/ember-server";
 import { GUARD_CLOSE, GUARD_DDL, GUARD_KEY, GUARD_OPEN, GUARD_READ, NEVER_DDL } from "@freecorps/ember-server/turn-guard";
 import { CUT_TEST_FLAG, cutTest, dumpTables } from "./cut-test.ts";
 
@@ -147,6 +147,14 @@ export class TurnGuard {
   }
 }
 
+const CHECK_KEYS = "PRAGMA foreign_keys";
+
+/** Verify enforcement before a maintenance turn, outside the transaction.
+ * A pragma inside the driver transaction would open the guard before inspection. */
+export function requireTurnGuard(db: SqlDriver) {
+  if (db.exec(CHECK_KEYS).rows[0]?.foreign_keys !== 1) throw guardOff();
+}
+
 /** The codes of a shard that stopped at boot and only reads (`refuseReadOnly` in shard.ts). */
 export const READ_ONLY_CODES: readonly string[] = ["RuntimeSchemaTooNew", "PartialWrite", "TransactionGuardOff"] satisfies EmberErrorCode[];
 
@@ -178,7 +186,7 @@ export function guardAtBoot(sql: SqlStorage, id: string): { exists: { row: boole
   };
   const row = first(GUARD_READ);
   const ring = first("SELECT MAX(version) AS v, MAX(open) AS open FROM _ember_changes");
-  const stop = (row?.open ?? null) !== null || (ring?.open ?? null) !== null ? partialWrite() : sql.exec("PRAGMA foreign_keys").toArray()[0]?.foreign_keys === 1 ? null : guardOff();
+  const stop = (row?.open ?? null) !== null || (ring?.open ?? null) !== null ? partialWrite() : sql.exec(CHECK_KEYS).toArray()[0]?.foreign_keys === 1 ? null : guardOff();
   return { exists: { row: row !== null, ring: ring !== null }, stop, newest: ring === null ? undefined : Number(ring.v ?? 0), statements, read };
 }
 

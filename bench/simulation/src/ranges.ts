@@ -38,11 +38,12 @@ export interface RangeRuntime extends JournalRuntime {
     readPoint(shard: string, point: RangePoint, input: string,
       send: (name: string, route: RangeRoute, input: string, source: PointSource) => Promise<Reply<PointProof<string>>>): Promise<Reply<string | null>>;
   };
-  DoSqlDriver: new (storage: { sql: Disk; transactionSync: Disk["transactionSync"] }) => SqlDriver;
+  DoSqlDriver: new (storage: { sql: Disk; transactionSync: Disk["transactionSync"] }) => SqlDriver & { readOnly: { code: string; message: string } | null };
   rangeDirectoryName(shard: string): string;
   rangeOwnerName(entry: { shard: string; generation: number; owner: number }): string;
   readRangeMap(db: SqlDriver, name: string, shard: string): RangeMap;
-  readFrozenRange(db: SqlDriver, name: string, pin: FrozenRange, route: RangeRoute,
+  sealRangeTurn(db: SqlDriver, name: string, pin: FrozenRange, entries: string[][], now: number): void;
+  readSealedRange(db: SqlDriver, name: string, pin: FrozenRange, route: RangeRoute,
     request: { identity: string; clientId: string; mid: string }): FrozenReply;
   stageRangeOutcomes(db: SqlDriver, now: number): void;
   directRangeMutation(db: SqlDriver, name: string, route: RangeRoute,

@@ -14,7 +14,7 @@ import { Shard } from "../src/shard.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
 import { drainReplication, enqueueReplica, ensureReplicationTables, requestSnapshot } from "../src/index.ts";
 import { catalogPermit, enableCatalog, prepareCatalog, readCatalogPreparation } from "../src/range-enrollment.ts";
-import { stageOutcomeTurn, rotateOutcomeTurn, retryTurn, ordinaryCatalogTurn, createCatalogTurn, createEnrollmentTurns, createOwnerTurns, createDirectoryTurns, createRootTurn, groupTurn } from "./cut-turns.ts";
+import { sealTurn, stageOutcomeTurn, rotateOutcomeTurn, retryTurn, ordinaryCatalogTurn, createCatalogTurn, createEnrollmentTurns, createOwnerTurns, createDirectoryTurns, createRootTurn, groupTurn } from "./cut-turns.ts";
 import { freshOf, rowsWrittenBy, sweepObject, type OwnTurn } from "./cut-objects.ts";
 import { config, outbox, type OutboxBoxInstance, type SyncAuthBoxInstance } from "./worker.ts";
 
@@ -151,6 +151,9 @@ const turns: Record<string, OwnTurn> = {
   },
   "an idle owner replaces both expired outcome generations with the effect": {
     units: ["_ember_range_results_1 _ember_range_results_3 effects schema"], stub: box, setup: rotateOutcomeTurn("setup"), run: rotateOutcomeTurn("idle"),
+  },
+  "a range seal preserves both resident answers and both markers together": {
+    units: ["_ember_dedup_1 _ember_rt_meta"], stub: box, setup: sealTurn(true), run: sealTurn(false),
   },
   "a range mutation and its stored answer commit together": {
     units: ["effects outcomes"], stub: box, setup: retryTurn(true), run: retryTurn(false),

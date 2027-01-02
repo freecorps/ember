@@ -8,7 +8,7 @@ import { locationHintFor } from "../src/stubs.ts";
 import { byHand, runAlarm } from "./alarms.ts";
 import { schemaRefused, schemaV2 } from "./app.ts";
 import { api, catalogued, connect, hello, is, shardStub, sleep } from "./helpers.ts";
-import { sealedSchema } from "./range-seal.ts";
+import { sealedSchema } from "../src/range-history.ts";
 import worker, { config } from "./worker.ts";
 
 async function until<T>(f: () => Promise<T>, ok: (v: T) => boolean, timeoutMs = 10_000): Promise<T> {
