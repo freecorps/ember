@@ -8,8 +8,8 @@ type Result = Omit<Counts, "replays"> & {
   setupRPCs: number; controlRPCs: number; verificationRPCs: number;
 };
 
-export async function pointBundle() {
-  const result = await build({ absWorkingDir: import.meta.dirname, entryPoints: ["points/worker.ts"],
+export async function pointBundle(entry: "worker" | "browser-worker" = "worker") {
+  const result = await build({ absWorkingDir: import.meta.dirname, entryPoints: [`points/${entry}.ts`],
     bundle: true, write: false, format: "esm", target: "es2022", minify: true, platform: "neutral",
     conditions: ["@freecorps/ember-source", "workerd", "worker"], external: ["cloudflare:*", "node:*"] });
   return result.outputFiles[0]!.text;

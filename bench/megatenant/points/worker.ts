@@ -1,6 +1,6 @@
 // Local fixture only. No public routes, deployment bindings or singleton namespaces.
 import { DurableObject } from "cloudflare:workers";
-import { createEngine, defineSchema, defineShard, defineTable, fromAuth, makeIdMicros, mutationGeneric, queryGeneric,
+import { createEngine, defineApp, defineSchema, defineShard, defineTable, fromAuth, makeIdMicros, mutationGeneric, queryGeneric,
   seededRandom, v, type Engine, type GenericId, type RangeEntry, type RangeRoute } from "@freecorps/ember-server";
 import { groupToken } from "../../../packages/server/src/groups.ts";
 import { rootRangeEngine } from "../../../packages/server/src/range-storage.ts";
@@ -73,10 +73,14 @@ function admission() {
     },
   };
 }
-function install(entries: RangeEntry[], auth: ReturnType<typeof admission>, onRead: () => void = unexpected, onPatch: () => void = unexpected) {
+function install(entries: RangeEntry[], auth: ReturnType<typeof admission>, onRead: () => void = unexpected, onPatch: () => void = unexpected, origin?: string) {
   const notes = { read: readDefinition(onRead), patch: patchDefinition(onPatch) };
-  return fixedRangeRpc({ schema, functions: { notes } }, { shard, generation, entries, version: 1 },
+  return fixedRangeRpc({ schema, functions: { notes }, ...(origin && { app: defineApp({ origins: [origin] }) }) }, { shard, generation, entries, version: 1 },
     "points-v1", { queries: [readName], mutations: [fn] }, auth, now);
+}
+
+export function browserInstallation(entries: RangeEntry[], origin: string) {
+  return install(entries, admission(), unexpected, unexpected, origin);
 }
 
 export class PointOwner extends DurableObject<Env> {

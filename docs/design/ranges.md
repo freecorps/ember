@@ -407,6 +407,15 @@ There is no public mount, batch execution, GET or resumption support. The
 checks eight reads and four patches with one directory load and twelve
 owner calls across local restarts. Fleet hit rate remains open.
 
+The [Chromium test](../../bench/megatenant/test/points.browser.ts) uses
+two loopback page origins and a local Worker with four resident owners.
+The unlisted page stops at preflight. The SDK reports an unknown outcome,
+so the fixture also checks that the Worker received no POST. The listed
+page can read a credential refusal, fall back from one batch probe and
+read back each patch. The test compares the SDK results with each owner's
+SQLite rows and handler counts. Run `bun run test:browser` in
+`bench/megatenant` with Playwright Chromium installed.
+
 #### One Worker for several tenants
 
 Install a fixed list of trusted first-owner publications in the private
