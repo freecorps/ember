@@ -1,10 +1,10 @@
-// #225. Local SQL prototype for an independently initialized rollout record.
-// No command, registry migration or production issuer uses these statements.
+// #225. Only this local fixture creates the issuer table and initializes a slot.
 import { expect, it } from "vitest";
 import { advanceCatalogIssue, catalogIssueTarget, type CatalogIssue, type CatalogScope } from "@freecorps/ember-server";
 import { confirmRecreation, forgetEnvironment, instanceHash, reserveInstance } from "../src/directory-instance.ts";
 import { allocateLoss } from "../src/directory-losses.ts";
 import { DirectoryLock, type RegistryExec } from "../src/directory-registry.ts";
+import { rangeArgs, rangeDecision, rangeRead, rangeUpdate, type RangeRollout } from "../src/range-registry.ts";
 import { D1Registry } from "../src/registry.ts";
 import { fakeAccount } from "./fake-account.ts";
 
@@ -13,19 +13,6 @@ const schema = "a".repeat(64), kind = "org", bucket = 3;
 const storage = "00000000-0000-4000-8000-000000000001";
 const replacement = "00000000-0000-4000-8000-000000000002";
 const key = [project, env, kind, bucket];
-
-// Use the same predicate for the decision, the committed read and the receipt.
-// The registry can contain a loss row before its counter moves (#218).
-const eligible = `project = ? AND env = ? AND kind = ? AND bucket = ? AND environment = ? AND
-  EXISTS (SELECT 1 FROM environments e
-    WHERE e.project = range_issue.project AND e.env = range_issue.env AND e.dir_op = ?
-      AND e.worker = ? AND e.instance_id = ? AND e.shard_ns_id = ? AND e.root_do_id = ?
-      AND e.version_id = range_issue.version AND e.schema_version = ?
-      AND e.dir_layout = 'buckets' AND e.dir_buckets = 32 AND e.dir_incarnation = ?
-      AND e.dir_gen = 0 AND e.dir_gen_map IS NULL AND e.dir_migrate IS NULL
-      AND e.dir_loss_since = 0 AND e.dir_loss_acked = 0
-      AND NOT EXISTS (SELECT 1 FROM dir_losses l WHERE l.project = e.project AND l.env = e.env
-        AND l.incarnation = e.dir_incarnation))`;
 
 const identity = (id: string) => JSON.stringify([project, env, instanceHash(id), "namespace", "root"]);
 
@@ -59,18 +46,21 @@ async function fixture() {
     bucket INTEGER NOT NULL, environment TEXT NOT NULL, version TEXT NOT NULL, record TEXT NOT NULL, PRIMARY KEY (project, env, kind, bucket)) STRICT`);
   await exec("INSERT INTO range_issue VALUES (?, ?, ?, ?, ?, 'v1', ?)", ...key, environment, JSON.stringify(open));
 
-  const args = (holder: string, id: string) => [...key, identity(id), holder, worker, id, "namespace", "root", schema, incarnation];
+  const rollout = (holder = lock.holder, id = instance): RangeRollout => ({
+    project, env, worker, holder, instance: id, namespace: "namespace", root: "root", version: "v1",
+    deployment: { layout: "buckets", n: 32, incarnation, bucket, kind, schema },
+  });
   async function read(holder = lock.holder, id = instance): Promise<CatalogIssue | null> {
-    const [row] = await exec("SELECT record FROM range_issue WHERE " + eligible, ...args(holder, id));
+    const [row] = await exec(rangeRead, ...rangeArgs(rollout(holder, id)));
     return row ? JSON.parse(String(row.record)) : null;
   }
   // The contender may be suspended between computing its decision and this CAS.
   async function write(before: CatalogIssue, after: CatalogIssue, holder = lock.holder, id = instance) {
-    const rows = await exec("UPDATE range_issue SET record = ? WHERE record = ? AND " + eligible + " RETURNING 1 AS won",
-      JSON.stringify(after), JSON.stringify(before), ...args(holder, id));
+    const rows = await exec(rangeUpdate,
+      JSON.stringify(after), JSON.stringify(before), ...rangeArgs(rollout(holder, id)));
     return rows.length === 1;
   }
-  return { exec, instance, configure, lock, ...original, read, write };
+  return { exec, instance, configure, lock, ...original, read, write, rollout };
 }
 
 it("commits one competing decision in either order and recovers a lost decision and receipt", async () => {
@@ -182,4 +172,106 @@ it("leaves an inert historical record when the environment is destroyed", async 
   expect(await read(next.holder)).toBeNull();
   expect(await write(pin, receipt, next.holder)).toBe(false);
   expect(await exec("SELECT record FROM range_issue")).toEqual([{ record: JSON.stringify(pin) }]);
+});
+
+it("applies verified replies, rereads the committed target and never rewrites a completed decision", async () => {
+  const { exec, rollout, scope, proof, read, pin, receipt } = await fixture();
+  const queries: string[] = [];
+  const run: RegistryExec = (sql, ...p) => { queries.push(sql); return exec(sql, ...p); };
+  const offer = { kind: "prepared", scope } as const;
+  const ack = { kind: "enabled", scope } as const;
+  const decision = { phase: "pinned", target: scope };
+  expect(await rangeDecision(run, rollout(), proof)).toEqual({ phase: "open" });
+  expect(await rangeDecision(run, rollout(), proof, ack)).toBeNull();
+  const reordered = { ...proof, inventory: { storage, ...pin.deployment } };
+  expect(await rangeDecision(run, rollout(), reordered, offer)).toEqual(decision);
+  expect(queries.slice(-3)).toEqual([rangeRead, rangeUpdate, rangeRead]);
+  expect(await read()).toEqual(pin);
+  expect(await rangeDecision(run, rollout(), proof, offer)).toEqual(decision);
+  expect(await rangeDecision(run, rollout(), proof, { ...ack, scope: { ...scope, kind: "team" } })).toBeNull();
+  expect(await rangeDecision(run, rollout(), proof, ack)).toEqual({ phase: "confirmed" });
+  expect(await read()).toEqual(receipt);
+  for (const message of [undefined, offer, ack])
+    expect(await rangeDecision(run, rollout(), proof, message)).toEqual({ phase: "confirmed" });
+  expect(queries.filter(q => q === rangeUpdate)).toHaveLength(2);
+});
+
+it.each(["prepared", "enabled"] as const)("resumes after losing a committed %s response", async kind => {
+  const { exec, rollout, proof, scope, write, open, pin, read, receipt } = await fixture();
+  if (kind === "enabled") expect(await write(open, pin)).toBe(true);
+  const message = { kind, scope };
+  const lost: RegistryExec = async (sql, ...p) => {
+    const rows = await exec(sql, ...p);
+    if (sql === rangeUpdate) throw new Error("lost update reply");
+    return rows;
+  };
+  await expect(rangeDecision(lost, rollout(), proof, message)).rejects.toThrow("lost update reply");
+  expect(await read()).toEqual(kind === "enabled" ? receipt : pin);
+  const onlyRead: RegistryExec = (sql, ...p) => {
+    expect(sql).toBe(rangeRead);
+    return exec(sql, ...p);
+  };
+  const expected = kind === "enabled" ? { phase: "confirmed" } : { phase: "pinned", target: scope };
+  expect(await rangeDecision(onlyRead, rollout(), proof)).toEqual(expected);
+  expect(await rangeDecision(onlyRead, rollout(), proof, message)).toEqual(expected);
+});
+
+it.each(["same", "other", "released", "unchanged"] as const)("checks the committed row after a race (%s)", async race => {
+  const { exec, instance, rollout, proof, scope, write, open, pin, lock } = await fixture();
+  const raceExec: RegistryExec = async (sql, ...p) => {
+    if (sql !== rangeUpdate) return exec(sql, ...p);
+    if (race === "unchanged") return [];
+    if (race === "released") {
+      const rows = await exec(sql, ...p);
+      expect(await lock.release()).toBe(true);
+      return rows;
+    }
+    const winner = race === "same" ? pin : proposal(instance, replacement).pin;
+    expect(await write(open, winner)).toBe(true);
+    return exec(sql, ...p);
+  };
+  const result = await rangeDecision(raceExec, rollout(), proof, { kind: "prepared", scope });
+  expect(result).toEqual(race === "same" ? { phase: "pinned", target: scope } : null);
+});
+
+it("refuses missing, malformed or mismatched issuer records without repair", async () => {
+  const { exec, rollout, scope, proof, pin, open } = await fixture();
+  const attempt = () => rangeDecision(async (sql, ...p) => {
+    expect(sql).toBe(rangeRead);
+    return exec(sql, ...p);
+  }, rollout(), proof, { kind: "prepared", scope });
+  for (const raw of ["{", "null", JSON.stringify({ ...open, target: scope }), JSON.stringify({ ...pin, phase: "bad" }),
+    JSON.stringify({ ...pin, target: { ...scope, storage: replacement } }), JSON.stringify({ ...pin, extra: true })]) {
+    await exec("UPDATE range_issue SET record = ?", raw);
+    expect(await attempt()).toBeNull();
+  }
+  await exec("DELETE FROM range_issue");
+  expect(await attempt()).toBeNull();
+});
+
+it("requires the trusted deployment, inventory and exclusion of old writers", async () => {
+  const { exec, rollout, scope, proof, open, read } = await fixture();
+  const offer = { kind: "prepared", scope } as const;
+  for (const invalid of [{ ...proof, inventory: null }, { ...proof, writersExcluded: false },
+    { ...proof, inventory: { ...scope, kind: "team" } }, { ...proof, inventory: { ...scope, environment: "other" } }])
+    expect(await rangeDecision(exec, rollout(), invalid, offer)).toBeNull();
+  expect(await rangeDecision(exec, { ...rollout(), version: "v2" }, proof, offer)).toBeNull();
+  expect(await read()).toEqual(open);
+});
+
+it("keeps the original proof and reply across the registry read", async () => {
+  const { exec, rollout, scope, proof, read, pin } = await fixture();
+  const at = { ...rollout(), deployment: { ...rollout().deployment } };
+  const inventory = { ...proof.inventory };
+  const offer = { kind: "prepared" as const, scope: { ...scope } };
+  const change: RegistryExec = async (sql, ...p) => {
+    const rows = await exec(sql, ...p);
+    at.deployment.bucket++;
+    inventory.storage = replacement;
+    offer.scope.storage = replacement;
+    return rows;
+  };
+  const decision = await rangeDecision(change, at, { inventory, writersExcluded: true }, offer);
+  expect(decision).toEqual({ phase: "pinned", target: scope });
+  expect(await read()).toEqual(pin);
 });
