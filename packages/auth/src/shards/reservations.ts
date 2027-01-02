@@ -660,7 +660,16 @@ export function createDirectory(h: DirectoryHost) {
     /** Whether this shard is `key`'s directory shard. */
     isDirOf: async (kind: string, key: string): Promise<boolean> => (await dirOf(kind, key)) === self,
     /** The holder's answer to D's query (§5.2 step 7), one atomic step. */
-    queryKey: async (m: { kind: string; key: string; r: string }): Promise<QueryAnswer> => h.tx(() => answerQuery(sql, keys, m, h.now())),
+    async queryKey(m: { kind: string; key: string; r: string }): Promise<QueryAnswer> {
+      const { answer, at } = await h.tx(() => {
+        const at = h.now();
+        return { answer: answerQuery(sql, keys, m, at), at };
+      });
+      // A free answer can leave a fence even on an otherwise idle home.
+      // Only a local check has the enclosing alarm to schedule its cleanup.
+      if (!answer.held) await h.arm(at + TOMBSTONE_MS);
+      return answer;
+    },
     /**
      * A delivery from `source`'s queue for this shard (deduplicated by its sequence numbers). What its apply queued (a
      * `refDel` answering a `userRow`, #217 c5a2) or keeps for a while (a row kept with a registration in flight) is

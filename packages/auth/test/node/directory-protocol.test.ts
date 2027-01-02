@@ -730,6 +730,42 @@ describe("per-pair queues", () => {
   });
 });
 
+it("a remote check arms the holder's new fence before the daily audit (#1270)", async () => {
+  const c = await cluster(2);
+  const m = { kind: "email", key: "missing@example.com", r: "orphan" };
+  const d = await c.dirOf(m.kind, m.key);
+  const home = homeOtherThan(2, d);
+  const h = c.shards[home]!;
+  const start = 1_800_000_000_000;
+  c.clock.at.fill(start);
+  await c.alarms({ all: true });
+  const audit = start + 86_400_000;
+  expect(h.alarmAt).toBe(audit);
+
+  // The request never reached its home. Only D has a due alarm.
+  expect(await c.shards[d]!.dir.reserve({ ...m, home, owner: null, sentAt: start })).toBe("grant");
+  const checked = start + 30_000;
+  c.clock.at.fill(checked);
+  await c.alarms();
+  expect(await c.entry(m.kind, m.key)).toBeUndefined();
+  const fence = () => h.store.peek(`SELECT "state", "at" FROM "_ember_auth_req_grants" WHERE "req" = ?`, m.r);
+  expect(fence()).toEqual([{ state: "f", at: checked }]);
+  expect(h.alarmAt).toBe(checked + 600_000);
+
+  // A duplicate renews the fence but cannot push the earlier alarm out.
+  c.clock.at[home] = checked + 100;
+  expect(await h.dir.queryKey(m)).toEqual({ held: false });
+  expect(h.alarmAt).toBe(checked + 600_000);
+  c.clock.at[home] = checked + 600_000;
+  await c.alarms();
+  expect(fence()).toEqual([{ state: "f", at: checked + 100 }]);
+  expect(h.alarmAt).toBe(checked + 600_100);
+  c.clock.at[home] = checked + 600_100;
+  await c.alarms();
+  expect(fence()).toEqual([]);
+  expect(h.alarmAt).toBe(audit);
+});
+
 describe("the daily audit", () => {
   it("reports an active entry its holder does not confirm, once a day", async () => {
     const c = await cluster(2, { checkEveryStep: false });
