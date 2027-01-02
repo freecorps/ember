@@ -62,12 +62,15 @@ export class PointAccess {
   /** A root's assignment is fixed. A child parent's proof was checked before lookup. */
   parent(table: string, id: string, token: number) {
     if (!this.grouped) return;
-    this.token(token);
+    // A wrong stored root token is inconsistent even when it points outside the interval.
     if (!this.grouped.has(table) && token !== groupToken(id)) this.refuse("child placement");
+    this.token(token);
   }
 
   allocate(prefix: string, micros: number, random: () => number, child = false): string {
-    this.check();
+    // The handler can keep and rethrow this error in a later call. Only the
+    // final check may mark a new error for the owner RPC.
+    if (this.failure) this.refuse(this.failure);
     const draw = drawRangeId(prefix, micros, random, this.interval, this.remaining,
       child && this.grouped ? "child" : "root");
     if (!draw) {

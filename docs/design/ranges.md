@@ -336,10 +336,18 @@ credential check nor a policy hook can return app data through this path. Other 
 Check these distinctions across [workerd RPC](../../packages/runtime/test/range-provision.test.ts).
 
 The private owner sends `RangeRefused` only after a guarded read or
-mutation unwinds. The [engine](../../packages/server/src/range-refusal.ts)
-identifies the final exception by object identity. A handler may catch the
-first error, edit it or throw an app error with the same code. None of those
-objects can supply the operation sent to the Worker. Raw SQL carries
+mutation unwinds. Each guard keeps its first refused operation outside
+savepoints. The final check tests SQL first, then point access. It builds
+a fresh error from the stored operation. For a reportable refusal,
+[`refuseRange`](../../packages/server/src/range-refusal.ts) records the code
+and operation in a WeakMap keyed by that fresh error. The owner looks up
+that key after rollback. A handler that catches a refusal, even during id
+allocation after a failed scan, gets an unmarked error. Editing or rethrowing
+it in another call cannot supply a refusal to the Worker.
+
+A root parent's stored token must agree with its id before the guard tests
+the stored token against the interval. A mismatch is a storage failure even
+when the stored token points to another range. Raw SQL carries
 `SplitSql` with the SQL entry point. A nonlocal id, scan or aggregate carries
 the private code `RangeCoordinatorRequired` with the operation. Until #227,
 #229 and #230 provide those paths, stop the call. A refused mutation leaves
