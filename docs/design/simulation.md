@@ -627,14 +627,18 @@ On every pull request, even with a cached pass or only docs changed, `test (simu
 tests and 10,000 seeds. In parallel, `test (simulation faults)` must find each planted bug within 10,000
 seeds and confirm its witness against a clean run and a replay. Both rows must pass for `Check`.
 `nightly.yml` runs a million seeds that no night has run before (`run_number` × 1,000,000) and opens an issue when one finds something.
-A manual dispatch with `simulation_only` runs just those ten parts. It does not count as a green night.
+The 25 parts cover 40,000 seeds each, with at most ten jobs running at once. The previous
+100,000-seed jobs reached the one-hour limit (#1285). The per-job limit stays at one hour.
+The runner logs the active seed before its 60-second watchdog stops a worker. A killed
+worker still fails the part. A manual dispatch with `simulation_only` runs just those
+25 parts. It does not count as a green night.
 Each run prints how often each kind of frame and fault was met. The first scheduled attempt records its date, commit,
 coverage, run link and failing seeds in one monthly comment on #254 (`scripts/simulation-night.mjs`). A manual run
 or a rerun cannot replace a failed night. Every part must report one cold call, five warm calls and one stale
-call per seed in aggregate and exercise both changes. Per 100,000 seeds, each part must also
-report exactly 6,250 of each of the following checks — frozen history, registered patches,
+call per seed in aggregate and exercise both changes. Per 40,000 seeds, each part must also
+report exactly 2,500 of each of the following checks — frozen history, registered patches,
 fixed RPC, concurrent refreshes and local deployment checks. Each part must also report
-exactly 3,125 static group checks and 3,125 static group RPC checks. Application operations and events must each
+exactly 1,250 static group checks and 1,250 static group RPC checks. Application operations and events must each
 total at least the number of seeds in each part. Incomplete or repeated parts cannot qualify. Thirty
 consecutive green nights are required for range splitting to leave preview.
 

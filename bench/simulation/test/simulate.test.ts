@@ -31,6 +31,13 @@ test("a seed gives the same run each time, event by event", async () => {
   }
 });
 
+test("the interrupted nightly seed 12991422 completes and replays (#1285)", async () => {
+  const first = await simulate(12991422, programs);
+  expect(first.violation).toBeNull();
+  expect(first.counts["range stale"]).toBe(1);
+  expect(await simulate(12991422, programs)).toEqual(first);
+});
+
 test("seeds differ, and find nothing", async () => {
   const digests = new Set<number>();
   for (let seed = 0; seed < 100; seed++) {

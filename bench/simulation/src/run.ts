@@ -88,7 +88,10 @@ async function spread<T extends Task>(jobs: number, next: () => T | null, took: 
       clearTimeout(watch);
       if (typeof m === "number") {
         at = m;
-        watch = setTimeout(() => p.kill("SIGKILL"), STUCK_MS);
+        watch = setTimeout(() => {
+          console.error(`simulation watchdog: seed ${at} reached ${STUCK_MS} ms, stopping worker ${p.pid}`);
+          p.kill("SIGKILL");
+        }, STUCK_MS);
         return;
       }
       if (m === "ready") return p.send(task!);
