@@ -674,8 +674,40 @@ async function checkStaticGroupRpc(world: World, rt: RangeRuntime, entries: Rang
   }
 }
 
+function checkSparseCut(world: World, { observeRange, rangeProposals }: RangeRuntime["signals"], table: RangeTable) {
+  const { shard, generation, version, entries } = table.map;
+  const entry = entries.reduce((a, b) => a.hi - a.lo >= b.hi - b.lo ? a : b);
+  const { lo, hi, owner } = entry;
+  const r = world.random("range sparse cut");
+  // One edge token weighs exactly as much as the other two together. Alternate
+  // that edge independently of which outer third holds the interior token.
+  const distance = 3 + r.int(Math.floor((hi - lo) / 3) - 3);
+  const token = world.seed % 4 < 2 ? hi - distance : lo + distance;
+  const heavy = world.seed % 2 === 0 ? hi - 1 : lo;
+  const a = 1000 + r.int(1000), b = 1000 + r.int(1000);
+  const weights = [[heavy, a], [token, b], [r.int(hi - lo) + lo, 0], [heavy === lo ? hi - 1 : lo, a], [heavy, b]] as const;
+  const sample = observeRange(undefined, { shard, generation, version, ...entry,
+    minute: 0, subscribers: 2 * (a + b), bytes: 1, commits: 0, ceiling: null });
+  const plans = rangeProposals(table, 0, new Map([[owner, sample]]), () => weights);
+  world.note(`range sparse cut ${JSON.stringify({ entry, weights, plans })}`);
+  const p = plans[0];
+  if (plans.length !== 1 || p?.kind !== "split" || p.signal !== "subscribers" || p.entry.owner !== owner)
+    throw new Error("missing sparse split");
+  const balanced = (cut: number) => Number.isInteger(cut) && lo < cut && cut < hi &&
+    weights.reduce((sum, [t, w]) => sum + (t < cut ? w : 0), 0) === a + b;
+  if (!balanced(p.cut)) throw new Error("sparse cut changed weighted sides");
+  // The heavy edge must stand apart from the interior token. Its side can span
+  // at most their distance. The narrower side also cannot exceed half the owner.
+  const best = Math.min(Math.abs(heavy - token), Math.floor((hi - lo) / 2));
+  if (Math.min(p.cut - lo, hi - p.cut) !== best) throw new Error("sparse cut missed a better boundary");
+  // Only lo + best and hi - best attain that width. Prefer the latter if legal.
+  if (p.cut < hi - best && balanced(hi - best)) throw new Error("sparse cut chose the smaller tied boundary");
+  world.count("range sparse cut");
+}
+
 // Compare the incremental decision with the original minutes, without reading its counters.
-function checkSignals(world: World, { observeRange, rangeProposals }: RangeRuntime["signals"], entries: RangeEntry[]) {
+function checkSignals(world: World, signals: RangeRuntime["signals"], entries: RangeEntry[]) {
+  const { observeRange, rangeProposals } = signals;
   const stamp = { shard, generation: 1, version: 1 };
   const table = new RangeTable(shard, { ...stamp, entries });
   const r = world.random("range signals");
@@ -689,7 +721,7 @@ function checkSignals(world: World, { observeRange, rangeProposals }: RangeRunti
     minutes.push(commits);
     if (commits !== null) history.set(entry.owner, observeRange(history.get(entry.owner), { ...load, minute, commits }));
     const expected = minute >= 4 && minutes.slice(-5).every((n) => n !== null && n > 600);
-    const plans = rangeProposals(table, minute, history, () => [[entry.lo, 1], [cut, 1]]);
+    const plans = rangeProposals(table, minute, history, () => [[cut - 1, 1], [cut, 1]]);
     const p = plans[0];
     world.note(`range signal ${entry.owner} ${minute} commits=${commits} cut=${cut} ${JSON.stringify(plans)}`);
     if (!expected && plans.length) throw new Error("premature rate split");
@@ -697,6 +729,7 @@ function checkSignals(world: World, { observeRange, rangeProposals }: RangeRunti
       throw new Error("missing or wrong rate split");
   }
   world.count("range rate history");
+  checkSparseCut(world, signals, table);
 
   if (world.seed % 128 !== 0) return;
   history.clear();

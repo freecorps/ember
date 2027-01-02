@@ -70,8 +70,16 @@ function split(entry: RangeEntry, signal: Signal, weights: Iterable<Weight>): De
     if (weight) positive.push([token, weight]);
   }
   if (!positive.length) return { kind: "unmeasured", entry, signal };
-  const [cut] = planCuts(positive, 2);
-  return cut === undefined ? { kind: "indivisible", entry, signal, token: positive[0]![0] } : { kind: "split", entry, signal, cut };
+  const [firstRight] = planCuts(positive, 2);
+  if (firstRight === undefined) return { kind: "indivisible", entry, signal, token: positive[0]![0] };
+
+  // Keep every positive token on its planned side. In the gap, maximize the
+  // narrower interval for future id draws. Prefer the original side of a tie.
+  let lastLeft = entry.lo;
+  for (const [token] of positive) if (token < firstRight && token > lastLeft) lastLeft = token;
+  const middle = Math.ceil((entry.lo + entry.hi) / 2);
+  const cut = Math.max(lastLeft + 1, Math.min(firstRight, middle));
+  return { kind: "split", entry, signal, cut };
 }
 
 /** One pass in token order. Consider each owner at most once. The caller supplies the

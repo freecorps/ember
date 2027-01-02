@@ -1418,6 +1418,19 @@ calibration the planner can still suggest a size or subscriber split, but it can
 It uses the current minute and map version for all proposals. When multiple signals fire, it considers
 bytes first, then subscribers, then commits. Weight each assigned token by the chosen signal.
 Missing positive weights yield no cut. One weighted token yields an indivisible result.
+
+For a split, keep each positive token on the side chosen by [`planCuts`](within.md#3-what-splits-archives-and-imports-may-rely-on).
+If the last weighted token on the left is `a` and the first on the right is `b`,
+any integer cut in `[a + 1, b]` preserves those assignments. Choose the cut
+nearest the owner's midpoint in that interval, rounding a tie upward toward
+`b`. This maximizes the smaller token width and reduces avoidable [root draw
+exhaustion](../PERFORMANCE.md#generating-a-root-id-in-its-assigned-range-225-local).
+For example, with weights only at 0 and 65,535 on the full map, cut at 32,768.
+Adjacent weighted tokens leave no choice and can still force a one-token owner.
+This rule sets no minimum width. A zero weight for the selected signal does
+not imply empty storage. Any later move must include all data on its side of
+the proposed boundary, including rows with no recent traffic.
+
 Cold neighbours pair from left to right without overlap, with the combined rate checked against the
 slower owner's threshold. Sampling, persistence and journal admission remain separate steps.
 

@@ -15,6 +15,7 @@ export interface Fault {
 
 const client = "client/src/client.ts";
 const shard = "runtime/src/shard.ts";
+const sparseCut = { file: "server/src/range-signals.ts", was: "const cut = Math.max(lastLeft + 1, Math.min(firstRight, middle));" };
 
 export const FAULTS: Record<string, Fault> = {
   "range-rewrite-sealed": {
@@ -560,6 +561,21 @@ export const FAULTS: Record<string, Fault> = {
     symptom: /routing: premature cold merge/,
     what: "a pair can merge one minute before a full cold day",
     planted: [{ file: "server/src/range-signals.ts", was: "const COLD = 24 * 60;", is: "const COLD = 1439;" }],
+  },
+  "range-sparse-sliver": {
+    symptom: /routing: sparse cut missed a better boundary/,
+    what: "cut at the first right token even when it leaves an avoidable sliver",
+    planted: [{ ...sparseCut, is: "const cut = firstRight;" }],
+  },
+  "range-sparse-tie": {
+    symptom: /routing: sparse cut chose the smaller tied boundary/,
+    what: "round a half-integer midpoint down when both middle cuts are legal",
+    planted: [{ file: "server/src/range-signals.ts", was: "Math.ceil((entry.lo + entry.hi) / 2)", is: "Math.floor((entry.lo + entry.hi) / 2)" }],
+  },
+  "range-sparse-side": {
+    symptom: /routing: sparse cut changed weighted sides/,
+    what: "use the midpoint whenever there is a gap, even across a weighted token",
+    planted: [{ ...sparseCut, is: "const cut = firstRight === lastLeft + 1 ? firstRight : middle;" }],
   },
   "caught-sql": {
     symptom: /routing: caught SQL committed rows/,

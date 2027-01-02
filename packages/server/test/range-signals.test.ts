@@ -1,4 +1,5 @@
 import { expect, test } from "vitest";
+import { planCuts } from "../src/groups.ts";
 import { RangeTable } from "../src/range-map.ts";
 import { observeRange, rangeProposals, type RangeHistory, type RangeMinute } from "../src/range-signals.ts";
 
@@ -70,9 +71,49 @@ test("a cut cannot split one token, invent an empty side or borrow another owner
   const propose = (...weights: [number, number][]) => rangeProposals(table, 1, new Map([[h.owner, h]]), () => weights);
   expect(propose([h.lo, 0], [h.hi - 1, 0])).toMatchObject([{ kind: "unmeasured" }]);
   expect(propose([h.lo, 5], [h.lo, 1], [h.hi - 1, 0])).toMatchObject([{ kind: "indivisible", token: h.lo }]);
-  expect(propose([h.lo, 2], [h.hi - 1, 3])).toMatchObject([{ kind: "split", cut: h.hi - 1 }]);
+  expect(propose([h.lo, 2], [h.hi - 1, 3])).toMatchObject([{ kind: "split", cut: h.lo + 8192 }]);
+  // Even a singleton must remain when adjacent weighted tokens require it.
+  expect(propose([h.hi - 2, 2], [h.hi - 1, 3])).toMatchObject([{ kind: "split", cut: h.hi - 1 }]);
+  expect(propose([h.lo, 2], [h.lo + 1, 3])).toMatchObject([{ kind: "split", cut: h.lo + 1 }]);
   for (const t of [h.lo - 1, h.hi, h.lo + 0.1, NaN]) expect(() => propose([t, 1])).toThrow("weight");
   for (const w of [NaN, -1, 0.5, Infinity, Number.MAX_SAFE_INTEGER]) expect(() => propose([h.lo, w], [h.lo, 1])).toThrow("weight");
+});
+
+test("every short layout maximizes the smaller width without changing the weighted partition", () => {
+  // Enumerate boundaries independently. A tie goes to the larger cut, nearer the original.
+  const lo = 217;
+  for (let width = 2; width <= 8; width++) {
+    const hi = lo + width;
+    const entry = { lo, hi, epoch: 1, owner: 2 };
+    const map = new RangeTable(stamp.shard, { ...stamp, entries: [
+      { lo: 0, hi: lo, epoch: 1, owner: 1 }, entry, { lo: hi, hi: 65536, epoch: 1, owner: 3 },
+    ] });
+    const histories = new Map([[entry.owner, history(1, { ...entry, bytes: 4e9 })]]);
+    for (let n = 0; n < 3 ** width; n++) {
+      const weights: [number, number][] = [];
+      const tokens: number[] = [];
+      for (let i = 0; i < width; i++) {
+        const w = Math.floor(n / 3 ** i) % 3;
+        if (w) tokens.push(lo + i);
+        weights.push([lo + i, Math.min(1, w)]);
+        if (w === 2) weights.unshift([lo + i, 1]);
+      }
+      const [proposal] = rangeProposals(map, 1, histories, () => weights.values());
+      const [original] = planCuts(weights.filter(([, weight]) => weight > 0), 2);
+      if (original === undefined) {
+        expect(proposal?.kind).toBe(tokens.length ? "indivisible" : "unmeasured");
+        continue;
+      }
+      let best = 0, score = 0;
+      for (let cut = lo + 1; cut < hi; cut++) {
+        if (tokens.some(t => (t < cut) !== (t < original))) continue;
+        const smaller = Math.min(cut - lo, hi - cut);
+        if (smaller >= score) { best = cut; score = smaller; }
+      }
+      if (proposal?.kind !== "split" || proposal.cut !== best)
+        throw new Error(JSON.stringify({ weights, original, best, proposal }));
+    }
+  }
 });
 
 test("merge only disjoint adjacent pairs with a full shared day of cold observations", () => {
