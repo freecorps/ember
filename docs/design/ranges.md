@@ -148,8 +148,9 @@ warning nor a successful ordinary registration proves that a logical name is fre
 3. The model keeps a separate reservation in the bucket for each name of the enrolled kind.
    A registration row can disappear without a bucket reset. Include pre-existing names in
    the verified inventory. An ordinary registration reserves its name against first creation.
-   Keep the default path for unenrolled kinds. The storage cost and enrollment procedure are
-   open questions before adopting this layout.
+   Keep the default path for unenrolled kinds. [Local storage prototypes](../PERFORMANCE.md#catalog-reservations-for-split-tenants-225-local)
+   measured 214 bytes per name for compact pairs and 440 for text, at the median. Dictionary
+   integrity, mixed buckets and enrollment remain open before adopting a layout.
 4. After occupancy and any other waits, check the permission and read both records inside
    the guarded registration transaction. When both are absent, insert the registration and
    its reservation for the exact creation key together. Replay only a matching pair. Refuse

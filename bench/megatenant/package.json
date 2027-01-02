@@ -7,6 +7,7 @@
   "description": "Megatenant scale harness (#233): a synthetic B2B org at SCALE (default 1/1000) on Miniflare/workerd with on-disk DO SQLite.",
   "scripts": {
     "bench": "bun --conditions=@freecorps/ember-source run run.ts",
+    "bench:catalog": "node --conditions=@freecorps/ember-source --experimental-transform-types --no-warnings catalog-run.ts",
     "bench:roots": "node --conditions=@freecorps/ember-source --experimental-transform-types --no-warnings roots-run.ts",
     "bench:storage": "node --conditions=@freecorps/ember-source --experimental-transform-types --no-warnings storage-run.ts",
     "bench:import": "node --conditions=@freecorps/ember-source --experimental-transform-types --no-warnings import-run.ts",
