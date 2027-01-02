@@ -7,8 +7,8 @@ import { groupToken } from "../../server/src/groups.ts";
 import { initialLocator } from "../../server/src/range-ids.ts";
 import { rootRangeEngine } from "../../server/src/range-storage.ts";
 import { rangeDispatch, type RangeInvocation } from "../src/range-dispatch.ts";
-import { inspectRangeDeployment } from "../src/range-object.ts";
-import { fixedRangeRpc } from "../src/range-rpc.ts";
+import { inspectRangeDeployment, rangeBoot } from "../src/range-object.ts";
+import { fixedRangeRpc, type RangeDelivery } from "../src/range-rpc.ts";
 import { rangeStaticMutations, type PublishedMutation } from "../src/range-mutation.ts";
 import { rangeMutationPlan } from "../src/range-placement.ts";
 import { rangeRootQuery, type RangeQueryRequest } from "../src/range-query.ts";
@@ -371,10 +371,11 @@ it("pins fresh HTTP calls and direct replays to independent four-owner installat
   second.entries.forEach(e => { e.owner = 5 - e.owner; });
   const get = queryGeneric({ args: { id: v.id("notes") }, shard: { org: fromAuth("org") },
     handler: ({ db }, { id }) => db.get(id)!.n });
+  let verifications = 0;
   const install = (maps: Parameters<typeof fixedRangeRpc>[1]) =>
     fixedRangeRpc({ schema, functions: { notes: { patch, get } } }, maps, "v1",
       { queries: ["notes:get"], mutations: [fn] }, {
-        verifier: { async verify(org) { return { subject: "user", claims: { org } }; } },
+        verifier: { async verify(org) { verifications++; return { subject: "user", claims: { org } }; } },
         async admit() { return true; },
       }, now);
   expect(() => install([])).toThrow("Empty fixed");
@@ -385,10 +386,19 @@ it("pins fresh HTTP calls and direct replays to independent four-owner installat
   expect(() => [...installed.targets()]).toThrow("one fixed tenant");
   inventory.pop();
   const east = install(first), west = install(second);
+  const boot = rangeBoot(installed.installations);
+  const roles = installed.installations();
+  expect(roles.flatMap(role => [...role.targets()])).toEqual([...east.targets(), ...west.targets()]);
+  for (const [i, single] of [east, west].entries()) {
+    expect(roles[i]!.inspection("probe")).toBe(single.inspection("probe"));
+  }
   const a = await fixture("east", east.stamp, undefined, first);
   const b = await fixture("west", west.stamp, undefined, second);
   expect(a.ids).toEqual(b.ids);
   const loads: string[] = [], calls: string[] = [];
+  const receive = (name: string, call: RangeDelivery) =>
+    runInDurableObject(env.NO_SYNC_BOX.get(env.NO_SYNC_BOX.idFromName(name)), (_, state) =>
+      boot(state, env.NO_SYNC_BOX).publishedCall(call));
   const client = installed.worker((name, target) => {
     const shard = typeof target === "string" ? target : target.shard;
     const [map, peer] = shard === first.shard ? [first, east] : [second, west];
@@ -401,7 +411,7 @@ it("pins fresh HTTP calls and direct replays to independent four-owner installat
       },
       async publishedCall(call) {
         calls.push(name);
-        return inside(name, (db, own) => peer.object(db, own).publishedCall(call));
+        return receive(name, call);
       },
     };
   });
@@ -424,6 +434,18 @@ it("pins fresh HTTP calls and direct replays to independent four-owner installat
   expect(await unknown.json()).toMatchObject({ error: { code: "bad_shard" } });
   expect(loads).toEqual([]);
   expect(calls).toEqual([]);
+
+  // The other tenant is valid in the shared registry but not on this object.
+  const before = verifications;
+  const crossed = installed.worker(() => ({
+    async publishedMap() { return second; },
+    publishedCall: call => receive(a.names[0]!, call),
+  }));
+  await expect(crossed.mutation(direct, "west")).rejects.toThrow("Wrong range receiver");
+  await expect(crossed.query({ ...direct, fn: read.fn, args: stringify(read.args) }, "west"))
+    .rejects.toThrow("Wrong range receiver");
+
+  expect(verifications - before).toBe(2); // Only the two Worker checks.
 
   // Same caller, document and replay key. Different durable outcomes.
   const edit = await post("west", "mutation", { fn, shard: second.shard, args: { id, delta: 4n } });

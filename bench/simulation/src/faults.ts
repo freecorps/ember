@@ -133,6 +133,12 @@ export const FAULTS: Record<string, Fault> = {
     what: "route a registered patch to an owner outside the fixed installation",
     planted: [{ file: "runtime/src/range-fixed.ts", was: "route.owner !== expected.owner ||", is: "" }],
   },
+  "range-fixed-omission": {
+    symptom: /routing: incomplete fixed tenant inventory/,
+    what: "leave the last tenant out of the boot and inspection inventory",
+    planted: [{ file: "runtime/src/range-rpc.ts", was: "[...publications.bindings()].map(binding => installation(() => binding))",
+      is: "[...publications.bindings()].map(binding => installation(() => binding)).slice(0, 1)" }],
+  },
   "range-fixed-duplicate-read": {
     symptom: /routing: wrong fixed tenant deliveries/,
     what: "send a second owner query outside the Worker counter for a later generation",

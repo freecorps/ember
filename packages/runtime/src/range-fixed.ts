@@ -37,6 +37,8 @@ export class FixedInstallations {
     return this.current(shard).get(shard, generation);
   }
 
+  bindings() { return this.#bindings.values(); }
+
   single() {
     if (this.#bindings.size !== 1) throw new Error("Expected one fixed tenant per object");
     return this.#bindings.values().next().value!;
