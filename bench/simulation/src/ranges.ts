@@ -1,6 +1,6 @@
 // #225: exercise the real router and guarded admission between two static snapshots. No move
 // algorithm here. The transport is synchronous apart from the router's own awaits.
-import { RangeTable, type PointProof, type PointSource, type RangePoint, type RangeEntry, type RangeMap, type RangeRoute, type SqlDriver } from "@freecorps/ember-server";
+import { RangeTable, type RangePrior, type RangeOutcome, type PointProof, type PointSource, type RangePoint, type RangeEntry, type RangeMap, type RangeRoute, type SqlDriver } from "@freecorps/ember-server";
 import { stableHash } from "../../../packages/server/src/hash.ts";
 import { makeIdMicros } from "../../../packages/server/src/ids.ts";
 import type { RangeHistory } from "../../../packages/server/src/range-signals.ts";
@@ -30,6 +30,10 @@ export interface RangeRuntime extends JournalRuntime {
   rangeDirectoryName(shard: string): string;
   rangeOwnerName(entry: { shard: string; generation: number; owner: number }): string;
   readRangeMap(db: SqlDriver, name: string, shard: string): RangeMap;
+  rangeMutationTurn(db: SqlDriver, name: string, route: RangeRoute,
+    request: { identity: string; clientId: string; mid: string; token: number }, prior: RangePrior,
+    turn: { load(key: string): RangeOutcome | null; local(): boolean; apply(): string; insert(outcome: RangeOutcome): boolean },
+  ): Reply<string | null>;
   runOnRange<T>(db: SqlDriver, name: string, route: RangeRoute, run: () => T): Reply<T>;
 }
 
@@ -332,6 +336,10 @@ export async function checkRanges(world: World, rt: RangeRuntime): Promise<strin
       if (path.length || JSON.stringify(visited) !== JSON.stringify(expected)) throw new Error("unexpected point read path");
       world.count("range point read");
     }
+    if (world.seed % 16 === 0) {
+      const entry = at(after, locator), name = nameOf(entry);
+      checkRetry(world, rt, objects.get(name)!.disk, name, { shard, generation: 1, version: 2, ...entry, token: locator }, id);
+    }
     await read(firstOwner, [stale, locator, firstOwner], { candidate: stale });
     await read(firstOwner, [firstOwner]);
     await read(newOwner, [firstOwner, locator, newOwner]);
@@ -398,4 +406,65 @@ function checkSignals(world: World, { observeRange, rangeProposals }: RangeRunti
       throw new Error("missing or wrong cold merge");
   }
   world.count(gap === -1 ? "range cold pair" : "range cold gap");
+}
+
+// The host owns the test tables and the expected lookup key. Reopen the
+// driver on every delivery. A returned value cannot get out before flush.
+function checkRetry(world: World, rt: RangeRuntime, disk: Disk, name: string, route: RangeRoute, id: string) {
+  disk.exec("CREATE TABLE effects (answer TEXT NOT NULL) STRICT");
+  disk.exec("CREATE TABLE outcomes (k TEXT PRIMARY KEY, token INTEGER NOT NULL, result TEXT NOT NULL) STRICT");
+  disk.flush();
+  const request = { shard, identity: "a", clientId: "tab", mid: JSON.stringify(world.seed), token: route.token };
+  const key = JSON.stringify([shard, 1, "a", "tab", request.mid]);
+  const miss = { key, token: route.token, result: null };
+  const answer = JSON.stringify({ value: id, version: world.seed + 7 });
+  const prior = world.seed % 32 ? "fresh" : miss;
+  let checks = 0, runs = 0;
+  const deliver = (history: RangePrior, local: boolean, who = request) => {
+    const db = new rt.DoSqlDriver({ sql: disk, transactionSync: disk.transactionSync.bind(disk) });
+    const placement = rt.locate({ target: id }, who);
+    if (!placement.ok || placement.token !== route.token) throw new Error("rerouted range retry");
+    const reply = rt.rangeMutationTurn(db, name, route, who, history, {
+      load(k) {
+        const row = db.exec("SELECT token, result FROM outcomes WHERE k = ?", k).rows[0];
+        return row ? { key: k, token: Number(row.token), result: String(row.result) } : null;
+      },
+      local() { checks++; return local; },
+      apply() {
+        if (++runs > 2) throw new Error("duplicate range effect");
+        db.exec("INSERT INTO effects VALUES (?)", answer);
+        return answer;
+      },
+      insert(row) {
+        db.exec("INSERT INTO outcomes VALUES (?, ?, ?)", row.key, row.token, row.result);
+        return true;
+      },
+    });
+    if (!reply.ok) throw new Error("refused admitted range");
+    return reply.value;
+  };
+  // Same row, distinct restored call. A frozen answer cannot become a miss.
+  const restored = { ...request, mid: JSON.stringify("old") };
+  const frozen = { key: JSON.stringify([shard, 1, "a", "tab", restored.mid]), token: route.token, result: "old" };
+  if (deliver(null, true, restored) !== null || disk.dirty) throw new Error("unavailable history executed");
+  if (deliver(frozen, false, restored) !== "old" || disk.dirty || checks) throw new Error("missed frozen result");
+  if (deliver(prior, false) !== null || disk.dirty) throw new Error("nonlocal mutation executed");
+  deliver(prior, true);
+  disk.lose();
+  if (disk.exec("SELECT * FROM effects").toArray().length || disk.exec("SELECT * FROM outcomes").toArray().length)
+    throw new Error("unflushed decision survived");
+  const lost = deliver(prior, true);
+  disk.flush(); // Only the oracle sees this reply. The client retries.
+  if (lost !== answer) throw new Error("wrong first range answer");
+  const row = disk.exec("SELECT * FROM outcomes").toArray();
+  if (row.length !== 1 || row[0]?.k !== key || row[0].token !== route.token || row[0].result !== answer)
+    throw new Error("missing durable range outcome");
+  const before = checks;
+  for (const local of [true, false]) {
+    const replay = deliver(prior, local);
+    if (checks !== before) throw new Error("consulted placement before replay");
+    if (replay !== lost || disk.dirty) throw new Error("wrong range retry");
+  }
+  if (runs !== 2 || disk.exec("SELECT answer FROM effects").one().answer !== answer) throw new Error("wrong durable range effect");
+  world.count("range mutation replay");
 }

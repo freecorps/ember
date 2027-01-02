@@ -1,5 +1,6 @@
 // #225, docs/design/ranges.md. Internal only. Admission to the logical shard and the split kind
 // precedes this layer. No traffic until creation, placement, dedup and the upgrade checks are wired.
+import { rangeRetryKey, rangeRetry, type RangePrior, type RangeOutcome } from "@freecorps/ember-server";
 import { admitsRange, EmberError, RangeCache, RangePointReader, RangeTable, wellFormed, type RangePoint, type PointSource, type PointProof, type RangeBinding, type RangeMap, type RangeRoute } from "@freecorps/ember-server";
 import { isValidShardName } from "./shard-name.ts";
 import type { DoSqlDriver } from "./sql-driver.ts";
@@ -92,4 +93,30 @@ export class RangeRouter {
     const retry = (await this.cache.refresh(shard)).route(token);
     return send(rangeOwnerName(retry), retry, input);
   }
+}
+
+/** Internal static interval only. The caller authorizes the logical request,
+ * recomputes the initial token from the original arguments and supplies the
+ * activation's prior lookup. All callbacks are synchronous on this driver.
+ * The storage adapter must throw on uncertainty and insert without replacing.
+ * A null value refuses the mutation, never an automatic WrongRange retry. */
+export function rangeMutationTurn(db: DoSqlDriver, name: string | undefined, route: RangeRoute,
+  request: { identity: string; clientId: string; mid: string; token: number }, prior: RangePrior,
+  turn: {
+    load(key: string): RangeOutcome | null;
+    local(): boolean;
+    apply(): string;
+    insert(outcome: RangeOutcome): boolean;
+  }): RangeAnswer<string | null> {
+  return runOnRange(db, name, route, () => {
+    if (request.token !== route.token) return null;
+    const key = rangeRetryKey(route, request);
+    const decision = rangeRetry(key, turn.load(key.key), prior, () => turn.local());
+    if (decision.kind === "refuse") return null;
+    if (decision.kind === "replay") return decision.result;
+    const result = turn.apply();
+    if (typeof result !== "string" || !result || turn.insert({ ...key, result }) !== true)
+      throw new Error("Missing range mutation outcome");
+    return result;
+  });
 }

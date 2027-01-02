@@ -119,6 +119,11 @@ time (a text that must be there exactly once, so a fault that no longer fits fai
 | `ordinary-report` | Let a newer ordinary report update a split name (seed 0) |
 | `ordinary-batch` | Inspect only the first name in an import (seed 0) |
 | `ordinary-marker` | Omit the ordinary identity markers (seed 0) |
+| `range-change-answer` | Change the first answer after recording it (seed 0) |
+| `range-drop-outcome` | Commit an effect without its retry result (seed 0) |
+| `range-ignore-outcome` | Execute again after losing the first reply (seed 0) |
+| `range-forward-first` | Check placement before replaying a stored answer (seed 0) |
+| `range-ignore-frozen` | Skip a restored mutation's frozen answer (seed 0) |
 | `issuer-skip-pin` | Enable from a preparation without a committed pin (seed 0) |
 | `issuer-repeat-preparation` | Read preparation again after losing the committed pin reply (seed 16) |
 | `issuer-first-send` | Send an enable request from an open issuer record (seed 0) |
@@ -290,6 +295,14 @@ differs from both assignments, and a grandchild. Delete the first root. Lose an 
 reattachment, then repeat it and flush. Delete the child while retaining the grandchild.
 The host checks the child and grandchild tokens and the stored forward and deletion bit after
 each step. The single-owner probes do not move records between different owners.
+
+Every sixteenth seed exercises [mutation retries](ranges.md#static-owner-retry-decision)
+on a static owner's simulated disk. Check an unavailable lookup and a frozen answer
+for a restored call. For a different mid, refuse a new nonlocal effect, discard an
+unflushed turn, commit and lose its reply. Repeat with local and nonlocal placement.
+Check the exact key, token, answer and single durable effect from outside the bundle.
+No replay may ask for current placement or dirty the disk. The host supplies the
+outcome tables and prior history. This does not test retention or movement.
 
 Every sixteenth seed also runs a mutation on a separate range engine and simulated disk
 (`range-sql.ts`). Seeds 0, 16 and 32 try `ctx.db.sql`, `ctx.sql.exec` and `ctx.sql.transaction`

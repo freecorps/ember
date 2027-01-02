@@ -15,6 +15,31 @@ const client = "client/src/client.ts";
 const shard = "runtime/src/shard.ts";
 
 export const FAULTS: Record<string, Fault> = {
+  "range-change-answer": {
+    symptom: /routing: wrong first range answer/,
+    what: "return different bytes on the first delivery than on replay",
+    planted: [{ file: "runtime/src/ranges.ts", was: "return result;", is: 'return result + " ";' }],
+  },
+  "range-drop-outcome": {
+    symptom: /routing: missing durable range outcome/,
+    what: "commit the effect without storing its result",
+    planted: [{ file: "runtime/src/ranges.ts", was: "turn.insert({ ...key, result }) !== true", is: "false" }],
+  },
+  "range-ignore-outcome": {
+    symptom: /routing: duplicate range effect/,
+    what: "run the same mutation after losing its committed reply",
+    planted: [{ file: "runtime/src/ranges.ts", was: "turn.load(key.key)", is: "null" }],
+  },
+  "range-forward-first": {
+    symptom: /routing: consulted placement before replay/,
+    what: "resolve the new location before checking a committed decision",
+    planted: [{ file: "server/src/range-retry.ts", was: "if (stored !== null) {", is: "if (stored !== null && local()) {" }],
+  },
+  "range-ignore-frozen": {
+    symptom: /routing: missed frozen result/,
+    what: "treat a frozen outcome as a miss after activation",
+    planted: [{ file: "server/src/range-retry.ts", was: 'prior === "fresh" ? null : prior.result', is: "null" }],
+  },
   "issuer-skip-pin": {
     symptom: /routing: delivery before committed pin/,
     what: "deliver directly from the preparation reply without a committed pin",

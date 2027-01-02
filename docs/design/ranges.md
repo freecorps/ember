@@ -634,6 +634,47 @@ full retention window from activation, including ring entries with no earlier re
 traffic from writing the frozen shard. Do not accept stale legacy acks as permission to forget an entry.
 Account separately for the extra lookup during this bridge and test a crash at every activation step.
 
+### Static owner retry decision
+
+The [model](../../packages/runtime/test/range-retry.test.ts) considers two deliveries of
+one immutable mutation within retention. Either may arrive first. They would return
+different versions if both ran. A crash can discard pending work before flush.
+After commit the response may be lost, a late ack may arrive, and the row may be local
+or elsewhere at the next lookup. The model varies that placement as an input only.
+The first committed result and the number of effects are independent oracle state.
+
+There are 12 reachable states each for a fresh tenant and a verified frozen miss,
+four for a frozen hit and two each for unavailable and foreign history. The search
+checks every transition. It detects eight faulty variants, including a reply before
+flush, discarding a decision on a late ack and refusing a committed duplicate when
+the current placement is nonlocal. These deliveries can outlive a client reconnect.
+They cannot authorize early retirement of the result. Existing #1210 client rules
+and ordinary shard retention stay in force.
+
+The [shared rule](../../packages/server/src/range-retry.ts) uses the exact identity,
+client and encoded mid in the logical tenant and generation. Store the initial token
+beside the result. Including it in the key would make a mismatched token look like
+an unused mid on the same owner. Map version, physical name and current placement
+do not enter the key. For a frozen lookup, bind both hits and misses to the same
+key and token. A trusted activation can certify a fresh tenant instead. Missing
+evidence, conflicting records and mismatched scopes stop the call.
+
+After logical authorization the caller must recompute the token from the same
+original arguments and frozen placement schema. [`rangeMutationTurn`](../../packages/runtime/src/ranges.ts)
+checks durable admission and the token before lookup. Replay the exact encoded
+answer before consulting placement. Only a verified miss and local placement permit
+execution. A refusal here is final for this attempt. Only a stale binding before
+dispatch can cause the automatic route retry. Insert the outcome and apply the
+effect on the same guarded driver. An unsuccessful insert must abort both.
+
+The workerd and simulation adapters supply test tables, synchronous callbacks and
+synthetic frozen history. The workerd test uses a real engine patch. The result
+version is supplied by the fixture. Production persistence, activation evidence,
+legacy reads, retention and acknowledgements, admission of original arguments
+across transports and #226 transfer remain open. This assumes an immutable request.
+It cannot detect reuse of the same mid with changed arguments sent to a different
+owner. No public dispatch uses this path.
+
 ## Split signals
 
 Track physical database bytes, committed mutation rate and live subscriptions per owner. Sample rate in
