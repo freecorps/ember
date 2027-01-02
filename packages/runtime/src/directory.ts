@@ -10,9 +10,9 @@
 // refusal of catalog §4.1 (W13): a caller that cannot recover maps it to `Unavailable` with `reason: "protocol"`.
 
 import { bucketOf, compareCodePoints, DIR_MAX_BUCKETS, DIR_PROTOCOL, DocSetHash, isDirBuckets, isDirIncarnation, negotiateDirProtocol, parseDirGen, parseDirLayout, REPLICATED_SOURCE, sameDirLayout, wellFormed, type DirGen, type DirLayout, type DirLayoutRecord } from "@freecorps/ember-server";
-import { catalogClaim, creationJournal, ordinaryCatalogWrite, type CatalogScope, type CreationAck, type CreationJournal, type LegacyProbe } from "@freecorps/ember-server";
+import { canEnableCatalog, catalogClaim, creationJournal, ordinaryCatalogWrite, type CatalogScope, type CreationAck, type CreationJournal, type LegacyProbe } from "@freecorps/ember-server";
 import { canonicalId, DIR_MARKER } from "./directory-identity.ts";
-import { catalogRecords, insertCatalogCopies } from "./range-catalog.ts";
+import { catalogInventoryRows, catalogRecords, insertCatalogCopies } from "./range-catalog.ts";
 import { catalogPermit } from "./range-enrollment.ts";
 import { guarded, type GuardedStorage, type SavedHalfway } from "@freecorps/ember-server/turn-guard";
 import { isValidShardName } from "./config.ts";
@@ -949,6 +949,20 @@ export class DirBucket extends DirectoryObject {
     if (!acks.length) return true;
     const root = this.meta("root_do_id");
     return acks.every(ack => ack.dirDoId === root && ack.state === "open");
+  }
+
+  /** Internal inspection of a stable enrollment. Recheck the external
+   * storage pin against this bucket's local deployment on every page. */
+  rangeInventory(pin: CatalogScope, after: string | null) {
+    const deployment = this.rangeKinds?.get(pin.kind);
+    return this.db.transaction(() => {
+      const scope = deployment && catalogPermit(this, deployment);
+      if (!scope || !canEnableCatalog(scope, scope, pin)) throw new Error("Wrong range inventory scope");
+      const rows = catalogInventoryRows(this.db, scope, after);
+      if (rows.length && !this.rows("SELECT 1 FROM _ember_dir_kinds WHERE ns = ? AND grp = ?", SHARDS, scope.kind).length)
+        throw new Error("Missing range inventory hold");
+      return { scope, after, rows };
+    });
   }
 
   /** First creation only (#225). The bucket supplies its layout. The caller

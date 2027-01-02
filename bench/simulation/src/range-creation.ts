@@ -1,6 +1,6 @@
 // Real directory, enrollment, catalog admission and owner turns. Read the durable records from
 // outside the bundle. No unflushed response can authorize the next step.
-import { bucketOf, DIR_PROTOCOL, type CatalogDecision, type CatalogReply, type CatalogIssue, type CatalogScope, type CreationAck, type CreationJournal, type LegacyProbe, type RangeMap, type SqlDriver } from "@freecorps/ember-server";
+import { bucketOf, DIR_PROTOCOL, type CreationKey, type CatalogDecision, type CatalogReply, type CatalogIssue, type CatalogScope, type CreationAck, type CreationJournal, type LegacyProbe, type RangeMap, type SqlDriver } from "@freecorps/ember-server";
 import { stableHash } from "../../../packages/server/src/hash.ts";
 import { makeIdMicros } from "../../../packages/server/src/ids.ts";
 import type { Invocation, RangeRuntime } from "./ranges.ts";
@@ -20,7 +20,9 @@ type OwnerSchema = typeof import("./range-storage.ts").publishedSchema;
 type Deployment = Omit<CatalogScope, "storage">;
 type Answer = { ok: boolean; reason?: string; code?: string };
 type Layout = { p: number; b: number; n: number; incarnation: string };
+export type InventoryPage = { scope: CatalogScope; after: string | null; rows: (CreationKey | { shard: string; plan: "ordinary" })[] };
 type Bucket = { db: { sql: Pick<Disk, "exec">; transaction<T>(run: () => T): T }; b: number;
+  rangeInventory(pin: CatalogScope, after: string | null): InventoryPage;
   claimRange(gen: number, request: CreationJournal, probe: LegacyProbe | null): Promise<CreationAck | { ok: false; reason: string }>;
   register(args: Layout & { shard: string }): Promise<Answer>;
   fence(args: Layout & { shard: string }): Promise<Answer>;
@@ -502,6 +504,47 @@ export async function checkCreation(world: World, rt: RangeRuntime) {
 
 // Drive the actual retry loop separately from the individual crash cuts above.
 // The host loses a durable reply and substitutes a late stage for an activation.
+// Only one bucket is populated. Empty peers must still be visited. Compare
+// the result with the journal and the SQLite image, independently of routing.
+async function checkCatalogInventory(world: World, rt: RangeRuntime, bucket: Bucket, disk: Disk,
+  pin: CatalogScope, publication: CreationJournal, uuid: (i: number) => string) {
+  const unused = (): never => { throw new Error("inventory invoked a handler"); };
+  const { inspectCatalog } = rt.rpc(publication, { verifier: { verify: unused }, admit: unused }, () => world.now);
+  const pins = Array.from({ length: pin.n }, (_, b) =>
+    b === pin.bucket ? pin : { ...pin, bucket: b, storage: uuid(100 + b) });
+  const seen = new Set<number>();
+  const read = async (scope: CatalogScope, after: string | null): Promise<InventoryPage> => {
+    if (after !== null) throw new Error("unexpected inventory continuation");
+    seen.add(scope.bucket);
+    return scope.bucket === pin.bucket ? bucket.rangeInventory(scope, after) : { scope, after, rows: [] };
+  };
+  const stats = await inspectCatalog(pins, read);
+  if (stats.split !== 1 || stats.ordinary !== 0 || stats.pages !== pin.n || seen.size !== pin.n || disk.dirty)
+    throw new Error("incomplete range catalog inspection");
+  async function reject(check: () => Promise<unknown>, expected: string, failure: string) {
+    try { await check(); } catch (e) {
+      if ((e as Error).message === expected) return;
+      throw e;
+    }
+    throw new Error(failure);
+  }
+  await reject(() => inspectCatalog(pins, async (scope, after) => ({ scope, after, rows: [] })),
+    "Missing range catalog claim", "inventory accepted missing tenant");
+  for (const table of ["_ember_dir_shards", "_ember_range_claims", "_ember_range_reservations", "_ember_dir_kinds"]) {
+    disk.exec("DELETE FROM " + table);
+    await reject(() => inspectCatalog(pins, read), table === "_ember_dir_kinds" ?
+      "Missing range inventory hold" : "Incomplete range inventory records", "inventory accepted missing record");
+    disk.lose();
+  }
+  const rival = rt.catalogIdentity({ ...publication, id: uuid(25) });
+  disk.exec("UPDATE _ember_range_reservations SET identity = ?", rival);
+  await reject(() => inspectCatalog(pins, read), "Invalid range inventory records", "inventory accepted rival copy");
+  disk.exec("UPDATE _ember_range_claims SET identity = ?", rival);
+  await reject(() => inspectCatalog(pins, read), "Unexpected range catalog claim", "inventory accepted rival claim");
+  disk.lose();
+  world.count("range catalog inventory");
+}
+
 async function checkProvision(world: World, rt: RangeRuntime, shard: string, uuid: (i: number) => string) {
   const dir = new Disk(), catalog = new Disk(), old = new Disk(), owner = new Disk();
   const driver = (d: Disk) => new rt.DoSqlDriver({ sql: d, transactionSync: d.transactionSync.bind(d) });
@@ -617,6 +660,7 @@ async function checkProvision(world: World, rt: RangeRuntime, shard: string, uui
     const expectedPin = JSON.stringify(publication);
     if (JSON.stringify(result.publication) !== expectedPin || JSON.stringify(again.publication) !== expectedPin)
       throw new Error("wrong first publication");
+    await checkCatalogInventory(world, rt, bucket, catalog, pin, publication, uuid);
     const other = { ...publication, copy: uuid(24) };
     try {
       rt.readPublishedRange(driver(dir), name, other);

@@ -6,6 +6,7 @@ routingControls([
   ["wrong-first-owner", 0], ["late-stage-reply", 0],
   ["reopen-root", 0], ["ordinary-report", 0], ["ordinary-batch", 0], ["ordinary-marker", 0],
   ["other-claim-root", 0], ["early-claim-check", 0], ["skip-claim-group", 0],
+  ["inventory-missing", 0], ["inventory-rival", 0], ["inventory-copy", 0],
   ["unheld-claim", 0], ["skip-reservation-write", 0], ["skip-catalog-debt", 0],
   ["infer-registration", 0], ["malformed-registration", 0], ["ordinary-half", 0],
   ["skip-bucket-history", 0], ["partial-permit", 0], ["early-permit", 0], ["repin", 0], ["ignore-legacy", 0], ["stale-bucket", 0], ["missing-reservation", 0],

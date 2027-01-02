@@ -1,6 +1,6 @@
 // Private, signed-in first-owner or fixed interval transport. Each peer gets its own installed
 // publication set and admission hook. Never accept either from an RPC argument.
-import { checkShard, claimShardOf, EmberError, sha256Hex, type AdmitShard, type AppOrigins, type FunctionErrorHandler, type CreationJournal, type Identity, type RangeMap, type RangeRoute } from "@freecorps/ember-server";
+import { checkShard, claimShardOf, EmberError, sha256Hex, type AdmitShard, type AppOrigins, type FunctionErrorHandler, type CreationJournal, type CatalogScope, type Identity, type RangeMap, type RangeRoute } from "@freecorps/ember-server";
 import { isPlainObject, withDefaults } from "@freecorps/ember-values";
 import { rangeHttp, type HttpContext } from "./range-http.ts";
 import { PlatformFailure, rpc, type PlatformCall } from "./http-call.ts";
@@ -10,6 +10,7 @@ import { FixedInstallations, FixedRanges } from "./range-fixed.ts";
 import { parse } from "./wire.ts";
 import { CREDENTIAL_CONTROL, type EmberEnv, type EmberAuthHook, type EmberAuthVerifyOptions } from "./config.ts";
 import type { RangeInvocation } from "./range-dispatch.ts";
+import { inspectRangeCatalog, type ReadInventory } from "./range-inventory.ts";
 import { readPublishedRange } from "./range-journal.ts";
 import { rangeRootMutation, type PublishedMutation } from "./range-mutation.ts";
 import { rangeMutationPlan } from "./range-placement.ts";
@@ -74,7 +75,10 @@ export function rangeRpc(config: App, publication: CreationJournal | readonly Cr
   codeVersion: string | null, allowed: Allowed, auth: Admission, now = Date.now) {
   const publications = new RangePublications(config.schema.manifest.version, publication);
   const plan = rangeMutationPlan(config);
-  return transport(plan, publications, codeVersion, allowed, auth, now, config.app);
+  return {
+    ...transport(plan, publications, codeVersion, allowed, auth, now, config.app),
+    inspectCatalog: (pins: readonly CatalogScope[], read: ReadInventory) => inspectRangeCatalog(publications, pins, read),
+  };
 }
 
 function openLocal(state: DurableObjectState, namespace: Pick<RangeNamespace, "idFromName">, target: RangeTarget) {

@@ -1,5 +1,5 @@
 import { createExecutionContext, env, runInDurableObject } from "cloudflare:test";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { bucketOf, defineErrors, defineSchema, defineShard, defineTable, DIR_PROTOCOL, EmberError, fromAuth, makeConvexId, makeIdMicros, mutationGeneric, mutationHome, queryGeneric, seededRandom, unsafeRef, v,
   type AdmitShard, type CatalogScope, type CreationJournal, type GenericId, type Identity, type RangeRoute } from "@freecorps/ember-server";
 import { groupToken } from "../../server/src/groups.ts";
@@ -7,6 +7,7 @@ import { initialLocator } from "../../server/src/range-ids.ts";
 import { input, probes } from "./worker.ts";
 import { AdmissionLimited } from "../src/organizations.ts";
 import { codeVersionOf } from "../src/behind.ts";
+import type { ReadInventory } from "../src/range-inventory.ts";
 import { inspectRangeDeployment, rangeBoot } from "../src/range-object.ts";
 import { rangeRpc, type RangeDelivery, type RangePeer } from "../src/range-rpc.ts";
 import { checkPreflight } from "./range-preflight.ts";
@@ -122,6 +123,7 @@ it("restarts after losing each committed reply and publishes only the selected s
   expect(await attempt(scope, { probe: unused, claim: unused, owner: unused })).toEqual({ answer, writes: 0 });
   await rpcCalls(answer.publication);
   await firstReads(answer.publication);
+  await bucket(c => checkInventory(c, scope, publication));
 });
 
 it("stops before creation on wrong scope and before a claim on legacy storage or a changed pin", async () => {
@@ -1257,3 +1259,69 @@ it("evicts only the least recently used directory map after 256 tenants", async 
   for (const i of [0, 256, 0, 1, 1]) await ask(i);
   expect(loads).toEqual(["org:256", "org:1"]);
 });
+
+// One real adopted bucket with a published tenant. Other buckets supply
+// explicit empty pages so the caller has to visit them too.
+async function checkInventory(c: DirBucket, scope: CatalogScope, publication: CreationJournal) {
+  const { bucket: b, n } = scope;
+  const pins = Array.from({ length: n }, (_, bucket) =>
+    bucket === b ? scope : { ...scope, bucket, storage: crypto.randomUUID() });
+  const installed = multiRpc(publication);
+  const find = (prefix: string) => {
+    for (let i = 0; i < 4096; i++) if (bucketOf(prefix + i, n) === b) return prefix + i;
+    throw new Error("Missing bucket fixture");
+  };
+  // Place the split claim after a complete ordinary page. The last
+  // ordinary key on that page contains NUL, so it must round-trip as a cursor.
+  const names = Array.from({ length: 127 }, (_, i) => find("org:a" + i + ":"));
+  const cursor = find("org:b\0");
+  names.push(cursor, find("org:\ue000"), find("org:😀"));
+  expect(await c.import({ ...record, p: DIR_PROTOCOL, b, rows: names.map(shard => ({ shard, registeredAt: 1 })) }))
+    .toMatchObject({ ok: true, inserted: 130 });
+  const seen: [number, string | null][] = [];
+  const read: ReadInventory = async (pin, after) => {
+    seen.push([pin.bucket, after]);
+    return pin.bucket === b ? c.rangeInventory(pin, after) : { scope: pin, after, rows: [] };
+  };
+  const exec = vi.spyOn(c.db.sql, "exec");
+  try {
+    await expect(installed.inspectCatalog(pins.slice(1), unused)).rejects.toThrow("Incomplete range inventory");
+    await expect(installed.inspectCatalog([...pins, scope], unused)).rejects.toThrow("Duplicate range inventory");
+    expect(await installed.inspectCatalog(pins, read)).toEqual({ split: 1, ordinary: 130, pages: n + 1 });
+    expect(seen).toEqual(pins.flatMap(p => p.bucket === b ? [[b, null], [b, cursor]] : [[p.bucket, null]]));
+    // The installed tenant matches, but another enrolled kind has a split
+    // claim for a name the Worker never installed. Supply its pages explicitly.
+    const extra = pins.map(pin => ({ ...pin, kind: "project" }));
+    const orphan = { plan: "single-v1", shard: find("project:omitted"), schema: scope.schema, id: crypto.randomUUID() } as const;
+    const both = [...pins, ...extra];
+    await expect(installed.inspectCatalog(extra, unused)).rejects.toThrow("Missing range inventory kind");
+    await expect(installed.inspectCatalog(both, async (pin, after) => pin.kind === "project"
+      ? { scope: pin, after, rows: pin.bucket === b ? [orphan] : [] }
+      : read(pin, after))).rejects.toThrow("Unexpected range catalog claim");
+    const stale = { ...scope, storage: crypto.randomUUID() };
+    await expect(installed.inspectCatalog([...extra, ...pins.map(pin => pin.bucket === b ? stale : pin)], unused))
+      .rejects.toThrow("Incompatible range inventory scope");
+    expect(() => c.rangeInventory(stale, cursor)).toThrow("Wrong range inventory scope");
+    await expect(installed.inspectCatalog(pins, async (pin, after) =>
+      after ? { ...await read(pin, after), scope: stale } : read(pin, after))).rejects.toThrow("Wrong range inventory page");
+    await expect(installed.inspectCatalog(pins, async (pin, after) =>
+      after ? c.rangeInventory(pin, null) : read(pin, after))).rejects.toThrow("Wrong range inventory page");
+    await expect(installed.inspectCatalog(pins, async (pin, after) => {
+      const page = await read(pin, after);
+      if (after) page.rows.reverse();
+      return page;
+    })).rejects.toThrow("Unexpected range inventory order");
+    await expect(multiRpc({ ...publication, id: crypto.randomUUID() }).inspectCatalog(pins, read))
+      .rejects.toThrow("Unexpected range catalog claim");
+    await expect(multiRpc([publication, { ...publication, shard: names[0]! }]).inspectCatalog(pins, read))
+      .rejects.toThrow("Missing range catalog claim");
+    expect(exec).toHaveBeenCalled();
+    for (const result of exec.mock.results) if (result.type === "return") expect(result.value.rowsWritten).toBe(0);
+  } finally {
+    exec.mockRestore();
+  }
+  // Commit the damage first. Inspecting it inside the write transaction
+  // would only test the open guard.
+  c.db.transaction(() => c.db.sql.exec("DELETE FROM _ember_range_reservations WHERE key = 'first'"));
+  await expect(installed.inspectCatalog(pins, read)).rejects.toThrow("Incomplete range inventory records");
+}
