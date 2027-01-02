@@ -1,5 +1,6 @@
 // Bugs planted in the code under test, one at a time. Each one has to be found, or the simulation proves nothing by finding none:
 // `bun run sim --faults` looks for the first seed that finds each. A new protocol brings its own.
+import type { ReconnectFault } from "./range-reconnect.ts";
 import type { Planted } from "./build.ts";
 
 export interface Fault {
@@ -9,12 +10,28 @@ export interface Fault {
   planted?: Planted[];
   /** In the platform instead. */
   noOutputGate?: boolean;
+  reconnectFault?: ReconnectFault;
 }
 
 const client = "client/src/client.ts";
 const shard = "runtime/src/shard.ts";
 
 export const FAULTS: Record<string, Fault> = {
+  "range-rewrite-sealed": {
+    symptom: /reconnect: source SQL changed after seal/,
+    what: "flush a metadata rewrite on the stopped shard before replay",
+    reconnectFault: "write",
+  },
+  "range-premature-answer": {
+    symptom: /reconnect: settled during uncertainty/,
+    what: "give the restored client a terminal error when frozen history is unavailable",
+    reconnectFault: "terminal",
+  },
+  "range-wrong-answer": {
+    symptom: /reconnect: wrong restored result/,
+    what: "return another value for the correct mid after reconnect",
+    reconnectFault: "substitute",
+  },
   "range-forward-foreign": {
     symptom: /routing: forwarded foreign miss/,
     what: "send an earlier activation's miss to the owner",
