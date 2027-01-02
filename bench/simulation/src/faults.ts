@@ -15,6 +15,16 @@ const client = "client/src/client.ts";
 const shard = "runtime/src/shard.ts";
 
 export const FAULTS: Record<string, Fault> = {
+  "range-forward-foreign": {
+    symptom: /routing: forwarded foreign miss/,
+    what: "send an earlier activation's miss to the owner",
+    planted: [{ file: "runtime/src/range-dispatch.ts", was: "const verified = verifyRangeHistory(source, { shard: request.shard, generation: request.generation, token }, request, reply);", is: "const verified = reply;" }],
+  },
+  "range-accept-foreign": {
+    symptom: /routing: unexpected upgrade effect/,
+    what: "trust a delayed miss instead of checking the owner's own activation",
+    planted: [{ file: "runtime/src/range-dispatch.ts", was: "const prior = verifyRangeHistory(source, { ...route, token }, request, history);", is: "const prior = history;" }],
+  },
   "range-no-freeze": {
     symptom: /routing: accepted frozen lost marker/,
     what: "accept a missing freeze confirmation as authority for a miss",
@@ -321,7 +331,7 @@ export const FAULTS: Record<string, Fault> = {
     planted: [{ file: "runtime/src/ranges.ts", was: "!admitsRange(JSON.parse(raw) as RangeBinding, route)", is: "false" }],
   },
   "skip-epoch": {
-    symptom: /routing: stale range entered the handler/,
+    symptom: /^routing: stale range (?:replayed a frozen hit|entered the handler)$/,
     what: "a range ignores a change of epoch with unchanged boundaries",
     planted: [{ file: "server/src/range-map.ts", was: "local.epoch === ask.epoch &&", is: "" }],
   },

@@ -112,6 +112,7 @@ test.each([[64, 0], [32, 1], [16, 2], [0, 3]])("seed %i loses creation step %i b
   expect(outcome.counts["range mutation replay"]).toBe(1);
   expect(outcome.counts["range outcome rollover"]).toBe(1);
   expect(outcome.counts["range frozen history"]).toBe(1);
+  expect(outcome.counts["range activated replay"]).toBe(1);
   expect(outcome.counts["range patch replay"]).toBe(1);
   expect(outcome.counts["range cold claim"]).toBe(1);
   expect(outcome.counts["range held claim"]).toBe(1);
@@ -141,6 +142,7 @@ test.each([[0, "range cold pair"], [128, "range cold gap"]] as const)("seed %i c
 
 test.each([
   ["range-no-freeze", 0], ["range-foreign-source", 0], ["range-skip-ring", 0], ["range-skip-flagged", 0],
+  ["range-forward-foreign", 0], ["range-accept-foreign", 0],
   ["range-late-copy", 0], ["range-trust-token", 0], ["range-other-generation", 0],
   ["range-early-expiry", 0], ["range-stale-outcome", 0], ["range-incomplete-pair", 0],
   ["range-change-answer", 0], ["range-drop-outcome", 0], ["range-ignore-outcome", 0], ["range-forward-first", 0], ["range-ignore-frozen", 0],
@@ -157,7 +159,7 @@ test.each([
   ["early-split", 0], ["early-merge", 0],
   ["caught-sql", 0], ["deferred-sql", 48], ["replay-sql", 96],
   ["nonlocal-point", 0], ["leave-descendant", 0], ["lost-delete", 0],
-  ["stored-token", 0], ["hint-miss", 0], ["argument-order", 0], ["child-token", 0], ["root-outside", 1], ["skip-owner", 0], ["skip-epoch", 1], ["change-retry", 0],
+  ["stored-token", 0], ["hint-miss", 0], ["argument-order", 0], ["child-token", 0], ["root-outside", 1], ["skip-owner", 0], ["change-retry", 0],
 ] as const)("seeded routing control %s", async (name, seed) => {
   const fault = FAULTS[name]!;
   const broken = programsOf(await buildCode(fault.planted));
@@ -165,6 +167,21 @@ test.each([
   expect(witness.violation).toMatch(fault.symptom);
   expect(await simulate(seed, broken, true)).toEqual(witness);
   expect((await simulate(seed, programs)).violation).toBeNull();
+});
+
+test("skip-epoch exposes both stale frozen replay and stale handler entry", async () => {
+  const fault = FAULTS["skip-epoch"]!;
+  const broken = programsOf(await buildCode(fault.planted));
+  for (const [seed, symptom] of [
+    [0, "routing: stale range replayed a frozen hit"],
+    [1, "routing: stale range entered the handler"],
+  ] as const) {
+    const witness = await simulate(seed, broken, true);
+    expect(witness.violation).toBe(symptom);
+    expect(witness.violation).toMatch(fault.symptom);
+    expect(await simulate(seed, broken, true)).toEqual(witness);
+    expect((await simulate(seed, programs)).violation).toBeNull();
+  }
 });
 
 test.each([

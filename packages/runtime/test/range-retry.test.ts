@@ -106,13 +106,13 @@ it("drains before freezing and preserves the first effect after publication and 
   const result = exploreFreeze();
   expect([...result.witnesses]).toEqual([]);
   expect(result.recovered).toEqual(new Set(["old", "new"]));
-  expect(result.states).toBe(28);
-  expect(result.refusals).toBe(6);
+  expect(result.states).toBe(34);
+  expect(result.refusals).toBe(12);
   expect(result.recoverable).toBe(result.states);
   expect(result.stranded).toEqual([]);
 });
 
-it.each(["skip-drain", "early-publish", "forget-fence", "late-ack", "unknown-miss", "lose-history"] as const)(
+it.each(["skip-drain", "early-publish", "forget-fence", "late-ack", "unknown-miss", "lose-history", "trust-foreign"] as const)(
   "exposes a duplicate across activation with %s", fault => {
     expect(exploreFreeze(fault).witnesses.get("duplicate effect")).toBeDefined();
   },
@@ -123,7 +123,7 @@ it.each(["one-receipt", "stuck-probe"] as const)("detects stranded retries witho
   expect([...result.witnesses]).toEqual([]);
   // Refusal on an unknown lookup is safe. Check progress independently:
   // losing the receipt blocks publication, a stuck probe blocks a later read.
-  expect(result.refusals).toBe(6);
+  expect(result.refusals).toBe(12);
   expect(result.stranded).toHaveLength(fault === "one-receipt" ? 2 : 6);
   for (const state of result.stranded) {
     if (fault === "one-receipt")

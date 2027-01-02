@@ -650,10 +650,11 @@ the same mutation from that miss. Retaining the new owner's answer cannot undo
 the duplicate. This is why both admission and drain matter.
 
 The model runs the shared retry decision and tracks effects and the first answer
-separately. It explores 28 states with independent restarts of source and caller.
-Every state has a path to a correct replay if failures stop. Six faulty variants
+separately. It explores 34 states with independent restarts of source and caller.
+Every state has a path to a correct replay if failures stop. Seven faulty variants
 produce duplicate effects by skipping drain, publishing early, forgetting the fence,
-retiring on a late ack, treating uncertainty as a miss or dropping old history.
+retiring on a late ack, treating uncertainty as a miss, dropping old history or
+trusting a delayed miss from another activation of the same logical generation.
 Two other variants prevent recovery by sending the receipt only once or by
 remembering a failed lookup until restart. The forward search includes restarts,
 aborts and lost lookups. The reverse search for a path to replay excludes them.
@@ -664,7 +665,9 @@ unacknowledged socket results, reuses ring slots and rotates the generation tabl
 once. After eviction it checks the old shard's lookup against one ring entry and
 one row in each live generation. The guarded range turn returns each stored answer
 unchanged before placement, refuses unavailable or mismatched evidence and executes
-a verified miss once. The fixture supplies a fixed token and stops traffic itself.
+a verified miss once. The fixture stops traffic itself. It first supplies a fixed token and then
+repeats the old socket calls using the dispatcher's derived tokens. A new
+request delivered twice through the dispatcher increments the counter once.
 
 This checks compatibility with persisted outcomes on an intact shard. The test
 uses the ordinary boot path before measuring reads. Production must exclude old
@@ -700,8 +703,8 @@ Only after checking all stores can a miss authorize the ordinary range retry
 decision. Decode a match with the ordinary wire decoder for validation and
 preserve the original bytes. Reject duplicate matches even
 when identical, malformed result envelopes, conflicting evidence and read errors.
-Discard any failed lookup and retry against the same pin. A caller must still
-bind the reply to that activation and recompute the initial token independently.
+Discard any failed lookup and retry against the same pin. Carry the exact marker
+with a hit or a miss to [both ends of dispatch](#internal-mutation-dispatch).
 
 The test compares the new reader to the ordinary lookup after eviction. The
 [simulator](simulation.md) supplies independent marker bytes and damages one
@@ -762,11 +765,31 @@ before the first map lookup. Decode with the existing wire codec and validate
 the whole argument object. Only an explicit stale binding before execution can
 cause a second send. Never carry a request into a different generation.
 
+This experimental path requires an invocation that validates against the frozen
+shape. An old socket may have stored a validation error for arguments that
+never passed that check. Such a call stops before lookup here and cannot run a
+handler. Replaying those original error bytes remains open for socket integration.
+
 The receiver checks the logical scope and independently decodes and locates the
 original request. Its token must match the route even if both tokens would reach
 the same owner. The guarded turn checks retained history before calling the
 local placement check. The engine still validates the arguments and enforces
 its interval on every access. The request time does not set the retention clock.
+
+Configure each end independently with a trusted immutable inventory or an
+explicit fresh tenant. Only the latter skips the lookup. During the bridge,
+look up the result before routing. The Worker and the owner each check the
+source marker, tenant, generation, dedup key, original token and answer against
+their own inputs. A fresh declaration cannot stand in for an upgraded tenant's
+miss. Refuse unavailable evidence and discard a malformed reply. The immutable
+answer can cross one stale-map retry without another lookup because the frozen
+set cannot change. A new invocation looks up history again.
+
+The marker describes an inventory. It cannot authenticate a message or prevent
+a sender from editing a result. This relies on a trusted transport, prior
+authorization, a stable placement schema and an independently installed activation
+at each end. Tests supply those conditions. Draining writers, durable activation,
+expiry and the cost of the additional lookup remain open.
 
 The [four-owner test](../../packages/runtime/test/range-dispatch.test.ts) uses
 a test transport, a fresh history and real SQLite patches with tagged int64

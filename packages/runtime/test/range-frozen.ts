@@ -1,10 +1,10 @@
 // #225. A planned upgrade, one immutable request inside its retention window.
 // A durable turn survives restart. Delivery and the update it admits are distinct.
-import { frozenRangeMarker, frozenRangePrior, rangeRetry, rangeRetryKey } from "@freecorps/ember-server";
+import { frozenRangeMarker, frozenRangePrior, verifyRangeHistory, rangeRetry, rangeRetryKey } from "@freecorps/ember-server";
 
 type Fault = "skip-drain" | "early-publish" | "forget-fence" | "late-ack" | "unknown-miss" | "lose-history" |
-  "one-receipt" | "stuck-probe";
-type Probe = "hit" | "miss" | "unknown";
+  "one-receipt" | "stuck-probe" | "trust-foreign";
+type Probe = "hit" | "miss" | "unknown" | "foreign";
 type State = {
   source: "open" | "draining" | "frozen";
   pending: boolean;
@@ -22,7 +22,7 @@ const initial: State = { source: "open", pending: false, legacy: false, receipt:
   published: false, probe: null, retained: false, effects: 0, first: null };
 const pin = { shard: "org:upgrade", generation: 1, activation: "00000000-0000-4000-8000-000000000001",
   epoch: "00000000-0000-4000-8000-000000000002", schema: "a".repeat(64), version: 1, dedup: 1, previous: false, ringRows: 0 };
-const marker = frozenRangeMarker(pin);
+const other = { ...pin, activation: pin.epoch };
 const route = { ...pin, token: 17 };
 const request = { identity: "user", clientId: "tab", mid: "1" };
 const key = rangeRetryKey(route, request);
@@ -31,8 +31,11 @@ const apply = (s: State, result: string) => ({ ...s, effects: s.effects + 1, fir
 
 function retry(s: State, probe: Probe, fault?: Fault) {
   const stored = s.retained ? { ...key, result: "new" } : null;
+  // An earlier activation can have a valid miss for the very same request.
+  const source = probe === "foreign" ? other : pin;
+  const reply = frozenRangePrior(source, frozenRangeMarker(source), route, request, probe === "hit" ? [old] : []);
   const prior = probe === "unknown" && fault !== "unknown-miss" ? null
-    : frozenRangePrior(pin, marker, route, request, probe === "hit" ? [old] : []);
+    : fault === "trust-foreign" ? reply : verifyRangeHistory(pin, route, request, reply);
   return rangeRetry(key, stored, prior, () => true);
 }
 
@@ -63,6 +66,7 @@ function* steps(s: State, fault?: Fault): Generator<Step> {
   if (!s.published) return;
   if (!s.probe) {
     yield ["read history", { ...s, probe: s.legacy ? "hit" : "miss" }];
+    yield ["delayed foreign miss", { ...s, probe: "foreign" }, undefined, true];
     yield ["lose lookup", { ...s, probe: "unknown" }, undefined, true];
     return;
   }
@@ -70,7 +74,7 @@ function* steps(s: State, fault?: Fault): Generator<Step> {
   const next = { ...s, probe: null };
   if (decision.kind === "execute") yield ["commit new", { ...apply(next, "new"), retained: true }, "new"];
   else if (decision.kind === "replay") yield ["replay", next, decision.result === old ? "old" : decision.result];
-  else yield ["refuse", fault === "stuck-probe" ? s : next];
+  else yield ["refuse", fault === "stuck-probe" && s.probe === "unknown" ? s : next];
 }
 
 export function exploreFreeze(fault?: Fault) {
@@ -92,10 +96,11 @@ export function exploreFreeze(fault?: Fault) {
       if (next.published && (next.source !== "frozen" || next.pending)) record("unsafe publication");
       if (next.effects > 1) record("duplicate effect");
       if (reply && reply !== next.first) record("changed answer");
-      if (state.probe === "unknown" && (event === "commit new" || event === "replay")) record("served without lookup");
+      const uncertain = state.probe === "unknown" || state.probe === "foreign";
+      if (uncertain && (event === "commit new" || event === "replay")) record("served without lookup");
       if (event === "refuse") {
         refusals++;
-        if (state.probe !== "unknown") record("lost retry");
+        if (!uncertain) record("lost retry");
       }
       if (event === "replay" && reply) recovered.add(reply);
       if (next.effects > 1) continue;
