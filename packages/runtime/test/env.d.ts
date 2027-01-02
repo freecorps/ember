@@ -4,6 +4,7 @@ declare namespace Cloudflare {
     SYSTEM: DurableObjectNamespace<import("../src/system.ts").System>;
     OUTBOX: DurableObjectNamespace<import("./worker.ts").OutboxBoxInstance>;
     REPLICA_BOX: DurableObjectNamespace<import("./worker.ts").ReplicaBoxInstance>;
+    RESTART_BOX: DurableObjectNamespace<import("./worker.ts").RestartRangeBox>;
     RANGE_BOX: DurableObjectNamespace<import("./worker.ts").RangeBox>;
     NO_SYNC_BOX: DurableObjectNamespace<import("./worker.ts").NoSyncBoxInstance>;
     SYNC_AUTH: DurableObjectNamespace<import("./worker.ts").SyncAuthBoxInstance>;

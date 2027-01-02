@@ -11,6 +11,7 @@
       { "name": "OUTBOX", "class_name": "OutboxBox" },
       { "name": "REPLICA_BOX", "class_name": "ReplicaBox" },
       { "name": "RANGE_BOX", "class_name": "RangeBox" },
+      { "name": "RESTART_BOX", "class_name": "RestartRangeBox" },
       { "name": "NO_SYNC_BOX", "class_name": "NoSyncBox" },
       { "name": "SYNC_AUTH", "class_name": "SyncAuthBox" },
       { "name": "N1_LEFTOVER", "class_name": "N1LeftoverBox" }
@@ -27,5 +28,5 @@
     { "binding": "EMBER_FILES", "bucket_name": "ember-runtime-test-files" },
     { "binding": "EMBER_REPLICAS", "bucket_name": "ember-runtime-test-replicas" }
   ],
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Shard", "System", "OutboxBox", "ReplicaBox", "RangeBox", "NoSyncBox", "SyncAuthBox", "N1LeftoverBox"] }]
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Shard", "System", "OutboxBox", "ReplicaBox", "RangeBox", "RestartRangeBox", "NoSyncBox", "SyncAuthBox", "N1LeftoverBox"] }]
 }
