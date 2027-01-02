@@ -1,7 +1,7 @@
 // #225. Refine the first-creation model's catalog step. One logical name, fixed
 // layout and schema. The permit issuer and legacy probe are assumptions, not RPCs.
 import { advanceCreation, bucketOf, canEnableCatalog, catalogClaim, type CreationJournal } from "@freecorps/ember-server";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 
 type Start = "fresh" | "registered" | "legacy" | "unknown" | "old-writers" | "uncertified";
 type Fault = "rearm" | "assume-empty" | "old-fleet" | "trust-layout" | "upsert" | "early-check" | "replace" | "forget" | "reply-first" | "row-only";
@@ -260,16 +260,19 @@ const occupied = (writer: Writer): Name => ({ registration: "present", claim: wr
 // Project a physical snapshot onto the two records of the admission model.
 // The ordinary writer represents the identity effect of register, fence or
 // import. Their mutable report fields and counters are outside this model.
-function decide(name: Name, writer: Writer, damage?: Damage) {
-  const { registration } = name;
-  let { claim, reservation } = name;
+function decide(name: Name, writer: Writer, damage?: Damage, split = catalogClaim) {
+  let { registration, claim, reservation } = name;
+  // Corrupt the physical observation before projecting it. The server only
+  // sees the logical pair and cannot recover the registration's presence or
+  // malformed flag from that pair.
+  if (damage === "infer-row") registration = claim === "absent" ? "absent" : "present";
+  if (damage === "ignore-malformed" && registration === "malformed") registration = "present";
   if (damage === "discard-orphans" && registration === "absent") claim = reservation = "absent";
   if (damage === "infer-claim") claim = reservation;
   if (damage === "infer-reservation") reservation = claim;
   if (damage === "repair-ordinary" && writer === "ordinary" && registration === "present" &&
       claim === "ordinary" && reservation === "absent") return "replay";
-  if (registration === "malformed" && damage !== "ignore-malformed") return null;
-  if (damage !== "infer-row" && (registration === "absent") !== (claim === "absent")) return null;
+  if (registration === "malformed" || (registration === "absent") !== (claim === "absent")) return null;
   if (claim === "invalid" || reservation === "invalid") return null;
   if (writer === "ordinary") {
     if (claim === "absent" && reservation === "absent") return "insert";
@@ -277,7 +280,7 @@ function decide(name: Name, writer: Writer, damage?: Damage) {
   }
   const read = (cell: Exclude<Cell, "invalid">) => cell !== "old" ? record(cell) :
     damage === "current-schema" ? key(1) : { ...key(1), schema: "d".repeat(64) };
-  return catalogClaim({ ...key(writer), phase: "claim", copy: null }, {
+  return split({ ...key(writer), phase: "claim", copy: null }, {
     local: scope, permit: scope, probe: { ...key(writer), scope, pristine: true },
     registration: read(claim), reservation: read(reservation),
   });
@@ -290,23 +293,34 @@ function sameImage(a: Name, b: Name) {
 }
 
 function checkImages(damage?: Damage) {
+  const split = vi.fn(catalogClaim);
   let checked = 0, inserts = 0, replays = 0;
   for (const registration of ["absent", "present", "malformed"] as const)
     for (const claim of cells) for (const reservation of cells) for (const writer of writers) {
       const name = { registration, claim, reservation };
       const want = sameImage(name, vacant) ? "insert" : sameImage(name, occupied(writer)) ? "replay" : null;
-      const got = decide(name, writer, damage);
+      const got = decide(name, writer, damage, split);
       if (got !== want) return { name, writer, want, got };
       checked++;
       if (got === "insert") inserts++;
       if (got === "replay") replays++;
     }
-  return { checked, inserts, replays };
+  return { checked, inserts, replays, serverCalls: split.mock.calls.length };
 }
 
 it("refines three physical records into one logical winner", () => {
-  expect(checkImages()).toEqual({ checked: 324, inserts: 3, replays: 3 });
+  expect(checkImages()).toEqual({ checked: 324, inserts: 3, replays: 3, serverCalls: 50 });
 });
+
+it.each([["absent", "infer-row"], ["malformed", "ignore-malformed"]] as const)(
+  "the physical model must reject a %s registration before the server sees a matching pair", (registration, fault) => {
+    const name = { ...occupied(1), registration };
+    const split = vi.fn(catalogClaim);
+    expect(decide(name, 1, undefined, split)).toBeNull();
+    expect(split).not.toHaveBeenCalled();
+    expect(decide(name, 1, fault, split)).toBe("replay");
+    expect(split).toHaveBeenCalledTimes(1);
+  });
 
 it.each(["infer-row", "infer-claim", "infer-reservation", "ignore-malformed", "current-schema",
   "repair-ordinary", "discard-orphans"] as const)("detects unsafe catalog interpretation %s", damage => {

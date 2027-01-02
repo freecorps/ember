@@ -274,7 +274,11 @@ Neither an empty scan nor a report proves that the name can be reused.
 checks 324 decisions for a fixed name and valid permit. It crosses three registration
 states (absent, present, malformed), six states of each identity copy (absent, ordinary,
 either creator, stale schema, invalid) and three writers. Only three inserts and three
-replays are legal. The separate ordinary report check accepts one of the 108 images.
+replays are legal. Of the 324 decisions, 50 reach the server's `catalogClaim`. The
+model handles ordinary writers and checks the registration's malformed flag and its
+presence against the claim before projection. The faults `infer-row` and
+`ignore-malformed` corrupt that projection. A matching logical pair alone makes the server accept a replay in both
+cases. The separate ordinary report check accepts one of the 108 images.
 Another 135 cases cross the three writers at each of five cuts with a second writer and
 a retry. Seven faulty interpretations, checking only registration for reports, torn
 writes and early replies must each fail. The cuts assume a working transaction guard. This is a design model.
