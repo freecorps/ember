@@ -1,0 +1,39 @@
+import { build } from "esbuild";
+import { convertV4MiniflareOptions, Miniflare } from "miniflare";
+import type { Config, Counts } from "./points/check.ts";
+
+type Result = Counts & {
+  completed: number; ownerRPCs: number; directoryRPCs: number; direct: number; verified: number;
+  setupRPCs: number; controlRPCs: number; verificationRPCs: number;
+};
+
+export async function pointBundle() {
+  const result = await build({ absWorkingDir: import.meta.dirname, entryPoints: ["points/worker.ts"],
+    bundle: true, write: false, format: "esm", target: "es2022", minify: true, platform: "neutral",
+    conditions: ["@freecorps/ember-source", "workerd", "worker"], external: ["cloudflare:*", "node:*"] });
+  return result.outputFiles[0]!.text;
+}
+
+export async function measurePoints(script: string, config: Config) {
+  const mf = new Miniflare(convertV4MiniflareOptions({ host: "127.0.0.1", logRequests: false,
+    workers: [{ name: "points", modules: true, script, compatibilityDate: "2026-10-01", compatibilityFlags: ["nodejs_compat"],
+    durableObjects: { POINTS: { className: "PointOwner", useSQLite: true } } }] }));
+  try {
+    const call = async (path: string, body = "") => {
+      const response = await mf.dispatchFetch("https://localhost/" + path, { method: "POST", body });
+      const text = await response.text();
+      if (!response.ok) throw new Error(`${path}: ${response.status} ${text.slice(0, 1000)}`);
+      return text;
+    };
+    await call("setup", JSON.stringify(config));
+    const start = performance.now();
+    for (let i = 0; i < config.operations; i += 250)
+      await call(`batch?start=${i}&end=${Math.min(i + 250, config.operations)}`);
+    const elapsedMs = Math.round(performance.now() - start);
+    const result = JSON.parse(await call("finish")) as Result;
+    if (result.completed !== config.operations || result.verified !== 1024) throw new Error("Incomplete point run");
+    return { ...config, ...result, elapsedMs };
+  } finally {
+    await mf.dispose();
+  }
+}

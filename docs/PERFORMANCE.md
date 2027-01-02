@@ -428,6 +428,40 @@ ROWS=50000 RUNS=5 SEED=251 FORMATS=compact4,classicNative,classicGuard,classicTo
 These local timings exclude id generation, child placement, movement, RPCs and coordinator work.
 The projected minimum of 745 balanced ranges above is unchanged. No billion-row workload ran.
 
+### Direct point calls on fixed root ranges (#225, local)
+
+In each range run, **99,998 of 100,000 operations** used one owner RPC and no directory RPC.
+The first get filled the Worker cache with one directory read before calling the owner.
+Before patch 25,001 we advanced its owner's epoch in place. The owner refused the old route
+before execution, the Worker read the directory again and one retry applied the increment.
+Counting both exceptions against the hit rate gives 99.998% in every run (median and worst).
+Every other get and patch took one call. The ordinary engine used one call throughout.
+
+| Path | Direct calls (%) | Owner RPCs | Directory RPCs | Elapsed seconds, median (worst) |
+|---|---:|---:|---:|---:|
+| Ordinary compact engine | 100 | 100,000 | 0 | 6.474 (6.601) |
+| 1 fixed owner | 99.998 | 100,001 | 2 | 7.222 (7.310) |
+| 4 fixed owners | 99.998 | 100,001 | 2 | 7.390 (7.431) |
+| 64 fixed owners | 99.998 | 100,001 | 2 | 7.849 (7.865) |
+
+[All twelve runs](../bench/megatenant/evidence/points.json) on 2027-01-01 at `dc6205a0e`
+(base `fea145855`), Apple M3, Node 24.22.1, Miniflare 5.20261103.0-beta, workerd 1.20261103.1.
+Run `cd bench/megatenant && bun run bench:points` under the heavy lock. One bundle, fresh local
+Worker and DO SQLite stores per run, seeds 225000–225002 in matched rounds, reverse order in round two.
+Get then increment by patch, cycling over 1,024 seeded native roots with distinct microseconds in one
+tenant. Each run checked every reply and route, reconciled the recipients' counters, and verified row
+counts and all final values. Zero failed operations or duplicate effects. Only owner and directory
+bindings exist in this fixture, so singleton traffic is zero by construction.
+
+Counts per run were identical for each path. Host elapsed time includes 400 batches of 250 serial
+operations, validation in the loop and the two epoch control calls on range paths. Setup and final
+verification are outside the timer. All three kinds of auxiliary RPC are separate from the table's
+traffic counts. The range medians took 12–21% longer than the control. This includes the different
+storage layout, admission and routing. It does not isolate any one cost or measure production latency.
+
+This exercises internal direct routing on a hot tenant. Public opt-in, auth, socket forwarding,
+foreign ids, multi-tenant eviction, online movement and the forced runtime suite remain unproven.
+
 ### Generating a root id in its assigned range (#225, local)
 
 A root id must hash into the interval that owns the mutation. The [preview allocator](design/ranges.md#ids-groups-and-storage)
