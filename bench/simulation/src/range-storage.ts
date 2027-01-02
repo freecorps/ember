@@ -15,7 +15,8 @@ export const publishedSchema = defineSchema({ shards: { org: defineShard({ key: 
 export const readItem = queryGeneric({ args: { id: v.id("items") },
   handler: ({ db }, { id }) => db.get(id)?.n ?? null });
 
-export const editItem = mutationGeneric({ args: { id: v.id("items"), root: v.id("roots") },
+export const editItem = (reverse: boolean) => mutationGeneric({
+  args: reverse ? { root: v.id("roots"), id: v.id("items") } : { id: v.id("items"), root: v.id("roots") },
   handler: ({ db }, { id, root }) => {
     const item = db.get(id);
     const n = item ? Number(item.n) + 1 : 1;

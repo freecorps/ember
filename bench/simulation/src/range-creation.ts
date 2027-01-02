@@ -35,13 +35,14 @@ export interface JournalRuntime {
   prepareCatalog(bucket: Bucket, deployment: Deployment, fresh: () => string): CatalogScope;
   enableCatalog(bucket: Bucket, deployment: Deployment, target: CatalogScope): boolean;
   catalogPermit(bucket: Bucket, deployment: Deployment): CatalogScope | null;
-  ownerSchema: OwnerSchema;
+  ownerApp: { schema: OwnerSchema; functions: unknown };
+  changedApp: JournalRuntime["ownerApp"];
   catalogIdentity: typeof import("@freecorps/ember-server").catalogIdentity;
   readCatalogRecords: typeof import("@freecorps/ember-server").readCatalogRecords;
   ordinaryCatalogWrite: typeof import("@freecorps/ember-server").ordinaryCatalogWrite;
   catalogClaim: typeof import("@freecorps/ember-server").catalogClaim;
   probeLegacyShard(db: SqlDriver, name: string, scope: CatalogScope, request: CreationJournal): LegacyProbe | null;
-  initialOwnerTurn(db: SqlDriver, name: string, schema: OwnerSchema, request: CreationJournal, fresh: () => string): CreationAck;
+  initialOwnerTurn(db: SqlDriver, name: string, app: JournalRuntime["ownerApp"], request: CreationJournal, fresh: () => string): CreationAck;
   beginCreation(db: SqlDriver, name: string, shard: string, schema: string, fresh: () => string): CreationJournal;
   acknowledgeCreation(db: SqlDriver, name: string, ack: CreationAck): CreationJournal;
 }
@@ -238,7 +239,7 @@ export async function checkCreation(world: World, rt: RangeRuntime) {
   const random = world.random("range creation");
   const cut = random.int(4);
   const uuid = (i: number) => `00000000-0000-4000-8000-${i.toString(16).padStart(12, "0")}`;
-  const key = { plan: "single-v1", shard: "org:new", schema: rt.ownerSchema.manifest.version, id: uuid(1) } as const;
+  const key = { plan: "single-v1", shard: "org:new", schema: rt.ownerApp.schema.manifest.version, id: uuid(1) } as const;
   const copy = uuid(2);
   async function claim(request: CreationJournal): Promise<CreationAck> {
     const local = { layout: "buckets", n: 32, incarnation: "one", environment: "sim", bucket: bucketOf(key.shard, 32),
@@ -386,7 +387,7 @@ export async function checkCreation(world: World, rt: RangeRuntime) {
   const home = rt.rangeOwnerName(route);
   const ownerDriver = () => new rt.DoSqlDriver({ sql: owner, transactionSync: owner.transactionSync.bind(owner) });
   const onOwner = (request: CreationJournal, draw?: string) =>
-    rt.initialOwnerTurn(ownerDriver(), home, rt.ownerSchema, request, () => {
+    rt.initialOwnerTurn(ownerDriver(), home, rt.ownerApp, request, () => {
       if (!draw) throw new Error("redrew initial owner copy");
       return draw;
     });
@@ -439,6 +440,12 @@ export async function checkCreation(world: World, rt: RangeRuntime) {
         }
         onOwner(request, i === 2 ? copy : undefined);
         owner.flush(); // Lose the reply. Only the replay reaches the directory.
+        try {
+          rt.initialOwnerTurn(ownerDriver(), home, rt.changedApp, request, () => uuid(8));
+          throw new Error("rebound staged placement");
+        } catch (e) {
+          if ((e as Error).message !== "Conflicting initial owner placement" || owner.dirty) throw e;
+        }
         const response = onOwner(request);
         if (response.kind === "claimed" || response.copy !== copy || owner.dirty) throw new Error("owner replay changed storage");
         checkAdmission(i === 3);
@@ -496,7 +503,7 @@ async function checkProvision(world: World, rt: RangeRuntime, shard: string, uui
   const lost = new Error("lost " + cut);
   try {
     const { deployment, pin } = await enroll(rt, catalog, { layout: "buckets", n: 32, incarnation: "one",
-      environment: "sim", bucket: bucketOf(shard, 32), storage: uuid(21), kind: "org", schema: rt.ownerSchema.manifest.version }, world);
+      environment: "sim", bucket: bucketOf(shard, 32), storage: uuid(21), kind: "org", schema: rt.ownerApp.schema.manifest.version }, world);
     const bucket = openBucket(rt, catalog, deployment, true, () => originalRoot);
     catalog.flush();
     let dropped = false, stale = false, sent = false, started = false;
@@ -543,7 +550,7 @@ async function checkProvision(world: World, rt: RangeRuntime, shard: string, uui
         check(j);
         if (target !== home) throw new Error("wrong first owner");
         calls.push(j.phase);
-        const ack = rt.initialOwnerTurn(driver(owner), target, rt.ownerSchema, j, () => uuid(23));
+        const ack = rt.initialOwnerTurn(driver(owner), target, rt.ownerApp, j, () => uuid(23));
         if (dropped && j.phase === cut && owner.dirty) throw new Error("owner replay wrote after reply loss");
         owner.flush();
         if (j.phase === "stage") staged = ack;
@@ -582,7 +589,7 @@ async function checkProvision(world: World, rt: RangeRuntime, shard: string, uui
         check(j);
         if (target !== home || j.phase !== "activate" || j.copy !== uuid(23)) throw new Error("wrong resumed activation");
         calls.push(j.phase);
-        return rt.initialOwnerTurn(driver(owner), target, rt.ownerSchema, j, unexpected);
+        return rt.initialOwnerTurn(driver(owner), target, rt.ownerApp, j, unexpected);
       },
     }, unexpected);
     const expected = phases.flatMap(p => p === cut ? [p, p] : [p]).concat("activate");
@@ -680,12 +687,12 @@ async function checkPublishedMutation(world: World, rt: RangeRuntime, router: In
   const op = { shard: from.shard, generation: 1, fn: "roots:bump", time: world.now, args: JSON.stringify({ id }),
     clientId: "tab", mid: "1", seed: world.seed };
   let sends = 0;
-  const invoke = (input: typeof op, rev: number, verified = rev, sender = worker, principal = original) =>
+  const invoke = (input: typeof op, rev: number, verified = rev, sender = worker, principal = original, destination = receiver) =>
     sender.dispatch(router, input, { ...principal, claims: { rev } }, async (target, route, request) => {
       if (target !== home || (principal === original && request.op.identity !== legacy))
         throw new Error("wrong first mutation target");
       sends++;
-      return receiver.receive(new rt.DoSqlDriver({ sql: owner, transactionSync: owner.transactionSync.bind(owner) }),
+      return destination.receive(new rt.DoSqlDriver({ sql: owner, transactionSync: owner.transactionSync.bind(owner) }),
         target, route, request, { ...principal, claims: { rev: verified } });
     });
   const count = () => owner.exec("SELECT n FROM roots WHERE _id = ?", id).one().n;
@@ -739,6 +746,19 @@ async function checkPublishedMutation(world: World, rt: RangeRuntime, router: In
   const a = await retry(), b = await secondCaller(2);
   if (!a.ok || a.value !== answer(1) || !b.ok || b.value !== expected || count() !== 3 || owner.dirty || sends !== 3)
     throw new Error("changed principal replay");
+  // Both versions still select the same token for this particular request.
+  // Only the declaration order of the two ids on items:edit changed.
+  const changed = rt.writer(from, true);
+  for (const both of [false, true]) {
+    try {
+      await invoke(op, 2, 2, changed, original, both ? rt.writer(to, true) : receiver);
+      throw new Error(both ? "ignored durable placement" : "ignored peer placement");
+    } catch (e) {
+      const expected = both ? "Wrong published mutation placement" : "Mismatched published mutation";
+      if ((e as Error).message !== expected || owner.dirty || count() !== 3) throw e;
+    }
+  }
+  world.count("range placement drift");
   world.count(split ? "range principal separator" : "range principal empty issuer");
   return { retry, op, original };
 }

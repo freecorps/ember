@@ -10,6 +10,7 @@ import { acknowledgeCreation, beginCreation } from "../src/range-journal.ts";
 import type { DirBucket } from "../src/directory.ts";
 import { enableCatalog, prepareCatalog } from "../src/range-enrollment.ts";
 import { sealRangeTurn } from "../src/range-history.ts";
+import { rangeMutationPlan } from "../src/range-placement.ts";
 import { initialOwnerTurn } from "../src/range-owner.ts";
 import { rangeRootMutation } from "../src/range-mutation.ts";
 import { RangeRouter, rangeDirectoryName, rangeMutationTurn, rangeOwnerName } from "../src/ranges.ts";
@@ -486,8 +487,9 @@ export function createOwnerTurns(_i: unknown, state: DurableObjectState) {
   const db = new DoSqlDriver(state.storage);
   const { shard, schema, key, copy } = initialFixture();
   const name = rangeOwnerName({ shard, generation: 1, owner: 1 });
-  initialOwnerTurn(db, name, schema, { ...key, phase: "stage", copy: null }, () => copy);
-  initialOwnerTurn(db, name, schema, { ...key, phase: "activate", copy });
+  const app = { schema, functions: { "notes:add": mutationGeneric({ args: {}, handler: () => null }) } };
+  initialOwnerTurn(db, name, app, { ...key, phase: "stage", copy: null }, () => copy);
+  initialOwnerTurn(db, name, app, { ...key, phase: "activate", copy });
 }
 
 // A real engine insert and its retained answer share one write turn.
@@ -501,7 +503,7 @@ export function publishedTurn(setup: boolean, child = false) {
     const id = makeRangeChild("reply", ctx.now * 1000, () => 0.25, groupToken(note) ^ 1) as GenericId<"replies">;
     return ctx.db.insert("replies", { org: "a", note }, { id });
   } });
-  const writer = rangeRootMutation({ schema, functions: { [fn]: add } }, fn, publication);
+  const writer = rangeRootMutation(rangeMutationPlan({ schema, functions: { [fn]: add } }), fn, publication);
   return async (i: unknown, state: DurableObjectState) => {
     const now = Date.now;
     Date.now = () => week;

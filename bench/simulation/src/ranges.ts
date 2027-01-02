@@ -18,7 +18,7 @@ type Send = (name: string, route: RangeRoute, input: string) => Promise<Reply>;
 type Query = Pick<Invocation, "shard" | "generation" | "fn" | "time" | "args">;
 type QueryRequest = Query & { identity: string };
 type Actor = { subject: string; issuer?: string; claims: { rev: number } };
-type Published = { op: Invocation; actor: string; publication: string };
+type Published = { op: Invocation; actor: string; publication: string; placement: string };
 interface RootWriter {
   dispatch(router: InstanceType<RangeRuntime["RangeRouter"]>, input: Omit<Invocation, "identity">, identity: Actor,
     send: (name: string, route: RangeRoute, request: Published) => Promise<Reply<string | null>>): Promise<Reply<string | null>>;
@@ -47,7 +47,7 @@ export interface RangeRuntime extends JournalRuntime {
       mutation(input: Omit<Invocation, "identity">, credential: string): Promise<Reply<string | null>>;
     };
   };
-  writer(pin: CreationJournal): RootWriter;
+  writer(pin: CreationJournal, changed?: boolean): RootWriter;
   reader(pin: CreationJournal): RootQuery;
   queryWorker: RootQuery;
   queryOwner: RootQuery;

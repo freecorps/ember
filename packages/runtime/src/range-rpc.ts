@@ -7,6 +7,7 @@ import { CREDENTIAL_CONTROL, type EmberAuthHook, type EmberAuthVerifyOptions } f
 import type { RangeInvocation } from "./range-dispatch.ts";
 import { readPublishedRange } from "./range-journal.ts";
 import { rangeRootMutation, type PublishedMutation } from "./range-mutation.ts";
+import { rangeMutationPlan } from "./range-placement.ts";
 import { bindPublication } from "./range-owner.ts";
 import { rangeRootQuery, type RangeQueryRequest } from "./range-query.ts";
 import { RangeRouter, type RangeAnswer } from "./ranges.ts";
@@ -31,13 +32,14 @@ export interface RangePeer {
   publishedCall(delivery: RangeDelivery): Promise<RangeAnswer<string | null>>;
 }
 
-export function rangeRpc(app: Parameters<typeof rangeRootMutation>[0], publication: CreationJournal,
+export function rangeRpc(app: Parameters<typeof rangeMutationPlan>[0], publication: CreationJournal,
   codeVersion: string | null, allowed: { queries: readonly string[]; mutations: readonly string[] }, auth: Admission, now = Date.now) {
   if (typeof codeVersion !== "string" || !codeVersion) throw new Error("Missing range code version");
   const binding = bindPublication(publication, app.schema.manifest.version);
   const expected = Object.freeze({ codeVersion, publication: binding.stamp });
-  const queries = new Map(allowed.queries.map(fn => [fn, rangeRootQuery(app, fn, binding.pin)]));
-  const mutations = new Map(allowed.mutations.map(fn => [fn, rangeRootMutation(app, fn, binding.pin)]));
+  const plan = rangeMutationPlan(app);
+  const queries = new Map(allowed.queries.map(fn => [fn, rangeRootQuery(plan.config, fn, binding.pin)]));
+  const mutations = new Map(allowed.mutations.map(fn => [fn, rangeRootMutation(plan, fn, binding.pin)]));
 
   function expired(identity: Identity) {
     return identity.exp !== undefined && (!Number.isFinite(identity.exp) || identity.exp * 1000 <= now());

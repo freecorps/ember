@@ -795,6 +795,37 @@ full retention window from activation, including ring entries with no earlier re
 traffic from writing the frozen shard. Do not accept stale legacy acks as permission to forget an entry.
 Account separately for the extra lookup during this bridge and test a crash at every activation step.
 
+#### First-owner placement across deployments
+
+For a fresh private `single-v1` owner, [compile the mutation registry](../../packages/runtime/src/range-placement.ts)
+at each peer. Copy the manifest, verify its version and detach the mutation
+argument shapes from the supplied definitions. Hash the format tag, schema version (including prefixes and group
+edges) and the effective argument shapes of public app mutations supported by
+the adapter. Include even those outside the current RPC allowlist, so changing
+permission cannot silently replace an old definition. Sort function names.
+Preserve nested field order, union order and refinements. The first complete
+match can change which id the Worker sees. Bump the format tag for changes to
+the selection, locator or request-home algorithms.
+
+Stage the digest with the copy in the existing guarded binding. Require it
+again for a repeated stage or activation. Compare the sender's digest with the
+receiver's, then compare the receiver's with storage inside the turn before
+looking up a retained result or running a handler. A code version alone cannot
+detect both peers changing together. A matching token on one request does not
+prove the next request will select the same id. Queries do not choose a retry
+home and keep checking the published copy and schema.
+
+This conservative check can stop all private mutations for a change to one
+shape, including metadata or a new function. Restore the previous definitions
+and retry with the original request. Never rewrite a mismatched binding or
+infer a missing digest from the current deployment. Earlier unpinned test
+owners cannot reopen. No ordinary data uses this binding. This digest can
+detect a change but cannot reconstruct the old definitions. A deployment
+preflight, retention of earlier rules for upgrades and any migration remain
+open. The [workerd case](../../packages/runtime/test/range-provision.test.ts)
+reverses child and parent ids, checks the changed token and verifies replay
+after rolling back the definitions.
+
 ### Frozen history during an upgrade pause
 
 The [bounded model](../../packages/runtime/test/range-frozen.ts) checks one immutable
