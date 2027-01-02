@@ -1,4 +1,6 @@
 import { expect, test } from "vitest";
+import { PointAccess } from "../src/range-access.ts";
+import { makeRangeChild } from "../src/range-ids.ts";
 import { exception, localProof, type Forward } from "../src/range-placement.ts";
 
 // Exhaust every reachable state of one local id, including going home, losing a write,
@@ -54,4 +56,34 @@ test("contradictory evidence cannot return a row or prove absence", () => {
   }
   expect(localProof(0, 1, "locator", undefined, undefined).kind).toBe("unknown");
   expect(localProof(0, 0, "locator", undefined, { token: 1, deleted: false }).kind).toBe("unknown");
+});
+
+// A fresh fixed interval never receives just one end of a forward. Check every
+// disk image, including torn and contradictory evidence a valid writer cannot emit.
+test("only complete local evidence can answer a child point on a fixed owner", () => {
+  const images = [undefined, ...tokens];
+  const entries = [undefined, ...tokens.flatMap(token => [true, false].map(deleted => ({ token, deleted })))];
+  let checked = 0;
+  for (const cut of [1, 65535]) for (const left of [true, false]) {
+    const owns = (token: number) => (token < cut) === left;
+    for (const home of tokens) for (const live of images) for (const entry of entries) {
+      // Independent oracle: direct, never seen, forwarded, or a retained deletion.
+      const valid = entry ? entry.token !== home && owns(entry.token) &&
+        (entry.deleted ? live === undefined : live === entry.token) : live === undefined || live === home;
+      const expected = !owns(home) || !valid ? "refuse" : live === undefined ? "absent" : "present";
+      const id = makeRangeChild("item", 1000, () => 0.5, home);
+      const access = new PointAccess({ lo: left ? 0 : cut, hi: left ? cut : 65536, draws: 1, groups: true }, new Set(["items"]));
+      const tx = { exec(sql: string) {
+        if (sql.includes("_token")) return live === undefined ? [] : [{ _token: live }];
+        return entry ? [{ assigned: entry.token, deleted: Number(entry.deleted) }] : [];
+      } };
+      let refused = false;
+      try { access.read(tx, "items", id); } catch { /* the application catches */ }
+      try { access.check(); } catch { refused = true; }
+      const actual = refused ? "refuse" : live === undefined ? "absent" : "present";
+      if (expected !== actual) throw new Error(JSON.stringify({ home, live, entry, cut, left, expected, actual }));
+      checked++;
+    }
+  }
+  expect(checked).toBe(336);
 });

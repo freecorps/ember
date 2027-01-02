@@ -38,14 +38,20 @@ export function makeRangeChild(prefix: string, micros: number, random: () => num
 /** Draw from the turn's deterministic stream. The caller supplies its remaining candidate budget,
  * charges the draws, checks id uniqueness and aborts on exhaustion before publishing any effects. */
 export function drawRangeRoot(prefix: string, micros: number, random: () => number,
-  { lo, hi }: Pick<RangeEntry, "lo" | "hi">, budget: number): { id: string; token: number; draws: number } | null {
+  interval: Pick<RangeEntry, "lo" | "hi">, budget: number): { id: string; token: number; draws: number } | null {
+  return drawRangeId(prefix, micros, random, interval, budget, "root");
+}
+
+/** A builder's parent is not known yet. Reject candidates by their actual locator. */
+export function drawRangeId(prefix: string, micros: number, random: () => number,
+  { lo, hi }: Pick<RangeEntry, "lo" | "hi">, budget: number, kind: "root" | "child") {
   checkIdInputs(prefix, micros);
   if (!Number.isInteger(lo) || !Number.isInteger(hi) || lo < 0 || lo >= hi || hi > 65536)
     throw new RangeError("Invalid root interval");
   if (!Number.isSafeInteger(budget) || budget < 0) throw new RangeError("Invalid root draw budget");
   for (let draws = 1; draws <= budget; draws++) {
     const id = makeIdMicros(prefix, micros, random);
-    const token = groupToken(id);
+    const token = initialLocator(id, kind);
     if (lo <= token && token < hi) return { id, token, draws };
   }
   return null;

@@ -1542,7 +1542,7 @@ class EngineImpl implements Engine {
       if (!table) return null;
       this.ownTable(scope, table, id);
       const t = this.table(table);
-      tx.rangeSql?.access?.point(id);
+      tx.rangeSql?.access?.read(tx, table, id);
       const cached = cache?.get(id);
       // A cached row's bytes are never handed out: the document gets its own copies.
       if (cached) {
@@ -1609,7 +1609,7 @@ class EngineImpl implements Engine {
       const raw = cache ? undefined : tx.execRaw;
       if (raw) {
         const t = this.table(table);
-        tx.rangeSql?.access?.point(id);
+        tx.rangeSql?.access?.read(tx, table, id);
         const vals = selectById(raw, table, t.storage, id, t.dataColumnsSql);
         if (!vals) return absent(table, id);
         tx.docs(1);
@@ -1944,6 +1944,7 @@ class EngineImpl implements Engine {
       // Its row is not decoded: only whether it is there.
       const there = (id: unknown): boolean => {
         if (typeof id !== "string" || this.tableOfId(id) !== w.table) return false;
+        if (groups) tx.rangeSql?.access?.read(tx, w.table, id);
         if (tx.rows?.has(id)) return true;
         tx.docs(1);
         return selectById(tx.exec, w.table, this.table(w.table).storage, id, "1") !== undefined;
@@ -1953,9 +1954,15 @@ class EngineImpl implements Engine {
         if (there(before[w.field])) throw new EmberError("ValidationError", `${table}.${w.field} cannot change: the row stays with its parent, ${String(before[w.field])} (.within("${w.table}", "${w.field}"))`, { path: w.field });
       }
       if (groups && placement && typeof parent === "string" && this.tableOfId(parent) === w.table) {
+        const access = tx.rangeSql?.access;
+        access?.read(tx, w.table, parent);
         tx.docs(1);
         const row = selectById(tx.exec, w.table, CLASSIC_STORAGE, parent, "_token");
-        if (row) { placement.token = Number(row._token); return; }
+        if (row) {
+          placement.token = Number(row._token);
+          access?.parent(w.table, parent, placement.token);
+          return;
+        }
       } else if (there(parent)) return;
       notArchived(parent, table);
       throw new EmberError("ParentNotFound", `${table}.${w.field}: ${w.table} has no document ${String(parent)} in this shard (.within("${w.table}", "${w.field}"))`, { table, field: w.field, parent });
@@ -1989,6 +1996,7 @@ class EngineImpl implements Engine {
       const { lo, hi } = rangeFor([id]);
       return sqlScan(tx.exec, this.table(c.child), c.index, lo, hi, true, limit, "row").map((r) => {
         const child = String(r.row!._id);
+        tx.rangeSql?.access?.groupPoint(tx, c.child, child);
         if (tx.rows) remember(tx.rows, child, r.row!);
         return child;
       });
@@ -2451,10 +2459,12 @@ class EngineImpl implements Engine {
             if (this.roots) {
               const micros = Math.round(ct * 1000);
               ct = micros / 1000;
-              // A builder receives its id before it supplies the parent. Keep random
-              // locator bits on this full-space owner and record the actual assignment.
+              // A builder receives its id before it supplies the parent. Draw a local
+              // provisional locator and record the actual assignment after validation.
               id = placement?.token !== undefined ? groups!.childId(t.manifest.idPrefix, micros, random, placement.token)
-                : tx.rangeSql?.access?.allocate(t.manifest.idPrefix, micros, random) ?? makeIdMicros(t.manifest.idPrefix, micros, random);
+                : tx.rangeSql?.access?.allocate(t.manifest.idPrefix, micros, random, !!placement) ?? makeIdMicros(t.manifest.idPrefix, micros, random);
+              // An unused row id can still have a retained forwarding record.
+              if (placement) tx.rangeSql?.access?.groupPoint(tx, table, id);
             } else id = makeId(t.manifest.idPrefix, ct, random);
             this.lastCreationTime = ct;
             doc = normalize(t, id, ct, given ?? fieldsOf(build!(id)));
