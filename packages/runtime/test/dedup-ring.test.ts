@@ -1,12 +1,12 @@
 // Mutation outcomes in the change-log ring (feature "ack"): a socket mutation's outcome rides in its commit's ring
 // row, so retries are deduped with no dedup row; the client's ack lets the shard forget it, and only outcomes never
 // acknowledged move to the dedup generation tables when their slot is reused (test worker: changeLogVersions = 5).
-import { frozenRangeMarker, rangeRetryKey, type RangePrior } from "@freecorps/ember-server";
+import { frozenRangeMarker, verifyRangeRestart, rangeRetryKey, type RangePrior } from "@freecorps/ember-server";
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import type { ServerMessage } from "../src/protocol.ts";
 import { DEDUP_RETENTION_MS, type Shard } from "../src/shard.ts";
-import { sealRangeTurn, readSealedRange } from "../src/range-history.ts";
+import { confirmSealedRange, sealRangeTurn, readSealedRange } from "../src/range-history.ts";
 import { directRangeMutation } from "../src/range-outcomes.ts";
 import { functionsV1, schemaV1 } from "./app.ts";
 import { rangeDispatch } from "../src/range-dispatch.ts";
@@ -398,6 +398,7 @@ it("replays pre-upgrade outcomes from the old ring and both generations on a sta
   const previous = await mutate(client, "1", "previous");
   await commits(shard, RING);
   type Source = {
+    instance: string;
     rotateDedup(now: number): boolean;
     dedupLookup(identity: string, client: string, mid: string): string | null;
     driver: DoSqlDriver;
@@ -410,15 +411,14 @@ it("replays pre-upgrade outcomes from the old ring and both generations on a sta
   const ring = await mutate(client, "3", "ring");
   client.close();
   if (!ring.ok) throw new Error("Missing last commit");
-  const pin = await runInDurableObject(stub, (i: Shard) => {
-    const db = source(i).driver;
-    const meta = (key: string) => String(db.exec("SELECT v FROM _ember_rt_meta WHERE k = ?", key).rows[0]!.v);
-    const inventory = { shard, generation: 1, activation: crypto.randomUUID(), schema: meta("schema_version"),
-      epoch: meta("epoch"), version: ring.version, dedup: 2, previous: true, ringRows: 1 };
-    return inventory;
-  });
   await evictDurableObject(stub);
   await stub.warm(shard);
+  const pin = await runInDurableObject(stub, (i: Shard) => {
+    const { driver: db, instance } = source(i);
+    const meta = (key: string) => String(db.exec("SELECT v FROM _ember_rt_meta WHERE k = ?", key).rows[0]!.v);
+    return { shard, generation: 1, activation: crypto.randomUUID(), sealer: instance, schema: meta("schema_version"),
+      epoch: meta("epoch"), version: ring.version, dedup: 2, previous: true, ringRows: 1 };
+  });
 
   const route = { ...binding, shard };
   const who = (mid: string) => ({ identity: "anon", clientId, mid: JSON.stringify(mid), token: route.token });
@@ -436,8 +436,8 @@ it("replays pre-upgrade outcomes from the old ring and both generations on a sta
     expect(old.dedupLookup("other", clientId, who("3").mid)).toBeNull();
     const results = ["1", "2", "3", "4"].map(mid => read(who(mid).mid));
     expect([db.rowsWritten, db.guardRows.rowsWritten]).toEqual(before);
-    sealRangeTurn(db, state.id.name, pin, [], Date.now());
-    expect(() => readSealedRange(db, state.id.name, pin, route, who("4"))).toThrow("Unavailable frozen source");
+    sealRangeTurn(db, state.id.name, pin, old.instance, [], Date.now());
+    expect(() => readSealedRange(db, state.id.name, pin, source(i).instance, route, who("4"))).toThrow("Unavailable frozen source");
     return results;
   });
   await evictDurableObject(stub);
@@ -447,17 +447,17 @@ it("replays pre-upgrade outcomes from the old ring and both generations on a sta
     const before = [db.rowsWritten, db.guardRows.rowsWritten];
     const result = ["1", "2", "3", "4"].map((mid, index) => {
       const request = who(mid);
-      const found = readSealedRange(db, state.id.name, pin, route, request);
+      const found = readSealedRange(db, state.id.name, pin, source(i).instance, route, request);
       expect(found).toEqual({ ...rangeRetryKey(route, request), result: ordinary[index], marker: frozenRangeMarker(pin) });
       return found;
     });
     let reads = 0;
     const changing = { ...who("3"), get mid() { return who(++reads === 1 ? "3" : "4").mid; } };
-    expect(readSealedRange(db, state.id.name, pin, route, changing)).toEqual(result[2]);
-    expect(() => db.transaction(() => readSealedRange(db, state.id.name, pin, route, who("4"))))
+    expect(readSealedRange(db, state.id.name, pin, source(i).instance, route, changing)).toEqual(result[2]);
+    expect(() => db.transaction(() => readSealedRange(db, state.id.name, pin, source(i).instance, route, who("4"))))
       .toThrow("Unavailable frozen source");
-    expect(() => readSealedRange(db, "chat:other", pin, route, who("4"))).toThrow("Unavailable frozen source");
-    expect(() => readSealedRange(db, state.id.name, { ...pin, activation: crypto.randomUUID() }, route, who("4")))
+    expect(() => readSealedRange(db, "chat:other", pin, source(i).instance, route, who("4"))).toThrow("Unavailable frozen source");
+    expect(() => readSealedRange(db, state.id.name, { ...pin, activation: crypto.randomUUID() }, source(i).instance, route, who("4")))
       .toThrow("Wrong frozen range source");
     expect([db.rowsWritten, db.guardRows.rowsWritten]).toEqual(before);
     return result;
@@ -517,7 +517,7 @@ it("replays pre-upgrade outcomes from the old ring and both generations on a sta
   }, async (sourcePin, token, request) => {
     path.push(sourcePin.shard);
     return runInDurableObject(stub, (i: Shard, state) =>
-      readSealedRange(source(i).driver, state.id.name, sourcePin, { shard, generation: 1, token }, request));
+      readSealedRange(source(i).driver, state.id.name, sourcePin, source(i).instance, { shard, generation: 1, token }, request));
   });
   for (const [i, body] of ["previous", "current", "ring"].entries())
     expect(await invoke(String(i + 1), body)).toEqual({ ok: true, value: history[i]!.result });
@@ -540,18 +540,20 @@ it("preserves the resident answers and refuses the old socket after a sealed res
   expect(await call(c, "noop", "misc:noop", {})).toMatchObject({ ok: true, value: null });
   expect(await mutate(c, "failed", "fail")).toMatchObject({ ok: false });
   const { pin, expected } = await runInDurableObject(stub, (i: Shard, state) => {
-    const { driver: db, volatile } = i as unknown as {
+    const { driver: db, volatile, instance } = i as unknown as {
+      instance: string;
       driver: DoSqlDriver;
       volatile: Map<string, [string, string, string, string]>;
     };
     const meta = (key: string) => String(db.exec("SELECT v FROM _ember_rt_meta WHERE k = ?", key).rows[0]!.v);
-    const pin = { shard, generation: 1, activation: crypto.randomUUID(), schema: meta("schema_version"),
+    const pin = { shard, generation: 1, activation: crypto.randomUUID(), sealer: instance, schema: meta("schema_version"),
       epoch: meta("epoch"), version: first.version, dedup: 1, previous: false, ringRows: 1 };
     const pending = structuredClone([...volatile.values()]);
     expect(pending.map(e => e.slice(0, 3))).toEqual(["noop", "failed"].map(mid => ["anon", clientId, JSON.stringify(mid)]));
     const ring = db.exec("SELECT dedup FROM _ember_changes WHERE dedup IS NOT NULL").rows;
     expect(ring).toHaveLength(1);
-    const seal = (entries: string[][], source = pin) => sealRangeTurn(db, state.id.name, source, entries, Date.now());
+    const seal = (entries: string[][], source = pin) => sealRangeTurn(db, state.id.name, source, instance, entries, Date.now());
+    expect(() => seal(pending, { ...pin, sealer: crypto.randomUUID() })).toThrow("Unavailable range seal");
     expect(() => seal(pending, { ...pin, version: pin.version + 1 })).toThrow("Inconsistent frozen source");
     expect(() => seal([...pending, pending[0]!])).toThrow("Invalid resident inventory");
     const large = JSON.stringify({ ok: true, value: "x".repeat(16 * 1024), version: 0 });
@@ -561,6 +563,7 @@ it("preserves the resident answers and refuses the old socket after a sealed res
     expect(() => db.transaction(() => seal(pending))).toThrow("Unavailable range seal");
     expect(db.exec("SELECT mid FROM _ember_dedup_1").rows).toEqual([]);
     seal([...volatile.values()]);
+    expect(() => confirmSealedRange(db, state.id.name, pin, instance)).toThrow("Unavailable frozen source");
     expect(() => seal([])).toThrow("Inconsistent frozen source");
     expect([...volatile.values()]).toEqual(pending);
     const rows = pending.map(([identity, client_id, mid, result]) => ({ identity, client_id, mid, result }));
@@ -570,6 +573,7 @@ it("preserves the resident answers and refuses the old socket after a sealed res
   const query = () => api("query", { fn: "messages:list", args: { channel: "ring" }, shard });
   expect((await query()).body.value).toHaveLength(1);
   const refused = { ok: false, error: { code: "RuntimeSchemaTooNew" } };
+  const observers = new Set<string>();
   for (let boot = 0; boot < 2; boot++) {
     await evictDurableObject(stub);
     c.send({ t: "ack", mids: ["written", "noop", "failed"] });
@@ -578,19 +582,31 @@ it("preserves the resident answers and refuses the old socket after a sealed res
     // upgrade must hold reconnects until the compatibility proxy can replay.
     expect(await mutate(c, "written", "once")).toMatchObject(refused);
     expect((await query()).body).toMatchObject(refused);
-    const snapshot = await runInDurableObject(stub, (i: Shard, state) => {
-      const db = (i as unknown as { driver: DoSqlDriver }).driver;
+    const { snapshot, receipt } = await runInDurableObject(stub, (i: Shard, state) => {
+      const { driver: db, instance } = i as unknown as { driver: DoSqlDriver; instance: string };
+      const before = [db.rowsWritten, db.guardRows.rowsWritten];
+      const confirm = (source = pin, id = instance) => confirmSealedRange(db, state.id.name, source, id);
+      expect(() => confirm(pin, pin.sealer)).toThrow("Unavailable frozen source");
+      expect(() => confirm({ ...pin, sealer: crypto.randomUUID() })).toThrow("Wrong frozen range source");
+      expect(() => confirm({ ...pin, activation: crypto.randomUUID() })).toThrow("Wrong frozen range source");
+      const receipt = confirm();
+      expect(receipt).toEqual({ marker: expected.marker, observer: instance });
+      expect(confirm()).toEqual(receipt);
       for (const row of expected.rows)
-        expect(readSealedRange(db, state.id.name, pin, { ...binding, shard },
+        expect(readSealedRange(db, state.id.name, pin, instance, { ...binding, shard },
           { identity: row.identity, clientId, mid: row.mid }).result).toBe(row.result);
+      expect([db.rowsWritten, db.guardRows.rowsWritten]).toEqual(before);
       const sql = state.storage.sql;
-      return {
+      return { receipt, snapshot: {
         marker: sql.exec("SELECT v FROM _ember_rt_meta WHERE k = 'range:frozen'").one().v,
         ring: sql.exec("SELECT dedup FROM _ember_changes WHERE dedup IS NOT NULL").toArray(),
         rows: sql.exec("SELECT identity, client_id, mid, result FROM _ember_dedup_1 ORDER BY mid").toArray(),
-      };
+      } };
     });
+    expect(verifyRangeRestart(pin, receipt)).toBe(true);
+    observers.add(receipt.observer);
     expect(snapshot).toEqual(expected);
   }
+  expect(observers.size).toBe(2);
   c.close();
 });

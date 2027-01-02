@@ -499,6 +499,7 @@ export function sealTurn(setup: boolean) {
   return (_i: unknown, state: DurableObjectState) => {
     const db = new DoSqlDriver(state.storage);
     const pin = { shard: "org:a", generation: 1, activation: "00000000-0000-4000-8000-000000000001",
+      sealer: "00000000-0000-4000-8000-000000000003",
       schema: "a".repeat(64), epoch: "00000000-0000-4000-8000-000000000002", version: 1, dedup: 1, previous: false, ringRows: 0 };
     if (setup) return db.transaction(() => {
       db.exec("CREATE TABLE _ember_rt_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT");
@@ -508,7 +509,7 @@ export function sealTurn(setup: boolean) {
       db.exec("CREATE TABLE _ember_dedup_1 (identity TEXT, client_id TEXT, mid TEXT, at INTEGER, result TEXT)");
     });
     const result = JSON.stringify({ ok: true, version: 1, value: null });
-    sealRangeTurn(db, pin.shard, pin, [["a", "client", "1", result], ["a", "client", "2", result]], 1);
+    sealRangeTurn(db, pin.shard, pin, pin.sealer, [["a", "client", "1", result], ["a", "client", "2", result]], 1);
   };
 }
 

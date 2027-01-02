@@ -690,7 +690,9 @@ on eviction. Use both a live admission barrier and a durable boot refusal.
    work before reading the resident set. Take and verify the pre-upgrade
    bookmark and backup after drain so they include every last committed
    effect and its outcome. Keep the pause in force on restart.
-2. In one guarded turn on the old instance, insert each remaining entry from
+2. Pin the drained shard's per-boot UUID alongside the activation. If the shard
+   restarts between inventory and seal, refuse the old attempt. In one
+   guarded turn on the pinned instance, insert each remaining entry from
    `Shard.volatile` into the current dedup generation. Preserve the identity,
    client, encoded mid and result bytes. Reject conflicts. Leave the ring and
    older generation intact. Write the exact `range:frozen` inventory and change
@@ -703,7 +705,7 @@ on eviction. Use both a live admission barrier and a durable boot refusal.
    against the paused activation before publication. Repeat confirmation after
    response loss. Reject receipts for any other activation.
 4. After an interruption, inspect the same source under the pause. A clean
-   original image permits a new attempt. An intact matching seal permits
+   original image permits a new inventory and activation UUID. An intact matching seal permits
    confirmation again. A partial write, inconsistent inventory or unknown
    outcome keeps the pause in place for recovery. Never clear a marker as a
    rollback procedure. Keep destructive restores and partial-write acceptance
@@ -723,9 +725,10 @@ lose a committed effect's dedup record. After commit even the resident answers
 included in the turn must survive a lost confirmation and late acks.
 
 The [model](../../packages/runtime/test/range-seal.ts) starts after drain with
-one answer of each kind. All 24 states can reach publication without further
-failures. Five controls expose early or foreign confirmation, a missing copy
-or a lost durable answer. Two more block recovery by omitting the boot stop
+one answer of each kind. All 44 states can reach publication without further
+failures. The publisher runs the shared receipt check. Seven controls expose
+early or foreign confirmation, a receipt naming the wrong writer, self-confirmation,
+a missing copy or a lost durable answer. Two more block recovery by omitting the boot stop
 or issuing confirmation just once. This models atomic storage success or
 rollback. It does not model a torn SQLite image.
 
@@ -740,9 +743,19 @@ A conflict after a previous insert rolls back the entire turn.
 The [cut sweep](../../packages/runtime/test/turn-guard-objects.test.ts) stops
 each write, including the two markers. Its unguarded control must tear.
 
+Under the same pause, `confirmSealedRange` checks the stopped source as for a
+lookup and walks the occupied ring slots. It returns the stored marker and the
+new local `Shard.instance` without writing. The caller runs `verifyRangeRestart`
+against its independently retained inventory. The marker must match exactly
+and the observer UUID must differ from the sealing UUID. Retrying on the same
+stopped boot or a later one is safe. Take both UUIDs from trusted local state.
+The comparison cannot authenticate a sender, establish that traffic drained
+or detect a restore of the same sealed image.
+
 In [workerd](../../packages/runtime/test/dedup-ring.test.ts) the turn copies
 a no-op and a failed socket call. A late ack and a write on the original socket
 after each of two evictions leave both copies and the ring result unchanged.
+Both boots confirm independently with zero SQL writes.
 Even a retry of the committed mid gets a refusal on that socket. This tests
 storage exclusion only. Client recovery through the proxy remains open.
 The [entry point tests](../../packages/runtime/test/ops.test.ts) compare all
@@ -756,10 +769,12 @@ command or online move uses this experiment.
 
 The [internal reader](../../packages/runtime/src/range-history.ts) expects a
 trusted inventory from outside the old object. Bind the logical shard and target
-generation to one activation UUID, the old application schema, epoch, version,
+generation to one activation UUID, the sealing instance UUID, the old application schema, epoch, version,
 current dedup generation, presence of its predecessor and number of change-log
 rows carrying outcomes. The [server rule](../../packages/server/src/range-history.ts)
-encodes those fields in a fixed order. The seal turn writes the result under
+encodes those fields in a fixed order (`freeze-v2`). Reject the earlier
+test-only `freeze-v1` inventories because they cannot identify the writer.
+The seal turn writes the result under
 `range:frozen` alongside the boot refusal. The marker alone cannot stop writers or authorize a lookup.
 
 After logical authorization, use the driver that refused ordinary startup

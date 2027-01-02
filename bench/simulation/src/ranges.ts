@@ -1,6 +1,6 @@
 // #225: exercise the real router and guarded admission between two static snapshots. No move
 // algorithm here. The transport is synchronous apart from the router's own awaits.
-import { RangeTable, type FrozenReply, type FrozenRange, type RangePrior, type PointProof, type PointSource, type RangePoint, type RangeEntry, type RangeMap, type RangeRoute, type SqlDriver } from "@freecorps/ember-server";
+import { RangeTable, type FrozenReply, type RangeRestart, type FrozenRange, type RangePrior, type PointProof, type PointSource, type RangePoint, type RangeEntry, type RangeMap, type RangeRoute, type SqlDriver } from "@freecorps/ember-server";
 import { stableHash } from "../../../packages/server/src/hash.ts";
 import { makeIdMicros } from "../../../packages/server/src/ids.ts";
 import type { RangeHistory } from "../../../packages/server/src/range-signals.ts";
@@ -42,8 +42,10 @@ export interface RangeRuntime extends JournalRuntime {
   rangeDirectoryName(shard: string): string;
   rangeOwnerName(entry: { shard: string; generation: number; owner: number }): string;
   readRangeMap(db: SqlDriver, name: string, shard: string): RangeMap;
-  sealRangeTurn(db: SqlDriver, name: string, pin: FrozenRange, entries: string[][], now: number): void;
-  readSealedRange(db: SqlDriver, name: string, pin: FrozenRange, route: RangeRoute,
+  sealRangeTurn(db: SqlDriver, name: string, pin: FrozenRange, instance: string, entries: string[][], now: number): void;
+  confirmSealedRange(db: SqlDriver, name: string, pin: FrozenRange, instance: string): RangeRestart;
+  verifyRangeRestart(pin: FrozenRange, receipt: RangeRestart | null): boolean;
+  readSealedRange(db: SqlDriver, name: string, pin: FrozenRange, instance: string, route: RangeRoute,
     request: { identity: string; clientId: string; mid: string }): FrozenReply;
   stageRangeOutcomes(db: SqlDriver, now: number): void;
   directRangeMutation(db: SqlDriver, name: string, route: RangeRoute,
@@ -595,8 +597,9 @@ async function checkDispatch(world: World, rt: RangeRuntime, entries: RangeEntry
     // The host supplies an independent history and an old activation's delayed
     // miss. No call on this path can change the already committed patch.
     const pin = { shard: head.shard, generation: 1, activation: "00000000-0000-4000-8000-000000000001",
+      sealer: "00000000-0000-4000-8000-000000000003",
       epoch: "00000000-0000-4000-8000-000000000002", schema: "b".repeat(64), version: 8, dedup: 1, previous: false, ringRows: 1 };
-    const marker = (id: string) => JSON.stringify(["freeze-v1", head.shard, 1, id, pin.schema, pin.epoch, 8, 1, false, 1]);
+    const marker = (id: string) => JSON.stringify(["freeze-v2", head.shard, 1, id, pin.sealer, pin.schema, pin.epoch, 8, 1, false, 1]);
     const worker = rt.patchActivation(pin), receiver = rt.patchActivation({ ...pin });
     const old = { ...original, mid: JSON.stringify("old:" + world.seed) };
     const bytes = JSON.stringify({ ok: true, value: world.seed, version: 7 });

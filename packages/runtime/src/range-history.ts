@@ -1,6 +1,6 @@
 // #225. Only after an independent activation has excluded old writers and
 // drained pending outcomes. This read cannot establish that exclusion.
-import { frozenRangeMarker, frozenRangePrior, type FrozenRange, type RangeRoute } from "@freecorps/ember-server";
+import { frozenRangeMarker, frozenRangePrior, rangeObserver, verifyRangeRestart, type FrozenRange, type RangeRestart, type RangeRoute } from "@freecorps/ember-server";
 import { GUARD_KEY, GUARD_READ } from "@freecorps/ember-server/turn-guard";
 import { rangeLogicalName, type RangeMutationRequest } from "./ranges.ts";
 import { dedupTable, entryUnits, MAX_VOLATILE, MAX_VOLATILE_ENTRY_UNITS, MAX_VOLATILE_UNITS } from "./shard.ts";
@@ -63,11 +63,11 @@ function* matches(db: DoSqlDriver, pin: FrozenRange, tables: string[], request: 
 
 // Only after external exclusion and drain. This turn cannot stop a warm
 // instance. Successful return is neither a durable receipt nor a restart.
-export function sealRangeTurn(db: DoSqlDriver, name: string | undefined, inventory: FrozenRange,
+export function sealRangeTurn(db: DoSqlDriver, name: string | undefined, inventory: FrozenRange, instance: string,
   entries: Iterable<readonly string[]>, now: number) {
   const pin = { ...inventory };
   const marker = frozenRangeMarker(pin);
-  if (db.depth || db.readOnly || name !== rangeLogicalName(pin.shard) || !Number.isSafeInteger(now) || now < 0)
+  if (db.depth || db.readOnly || instance !== pin.sealer || name !== rangeLogicalName(pin.shard) || !Number.isSafeInteger(now) || now < 0)
     throw new Error("Unavailable range seal");
   const pending = new Map<string, [string, string, string, string]>();
   let total = 0;
@@ -111,16 +111,32 @@ export function sealRangeTurn(db: DoSqlDriver, name: string | undefined, invento
 
 // The only acceptable stop is the schema refusal for this exact sealed
 // image. Use the stopped driver's SELECT-only path throughout.
-export function readSealedRange(db: DoSqlDriver, name: string | undefined, inventory: FrozenRange,
+function stopped<T>(db: DoSqlDriver, name: string | undefined, pin: FrozenRange, instance: string,
+  run: (source: ReturnType<typeof inspect>) => T): T {
+  if (db.depth || db.readOnly?.code !== "RuntimeSchemaTooNew" || name !== rangeLogicalName(pin.shard) ||
+      !rangeObserver(pin, instance)) throw new Error("Unavailable frozen source");
+  frozenRangeMarker(pin);
+  return db.transaction(() => run(inspect(db, pin, sealedSchema)));
+}
+
+// The caller must use this boot's local Shard.instance and still hold the
+// pause. Confirmation is repeatable, including after a second eviction.
+export function confirmSealedRange(db: DoSqlDriver, name: string | undefined, inventory: FrozenRange, instance: string): RangeRestart {
+  const pin = { ...inventory };
+  return stopped(db, name, pin, instance, ({ marker }) => {
+    if (typeof marker !== "string" || !verifyRangeRestart(pin, { marker, observer: instance }))
+      throw new Error("Wrong frozen range source");
+    for (const _entry of ringEntries(db, pin)) { /* validate every occupied slot */ }
+    return { marker, observer: instance };
+  });
+}
+
+export function readSealedRange(db: DoSqlDriver, name: string | undefined, inventory: FrozenRange, instance: string,
   target: Pick<RangeRoute, "shard" | "generation" | "token">, input: Request) {
   // The proof and every SQL lookup must see the same primitive fields, even for local callers.
   const pin = { ...inventory };
   const route = { shard: target.shard, generation: target.generation, token: target.token };
   const request = { identity: input.identity, clientId: input.clientId, mid: input.mid };
-  if (db.depth || db.readOnly?.code !== "RuntimeSchemaTooNew" || name !== rangeLogicalName(pin.shard)) throw new Error("Unavailable frozen source");
-  return db.transaction(() => {
-    frozenRangeMarker(pin);
-    const { marker, tables } = inspect(db, pin, sealedSchema);
-    return frozenRangePrior(pin, marker, route, request, matches(db, pin, tables, request));
-  });
+  return stopped(db, name, pin, instance, ({ marker, tables }) =>
+    frozenRangePrior(pin, marker, route, request, matches(db, pin, tables, request)));
 }

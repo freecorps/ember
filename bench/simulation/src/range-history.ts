@@ -11,8 +11,12 @@ export function checkFrozen(world: World, rt: RangeRuntime, route: RangeRoute) {
   try {
     const { shard, generation, token } = route;
     const pin: FrozenRange = { shard, generation, activation: "00000000-0000-4000-8000-000000000001",
+      sealer: "00000000-0000-4000-8000-000000000003",
       schema: "a".repeat(64), epoch: "00000000-0000-4000-8000-000000000002", version: 9, dedup: 2, previous: true, ringRows: 2 };
-    const marker = JSON.stringify(["freeze-v1", shard, generation, pin.activation, pin.schema, pin.epoch, 9, 2, true, 2]);
+    const marker = JSON.stringify(["freeze-v2", shard, generation, pin.activation, pin.sealer, pin.schema, pin.epoch, 9, 2, true, 2]);
+    const observer = "00000000-0000-4000-8000-000000000004";
+    const later = "00000000-0000-4000-8000-000000000005";
+    const lost = { ...pin, activation: "00000000-0000-4000-8000-000000000006", sealer: "00000000-0000-4000-8000-000000000007" };
     const identity = "a", clientId = "tab";
     const mid = (i: number) => JSON.stringify([world.seed, i].join(":"));
     const answer = (i: number) => JSON.stringify({ ok: true, value: [i, world.seed], version: i + 1 });
@@ -22,11 +26,17 @@ export function checkFrozen(world: World, rt: RangeRuntime, route: RangeRoute) {
       if (stopped) db.readOnly = { code: "RuntimeSchemaTooNew", message: "sealed" };
       return db;
     };
-    const read = (i: number, name = shard, client = clientId, stopped = true) => rt.readSealedRange(driver(stopped),
-      name, pin, route, { identity, clientId: client, mid: mid(i) });
-    const refuse = (reason: string, name = shard, stopped = true) => {
-      try { read(4, name, clientId, stopped); } catch { return; }
-      throw new Error("accepted frozen " + reason);
+    const read = (i: number, name = shard, client = clientId, stopped = true, instance = observer) =>
+      rt.readSealedRange(driver(stopped), name, pin, instance, route, { identity, clientId: client, mid: mid(i) });
+    const confirm = (instance: string, name = shard, stopped = true, source = pin) =>
+      rt.confirmSealedRange(driver(stopped), name, source, instance);
+    const rejected = (run: () => unknown, reason: string) => {
+      try { run(); } catch { return; }
+      throw new Error("accepted " + reason);
+    };
+    const refuse = (reason: string, name = shard, stopped = true, instance = observer) => {
+      rejected(() => read(4, name, clientId, stopped, instance), "frozen " + reason);
+      rejected(() => confirm(instance, name, stopped), "restart " + reason);
     };
     disk.exec("CREATE TABLE _ember_rt_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
     for (const [key, value] of Object.entries({ shard, epoch: pin.epoch, rt_schema: "5", schema_version: pin.schema,
@@ -43,7 +53,7 @@ export function checkFrozen(world: World, rt: RangeRuntime, route: RangeRoute) {
     }
     disk.flush();
     const pending = [[identity, clientId, mid(5), failed], [identity, clientId, mid(6), answer(6)]];
-    const seal = (entries = pending) => rt.sealRangeTurn(driver(), shard, pin, entries, world.seed);
+    const seal = (entries = pending) => rt.sealRangeTurn(driver(), shard, pin, pin.sealer, entries, world.seed);
     const unchanged = () => {
       if (disk.exec("SELECT v FROM _ember_rt_meta WHERE k = 'rt_schema'").one().v !== "5" ||
           disk.exec("SELECT 1 FROM _ember_rt_meta WHERE k = 'range:frozen'").toArray().length ||
@@ -69,12 +79,15 @@ export function checkFrozen(world: World, rt: RangeRuntime, route: RangeRoute) {
     // The conflict comes last. The two earlier inserts must roll back.
     rejectSeal([...pending, [identity, clientId, mid(0), answer(0)]],
       "Resident result in generation", "previous generation conflict");
-    seal([[identity, clientId, mid(7), answer(7)]]);
+    rejected(() => rt.sealRangeTurn(driver(), shard, pin, observer, pending, world.seed), "replacement sealer");
+    unchanged();
+    rt.sealRangeTurn(driver(), shard, lost, lost.sealer, [[identity, clientId, mid(7), answer(7)]], world.seed);
     if (!disk.dirty || disk.exec("SELECT result FROM _ember_dedup_2 WHERE mid = ?", mid(7)).toArray()[0]?.result !== answer(7))
       throw new Error("lost resident result before flush");
     disk.lose();
     unchanged();
     refuse("lost seal");
+    rejected(() => confirm(observer, shard, true, lost), "unflushed restart");
     if (disk.dirty) throw new Error("repaired frozen source");
     // This separate successful attempt has different resident keys. Nothing
     // can depend on an in-memory answer surviving the first failed flush.
@@ -85,12 +98,33 @@ export function checkFrozen(world: World, rt: RangeRuntime, route: RangeRoute) {
         disk.exec("SELECT v FROM _ember_rt_meta WHERE k = 'rt_schema'").one().v !== "5+range-frozen")
       throw new Error("wrong seal metadata");
     refuse("warm source", shard, false);
+    refuse("same instance", shard, true, pin.sealer);
+    refuse("missing instance", shard, true, "");
+    // Drop the first reply. A retry may reach the same or another stopped boot.
+    confirm(observer);
+    if (rt.verifyRangeRestart(pin, null)) throw new Error("accepted lost restart reply");
+    for (const id of [observer, later]) {
+      const receipt = confirm(id);
+      if (receipt.marker !== marker || receipt.observer !== id) throw new Error("wrong restart receipt");
+      if (!rt.verifyRangeRestart(pin, receipt)) throw new Error("lost restart receipt");
+      if (rt.verifyRangeRestart({ ...pin, activation: lost.activation }, receipt)) throw new Error("accepted foreign restart");
+      if (rt.verifyRangeRestart({ ...pin, sealer: lost.sealer }, receipt)) throw new Error("accepted other sealer");
+      if (rt.verifyRangeRestart(pin, { marker, observer: pin.sealer })) throw new Error("accepted sealer receipt");
+    }
+    rejected(() => confirm(observer, shard, true, { ...pin, sealer: lost.sealer }), "wrong writer");
+    rejected(() => confirm(observer, shard, true, { ...pin, activation: lost.activation }), "wrong activation");
+    if (disk.dirty) throw new Error("wrote restart receipt");
+    world.count("range restart");
     if (read(7).result !== null) throw new Error("replayed uncommitted seal");
     if (read(5).result !== failed || read(6).result !== answer(6)) throw new Error("lost resident result");
     if (disk.dirty) throw new Error("wrote sealed source");
     world.count("range seal");
     disk.exec("DELETE FROM _ember_rt_meta WHERE k = 'range:frozen'");
     refuse("lost marker");
+    disk.lose();
+    disk.exec("UPDATE _ember_rt_meta SET v = ? WHERE k = 'range:frozen'",
+      JSON.stringify(["freeze-v1", shard, generation, pin.activation, pin.schema, pin.epoch, 9, 2, true, 2]));
+    refuse("unbound marker");
     disk.lose();
     refuse("wrong name", "t:replacement");
     for (const i of [0, 1, 2, 3, 4]) {
@@ -123,11 +157,11 @@ export function checkFrozen(world: World, rt: RangeRuntime, route: RangeRoute) {
     for (const previous of [true, false]) {
       if (!previous) disk.exec("DROP TABLE _ember_dedup");
       const first = { ...pin, dedup: 1, previous };
-      const bytes = JSON.stringify(["freeze-v1", shard, generation, pin.activation, pin.schema, pin.epoch, 9, 1, previous, 2]);
+      const bytes = JSON.stringify(["freeze-v2", shard, generation, pin.activation, pin.sealer, pin.schema, pin.epoch, 9, 1, previous, 2]);
       disk.exec("UPDATE _ember_rt_meta SET v = ? WHERE k = 'range:frozen'", bytes);
       disk.flush();
       const found = rt.readSealedRange(driver(true),
-        shard, first, route, { identity, clientId, mid: mid(1) });
+        shard, first, observer, route, { identity, clientId, mid: mid(1) });
       if (disk.dirty || found.result !== (previous ? answer(1) : null)) throw new Error("wrong legacy generation lookup");
     }
     world.note(`frozen history ${shard} token=${token} seed=${world.seed}`);

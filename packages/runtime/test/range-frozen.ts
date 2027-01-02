@@ -21,6 +21,7 @@ type State = {
 const initial: State = { source: "open", pending: false, legacy: false, receipt: false,
   published: false, probe: null, retained: false, effects: 0, first: null };
 const pin = { shard: "org:upgrade", generation: 1, activation: "00000000-0000-4000-8000-000000000001",
+  sealer: "00000000-0000-4000-8000-000000000003",
   epoch: "00000000-0000-4000-8000-000000000002", schema: "a".repeat(64), version: 1, dedup: 1, previous: false, ringRows: 0 };
 const other = { ...pin, activation: pin.epoch };
 const route = { ...pin, token: 17 };

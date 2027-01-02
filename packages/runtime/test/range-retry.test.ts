@@ -140,10 +140,11 @@ it("can finish the upgrade after every interrupted seal, with or without a resid
   expect([...result.witnesses]).toEqual([]);
   expect(result.stranded).toBe(0);
   expect(result.copies).toEqual(new Set([true, false]));
-  expect(result.states).toBe(24);
+  expect(result.states).toBe(44);
 });
 
 it.each([
+  ["reused", "invalid receipt"], ["replaced", "invalid receipt"],
   ["warm-receipt", "legacy writer"], ["foreign", "missing pin"],
   ["skip-copy", "lost resident answer"], ["lose-commit", "lost durable answer"],
 ] as const)("detects a broken upgrade seal with %s", (fault, symptom) => {

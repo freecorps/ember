@@ -65,6 +65,7 @@ it("starts an id-less invocation at its stable home and stops if a refresh chang
 
 it("keeps a private activation and refuses lost or substituted history before routing", async () => {
   const pin = { shard, generation, activation: "00000000-0000-4000-8000-000000000001",
+    sealer: "00000000-0000-4000-8000-000000000003",
     epoch: "00000000-0000-4000-8000-000000000002", schema: "a".repeat(64), version: 1, dedup: 1, previous: false, ringRows: 0 };
   const insert = rangeDispatch(pin, schema, "notes:add", mutationGeneric({ args: {}, handler: () => null }).args);
   const router = new RangeRouter(unexpected, now);
