@@ -6,6 +6,8 @@ import { makeIdMicros } from "../../../packages/server/src/ids.ts";
 import type { RangeHistory } from "../../../packages/server/src/range-signals.ts";
 import * as RangeIds from "../../../packages/server/src/range-ids.ts";
 import { checkCreation, localObject, rangeNamespace, type JournalRuntime } from "./range-creation.ts";
+import type { Program } from "./isolate.ts";
+import { checkRangeClient } from "./range-client.ts";
 import { checkFrozen } from "./range-history.ts";
 import { Disk } from "./storage.ts";
 import { settled, START, type World } from "./world.ts";
@@ -118,7 +120,7 @@ const shard = "t:four";
 const END = 65536;
 type ObjectState = { disk: Disk; db: SqlDriver; expected: string[] };
 
-export async function checkRanges(world: World, rt: RangeRuntime): Promise<string | null> {
+export async function checkRanges(world: World, rt: RangeRuntime, program: Program): Promise<string | null> {
   const r = world.random("range routing");
   const objects = new Map<string, ObjectState>();
   const open = (name: string) => {
@@ -457,7 +459,7 @@ export async function checkRanges(world: World, rt: RangeRuntime): Promise<strin
     if (world.seed % 16 === 0) {
       await checkCreation(world, rt);
       await checkDispatch(world, rt, before);
-      if (group) await checkStaticGroupRpc(world, rt, before, group);
+      if (group) await checkStaticGroupRpc(world, rt, before, group, program);
     }
     world.count(epochOnly ? "range epoch change" : "range boundary change");
     return null;
@@ -558,7 +560,7 @@ function publishFixed(directory: Disk, { shard, generation, version, entries }: 
 // The same orphan as the local engine probe, now behind four serving objects.
 // Only the host knows which locator each request must use.
 async function checkStaticGroupRpc(world: World, rt: RangeRuntime, entries: RangeEntry[],
-  { bounds, a, b, item, parent, locator, remote }: ReturnType<typeof checkStaticGroup>) {
+  { bounds, a, b, item, parent, locator, remote }: ReturnType<typeof checkStaticGroup>, program: Program) {
   const head = { shard: "org:a", generation: 1, version: 1 };
   const map = { ...head, entries }, clock = () => world.now;
   const worker = rt.groupRpc(map, clock), peer = rt.groupRpc(map, clock);
@@ -634,6 +636,8 @@ async function checkStaticGroupRpc(world: World, rt: RangeRuntime, entries: Rang
         disk.exec("SELECT _token FROM items").one()._token !== token || disk.exec("SELECT _token FROM parts").one()._token !== token ||
         forwards.length !== 2 || forwards.some(f => f.assigned !== token || f.deleted !== 0) || disk.dirty)
       throw new Error("wrong fixed reattachment");
+
+    await checkRangeClient(world, program, client, disk, head.shard, item, parent);
 
     // A candidate checks each disk locally, including the one with a retained result.
     // The installation stamp and directory version alone cannot prove the epochs.

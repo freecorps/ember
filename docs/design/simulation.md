@@ -31,6 +31,7 @@ events on the same commit, so a failure in CI is run again on a laptop with its 
 | `ranges.ts` | Linear token lookup and per-object receipts for a cold call, five warm calls and a stale route (§6) |
 | `range-creation.ts` | First directory, bucket enrollment and owner turns, old-name probe and claim decision with synthetic records, loss before flush and verification from SQLite (§6) |
 | `range-history.ts` | Guarded seal, restart receipts, resident results, ring and generation tables, lost marker and changed source (§6) |
+| `range-client.ts` | Bundled HTTP client, rollback, application errors and lost answers on the four-range Worker (§6) |
 | `range-reconnect.ts` | Lost socket answer, restored client queue, unavailable history and delivery through a test proxy (§6) |
 | `range-storage.ts` | Root and group writes on separate disks, including loss, reattachment and reopen (§6) |
 | `range-arguments.ts` | The declared id arguments used by the four-range routing probe (§6) |
@@ -177,6 +178,8 @@ or unconfirmed result fails the run.
 | `range-metrics-join` | Count a pending caller as a resident hit (seed 0) |
 | `range-metrics-refresh` | Credit a stale route as a hit (seed 0) |
 | `range-metrics-owner` | Omit attempted mutation RPCs from the Worker snapshot (seed 0) |
+| `range-client-rollback` | Restore the older client's unknown outcome for a rolled back nonlocal patch (seed 0) |
+| `range-client-loss` | Classify a lost response after commit as rejected (seed 0) |
 | `range-http-rekey` | Change the invocation id during a stale HTTP mutation retry (seed 0) |
 | `range-http-reuse` | Reuse an invocation id across independent POSTs (seed 0) |
 | `range-http-lost` | Treat loss after commit as permission to refresh and resend (seed 0) |
@@ -560,6 +563,16 @@ of the four intervals, checking the exact locator and owner, the local forward a
 three misses. Require the coordinator code and nonlocal operation for a remote parent, reattach locally and check the new parent,
 both tokens and both forwards.
 
+In a fresh client isolate, send six `mutateOverHttp` calls on the reattached
+child through the same Worker. Patch a counter before catching a nonlocal
+read, a scan or SQL. Throw a same-code application error on the fourth
+call. Check all four rejections against the original SQLite value and
+retained result count. Keep the application's tagged int64 data. Complete
+one write and lose the next response after flushing its effect and result.
+Require an unknown outcome, two increments, two new retained answers,
+six POSTs, six deliveries and no refresh. Only the two commits earn hits.
+Count one `range HTTP client` on completion.
+
 With the result still on disk, run the candidate's local preflight on the directory
 and all four owners. Then advance one interval's epoch in the candidate alone,
 keeping the version and installation stamp unchanged. Require separate refusals
@@ -730,8 +743,8 @@ coverage, run link and failing seeds in one monthly comment on #254 (`scripts/si
 or a rerun cannot replace a failed night. Every part must report one cold call, five warm calls, one stale
 call and one sparse cut check per seed in aggregate and exercise both changes. Per 40,000 seeds, each part must also
 report exactly 2,500 of each of the following checks — narrow root draws, frozen history, registered patches,
-fixed RPC, concurrent refreshes, app admission, derived query traces, HTTP query traces and local deployment checks. Each part must also report
-exactly 1,250 each of static group checks, static group RPC checks, fixed deployment checks
+fixed RPC, concurrent refreshes, app admission, derived query traces, HTTP query and mutation traces and local deployment checks. Each part must also report
+exactly 1,250 each of static group checks, static group RPC checks, HTTP client traces, fixed deployment checks
 and deployment inspections. Application operations and events must each
 total at least the number of seeds in each part. Incomplete or repeated parts cannot qualify. Thirty
 consecutive green nights are required for range splitting to leave preview.

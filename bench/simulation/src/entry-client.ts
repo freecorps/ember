@@ -1,2 +1,2 @@
 // What a client's isolate holds.
-export { EmberClient, MemoryPendingStorage, unsafeRef } from "@freecorps/ember-client";
+export { EmberClient, MemoryPendingStorage, mutateOverHttp, unsafeRef } from "@freecorps/ember-client";

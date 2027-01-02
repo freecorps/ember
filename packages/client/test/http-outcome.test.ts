@@ -87,3 +87,16 @@ it("no code, a name of every object's, another status: unknown", () => {
     [500, { code: "SplitSql" }], [500, { code: "ValidationError" }], [404, { code: "not_found" }], [200, { code: "ValidationError" }], [503, { code: "unavailable" }],
   ] as const) expect([status, error, httpOutcome(status, error)]).toEqual([status, error, "unknown"]);
 });
+
+it("only a known coordinator refusal on 400 says the guarded mutation rolled back", () => {
+  const code = "RangeCoordinatorRequired";
+  for (const operation of ["nonlocal id", "scan", "aggregate"]) {
+    const error = { code, data: { operation } };
+    expect(httpOutcome(400, error)).toBe("rejected");
+    for (const status of [200, 403, 429, 500, 503]) expect(httpOutcome(status, error)).toBe("unknown");
+    expect(httpOutcome(400, { ...error, kind: "gateway" })).toBe("unknown");
+  }
+  for (const data of [undefined, null, "scan", ["scan"], {}, { operation: "move" }, { operation: ["scan"] }])
+    expect(httpOutcome(400, { code, data })).toBe("unknown");
+  expect(httpOutcome(400, { code, kind: "app", data: 42n })).toBe("rejected");
+});

@@ -48,6 +48,22 @@ describe("mutateOverHttp", () => {
     c.close();
   });
 
+  it("keeps a coordinator refusal distinct from an app error with that name", async () => {
+    const code = "RangeCoordinatorRequired";
+    const { c, sent } = client([
+      json(refusal(code, { data: { operation: "nonlocal id" } }), 400),
+      json(refusal(code, { kind: "app", data: { reason: "quota" } }), 400),
+    ]);
+    await expect(mutateOverHttp(c, send, {})).rejects.toMatchObject({
+      code, kind: "system", outcome: "rejected", data: { operation: "nonlocal id" },
+    });
+    await expect(mutateOverHttp(c, send, {})).rejects.toMatchObject({
+      code, kind: "app", outcome: "rejected", data: { reason: "quota" },
+    });
+    expect(sent).toHaveLength(2);
+    c.close();
+  });
+
   it.each<[string, () => Response | Promise<Response>, string]>([
     ["the connection drops", () => Promise.reject(new TypeError("fetch failed")), "network_error"],
     ["the answer is cut short", () => new Response('{"ok":tr'), "bad_response"],

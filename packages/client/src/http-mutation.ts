@@ -1,4 +1,5 @@
 // A mutation over HTTP. A function and not a client method, so apps that do not use it do not bundle it.
+import { isPlainObject } from "@freecorps/ember-values";
 import type { EmberClient, MutationReference, ShardOptions } from "./client.ts";
 import { EmberError, errorFromWire, type Outcome, type WireErrorLike } from "./errors.ts";
 import { getFunctionName, type ArgsAndOptions } from "./functions.ts";
@@ -24,9 +25,9 @@ interface Host {
 /**
  * The refusals of `POST /api/mutation` that say that nothing was written, by status: what the Worker answers before the
  * shard is asked, and what the shard answers instead of a commit. A list and not a rule, because a gateway in between
- * answers JSON of its own, with any status. A code that is not here is an unknown outcome, one that a later runtime adds
- * included. `test/workerd/http-outcome.workerd.test.ts` has the runtime give them, and `test/http-outcome.test.ts` holds
- * the list against the server's codes.
+ * answers JSON of its own, with any status. The separate range refusal below also requires a known operation.
+ * Other system codes are unknown outcomes. `test/workerd/http-outcome.workerd.test.ts` exercises the ordinary
+ * runtime. `test/http-outcome.test.ts` holds the list against the server's codes.
  */
 export const NOTHING_WRITTEN: Readonly<Record<number, string>> = {
   400:
@@ -49,7 +50,15 @@ export const NOTHING_WRITTEN: Readonly<Record<number, string>> = {
 export function httpOutcome(status: number, error: WireErrorLike | undefined): Outcome {
   const code = error?.code;
   if (typeof code !== "string") return "unknown";
-  return (status === 400 && error?.kind === "app") || NOTHING_WRITTEN[status]?.split(" ").includes(code) ? "rejected" : "unknown";
+  if (status === 400 && error?.kind === "app") return "rejected";
+  // The private range owner reports these operations only after rollback.
+  // A bare code or a future operation gives no such guarantee.
+  if (status === 400 && code === "RangeCoordinatorRequired" && error?.kind === undefined && isPlainObject(error?.data)) {
+    if (!Object.hasOwn(error.data, "operation")) return "unknown";
+    const { operation } = error.data;
+    if (operation === "nonlocal id" || operation === "scan" || operation === "aggregate") return "rejected";
+  }
+  return NOTHING_WRITTEN[status]?.split(" ").includes(code) ? "rejected" : "unknown";
 }
 
 /**

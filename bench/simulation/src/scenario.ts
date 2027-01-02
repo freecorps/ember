@@ -301,7 +301,7 @@ export async function simulate(seed: number, programs: Programs, trace = false):
   for (const d of devices) if (d.app) d.app.isolate.dead = true;
   platform.close();
   // No change to the scheduler or random streams of the original history.
-  if (!violation && !world.broken.length) violation = ranges ? await checkRanges(world, ranges) : "routing: no runtime bundle";
+  if (!violation && !world.broken.length) violation = ranges ? await checkRanges(world, ranges, programs.client) : "routing: no runtime bundle";
   if (!violation && !world.broken.length && seed % 32 === 0) violation = await checkReconnect(world, programs);
   // A detached rejection from the last dispatch belongs to this seed, even on the last run of a worker.
   await settled();

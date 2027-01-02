@@ -125,6 +125,7 @@ test.each([[0, "ctx.db.sql"], [16, "ctx.sql.exec"], [32, "ctx.sql.transaction"]]
   expect(o.counts["range stored root"]).toBe(1);
   expect(o.counts["range stored group"] ?? 0).toBe(seed % 32 === 0 ? 1 : 0);
   expect(o.counts["range static group"] ?? 0).toBe(seed % 32 === 0 ? 1 : 0);
+  expect(o.counts["range HTTP client"] ?? 0).toBe(seed % 32 === 0 ? 1 : 0);
   expect(o.counts["range static group RPC"] ?? 0).toBe(seed % 32 === 0 ? 1 : 0);
   expect(o.counts["range deployment inspection"] ?? 0).toBe(seed % 32 === 0 ? 1 : 0);
   expect(o.counts["range fixed preflight"] ?? 0).toBe(seed % 32 === 0 ? 1 : 0);
@@ -212,6 +213,7 @@ test.each([
   ["range-boot-name", 0], ["range-boot-guard", 0],
   ["range-refresh-join", 0], ["range-refresh-late", 0], ["range-refresh-revive", 0],
   ["range-metrics-join", 0], ["range-metrics-refresh", 0], ["range-metrics-owner", 0],
+  ["range-client-rollback", 0], ["range-client-loss", 0],
   ["range-http-rekey", 0], ["range-http-reuse", 0], ["range-http-lost", 0],
   ["range-http-refusal", 0], ["range-rpc-refusal", 0],
   ["range-http-retry", 0], ["range-http-payload", 0],
