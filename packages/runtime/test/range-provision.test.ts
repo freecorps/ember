@@ -499,6 +499,7 @@ async function rpcCalls(pin: CreationJournal) {
   expect(await worker.mutation(edit, renewed)).toEqual(answer(1));
   expect(await worker.query(read, renewed)).toEqual(answer(2));
   expect([loads, calls]).toEqual([1, 5]);
+  expect(worker.metrics().mutation).toMatchObject({ calls: 3, loads: 0, ownerCalls: 3, hits: 2 });
   expect(checks).toEqual(["read", "write", "write", "write", "read"].flatMap(fn =>
     ["worker:notes:" + fn, "object:notes:" + fn]));
 
@@ -671,6 +672,7 @@ it("shares a Worker across tenants without sharing their publication, calls or r
     expect(() => deployment.object(new DoSqlDriver(s.storage), s.id.name)).toThrow("one range publication");
   });
   const loads: string[] = [], sends: string[] = [];
+  let refuseOnce = false;
   const connect = (name: string): RangePeer => ({
     publishedMap(version) {
       loads.push(name);
@@ -678,6 +680,10 @@ it("shares a Worker across tenants without sharing their publication, calls or r
     },
     publishedCall(call) {
       sends.push(name);
+      if (refuseOnce) {
+        refuseOnce = false;
+        return Promise.resolve({ ok: false, code: "WrongRange" });
+      }
       return box(name).publishedCall(call);
     },
   });
@@ -702,11 +708,29 @@ it("shares a Worker across tenants without sharing their publication, calls or r
     expect(await client.query(peek(shard), org)).toEqual(result(by));
   }
   expect([loads.length, sends.length]).toEqual([2, 9]);
+  const totals = client.metrics();
+  expect(totals).toEqual({
+    query: { calls: 5, loads: 2, joins: 1, hits: 2, refreshes: 0, refreshLoads: 0, lastRanges: 1, ownerCalls: 5 },
+    mutation: { calls: 4, loads: 0, joins: 0, hits: 4, refreshes: 0, refreshLoads: 0, lastRanges: 1, ownerCalls: 4 },
+  });
+  totals.query.hits = 999;
   // A new installation must recheck even a publication with the same logical name.
   const replaced = multiRpc([{ ...a, copy: crypto.randomUUID() }, b]).worker(connect);
   await expect(replaced.query(peek(a.shard), "east")).rejects.toThrow("Wrong range directory deployment");
   expect(await client.query(peek(a.shard), "east")).toEqual(result("1"));
   expect([loads.length, sends.length]).toEqual([3, 10]);
+  expect(client.metrics().query.hits).toBe(3);
+  expect(replaced.metrics().query).toEqual({ calls: 1, loads: 1, joins: 0, hits: 0, refreshes: 0, refreshLoads: 0,
+    lastRanges: null, ownerCalls: 0 });
+
+  // Inject a pre-execution refusal on a resident route. A retained answer
+  // on the second attempt costs two owner calls and cannot earn a hit.
+  refuseOnce = true;
+  expect(await client.mutation(bump(b.shard, "2"), "west")).toEqual(result("2"));
+  expect([loads.length, sends.length]).toEqual([4, 12]);
+  expect(client.metrics().mutation).toEqual({ calls: 5, loads: 0, joins: 0, hits: 4, refreshes: 1,
+    refreshLoads: 1, lastRanges: 1, ownerCalls: 6 });
+  expect(client.metrics().query.refreshes).toBe(0);
 });
 
 it("evicts only the least recently used directory map after 256 tenants", async () => {

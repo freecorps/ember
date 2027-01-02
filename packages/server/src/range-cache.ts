@@ -35,29 +35,33 @@ export class RangeCache {
   }
 
   get(shard: string): Promise<RangeTable> {
-    return this.read(shard, false);
+    return this.lookup(shard, "initial").result;
   }
 
   /** WrongRange requires a fresh directory observation, even if a cold read is already in flight. */
   refresh(shard: string): Promise<RangeTable> {
-    return this.read(shard, true);
+    return this.lookup(shard, "refresh").result;
   }
 
-  private read(shard: string, fresh: boolean): Promise<RangeTable> {
+  /** Classify this caller before yielding. A shared pending read is never a resident hit. */
+  lookup(shard: string, mode: "initial" | "refresh"): {
+    source: "resident" | "join" | "load"; result: Promise<RangeTable>;
+  } {
+    const fresh = mode === "refresh";
     const prior = this.pending.get(shard);
     // Only observations dispatched after a WrongRange can serve that retry. Refreshes in the
     // same turn can share the upcoming read. A later refusal needs its own observation.
-    if (prior && (!fresh || (prior.fresh && !prior.dispatched))) return prior.result;
+    if (prior && (!fresh || (prior.fresh && !prior.dispatched))) return { source: "join", result: prior.result };
     const hit = this.lru.get(shard);
     if (hit && !fresh && this.now() < hit.until) {
       this.lru.delete(shard);
       this.lru.set(shard, hit);
-      return Promise.resolve(hit.table);
+      return { source: "resident", result: Promise.resolve(hit.table) };
     }
     if (hit) hit.until = -Infinity;
     const fill: Fill = { fresh, dispatched: false, result: Promise.resolve().then(() => this.fill(shard, fill)) };
     this.pending.set(shard, fill);
-    return fill.result;
+    return { source: "load", result: fill.result };
   }
 
   private async fill(shard: string, fill: Fill): Promise<RangeTable> {

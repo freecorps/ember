@@ -8,7 +8,7 @@ import { rangeIdentityId } from "./identity.ts";
 import { rangeDispatch, type RangeInvocation } from "./range-dispatch.ts";
 import type { rangeMutationPlan } from "./range-placement.ts";
 import { publicationsFor, checkPublishedOwner, type RangePublications } from "./range-owner.ts";
-import type { RangeAnswer, RangeRouter } from "./ranges.ts";
+import type { RangeAnswer, RangeCaller } from "./ranges.ts";
 import type { DoSqlDriver } from "./sql-driver.ts";
 
 type Input = Omit<RangeInvocation, "identity">;
@@ -42,7 +42,7 @@ export function rangeRootMutation({ config, mutation: lookup, placement }: Retur
 
   return {
     access: { args: mutation.args, shard: mutation.shard, sensitive: mutation.sensitive === true },
-    async dispatch(router: RangeRouter, input: Input, verified: Identity | null, send: Send) {
+    async dispatch(router: RangeCaller, input: Input, verified: Identity | null, send: Send) {
       const identity = structuredClone(verified);
       const request = { ...input, identity: principal(identity) };
       const binding = publications.get(request.shard, request.generation);

@@ -79,12 +79,20 @@ export function rangeRpc(app: Parameters<typeof rangeMutationPlan>[0], publicati
         const { stamp } = publications.get(shard, 1);
         return peer(name).publishedMap({ codeVersion, publication: stamp });
       }, now);
+      const reads = router.measured(), writes = router.measured();
+      let queryOwners = 0, mutationOwners = 0;
       return {
+        metrics: () => ({
+          query: { ...reads.snapshot(), ownerCalls: queryOwners },
+          mutation: { ...writes.snapshot(), ownerCalls: mutationOwners },
+        }),
         async query(input: Read, credential: string, context: Context = {}) {
           const call = { ...input };
           return authorize(credential, "query", call, context, who =>
-            queries.get(call.fn)!.dispatch(router, call, who, async (name, route, request) => {
-              const reply = await peer(name).publishedCall({ codeVersion, credential, route, kind: "query", request });
+            queries.get(call.fn)!.dispatch(reads, call, who, async (name, route, request) => {
+              const owner = peer(name);
+              queryOwners++;
+              const reply = await owner.publishedCall({ codeVersion, credential, route, kind: "query", request });
               if (!reply.ok) return reply;
               if (typeof reply.value !== "string") throw new Error("Missing range query result");
               return { ok: true as const, value: reply.value };
@@ -93,8 +101,11 @@ export function rangeRpc(app: Parameters<typeof rangeMutationPlan>[0], publicati
         async mutation(input: Write, credential: string, context: Context = {}) {
           const call = { ...input };
           return authorize(credential, "mutation", call, context, who =>
-            mutations.get(call.fn)!.dispatch(router, call, who, (name, route, request) =>
-              peer(name).publishedCall({ codeVersion, credential, route, kind: "mutation", request })));
+            mutations.get(call.fn)!.dispatch(writes, call, who, (name, route, request) => {
+              const owner = peer(name);
+              mutationOwners++;
+              return owner.publishedCall({ codeVersion, credential, route, kind: "mutation", request });
+            }));
         },
       };
     },

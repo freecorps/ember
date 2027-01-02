@@ -148,6 +148,9 @@ A missing witness, worker failure or unconfirmed result fails the run.
 | `range-rejection-home` | Omit the encoded mid when locating a rejection (seed 0) |
 | `range-forward-foreign` | Forward a miss from another activation (seed 0) |
 | `range-accept-foreign` | Trust that miss at the owner (seed 0) |
+| `range-metrics-join` | Count a pending caller as a resident hit (seed 0) |
+| `range-metrics-refresh` | Credit a stale route as a hit (seed 0) |
+| `range-metrics-owner` | Omit attempted mutation RPCs from the Worker snapshot (seed 0) |
 | `range-worker-fill` | Start another directory read during a cold fill (seed 0) |
 | `range-worker-duplicate` | Accept a duplicate name in the Worker installation (seed 0) |
 | `range-worker-tenant` | Use the first tenant's publication for every directory (seed 0) |
@@ -250,7 +253,8 @@ the directory once and succeed at the current owner with identical input. A fina
 directly. The oracle finds the owner by scanning intervals. It records the request before dispatch
 and counts handler entries outside the transaction. It checks the sequence of destinations, every observed stamp
 and interval, the refusal, the answer and the complete ordered receipts on every disk.
-The replay digest includes both snapshots, the routes, requests and replies.
+The routing counters must show seven calls, five usable hits, a single cold load and a single refresh
+load over four ranges. The replay digest includes both snapshots, the routes, requests and replies.
 
 Each call starts from a child id carrying a known parent token. The oracle compares the decoded locator
 with that independent token and reuses the id when the same token is probed again. Before dispatch it gives
@@ -349,6 +353,10 @@ query. Check the caller in each reply. Require exactly
 two directory reads with the corresponding publication, four owner calls,
 three as the count on the populated tenant and absence on the empty one.
 Reject a duplicate name even when both publications are identical.
+Compare [Worker counters](ranges.md#counting-private-worker-calls) with
+the transport. The shared trace has one pending join and one usable
+hit. The earlier expiry trace sends six mutations to the owner, with
+only one usable replay. The Worker denials add no routed calls.
 
 Use another cold router for a child whose locator differs from the
 parent token by one bit. Start with a miss, commit two edits across
