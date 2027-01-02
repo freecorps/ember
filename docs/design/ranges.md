@@ -274,7 +274,7 @@ After verifying the logical binding and peer policy, ask the app once
 with an isolated identity, the logical name and the ordinary HTTP inputs.
 Require exactly `true` and check expiry again. A refusal (`shard_refused`),
 organization lookup limit or thrown error stops the attempt before the
-map cache. Preserve the limit and thrown error for the eventual HTTP adapter.
+map cache. Preserve the limit and thrown error for the HTTP adapter.
 The app can itself make an organization lookup. Count that separately.
 
 A route refresh is part of the same attempt. A caller retry, including a
@@ -293,10 +293,36 @@ at the owner. Only the test Worker binds the object class. Use only
 repeatable verifiers that return the same identity across a delivery.
 A checker that consumes an API key use on each verification could charge
 twice. Production needs a way to account for such uses, handle identities
-with a fresh expiry on each lookup, connect HTTP error reporting and live
-revocation, distribute publications and handle deployment retries.
+with a fresh expiry on each lookup, connect live revocation, distribute
+publications and handle deployment retries.
 Public routing remains open. This trace gives no fleet cache hit rate or
 cost for a verifier that needs another object.
+
+#### Private HTTP point queries
+
+The private Worker's [`fetchQuery`](../../packages/runtime/src/range-http.ts)
+accepts a signed-in POST for an installed point query. Use `/api/query`
+with `{fn, args?, shard?}` or `/api/query/<fn>` with the argument object
+and an optional logical name in `?shard=` or `x-ember-shard`. Reject extra
+envelope fields and conflicting selectors. Reuse the [ordinary HTTP helpers](../../packages/runtime/src/http-call.ts)
+for bearer extraction, the 1 MiB body limit, tagged JSON and failure reporting.
+Construct a fresh call with the installed generation and Worker clock.
+Only the registered binding may supply an omitted name. A successful reply
+contains the tagged result in `{ok: true, value}`.
+
+Reject invalid inputs before routing. Report a refused credential as 401,
+a policy refusal as 403 and the organization lookup limit as 429. Preserve
+the verifier's own rate limit. A thrown admission hook is a service failure
+even if its error code matches a caller mistake. Keep diagnostics on the
+Worker and send a fixed message. If a refreshed map still fails admission
+with `WrongRange`, return 503 with `Retry-After` and `no-store`.
+Never fall back to an ordinary shard.
+
+This entry is internal. It has no public mount, origin or CORS integration,
+batch, GET, mutation or resumption support. Owner application errors still
+need a wire contract before activation. The [four-owner fixture](../../packages/runtime/test/range-dispatch.test.ts)
+checks eight POSTs with one directory load and eight owner calls. This is
+a traffic assertion across local owner restarts. Fleet hit rate remains open.
 
 #### One Worker for several tenants
 

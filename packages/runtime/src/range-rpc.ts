@@ -1,8 +1,10 @@
 // Private, signed-in first-owner or fixed interval transport. Each peer gets its own installed
 // publication set and admission hook. Never accept either from an RPC argument.
-import { checkShard, claimShardOf, EmberError, sha256Hex, type AdmitShard, type CreationJournal, type Identity, type RangeMap, type RangeRoute } from "@freecorps/ember-server";
+import { checkShard, claimShardOf, EmberError, sha256Hex, type AdmitShard, type FunctionErrorHandler, type CreationJournal, type Identity, type RangeMap, type RangeRoute } from "@freecorps/ember-server";
 import { isPlainObject, withDefaults } from "@freecorps/ember-values";
-import { addressOf, shardAdmission } from "./organizations.ts";
+import { rangeHttpQuery, type HttpContext } from "./range-http.ts";
+import { PlatformFailure, type PlatformCall } from "./http-call.ts";
+import { addressOf, AdmissionLimited, shardAdmission } from "./organizations.ts";
 import { shardFromArg } from "./shard-name.ts";
 import { FixedRanges } from "./range-fixed.ts";
 import { parse } from "./wire.ts";
@@ -23,7 +25,6 @@ type WorkerQuery = Omit<Read, "shard"> & { shard?: string };
 type Write = Omit<RangeInvocation, "identity">;
 type Access = Readonly<{ kind: "query" | "mutation"; fn: string; args: string; shard: string }>;
 type Context = Pick<EmberAuthVerifyOptions, "client" | "waitUntil">;
-type HttpContext = { request: Request; env: EmberEnv; ctx: ExecutionContext };
 type Admission = {
   // Both peers verify. Only install a hook that can repeat a check without consuming another use.
   verifier: Pick<EmberAuthHook, "verify" | "commands">;
@@ -42,14 +43,14 @@ export interface RangePeer {
   publishedCall(delivery: RangeDelivery): Promise<RangeAnswer<string | null>>;
 }
 
-type App = Parameters<typeof rangeMutationPlan>[0] & { app?: { admitShard?: AdmitShard } };
+type App = Parameters<typeof rangeMutationPlan>[0] & { app?: { admitShard?: AdmitShard; onError?: FunctionErrorHandler | undefined } };
 type Allowed = { queries: readonly string[]; mutations: readonly string[] };
 
 export function rangeRpc(config: App, publication: CreationJournal | readonly CreationJournal[],
   codeVersion: string | null, allowed: Allowed, auth: Admission, now = Date.now) {
   const publications = new RangePublications(config.schema.manifest.version, publication);
   const plan = rangeMutationPlan(config);
-  return transport(plan, publications, codeVersion, allowed, auth, now, config.app?.admitShard);
+  return transport(plan, publications, codeVersion, allowed, auth, now, config.app);
 }
 
 function openLocal(state: DurableObjectState, namespace: Pick<RangeNamespace, "idFromName">, target: RangeTarget) {
@@ -65,30 +66,32 @@ export function fixedRangeRpc(config: App, map: RangeMap, codeVersion: string | 
   allowed: Allowed, auth: Admission, now = Date.now, mode: FixedRanges["mode"] = "roots") {
   const plan = rangeMutationPlan(config);
   const installed = new FixedRanges(plan, map, now, mode);
-  return { stamp: installed.stamp, ...transport(plan, installed, codeVersion, allowed, auth, now, config.app?.admitShard) };
+  return { stamp: installed.stamp, ...transport(plan, installed, codeVersion, allowed, auth, now, config.app) };
 }
 
 function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: RangePublications | FixedRanges,
-  version: string | null, allowed: Allowed, auth: Admission, now: () => number, admitShard?: AdmitShard) {
+  version: string | null, allowed: Allowed, auth: Admission, now: () => number, app: App["app"]) {
   if (typeof version !== "string" || !version) throw new Error("Missing range code version");
   const codeVersion = version;
   const generation = publications instanceof FixedRanges ? publications.generation : 1;
   const queries = new Map(allowed.queries.map(fn => [fn, rangeRootQuery(plan.config, fn, publications)]));
   const mutations = new Map(allowed.mutations.map(fn => [fn, rangeRootMutation(plan, fn, publications)]));
 
-  const admit = admitShard && shardAdmission(admitShard, auth.verifier.commands);
+  const admit = app?.admitShard && shardAdmission(app.admitShard, auth.verifier.commands);
 
   function expired(identity: Identity) {
     return identity.exp !== undefined && (!Number.isFinite(identity.exp) || identity.exp * 1000 <= now());
   }
 
   async function authorize<T>(side: "worker" | "owner", credential: string, kind: Access["kind"], input: WorkerQuery,
-    context: Context | HttpContext, run: (identity: Identity, shard: string) => T) {
+    context: Context | HttpContext, run: (identity: Identity, shard: string) => T, report?: PlatformCall) {
     const { fn, args, shard: named } = input;
     // Only a new read can select a tenant. A retry must keep its original
     // logical name even if the caller's current organization has changed.
-    if (named !== undefined) publications.get(named, input.generation);
-    else if (side !== "worker" || kind !== "query") throw new Error("Missing range call shard");
+    const httpQuery = side === "worker" && kind === "query" && "request" in context;
+    if (named === undefined) {
+      if (side !== "worker" || kind !== "query") throw new Error("Missing range call shard");
+    } else if (!httpQuery) publications.get(named, input.generation);
     const access = (kind === "query" ? queries : mutations).get(fn)?.access;
     if (!access || typeof credential !== "string" || !credential || CREDENTIAL_CONTROL.test(credential) || typeof args !== "string")
       throw new Error("Unsupported range call");
@@ -108,10 +111,16 @@ function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: Ran
       if (context.client) opts.client = context.client;
       if (context.waitUntil) opts.waitUntil = context.waitUntil;
     }
-    const identity = structuredClone(await auth.verifier.verify(credential, opts));
+    let identity;
+    try {
+      identity = structuredClone(await auth.verifier.verify(credential, opts));
+    } catch (e) {
+      if (report) throw new PlatformFailure("auth_unavailable", report, e);
+      throw e;
+    }
     if (!identity || typeof identity.subject !== "string" ||
         (identity.issuer !== undefined && typeof identity.issuer !== "string") || identity.operator || expired(identity))
-      throw new Error("Range call denied");
+      throw new EmberError("unauthenticated", "Range call denied");
     // Check the registered binding before any map lookup. Only an argument
     // binding needs the decoded wire value here. The owner repeats the check.
     const supplied = access.shard?.fromArg === undefined ? undefined : parse(args);
@@ -124,21 +133,39 @@ function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: Ran
         routed = shardFromArg(access.shard, supplied);
         if (routed === null) throw new EmberError("bad_shard", `Invalid shard argument ${access.shard.fromArg}`);
       }
-      if (routed === undefined) throw new Error("Missing range query shard");
-      publications.get(routed, input.generation);
+      if (routed === undefined) throw new EmberError("bad_shard", "Missing range query shard");
       shard = routed;
     }
+    if (report) report.shard = shard;
     const fields = access.shard?.fromArg === undefined ? undefined : withDefaults(access.args, supplied);
     const bound = checkShard(fn, access.shard, shard, fields, { identity });
-    if (bound?.identity?.operator) throw new Error("Range call denied");
-    const admitted = await auth.admit(structuredClone(identity), Object.freeze({ kind, fn, args, shard }));
-    if (admitted !== true || expired(identity)) throw new Error("Range call denied");
+    if (bound?.identity?.operator) throw new EmberError("shard_refused", "Range call denied");
+    // An HTTP caller must prove the binding before learning whether a tenant is installed.
+    if (httpQuery || named === undefined) publications.get(shard, input.generation);
+    // A hook may throw an EmberError with the same code as a client mistake.
+    // Only our own refusals should become client errors over HTTP.
+    let admitted;
+    try {
+      admitted = await auth.admit(structuredClone(identity), Object.freeze({ kind, fn, args, shard }));
+    } catch (e) {
+      if (report) throw new PlatformFailure("unavailable", report, e);
+      throw e;
+    }
+    if (admitted !== true || expired(identity))
+      throw new EmberError(admitted !== true ? "shard_refused" : "unauthenticated", "Range call denied");
     // Only the Worker has a client request. Ask once per logical attempt,
     // before a route can refresh or a retained result can be returned.
     if (source && admit) {
-      if (!await admit(identity, shard, "http", source))
+      let accepted;
+      try {
+        accepted = await admit(identity, shard, "http", source);
+      } catch (e) {
+        if (report && !(e instanceof AdmissionLimited)) throw new PlatformFailure("unavailable", report, e);
+        throw e;
+      }
+      if (!accepted)
         throw new EmberError("shard_refused", `The app refused ${shard}`);
-      if (expired(identity)) throw new Error("Range call denied");
+      if (expired(identity)) throw new EmberError("unauthenticated", "Range call denied");
     }
     return run(identity, shard);
   }
@@ -152,23 +179,26 @@ function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: Ran
     }, now);
     const reads = router.measured(), writes = router.measured();
     let queryOwners = 0, mutationOwners = 0;
+    async function query(input: WorkerQuery, credential: string, context: Context | HttpContext = {}, report?: PlatformCall) {
+      const call = { ...input };
+      return authorize("worker", credential, "query", call, context, (who, shard) =>
+        queries.get(call.fn)!.dispatch(reads, Object.assign(call, { shard }), who, async (name, route, request) => {
+          const owner = peer(name, route);
+          queryOwners++;
+          const reply = await owner.publishedCall({ codeVersion, credential, route, kind: "query", request });
+          if (!reply.ok) return reply;
+          if (typeof reply.value !== "string") throw new Error("Missing range query result");
+          return { ok: true as const, value: reply.value };
+        }), report);
+    }
+
     return {
       metrics: () => ({
         query: { ...reads.snapshot(), ownerCalls: queryOwners },
         mutation: { ...writes.snapshot(), ownerCalls: mutationOwners },
       }),
-      async query(input: WorkerQuery, credential: string, context: Context | HttpContext = {}) {
-        const call = { ...input };
-        return authorize("worker", credential, "query", call, context, (who, shard) =>
-          queries.get(call.fn)!.dispatch(reads, Object.assign(call, { shard }), who, async (name, route, request) => {
-            const owner = peer(name, route);
-            queryOwners++;
-            const reply = await owner.publishedCall({ codeVersion, credential, route, kind: "query", request });
-            if (!reply.ok) return reply;
-            if (typeof reply.value !== "string") throw new Error("Missing range query result");
-            return { ok: true as const, value: reply.value };
-          }));
-      },
+      query,
+      fetchQuery: rangeHttpQuery(queries, generation, now, app?.onError, query),
       async mutation(input: Write, credential: string, context: Context | HttpContext = {}) {
         const call = { ...input };
         return authorize("worker", credential, "mutation", call, context, who =>

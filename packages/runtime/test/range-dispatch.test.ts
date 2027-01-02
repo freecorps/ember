@@ -138,6 +138,7 @@ it("runs the app's message mutations through a directory and four bound owners, 
   await evicted(box(directory));
   expect(await inspect()).toBe(5);
   const client = worker();
+  const http = worker();
   const sent = [];
   const mids = Array.from({ length: 256 }, (_, i) => String(i));
   for (const { lo, hi, owner } of entries) {
@@ -158,6 +159,11 @@ it("runs the app's message mutations through a directory and four bound owners, 
     expect(await client.mutation({ ...call, fn: "messages:edit", mid: "edit" + mid, args: stringify({ id, body }) }, actor))
       .toEqual({ ok: true, value: "null" });
     expect(await read()).toEqual({ ok: true, value: stringify(body) });
+    const postQuery = () => http.fetchQuery(new Request("https://app.test/api/query", {
+      method: "POST", headers: { authorization: "Bearer " + actor },
+      body: stringify({ shard, fn: query.fn, args: { id } }),
+    }), { SHARD: env.SHARD }, createExecutionContext());
+    expect(await (await postQuery()).json()).toEqual({ ok: true, value: body });
     const name = rangeOwnerName({ shard, generation, owner });
     const rows = () => runInDurableObject(box(name), (_, state) =>
       state.storage.sql.exec("SELECT _id, _token, channel, body, author FROM messages").toArray());
@@ -169,11 +175,13 @@ it("runs the app's message mutations through a directory and four bound owners, 
     expect(await post()).toEqual(first);
     expect(await box(name).instanceId()).not.toBe(before);
     expect(await read()).toEqual({ ok: true, value: "null" });
+    expect(await (await postQuery()).json()).toEqual({ ok: true, value: null });
     expect(await rows()).toEqual([]);
     sent.push({ name, query, request, first });
   }
   expect(client.metrics().mutation).toMatchObject({ loads: 1, hits: 15, ownerCalls: 16, lastRanges: 4 });
   expect(client.metrics().query).toMatchObject({ loads: 0, hits: 8, ownerCalls: 8 });
+  expect(http.metrics().query).toMatchObject({ loads: 1, hits: 7, ownerCalls: 8, lastRanges: 4 });
 
   const before = await box(directory).instanceId();
   await evicted(box(directory));

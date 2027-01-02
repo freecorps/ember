@@ -1,6 +1,6 @@
 import { createExecutionContext, env, runInDurableObject } from "cloudflare:test";
 import { expect, it } from "vitest";
-import { bucketOf, defineSchema, defineShard, defineTable, DIR_PROTOCOL, fromAuth, makeIdMicros, mutationGeneric, mutationHome, queryGeneric, seededRandom, v,
+import { bucketOf, defineSchema, defineShard, defineTable, DIR_PROTOCOL, EmberError, fromAuth, makeIdMicros, mutationGeneric, mutationHome, queryGeneric, seededRandom, v,
   type AdmitShard, type CatalogScope, type CreationJournal, type GenericId, type Identity, type RangeRoute } from "@freecorps/ember-server";
 import { groupToken } from "../../server/src/groups.ts";
 import { initialLocator } from "../../server/src/range-ids.ts";
@@ -427,9 +427,10 @@ async function rpcCalls(pin: CreationJournal) {
   const verified: [string, ...unknown[]][] = [];
   const current = "org:reader:first", renewed = "org:reader:first:refresh";
   let refuse = "";
+  const reports: string[] = [];
   let admitShard: AdmitShard | undefined;
   const deploy = (local: CreationJournal, side: string, code = version) => rangeRpc(
-    admitShard ? { ...app, app: { admitShard } } : app, local, code, allowed, {
+    admitShard ? { ...app, app: { admitShard, onError: r => { reports.push(r.code); } } } : app, local, code, allowed, {
     verifier: {
       async verify(token, opts) {
         verified.push([side, opts?.sensitive, opts?.client, !!opts?.waitUntil, opts?.renewal]);
@@ -452,7 +453,7 @@ async function rpcCalls(pin: CreationJournal) {
   });
   for (const name of [directory, home]) await install(name);
 
-  let loads = 0, calls = 0, drop = true;
+  let loads = 0, calls = 0, drop = true, stale = false;
   let change = (call: RangeDelivery) => call;
   const connect = (name: string): RangePeer => ({
     publishedMap(expected) {
@@ -463,6 +464,7 @@ async function rpcCalls(pin: CreationJournal) {
     async publishedCall(call) {
       expect(name).toBe(home);
       calls++;
+      if (stale) return { ok: false, code: "WrongRange" };
       const answer = await box(name).publishedCall(change(call));
       if (call.kind === "mutation" && drop) {
         drop = false;
@@ -658,7 +660,7 @@ async function rpcCalls(pin: CreationJournal) {
   });
   const seen: (string | null)[] = [];
   const allowedIp = "2001:db8:1:2::3";
-  const failure = new Error("app unavailable");
+  const failure = new EmberError("bad_request", "app unavailable");
   admitShard = async (who, r) => {
     seen.push(r.ip);
     expect(who?.claims?.org).toBe("first");
@@ -691,6 +693,67 @@ async function rpcCalls(pin: CreationJournal) {
   expect(seen).toEqual([null, "192.0.2.1", "192.0.2.2", allowedIp, null, allowedIp]);
   expect(guarded.metrics().query).toMatchObject({ calls: 1, loads: 1, ownerCalls: 1 });
   expect(guarded.metrics().mutation).toMatchObject({ calls: 1, hits: 1, ownerCalls: 1 });
+
+  const endpoint = "/api/query";
+  const argsById = { id: next };
+  const envelope = { fn: read.fn, args: argsById };
+  const requestQuery = (body: unknown, path = endpoint, token = current, ip = allowedIp) =>
+    guarded.fetchQuery(new Request("https://app.test" + path, { method: "POST",
+      headers: { "cf-connecting-ip": ip, ...(token && { authorization: "Bearer " + token }) },
+      body: JSON.stringify(body) }), { SHARD: env.SHARD, region: "west" }, createExecutionContext());
+  const rejected = async (res: Promise<Response>, status: number, code: string) => {
+    const reply = await res;
+    expect(reply.status).toBe(status);
+    const text = await reply.text();
+    expect(JSON.parse(text)).toMatchObject({ ok: false, error: { code } });
+    expect(text).not.toContain("lookupSession");
+    expect(text).not.toContain(failure.message);
+    if (status === 503 || status === 429) {
+      expect(reply.headers.get("retry-after")).toBe(status === 429 ? "10" : "1");
+      expect(reply.headers.get("cache-control")).toBe("no-store");
+    }
+  };
+  const prior = guarded.metrics();
+  const raw = (suffix: string, body?: string) => guarded.fetchQuery(new Request("https://app.test" + endpoint + suffix, {
+    method: body === undefined ? "GET" : "POST", headers: { authorization: "Bearer " + current, "x-ember-shard": shard },
+    ...(body !== undefined && { body }),
+  }), { SHARD: env.SHARD }, createExecutionContext());
+  await rejected(raw(""), 405, "method_not_allowed");
+  await rejected(raw("", "{"), 400, "bad_request");
+  await rejected(raw("/notes%3AbyTenant?shard=org:other", "{}"), 400, "bad_shard");
+  await rejected(raw("", JSON.stringify(envelope)), 400, "bad_request");
+  for (const key of ["route", "publication", "generation", "identity", "time", "warm", "resume"])
+    await rejected(requestQuery({ ...envelope, [key]: 1 }), 400, "bad_request");
+  await rejected(requestQuery({ ...envelope, fn: edit.fn }), 400, "bad_request");
+  await rejected(requestQuery({ ...envelope, args: [] }), 400, "bad_request");
+  await rejected(requestQuery({ ...envelope, args: {} }), 400, "bad_request");
+  await rejected(requestQuery({ ...envelope, shard: "_range:1" }), 400, "bad_shard");
+  await rejected(requestQuery({ ...envelope, shard: "org:other" }, endpoint, "denied"), 401, "unauthenticated");
+  await rejected(requestQuery({ ...envelope, shard: "org:other" }), 400, "WrongShard");
+  await rejected(requestQuery({ ...envelope, shard: "org:other" }, endpoint, "org:reader:other"), 400, "bad_shard");
+  await rejected(requestQuery(envelope, endpoint + "/batch"), 404, "not_found");
+  await rejected(requestQuery(envelope, "/api/mutation"), 404, "not_found");
+  await rejected(requestQuery("x".repeat(1 << 20)), 413, "too_large");
+  await rejected(requestQuery(envelope, endpoint, ""), 401, "unauthenticated");
+  await rejected(requestQuery(envelope, endpoint, "denied"), 401, "unauthenticated");
+  await rejected(requestQuery(envelope, endpoint, "down:reader"), 503, "auth_unavailable");
+  await rejected(requestQuery(envelope, endpoint, current, "192.0.2.1"), 503, "unavailable");
+  await rejected(requestQuery(envelope, endpoint, current, "192.0.2.2"), 429, "shard_rate_limited");
+  await rejected(requestQuery(envelope, endpoint, current, "192.0.2.3"), 403, "shard_refused");
+  expect(reports).toEqual(["auth_unavailable", "unavailable"]);
+  expect(guarded.metrics()).toEqual(prior);
+  const typed = endpoint + "/notes%3AbyTenant";
+  await rejected(requestQuery({ ...argsById, tenant: "other" }, typed + "?shard=org:first"), 400, "WrongShard");
+  for (const response of [await requestQuery(envelope), await requestQuery({ ...argsById, tenant: "first" }, typed)]) {
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true, value: { $int64: "1" } });
+  }
+  expect(guarded.metrics().query).toMatchObject({ hits: 2, ownerCalls: 3 });
+  const attempts = seen.length;
+  stale = true;
+  await rejected(requestQuery(envelope), 503, "unavailable");
+  expect(seen.length).toBe(attempts + 1);
+  expect(guarded.metrics().query).toMatchObject({ hits: 2, refreshLoads: 1, refreshes: 1, ownerCalls: 5 });
 }
 
 // Only the catalog acknowledgement is synthetic. Install each real directory
