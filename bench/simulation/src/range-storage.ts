@@ -6,7 +6,7 @@ export const schema = defineSchema({ shards: { org: defineShard({ key: v.string(
   tables: { roots: defineTable({ org: v.string(), n: v.number() }, { idPrefix: "root" }).shard("org", "org") } });
 
 export const getRoot = queryGeneric({ args: { id: v.id("roots") }, handler: (ctx, { id }) => ({
-  n: ctx.db.get(id)!.n, time: ctx.now, subject: ctx.auth.getUserIdentity()?.subject ?? null,
+  n: ctx.db.get(id)?.n ?? null, time: ctx.now, subject: ctx.auth.getUserIdentity()?.subject ?? null,
 }) });
 
 export const increment = mutationGeneric({ args: { id: v.id("roots") }, handler: ({ db }, { id }) => {

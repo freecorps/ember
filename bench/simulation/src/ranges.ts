@@ -1,6 +1,6 @@
 // #225: exercise the real router and guarded admission between two static snapshots. No move
 // algorithm here. The transport is synchronous apart from the router's own awaits.
-import { RangeTable, type FrozenReply, type RangeRestart, type FrozenRange, type RangePrior, type PointProof, type PointSource, type RangePoint, type RangeEntry, type RangeMap, type RangeRoute, type SqlDriver } from "@freecorps/ember-server";
+import { RangeTable, type CreationJournal, type FrozenReply, type RangeRestart, type FrozenRange, type RangePrior, type PointProof, type PointSource, type RangePoint, type RangeEntry, type RangeMap, type RangeRoute, type SqlDriver } from "@freecorps/ember-server";
 import { stableHash } from "../../../packages/server/src/hash.ts";
 import { makeIdMicros } from "../../../packages/server/src/ids.ts";
 import type { RangeHistory } from "../../../packages/server/src/range-signals.ts";
@@ -25,6 +25,7 @@ interface RootQuery {
 
 // Only the bundle sees Worker types (entry-runtime.ts).
 export interface RangeRuntime extends JournalRuntime {
+  reader(pin: CreationJournal): RootQuery;
   queryWorker: RootQuery;
   queryOwner: RootQuery;
   patchRoot: typeof import("./range-storage.ts").patchRoot;

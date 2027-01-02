@@ -1,12 +1,15 @@
 import { env, runInDurableObject } from "cloudflare:test";
 import { expect, it } from "vitest";
-import { bucketOf, defineSchema, defineShard, defineTable, DIR_PROTOCOL, v, type CatalogScope } from "@freecorps/ember-server";
+import { bucketOf, defineSchema, defineShard, defineTable, DIR_PROTOCOL, makeIdMicros, mutationGeneric, queryGeneric, seededRandom, v,
+  type CatalogScope, type CreationJournal, type GenericId, type RangeRoute } from "@freecorps/ember-server";
+import { rootRangeEngine } from "../../server/src/range-storage.ts";
 import { DirBucket, DirRoot, refuse } from "../src/directory.ts";
 import { enableCatalog, prepareCatalog } from "../src/range-enrollment.ts";
-import { beginCreation, probeLegacyShard } from "../src/range-journal.ts";
+import { beginCreation, probeLegacyShard, readPublishedRange } from "../src/range-journal.ts";
 import { initialOwnerTurn } from "../src/range-owner.ts";
 import { provisionRange, type CreationTransport } from "../src/range-provision.ts";
-import { rangeDirectoryName, rangeOwnerName, readRangeMap } from "../src/ranges.ts";
+import { rangeRootQuery, type RangeQueryRequest } from "../src/range-query.ts";
+import { RangeRouter, rangeDirectoryName, rangeOwnerName, readRangeMap } from "../src/ranges.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
 
 const schema = defineSchema({ shards: { org: defineShard({ key: v.string() }) }, tables: {
@@ -94,12 +97,16 @@ it("restarts after losing each committed reply and publishes only the selected s
     }
   }
   const { answer } = await attempt(scope, io);
-  expect(answer).toEqual({ ok: true, map: { shard, generation: 1, version: 1,
+  if (!answer.ok) throw new Error("Missing publication");
+  const publication = { plan: "single-v1", shard, schema: deployment.schema, phase: "published",
+    id: [...ids][0]!, copy: [...copies][0]! } as const;
+  expect(answer).toEqual({ ok: true, publication, map: { shard, generation: 1, version: 1,
     entries: [{ lo: 0, hi: 65536, owner: 1, epoch: 1 }] } });
   expect(ids.size).toBe(1);
   expect(copies.size).toBe(1);
   expect(await bucket(async c => c.stats().shards)).toBe(2);
   expect(await attempt(scope, { probe: unused, claim: unused, owner: unused })).toEqual({ answer, writes: 0 });
+  await firstReads(answer.publication);
 });
 
 it("stops before creation on wrong scope and before a claim on legacy storage or a changed pin", async () => {
@@ -156,8 +163,88 @@ it("joins a creator that published while the first claim reply was in flight", a
         return { ...j, ok: true, kind: "claimed" };
       },
     });
-    expect(answer).toEqual({ ok: true, map: readRangeMap(db, s.id.name, shard) });
+    expect(answer).toEqual({ ok: true, map: readRangeMap(db, s.id.name, shard),
+      publication: { ...beginCreation(db, s.id.name, shard, deployment.schema, unused), phase: "published", copy } });
     expect(writes).toBeGreaterThan(0);
     expect(db.rowsWritten).toBe(writes);
   });
 });
+
+// Install the selected publication independently on both sides of the test transport.
+async function firstReads(publication: CreationJournal) {
+  if (publication.phase !== "published") throw new Error("Unpublished owner");
+  const { shard } = publication;
+  let runs = 0, loads = 0, sends = 0;
+  const fn = "notes:get";
+  const config = { schema, functions: { [fn]: queryGeneric({
+    args: { id: v.id("notes"), scan: v.boolean() },
+    handler: (ctx, { id, scan }) => {
+      runs++;
+      if (scan) {
+        try { ctx.db.query("notes").collect(); } catch { /* must stay refused */ }
+      }
+      return ctx.db.get(id) ?? { gone: id };
+    },
+  }) } };
+  const time = 1_800_000_000_000;
+  const id = makeIdMicros(schema.manifest.tables.notes!.idPrefix, time * 1000, seededRandom(23));
+  const input = { shard, generation: 1, fn, args: JSON.stringify({ id, scan: false }), time };
+  const router = new RangeRouter(async (name, logical) => turn(name, s => {
+    loads++;
+    expect(logical).toBe(shard);
+    const db = new DoSqlDriver(s.storage);
+    const map = readPublishedRange(db, s.id.name, publication);
+    for (const patch of [{ id: crypto.randomUUID() }, { copy: crypto.randomUUID() }])
+      expect(() => readPublishedRange(db, s.id.name, { ...publication, ...patch })).toThrow("Unexpected range publication");
+    expect([db.rowsWritten, db.guardRows.rowsWritten]).toEqual([0, 0]);
+    return map;
+  }), () => time);
+  const original = { ...publication };
+  const worker = rangeRootQuery(config, fn, original);
+  original.copy = crypto.randomUUID();
+  const receiver = rangeRootQuery(config, fn, { ...publication });
+  const send = (name: string, route: RangeRoute, request: RangeQueryRequest) => turn(name, s => {
+    sends++;
+    const db = new DoSqlDriver(s.storage);
+    try { return receiver.receive(db, s.id.name, route, request, null); }
+    finally { expect([db.rowsWritten, db.guardRows.rowsWritten]).toEqual([0, 0]); }
+  });
+  const forged = { ...input, publication: JSON.stringify(publication) };
+  await expect(rangeRootQuery(config, fn).dispatch(router, forged, null, send)).rejects.toThrow("Unexpected publication");
+  for (let i = 0; i < 2; i++)
+    expect(await worker.dispatch(router, input, null, send)).toEqual({ ok: true, value: JSON.stringify({ gone: id }) });
+  expect([runs, loads, sends]).toEqual([2, 1, 2]);
+  // Reuse the route after a miss. Only the map may stay cached.
+  const name = rangeOwnerName({ shard, owner: 1, generation: 1 });
+  await turn(name, s => {
+    const engine = rootRangeEngine({ driver: new DoSqlDriver(s.storage), schema, now: () => time }, shard, "open");
+    engine.runMutation(mutationGeneric({
+      handler: ctx => ctx.db.insert("notes", { org: "first" }, { id: id as GenericId<"notes"> }),
+    }), {});
+  });
+  const found = await worker.dispatch(router, input, null, send);
+  if (!found.ok) throw new Error("Refused published read");
+  expect(JSON.parse(found.value)).toEqual({ _id: id, _creationTime: time, org: "first" });
+  expect([runs, loads, sends]).toEqual([3, 1, 3]);
+  await expect(worker.dispatch(router, { ...input, args: JSON.stringify({ id, scan: true }) }, null, send))
+    .rejects.toThrow("Static range refused scan");
+  expect(() => rangeRootQuery(config, fn, { ...publication, phase: "activate" })).toThrow("Expected a published range");
+  expect(() => rangeRootQuery(config, fn, { ...publication, schema: "a".repeat(64) })).toThrow("Expected a published range");
+  await expect(worker.dispatch(router, { ...input, shard: "org:other" }, null, send)).rejects.toThrow("Wrong published range scope");
+  await expect(worker.dispatch(router, input, null, (n, r, q) => send(n, { ...r, version: 2 }, q)))
+    .rejects.toThrow("Expected the initial range route");
+  for (const patch of [{ id: crypto.randomUUID() }, { copy: crypto.randomUUID() }]) {
+    const other = rangeRootQuery(config, fn, { ...publication, ...patch });
+    await expect(other.dispatch(router, input, null, send)).rejects.toThrow("Mismatched range query");
+  }
+  expect(runs).toBe(4);
+  await turn(name, s => {
+    const db = new DoSqlDriver(s.storage);
+    db.transaction(() => {
+      const local = JSON.parse(String(db.exec("SELECT v FROM _ember_rt_meta WHERE k = 'range:binding'").rows[0]!.v));
+      db.exec("UPDATE _ember_rt_meta SET v = ? WHERE k = 'range:binding'", JSON.stringify({ ...local, copy: crypto.randomUUID() }));
+    });
+  });
+  await expect(worker.dispatch(router, input, null, send)).rejects.toThrow("Wrong published range owner");
+  expect([runs, loads, sends]).toEqual([4, 1, 8]);
+}

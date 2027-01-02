@@ -31,7 +31,7 @@ export class RootLayout {
   private readonly triggers = new Map<string, string>();
   private readonly indexes = new Map<string, string>();
   private readonly tables = new Map<string, string>();
-  constructor(shard: string, { manifest, privateSql, indexKinds }: CreateEngineOptions["schema"], interval?: PointInterval) {
+  constructor(shard: string, { manifest, privateSql, indexKinds }: CreateEngineOptions["schema"], interval?: PointInterval | "initial-read") {
     const kind = shard.split(":")[0]!;
     const names = Object.keys(manifest.tables);
     if (!kind || !shard.startsWith(kind + ":") || !shard.slice(kind.length + 1) || kind === "global" || kind === "auth" ||
@@ -54,10 +54,14 @@ export class RootLayout {
     }
     if (interval) {
       if (this.groups) throw new Error("Static point intervals do not support child placement");
-      const bounds = pointInterval(interval);
+      const bounds = pointInterval(interval === "initial-read" ? { lo: 0, hi: 65536, draws: 1 } : interval);
       this.access = () => new PointAccess(bounds);
-      this.marker = "range-points-v1:" + JSON.stringify([shard, bounds.lo, bounds.hi]);
-    } else this.marker = "range-roots-v1:" + JSON.stringify(shard);
+      if (interval !== "initial-read") {
+        this.marker = "range-points-v1:" + JSON.stringify([shard, bounds.lo, bounds.hi]);
+        return;
+      }
+    }
+    this.marker = "range-roots-v1:" + JSON.stringify(shard);
   }
 
   install(driver: SqlDriver) {
@@ -104,6 +108,10 @@ export function pristineRangeStorage(db: SqlDriver) {
 /** Fresh classic DDL, token columns and the marker commit together. An open never creates
  * or upgrades storage, even for an empty database or an identical ordinary schema. */
 export function rootRangeEngine(options: CreateEngineOptions, shard: string, mode: "create" | "open", interval?: PointInterval): Engine {
+  return openRoot(options, shard, mode, interval);
+}
+
+function openRoot(options: CreateEngineOptions, shard: string, mode: "create" | "open", interval?: PointInterval | "initial-read"): Engine {
   const layout = new RootLayout(shard, options.schema, interval);
   const { driver } = options;
   const base = { ...options, tableStorage: "classic" as const, shardName: () => shard, bornAs: shard,
@@ -146,8 +154,9 @@ export function prepareRootStorage(driver: SqlDriver, schema: CreateEngineOption
  * repairs or cached results from another binding. A query cannot allocate ids. */
 export function queryRootStorage(options: Pick<CreateEngineOptions, "schema" | "driver" | "functions" | "limits">,
   { shard, lo, hi }: Pick<RangeRoute, "shard" | "lo" | "hi">, time: number,
-  name: string, args: unknown, identity: Identity | null) {
-  const engine = rootRangeEngine({ ...options, now: () => time, driver: readOnly(options.driver) },
-    shard, "open", { lo, hi, draws: 1 });
+  name: string, args: unknown, identity: Identity | null, plan?: "single-v1") {
+  if (plan && (lo !== 0 || hi !== 65536)) throw new Error("Initial range must cover all tokens");
+  const engine = openRoot({ ...options, now: () => time, driver: readOnly(options.driver) },
+    shard, "open", plan === "single-v1" ? "initial-read" : { lo, hi, draws: 1 });
   return engine.runQuery(name, args, { identity }).value;
 }

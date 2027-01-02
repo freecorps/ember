@@ -1,6 +1,7 @@
 // Real directory, enrollment, catalog admission and owner turns. Read the durable records from
 // outside the bundle. No unflushed response can authorize the next step.
 import { bucketOf, DIR_PROTOCOL, type CatalogDecision, type CatalogReply, type CatalogIssue, type CatalogScope, type CreationAck, type CreationJournal, type LegacyProbe, type RangeMap, type SqlDriver } from "@freecorps/ember-server";
+import { makeIdMicros } from "../../../packages/server/src/ids.ts";
 import type { RangeRuntime } from "./ranges.ts";
 import { Disk } from "./storage.ts";
 import type { World } from "./world.ts";
@@ -22,11 +23,12 @@ export interface JournalRuntime {
   readCatalogPreparation(bucket: Bucket, deployment: Deployment): CatalogScope | null;
   advanceCatalogIssue: typeof import("@freecorps/ember-server").advanceCatalogIssue;
   catalogIssueTarget: typeof import("@freecorps/ember-server").catalogIssueTarget;
+  readPublishedRange(db: SqlDriver, name: string, pin: CreationJournal): RangeMap;
   provisionRange(db: SqlDriver, name: string, shard: string, pin: CatalogScope, io: {
     probe(name: string, scope: CatalogScope, j: CreationJournal): Promise<LegacyProbe | null>;
     claim(b: number, j: CreationJournal, proof: LegacyProbe): ReturnType<Bucket["claimRange"]>;
     owner(name: string, j: CreationJournal): Promise<CreationAck>;
-  }, fresh: () => string): Promise<{ ok: true; map: RangeMap } | { ok: false }>;
+  }, fresh: () => string): Promise<{ ok: true; map: RangeMap; publication: CreationJournal } | { ok: false }>;
   DirBucket: new (storage: { sql: Disk; transactionSync: Disk["transactionSync"] }, role: { kind: "bucket"; b: number },
     persisted: boolean, root: (request: { pairs: unknown[]; b: number; rootDoId?: string }) => Promise<unknown>, deployments: Deployment[]) => Bucket;
   prepareCatalog(bucket: Bucket, deployment: Deployment, fresh: () => string): CatalogScope;
@@ -591,6 +593,59 @@ async function checkProvision(world: World, rt: RangeRuntime, shard: string, uui
     if (!again.ok || dir.dirty || JSON.stringify(again.map) !== JSON.stringify(rt.readRangeMap(driver(dir), name, shard)) ||
         JSON.stringify(again.map) !== JSON.stringify(result.map)) throw new Error("changed published map");
     world.count("range provision lost " + cut);
+
+    // Pin the actual durable choice, then keep the route warm while changing
+    // only the receiving copy. Neither the physical name nor the epoch changes.
+    const publication = { plan: "single-v1", shard, schema: pin.schema, id: uuid(22), phase: "published", copy: uuid(23) } as const;
+    const expectedPin = JSON.stringify(publication);
+    if (JSON.stringify(result.publication) !== expectedPin || JSON.stringify(again.publication) !== expectedPin)
+      throw new Error("wrong first publication");
+    const other = { ...publication, copy: uuid(24) };
+    try {
+      rt.readPublishedRange(driver(dir), name, other);
+      throw new Error("directory accepted different copy");
+    } catch (e) {
+      if ((e as Error).message !== "Unexpected range publication") throw e;
+    }
+    let loads = 0, sends = 0;
+    const router = new rt.RangeRouter(async (target, logical) => {
+      if (target !== name || logical !== shard) throw new Error("wrong first query directory");
+      loads++;
+      return rt.readPublishedRange(driver(dir), target, result.publication);
+    }, () => world.now);
+    const worker = rt.reader(result.publication), receiver = rt.reader(again.publication);
+    const id = makeIdMicros("root", world.now * 1000, world.random("first root query").next);
+    const subject = "reader:" + world.seed;
+    const input = { shard, generation: 1, fn: "roots:get", time: world.now, args: JSON.stringify({ id }) };
+    // A new call owns its input. Keep the mutable-input fault isolated to checkRootQuery.
+    const query = (sender = worker) => sender.dispatch(router, { ...input }, { subject }, async (target, route, request) => {
+      if (target !== home) throw new Error("wrong first query target");
+      sends++;
+      return receiver.receive(driver(owner), target, route, request, { subject });
+    });
+    for (let i = 0; i < 2; i++) {
+      const reply = await query();
+      if (!reply.ok || reply.value !== JSON.stringify({ n: null, time: world.now, subject }) || owner.dirty || dir.dirty)
+        throw new Error("wrong first query answer");
+    }
+    try {
+      await query(rt.reader(other));
+      throw new Error("accepted different query publication");
+    } catch (e) {
+      if ((e as Error).message !== "Mismatched range query") throw e;
+    }
+    if (owner.dirty || dir.dirty) throw new Error("publication mismatch wrote data");
+    const local = JSON.parse(String(owner.exec("SELECT v FROM _ember_rt_meta WHERE k = 'range:binding'").one().v));
+    owner.exec("UPDATE _ember_rt_meta SET v = ? WHERE k = 'range:binding'", JSON.stringify({ ...local, copy: other.copy }));
+    owner.flush();
+    try {
+      await query();
+      throw new Error("served replacement copy");
+    } catch (e) {
+      if ((e as Error).message !== "Wrong published range owner") throw e;
+    }
+    if (owner.dirty || dir.dirty || loads !== 1 || sends !== 4) throw new Error("wrong first query trace");
+    world.count("range published query");
   } finally {
     for (const disk of [dir, catalog, old, owner]) disk.close();
   }

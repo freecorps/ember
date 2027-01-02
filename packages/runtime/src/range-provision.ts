@@ -3,8 +3,8 @@
 import { advanceCreation, bucketOf, canEnableCatalog, validCatalogScope,
   type CatalogScope, type CreationAck, type CreationJournal, type LegacyProbe, type RangeMap } from "@freecorps/ember-server";
 import { refuse, type DirAnswer, type DirRefusal } from "./directory.ts";
-import { acknowledgeCreation, beginCreation } from "./range-journal.ts";
-import { rangeOwnerName, readRangeMap } from "./ranges.ts";
+import { acknowledgeCreation, beginCreation, readPublishedRange } from "./range-journal.ts";
+import { rangeOwnerName } from "./ranges.ts";
 import type { DoSqlDriver } from "./sql-driver.ts";
 
 export interface CreationTransport {
@@ -17,7 +17,7 @@ export interface CreationTransport {
  * this attempt. An explicit retry starts at the durable phase, even if a
  * concurrent creator advanced it while we were waiting. */
 export async function provisionRange(db: DoSqlDriver, name: string | undefined, shard: string,
-  local: CatalogScope, io: CreationTransport, fresh?: () => string): Promise<DirAnswer<{ map: RangeMap }>> {
+  local: CatalogScope, io: CreationTransport, fresh?: () => string): Promise<DirAnswer<{ map: RangeMap; publication: CreationJournal }>> {
   const pin = { ...local };
   if (!validCatalogScope(pin) || !shard.startsWith(pin.kind + ":") || bucketOf(shard, pin.n) !== pin.bucket)
     throw new Error("Wrong range creation scope");
@@ -41,5 +41,5 @@ export async function provisionRange(db: DoSqlDriver, name: string | undefined, 
     if (!next || next === j) throw new Error("Unexpected range creation reply");
     j = acknowledgeCreation(db, name, ack);
   }
-  return { ok: true, map: readRangeMap(db, name, shard) };
+  return { ok: true, map: readPublishedRange(db, name, j), publication: j };
 }

@@ -1,12 +1,13 @@
 // #225. Internal directory turns and old-name probe. The caller must establish fresh-tenant
 // eligibility and obtain actual replies from the catalog and owner before use.
-import { pristineRangeStorage, advanceCreation, creationJournal, EmberError, type CatalogScope, type LegacyProbe, type CreationAck, type CreationJournal } from "@freecorps/ember-server";
+import { pristineRangeStorage, advanceCreation, creationJournal, EmberError, type CatalogScope, type LegacyProbe, type CreationAck, type CreationJournal, type RangeMap } from "@freecorps/ember-server";
 import { rangeDirectoryName, rangeLogicalName } from "./ranges.ts";
 import type { DoSqlDriver } from "./sql-driver.ts";
 
 export const rangeMetaDdl = "CREATE TABLE _ember_rt_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT";
 const key = "range:creation";
-const entry = JSON.stringify({ lo: 0, hi: 65536, owner: 1, epoch: 1 });
+const initial = Object.freeze({ lo: 0, hi: 65536, owner: 1, epoch: 1 });
+const entry = JSON.stringify(initial);
 const header = (shard: string) => JSON.stringify({ shard, generation: 1, version: 1 });
 
 /** Before ordinary boot, under a trusted enrollment that excludes old writers.
@@ -42,6 +43,20 @@ function read(db: DoSqlDriver, shard: string, schema: string): CreationJournal {
       rows[2]?.k !== "range:head" || rows[2].v !== header(shard) : rows.length !== 1)
     throw new Error("Inconsistent initial range map");
   return j;
+}
+
+/** A read cannot begin or join creation. The deployment supplies the publication
+ * selected at provisioning. Validate its journal, header and sole entry together. */
+export function readPublishedRange(db: DoSqlDriver, name: string | undefined, expected: CreationJournal): RangeMap {
+  const pin = creationJournal(expected);
+  check(db, name, pin.shard);
+  return db.transaction(() => {
+    const actual = read(db, pin.shard, pin.schema);
+    if (pin.phase !== "published" || actual.phase !== "published" || actual.id !== pin.id || actual.copy !== pin.copy)
+      throw new Error("Unexpected range publication");
+    // read() compared both stored rows byte for byte with these single-v1 values.
+    return { shard: pin.shard, generation: 1, version: 1, entries: [initial] };
+  });
 }
 
 /** Explicit begin or join. Never call in response to a missing map on a lookup. */

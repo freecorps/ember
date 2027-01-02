@@ -107,6 +107,21 @@ export const FAULTS: Record<string, Fault> = {
     what: "forget an effect-free socket failure still stored in the ring",
     planted: [{ file: "runtime/src/range-history.ts", was: "if (entry[0] === identity", is: "if (entry.length === 4 && entry[0] === identity" }],
   },
+  "range-directory-copy": {
+    symptom: /routing: directory accepted different copy/,
+    what: "read the first map with another publication's copy",
+    planted: [{ file: "runtime/src/range-journal.ts", was: " || actual.copy !== pin.copy", is: "" }],
+  },
+  "range-query-publication": {
+    symptom: /routing: accepted different query publication/,
+    what: "drop the publication comparison on the receiver",
+    planted: [{ file: "runtime/src/range-query.ts", was: "request.publication !== stamp || ", is: "" }],
+  },
+  "range-owner-copy": {
+    symptom: /routing: served replacement copy/,
+    what: "serve the first query on a replacement with the same name and epoch",
+    planted: [{ file: "runtime/src/range-owner.ts", was: " || local.copy !== pin.copy", is: "" }],
+  },
   "range-query-late": {
     symptom: /routing: changed root query/,
     what: "read the caller's query time after loading the map",
