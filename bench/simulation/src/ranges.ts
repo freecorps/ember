@@ -32,7 +32,7 @@ interface RootQuery {
 
 interface Peer {
   publishedMap(expected: { codeVersion: string; publication: string }): Promise<RangeMap>;
-  publishedCall(call: { codeVersion: string; credential: string }): Promise<Reply<string | null>>;
+  publishedCall(call: { codeVersion: string; credential: string; route: RangeRoute }): Promise<Reply<string | null>>;
 }
 
 // Only the bundle sees Worker types (entry-runtime.ts).

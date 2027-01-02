@@ -3,6 +3,8 @@
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { expect } from "vitest";
 import { action, createEngine, defineApp, defineSchema, defineShard, defineTable, DIR_PROTOCOL, docDigest, DocSetHash, DUE_DDL, dueArgs, internalMutation, makeConvexId, makeIdMicros, mutationGeneric, mutation, newImportKey, query, readLine, seededRandom, unsafeRef, v, type ColdGroup, type GenericId, type ReplicaTableSpec } from "@freecorps/ember-server";
+import { groupToken } from "../../server/src/groups.ts";
+import { makeRangeChild } from "../../server/src/range-ids.ts";
 import { rootRangeEngine } from "../../server/src/range-storage.ts";
 import { acknowledgeCreation, beginCreation } from "../src/range-journal.ts";
 import type { DirBucket } from "../src/directory.ts";
@@ -470,7 +472,11 @@ export async function ordinaryCatalogTurn(bucket: DirBucket, deployment: Paramet
 function initialFixture() {
   const shard = "org:a";
   const schema = defineSchema({ shards: { org: defineShard({ key: v.string() }) },
-    tables: { notes: defineTable({ org: v.string() }).shard("org", "org") } });
+    tables: {
+      notes: defineTable({ org: v.string() }).shard("org", "org"),
+      replies: defineTable({ org: v.string(), note: v.id("notes") }, { idPrefix: "reply" })
+        .shard("org", "org").within("notes", "note"),
+    } });
   const key = { plan: "single-v1", shard, schema: schema.manifest.version, id: "00000000-0000-4000-8000-000000000001" } as const;
   return { shard, schema, key, copy: "00000000-0000-4000-8000-000000000002" };
 }
@@ -486,10 +492,15 @@ export function createOwnerTurns(_i: unknown, state: DurableObjectState) {
 
 // A real engine insert and its retained answer share one write turn.
 // Hold the owner's clock fixed so the table name cannot roll during the sweep.
-export function publishedTurn(setup: boolean) {
+export function publishedTurn(setup: boolean, child = false) {
   const { shard, schema, key, copy } = initialFixture();
   const fn = "notes:add", publication = { ...key, phase: "published", copy } as const;
-  const add = mutationGeneric({ args: {}, handler: ctx => ctx.db.insert("notes", { org: "a" }) });
+  const add = mutationGeneric({ args: {}, handler: ctx => {
+    const note = ctx.db.insert("notes", { org: "a" });
+    if (!child) return note;
+    const id = makeRangeChild("reply", ctx.now * 1000, () => 0.25, groupToken(note) ^ 1) as GenericId<"replies">;
+    return ctx.db.insert("replies", { org: "a", note }, { id });
+  } });
   const writer = rangeRootMutation({ schema, functions: { [fn]: add } }, fn, publication);
   return async (i: unknown, state: DurableObjectState) => {
     const now = Date.now;

@@ -1,4 +1,4 @@
-// #225. Fixed intervals of native roots only. Keep the original refusal and the draw
+// #225. Fixed root intervals or the complete initial owner (including children). Keep the original refusal and the draw
 // budget outside nested savepoints. Neither may reset when application code catches.
 import { groupToken } from "./groups.ts";
 import { drawRangeRoot } from "./range-ids.ts";

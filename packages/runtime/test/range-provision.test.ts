@@ -2,6 +2,8 @@ import { env, runInDurableObject } from "cloudflare:test";
 import { expect, it } from "vitest";
 import { bucketOf, defineSchema, defineShard, defineTable, DIR_PROTOCOL, fromAuth, makeIdMicros, mutationGeneric, mutationHome, queryGeneric, seededRandom, v,
   type CatalogScope, type CreationJournal, type GenericId, type Identity, type RangeRoute } from "@freecorps/ember-server";
+import { groupToken } from "../../server/src/groups.ts";
+import { initialLocator } from "../../server/src/range-ids.ts";
 import { input, probes } from "./worker.ts";
 import { codeVersionOf } from "../src/behind.ts";
 import { rangeRpc, type RangeDelivery, type RangePeer } from "../src/range-rpc.ts";
@@ -18,6 +20,7 @@ import { DoSqlDriver } from "../src/sql-driver.ts";
 
 const schema = defineSchema({ shards: { org: defineShard({ key: v.string() }) }, tables: {
   notes: defineTable({ org: v.string(), n: v.int64() }).shard("org", "org"),
+  replies: defineTable({ org: v.string(), note: v.id("notes") }).shard("org", "org").within("notes", "note"),
 } });
 const record = { layout: "buckets", n: 16, incarnation: "0123456789abcdef" } as const;
 const unused = (): never => { throw new Error("Unexpected call"); };
@@ -376,9 +379,25 @@ async function rpcCalls(pin: CreationJournal) {
   const { shard } = pin;
   const version = codeVersionOf(env);
   const directory = rangeDirectoryName(shard), home = rangeOwnerName({ shard, generation: 1, owner: 1 });
-  const allowed = { queries: ["notes:read"], mutations: ["notes:write", "notes:plain"] };
+  const allowed = { queries: ["notes:read", "replies:read"],
+    mutations: ["notes:write", "notes:plain", "replies:add", "replies:attach", "replies:delete"] };
   const spec = { org: fromAuth("org") };
   const app = { schema, functions: {
+    "replies:read": queryGeneric({ shard: spec, args: { id: v.id("replies") },
+      handler: (ctx, { id }) => ctx.db.get(id)?.note ?? null }),
+    "replies:add": mutationGeneric({ shard: spec, args: { note: v.id("notes") }, handler: ({ db }, { note }) => {
+      const reply = db.insert("replies", { org: "first", note });
+      db.delete(note);
+      return reply;
+    } }),
+    "replies:attach": mutationGeneric({ shard: spec, args: { id: v.id("replies"), note: v.id("notes"), fail: v.boolean() },
+      handler: ({ db }, { id, note, fail }) => {
+        db.patch(id, { note });
+        if (fail) throw new Error("Abort reattachment");
+        return db.get(id)?.note;
+      } }),
+    "replies:delete": mutationGeneric({ shard: spec, args: { id: v.id("replies") },
+      handler: ({ db }, { id }) => { db.delete(id); return null; } }),
     "notes:read": queryGeneric({ shard: spec, args: { id: v.id("notes") },
       handler: (ctx, { id }) => ctx.db.get(id)?.n ?? null }),
     "notes:plain": mutationGeneric({ shard: { org: "tenant" }, args: { id: v.id("notes"), tenant: v.string() }, handler: () => 4n }),
@@ -440,7 +459,7 @@ async function rpcCalls(pin: CreationJournal) {
       return answer;
     },
   });
-  const time = Date.now();
+  const time = 1_800_000_000_000;
   const id = makeIdMicros(schema.manifest.tables.notes!.idPrefix, time * 1000, seededRandom(19));
   const read = { fn: "notes:read", args: JSON.stringify({ id }), time, shard, generation: 1 };
   const edit = { ...read, fn: "notes:write", mid: "11", seed: 42, clientId: "rpc" };
@@ -520,4 +539,38 @@ async function rpcCalls(pin: CreationJournal) {
     ["object", undefined, undefined, true, undefined],
   ]);
   expect([loads, calls]).toEqual([3, 15]);
+
+  // A fresh Worker starts cold on a child. The original locator keeps
+  // reaching the same outcome after reattachment and after deletion.
+  const add = { ...edit, mid: "14", fn: "replies:add", args: JSON.stringify({ note: id }) };
+  const made = await worker.mutation(add, current);
+  if (!made.ok || !made.value) throw new Error("Expected a generated child");
+  const reply: string = JSON.parse(made.value);
+  const locator = initialLocator(reply, "child");
+  expect(locator).toBe(groupToken(id));
+  change = call => {
+    const fn = call.kind === "query" ? call.request.fn : call.request.op.fn;
+    if (fn.startsWith("replies:")) expect(call.route.token).toBe(locator);
+    return call;
+  };
+  const cold = deploy(pin, "worker").worker(connect);
+  const args = JSON.stringify({ id: reply });
+  const parent = () => cold.query({ ...read, fn: "replies:read", args }, current);
+  const value = (note: string | null) => ({ ok: true, value: JSON.stringify(note) });
+  expect(await parent()).toEqual(value(id));
+  expect([loads, calls]).toEqual([4, 17]);
+  const next = makeIdMicros(schema.manifest.tables.notes!.idPrefix, time * 1000, seededRandom(20));
+  expect(groupToken(next)).not.toBe(locator);
+  expect(await cold.mutation({ ...edit, mid: "15", args: JSON.stringify({ id: next }) }, current)).toEqual(answer(1));
+  const attach = (fail: boolean) => cold.mutation({ ...edit, fn: "replies:attach", mid: fail ? "16" : "17",
+    args: JSON.stringify({ id: reply, note: next, fail }) }, renewed);
+  await expect(attach(true)).rejects.toThrow("Abort reattachment");
+  expect(await parent()).toEqual(value(id));
+  expect(await attach(false)).toEqual(value(next));
+  expect(await parent()).toEqual(value(next));
+  expect(await cold.mutation({ ...edit, mid: "18", fn: "replies:delete", args }, current)).toEqual(value(null));
+  expect(await attach(false)).toEqual(value(next));
+  expect(await cold.mutation(add, current)).toEqual(made);
+  expect(await parent()).toEqual(value(null));
+  expect([loads, calls]).toEqual([4, 26]);
 }

@@ -36,7 +36,8 @@ export {
 export { rangeOutcomeGeneration, rangeOutcomePlan, rangeRetryKey, rangeRetry, type RangeRetryKey, type RangeOutcome, type RangePrior, type RangeRetry } from "./range-retry.ts";
 export { frozenRangeMarker, frozenRangePrior, verifyRangeHistory, rangeObserver, verifyRangeRestart, type RangeRestart, type FrozenRange, type FrozenReply } from "./range-history.ts";
 export { mutationHome } from "./range-ids.ts";
-export { rangeArguments, rangeRootArguments } from "./range-arguments.ts";
+export { checkInitialPoint } from "./range-groups.ts";
+export { rangeArguments, rangeQueryPoint, rangeRootArguments } from "./range-arguments.ts";
 export { RangeCache } from "./range-cache.ts";
 export { RangePointReader, type RangePoint, type PointSource, type PointProof } from "./range-point.ts";
 export { pristineRangeStorage, prepareRootStorage, queryRootStorage, mutateRootStorage } from "./range-storage.ts";

@@ -117,6 +117,7 @@ test.each([[64, 0], [32, 1], [16, 2], [0, 3]])("seed %i loses creation step %i b
   expect(outcome.counts["range activated replay"]).toBe(1);
   expect(outcome.counts["range invalid replay"]).toBe(1);
   expect(outcome.counts["range private RPC"]).toBe(1);
+  expect(outcome.counts["range published child"]).toBe(1);
   expect(outcome.counts["range published query"]).toBe(1);
   expect(outcome.counts["range published mutation"]).toBe(1);
   expect(outcome.counts[seed % 32 === 0 ? "range principal empty issuer" : "range principal separator"]).toBe(1);
@@ -169,6 +170,7 @@ test.each([
   ["range-no-freeze", 0], ["range-foreign-source", 0], ["range-skip-ring", 0], ["range-skip-flagged", 0],
   ["range-route-invalid", 0], ["range-run-invalid", 0], ["range-rejection-home", 0],
   ["range-forward-foreign", 0], ["range-accept-foreign", 0],
+  ["range-child-query", 0], ["range-child-write", 0], ["range-child-home", 0],
   ["range-rpc-sensitive", 0], ["range-rpc-admission", 0], ["range-rpc-late-expiry", 0],
   ["range-rpc-version", 0], ["range-rpc-expiry", 0], ["range-rpc-map", 0],
   ["range-empty-issuer", 0], ["range-issuer-boundary", 16],
