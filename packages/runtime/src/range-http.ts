@@ -1,10 +1,11 @@
 // Private, one-shot point queries only. No public mount or fallback to an ordinary shard.
-import { isEmberError, type FunctionErrorHandler } from "@freecorps/ember-server";
+import { errorInfo, isEmberError, type FunctionErrorHandler } from "@freecorps/ember-server";
 import { isPlainObject } from "@freecorps/ember-values";
 import { CREDENTIAL_CONTROL, type EmberEnv } from "./config.ts";
 import { ADMISSION_RETRY_S, bearer, error, failedCall, json, PlatformFailure, postBody, retryLater, stubFailure, type PlatformCall } from "./http-call.ts";
 import { AdmissionLimited } from "./organizations.ts";
 import { isValidShardName } from "./shard-name.ts";
+import { RangeAppError } from "./range-query.ts";
 import type { RangeAnswer } from "./ranges.ts";
 import { parse, stringify } from "./wire.ts";
 
@@ -57,6 +58,7 @@ export function rangeHttpQuery(queries: ReadonlyMap<string, unknown>, generation
       return json({ ok: true, value: parse(result.value) });
     } catch (e) {
       if (e instanceof AdmissionLimited) return retryLater("shard_rate_limited", "too many shard lookups", 429, ADMISSION_RETRY_S);
+      if (e instanceof RangeAppError) return json({ ok: false, error: errorInfo(e) }, 400);
       if (isEmberError(e)) {
         switch (e.code) {
           case "unauthenticated": return error(401, e.code, "invalid token");

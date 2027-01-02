@@ -1,6 +1,6 @@
 // One-shot native points on fixed intervals or the first owner (#225). Both ends require
 // independently authorized inputs. The string on the request grants no access.
-import { EmberError, checkAnswer, checkInitialPoint, flattenFunctions, queryRootStorage, rangeQueryPoint,
+import { AppError, EmberError, errorInfo, sendableError, type WireError, checkAnswer, checkInitialPoint, flattenFunctions, queryRootStorage, rangeQueryPoint,
   type CreateEngineOptions, type CreationJournal, type Identity, type RangeRoute } from "@freecorps/ember-server";
 import { FixedRanges, checkFixedOwner } from "./range-fixed.ts";
 import { rangeIdentityId } from "./identity.ts";
@@ -12,6 +12,29 @@ import { parse, stringify } from "./wire.ts";
 type Input = Readonly<{ shard: string; generation: number; fn: string; args: string; time: number }>;
 export type RangeQueryRequest = Input & Readonly<{ identity: string; publication?: string }>;
 type Send = (name: string, route: RangeRoute, request: RangeQueryRequest) => Promise<RangeAnswer<string>>;
+
+export type QueryFailure = { ok: false; code: "QueryError"; error: WireError };
+
+// Called only after peer admission. Let the guarded read unwind before
+// copying data. A thrown hook, storage error or arbitrary object stays out.
+export function queryReply(read: () => RangeAnswer<string>, fn: string): RangeAnswer<string> | QueryFailure {
+  try {
+    return read();
+  } catch (e) {
+    if (!(e instanceof AppError)) throw e;
+    return { ok: false, code: "QueryError", error: sendableError(errorInfo(e), fn) };
+  }
+}
+
+// Only the explicit owner reply can produce this exception in the Worker.
+// Application codes such as WrongRange never participate in routing.
+export class RangeAppError extends AppError {
+  constructor(error: WireError) {
+    if (error.kind !== "app" || typeof error.code !== "string" || typeof error.message !== "string")
+      throw new Error("Invalid range query error");
+    super(error.code, error.message, error.data, error.status);
+  }
+}
 
 export function rangeRootQuery(config: Pick<CreateEngineOptions, "schema" | "functions" | "limits">, fn: string,
   publication?: CreationJournal | RangePublications | FixedRanges) {

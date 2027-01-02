@@ -1,5 +1,5 @@
 // The host supplies the id and independently inspects the committed token after losing one patch.
-import { fromAuth, defineSchema, defineShard, defineTable, mutationGeneric, queryGeneric, v, type GenericId, type SqlDriver } from "@freecorps/ember-server";
+import { defineErrors, fromAuth, defineSchema, defineShard, defineTable, mutationGeneric, queryGeneric, v, type GenericId, type SqlDriver } from "@freecorps/ember-server";
 import { rootRangeEngine } from "../../../packages/server/src/range-storage.ts";
 
 export const schema = defineSchema({ shards: { org: defineShard({ key: v.string() }) },
@@ -29,6 +29,14 @@ export const editItem = (reverse: boolean) => mutationGeneric({
 export const getRoot = queryGeneric({ args: { id: v.id("roots") }, handler: (ctx, { id }) => ({
   n: ctx.db.get(id)?.n ?? null, time: ctx.now, subject: ctx.auth.getUserIdentity()?.subject ?? null,
 }) });
+
+const errors = defineErrors({ WrongRange: { message: "Out of bounds", data: v.int64(), status: 409 } });
+export const bounded = queryGeneric({ shard: { org: fromAuth("org") }, args: { id: v.id("roots") },
+  errors: [errors.WrongRange], handler: (ctx, { id }) => {
+    const n = Number(ctx.db.get(id)?.n ?? 0);
+    if (n > 2) throw errors.WrongRange(BigInt(n));
+    return n;
+  } });
 
 export const byClaim = queryGeneric({ shard: { org: fromAuth("org") }, args: { id: v.id("roots") },
   handler: (ctx, { id }) => ctx.db.get(id)?.n ?? null });

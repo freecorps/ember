@@ -322,9 +322,21 @@ Worker and send a fixed message. If a refreshed map still fails admission
 with `WrongRange`, return 503 with `Retry-After` and `no-store`.
 Never fall back to an ordinary shard.
 
+For a query that throws an `AppError` inside the admitted read, let the
+guarded turn unwind. Use the [ordinary error limits](../../packages/server/src/answer.ts)
+and send a distinct `QueryError` reply. The Worker reconstructs the app
+error for the direct caller. Over HTTP use 400 like the ordinary query
+endpoint. Keep `kind: "app"`, the code, message, optional status and tagged
+data in the error body. An app code of `WrongRange` never triggers a
+refresh. On the first owner, both a direct `.within` child query and a
+parent's synchronous `ctx.runQuery` of that child execute inside the same
+error boundary. The child can raise an app error after reattachment.
+Inconsistent placement stops the read as a storage failure. Neither a
+credential check nor a policy hook can return app data through this path. Other exceptions keep the generic failure response.
+Check these distinctions across [workerd RPC](../../packages/runtime/test/range-provision.test.ts).
+
 This entry is internal. It has no public mount, origin or CORS integration,
-batch, GET, mutation or resumption support. Owner application errors still
-need a wire contract before activation. The [four-owner fixture](../../packages/runtime/test/range-dispatch.test.ts)
+batch, GET, mutation or resumption support. The [four-owner fixture](../../packages/runtime/test/range-dispatch.test.ts)
 checks eight POSTs with one directory load and eight owner calls. This is
 a traffic assertion across local owner restarts. Fleet hit rate remains open.
 

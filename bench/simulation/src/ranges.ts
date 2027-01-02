@@ -36,7 +36,9 @@ type RouteCounts = { calls: number; loads: number; joins: number; hits: number;
 
 interface Peer {
   publishedMap(expected: { codeVersion: string; publication: string }): Promise<RangeMap>;
-  publishedCall(call: { codeVersion: string; credential: string; route: RangeRoute }): Promise<Reply<string | null> | { ok: false; code: "unauthenticated" | "shard_refused" }>;
+  publishedCall(call: { codeVersion: string; credential: string; route: RangeRoute }): Promise<Reply<string | null>
+    | { ok: false; code: "unauthenticated" | "shard_refused" }
+    | { ok: false; code: "QueryError"; error: import("@freecorps/ember-server").WireError }>;
 }
 
 // Only the bundle sees Worker types (entry-runtime.ts).

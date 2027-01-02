@@ -14,7 +14,7 @@ import { readPublishedRange } from "./range-journal.ts";
 import { rangeRootMutation, type PublishedMutation } from "./range-mutation.ts";
 import { rangeMutationPlan } from "./range-placement.ts";
 import { preflightRangeOwner, RangePublications } from "./range-owner.ts";
-import { rangeRootQuery, type RangeQueryRequest } from "./range-query.ts";
+import { queryReply, RangeAppError, rangeRootQuery, type QueryFailure, type RangeQueryRequest } from "./range-query.ts";
 import { RangeRouter, type RangeAnswer } from "./ranges.ts";
 import { checkedRangeName, rangeStub, type RangeNamespace, type RangeTarget } from "./stubs.ts";
 import { guardAtBoot } from "./turn-guard.ts";
@@ -45,7 +45,7 @@ class RangeDenied extends EmberError<Denial> {
 
 export interface RangePeer {
   publishedMap(expected: Version): Promise<RangeMap>;
-  publishedCall(delivery: RangeDelivery): Promise<RangeAnswer<string | null> | { ok: false; code: Denial }>;
+  publishedCall(delivery: RangeDelivery): Promise<RangeAnswer<string | null> | QueryFailure | { ok: false; code: Denial }>;
 }
 
 // Refusals stop the attempt before the router can treat one as a stale map.
@@ -53,6 +53,10 @@ async function deliver(peer: RangePeer, delivery: RangeDelivery): Promise<RangeA
   const reply = await peer.publishedCall(delivery);
   if (reply.ok) return reply;
   if (reply.code === "WrongRange") return { ok: false, code: reply.code };
+  if (reply.code === "QueryError") {
+    if (delivery.kind !== "query") throw new Error("Unexpected query error on a range mutation");
+    throw new RangeAppError(reply.error);
+  }
   throw new RangeDenied(reply.code);
 }
 
@@ -239,7 +243,7 @@ function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: Ran
         try {
           if (call.kind === "query")
             return await authorize("owner", call.credential, call.kind, call.request, context, who =>
-              queries.get(call.request.fn)!.receive(db, name, call.route, call.request, who));
+              queryReply(() => queries.get(call.request.fn)!.receive(db, name, call.route, call.request, who), call.request.fn));
           if (call.kind !== "mutation") throw new Error("Unsupported range call");
           return await authorize("owner", call.credential, call.kind, call.request.op, context, who =>
             mutations.get(call.request.op.fn)!.receive(db, name, call.route, call.request, who));

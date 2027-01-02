@@ -1,6 +1,6 @@
 import { createExecutionContext, env, runInDurableObject } from "cloudflare:test";
 import { expect, it } from "vitest";
-import { bucketOf, defineSchema, defineShard, defineTable, DIR_PROTOCOL, EmberError, fromAuth, makeIdMicros, mutationGeneric, mutationHome, queryGeneric, seededRandom, v,
+import { bucketOf, defineErrors, defineSchema, defineShard, defineTable, DIR_PROTOCOL, EmberError, fromAuth, makeIdMicros, mutationGeneric, mutationHome, queryGeneric, seededRandom, unsafeRef, v,
   type AdmitShard, type CatalogScope, type CreationJournal, type GenericId, type Identity, type RangeRoute } from "@freecorps/ember-server";
 import { groupToken } from "../../server/src/groups.ts";
 import { initialLocator } from "../../server/src/range-ids.ts";
@@ -361,6 +361,13 @@ async function principalRetries(publication: CreationJournal, router: RangeRoute
     await expect(worker.dispatch(router, op, invalid as Identity, unused)).rejects.toThrow("Invalid range mutation principal");
 }
 
+// A matching code alone must never turn a handler error into a route refresh.
+const queryErrors = defineErrors({
+  WrongRange: { message: "Note locked", data: v.object({ n: v.int64() }), status: 409 },
+  WrongShard: { message: "No access" },
+  ReplyLocked: { message: "Reply locked", data: v.object({ note: v.string() }) },
+});
+
 function installed(ran: () => void = unused, reverse = false) {
   const ids = reverse ? { note: v.id("notes"), id: v.id("replies") } : { id: v.id("replies"), note: v.id("notes") };
   const spec = { org: fromAuth("org") };
@@ -382,6 +389,17 @@ function installed(ran: () => void = unused, reverse = false) {
       ran();
       return ctx.db.insert("notes", { org: "first", n: 0n });
     } }),
+    "notes:reply": queryGeneric({ shard: spec, args: { note: v.id("notes"), id: v.id("replies") },
+      handler(ctx, { note, id }) {
+        if (!ctx.db.get(note)) return null;
+        return ctx.runQuery(unsafeRef<"query">("replies:locked"), { id });
+      } }),
+    "replies:locked": queryGeneric({ shard: spec, args: { id: v.id("replies") }, errors: [queryErrors.ReplyLocked],
+      handler({ db }, { id }) {
+        const child = db.get(id);
+        if (!child) return null;
+        throw queryErrors.ReplyLocked({ note: String(child.note) });
+      } }),
     "replies:read": queryGeneric({ shard: spec, args: { id: v.id("replies") },
       handler: (ctx, { id }) => ctx.db.get(id)?.note ?? null }),
     "replies:add": mutationGeneric({ shard: spec, args: { note: v.id("notes") }, handler: ({ db }, { note }) => {
@@ -399,6 +417,15 @@ function installed(ran: () => void = unused, reverse = false) {
       handler: ({ db }, { id }) => { db.delete(id); return null; } }),
     "notes:read": queryGeneric({ shard: spec, args: { id: v.id("notes") },
       handler: (ctx, { id }) => ctx.db.get(id)?.n ?? null }),
+    "notes:locked": queryGeneric({ shard: spec, args: { id: v.id("notes"), mode: v.string() },
+      errors: [queryErrors.WrongRange, queryErrors.WrongShard],
+      handler(ctx, { id, mode }) {
+        const row = ctx.db.get(id);
+        if (mode === "plain") throw new Error("private storage diagnostic");
+        if (mode === "empty") throw queryErrors.WrongShard();
+        if (mode === "long") throw queryErrors.WrongShard(undefined, { message: "x".repeat(65537) });
+        throw queryErrors.WrongRange({ n: row?.n as bigint });
+      } }),
     "notes:byTenant": queryGeneric({ shard: { org: "tenant" },
       args: { id: v.id("notes"), tenant: v.string() },
       handler: (ctx, { id }) => ctx.db.get(id)?.n ?? null }),
@@ -420,7 +447,7 @@ async function rpcCalls(pin: CreationJournal) {
   const { shard } = pin;
   const version = codeVersionOf(env);
   const directory = rangeDirectoryName(shard), home = rangeOwnerName({ shard, generation: 1, owner: 1 });
-  const allowed = { queries: ["notes:read", "replies:read", "notes:byTenant"],
+  const allowed = { queries: ["notes:read", "replies:read", "notes:byTenant", "notes:locked", "notes:reply", "replies:locked"],
     mutations: ["notes:write", "notes:plain", "replies:add", "replies:attach", "replies:delete"] };
   let app = installed();
   const checks: string[] = [];
@@ -441,6 +468,7 @@ async function rpcCalls(pin: CreationJournal) {
     },
     async admit(identity, access) {
       checks.push(side + ":" + access.fn);
+      if (side === "object" && refuse === "throw") throw queryErrors.WrongShard();
       // A policy's local edits cannot change the claims used by the handler.
       if (identity.claims) identity.claims.org = "other";
       return side !== refuse && access.shard === shard;
@@ -563,9 +591,12 @@ async function rpcCalls(pin: CreationJournal) {
   const reply: string = JSON.parse(made.value);
   const locator = initialLocator(reply, "child");
   expect(locator).toBe(groupToken(id));
+  const next = makeIdMicros(schema.manifest.tables.notes!.idPrefix, time * 1000, seededRandom(20));
+  expect(groupToken(next)).not.toBe(locator);
   change = call => {
     const fn = call.kind === "query" ? call.request.fn : call.request.op.fn;
     if (fn.startsWith("replies:")) expect(call.route.token).toBe(locator);
+    if (fn === "notes:reply") expect(call.route.token).toBe(groupToken(next));
     return call;
   };
   const cold = deploy(pin, "worker").worker(connect);
@@ -574,8 +605,6 @@ async function rpcCalls(pin: CreationJournal) {
   const value = (note: string | null) => ({ ok: true, value: JSON.stringify(note) });
   expect(await parent()).toEqual(value(id));
   expect([loads, calls]).toEqual([4, 17]);
-  const next = makeIdMicros(schema.manifest.tables.notes!.idPrefix, time * 1000, seededRandom(20));
-  expect(groupToken(next)).not.toBe(locator);
   expect(await cold.mutation({ ...edit, mid: "15", args: JSON.stringify({ id: next }) }, current)).toEqual(answer(1));
   const attach = (fail: boolean) => cold.mutation({ ...edit, fn: "replies:attach", mid: fail ? "16" : "17",
     args: JSON.stringify({ id: reply, note: next, fail }) }, renewed);
@@ -583,11 +612,26 @@ async function rpcCalls(pin: CreationJournal) {
   expect(await parent()).toEqual(value(id));
   expect(await attach(false)).toEqual(value(next));
   expect(await parent()).toEqual(value(next));
+
+  // Read the reattached child by its original locator and via ctx.runQuery
+  // from its new parent. Require the stored parent id in the error.
+  for (const [fn, fields] of [["replies:locked", { id: reply }], ["notes:reply", { note: next, id: reply }]] as const) {
+    const beforeError = cold.metrics().query;
+    const response = await cold.fetchQuery(new Request("https://app.test/api/query", {
+      method: "POST", headers: { authorization: "Bearer " + current }, body: JSON.stringify({ fn, args: fields }),
+    }), { SHARD: env.SHARD }, createExecutionContext());
+    expect(response.status, fn).toBe(400);
+    expect(await response.json()).toEqual({ ok: false, error: {
+      kind: "app", code: "ReplyLocked", message: "Reply locked", data: { note: next },
+    } });
+    expect(cold.metrics().query).toMatchObject({ ownerCalls: beforeError.ownerCalls + 1,
+      hits: beforeError.hits, refreshes: beforeError.refreshes });
+  }
   expect(await cold.mutation({ ...edit, mid: "18", fn: "replies:delete", args }, current)).toEqual(value(null));
   expect(await attach(false)).toEqual(value(next));
   expect(await cold.mutation(add, current)).toEqual(made);
   expect(await parent()).toEqual(value(null));
-  expect([loads, calls]).toEqual([4, 26]);
+  expect([loads, calls]).toEqual([4, 28]);
 
   // Both deployments know the same schema and code label. Reverse only
   // the declared ids. A retry now reaches the parent's token.
@@ -768,6 +812,34 @@ async function rpcCalls(pin: CreationJournal) {
   await rejected(requestQuery(envelope), 503, "unavailable");
   expect(seen.length).toBe(attempts + 1);
   expect(guarded.metrics().query).toMatchObject({ hits: 2, refreshLoads: 1, refreshes: 1, ownerCalls: 7 });
+  stale = false;
+  const locked = (mode: string) => requestQuery({ fn: "notes:locked", args: { ...argsById, mode } });
+  const denied = await locked("typed");
+  expect(denied.status).toBe(400);
+  expect(denied.headers.has("retry-after")).toBe(false);
+  expect(await denied.json()).toEqual({ ok: false, error: {
+    code: "WrongRange", kind: "app", message: "Note locked", status: 409, data: { n: { $int64: "1" } },
+  } });
+  const empty = await locked("empty");
+  expect(empty.status).toBe(400);
+  expect(await empty.json()).toEqual({ ok: false, error: { code: "WrongShard", kind: "app", message: "No access" } });
+  await expect(guarded.query({ ...implicit, fn: "notes:locked", args: JSON.stringify({ ...argsById, mode: "typed" }) }, current, http(allowedIp)))
+    .rejects.toMatchObject({ code: "WrongRange", kind: "app", message: "Note locked", status: 409, data: { n: 1n } });
+  expect(guarded.metrics().query).toMatchObject({ hits: 2, refreshLoads: 1, refreshes: 1, ownerCalls: 10 });
+  expect(reports).toEqual(["auth_unavailable", "unavailable"]);
+  const long = await locked("long");
+  expect(long.status).toBe(400);
+  expect(await long.json()).toEqual({ ok: false, error: { code: "WrongShard", kind: "app", message: "x".repeat(65536) + "…" } });
+  // The same factory outside the admitted read must not disclose hook data.
+  const internal = await locked("plain");
+  refuse = "throw";
+  const hook = await locked("typed");
+  for (const response of [internal, hook]) {
+    expect(response.status).toBe(500);
+    expect(await response.json()).toEqual({ ok: false, error: { code: "internal", message: "internal error" } });
+  }
+  expect(reports).toEqual(["auth_unavailable", "unavailable", "internal", "internal"]);
+  expect(guarded.metrics().query).toMatchObject({ hits: 2, refreshLoads: 1, refreshes: 1, ownerCalls: 13 });
 }
 
 // Only the catalog acknowledgement is synthetic. Install each real directory
