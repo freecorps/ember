@@ -272,6 +272,51 @@ Run `bunx vitest run test/range-issuer.test.ts test/range-catalog.test.ts` in
 inventory procedure, transport and recovery after loss remain open. The model does
 not cover concurrent deployments, selective corruption or a second rollout.
 
+### Registry storage experiment
+
+The [local CLI prototype](../../packages/cli/test/range-registry.test.ts) asks whether
+the existing #218 registry can store the issuer's first decision. It runs the CLI's
+registry client against the fake account and SQLite. Only the fixture creates a table
+or an open record. There is no migration, remote measurement or operator command.
+
+Use a single row per project, environment, kind and bucket. Keep the version and
+environment identity fixed beside the serialized decision. Bind the identity to
+the project, environment, Worker instance hash, shard namespace and directory root.
+The storage UUID belongs inside the decision. Including it in the primary key would
+let two preparations win different rows. A local file would also let two operators
+win independently. A dedicated store would need a separate way to guard against
+concurrent changes in the registry.
+
+For a fixed deployment with 32 buckets and no loss history, check these conditions
+in the same SQL statement as the read or conditional update.
+
+- Require the original environment identity, current directory lock holder, Worker,
+  instance, namespace, root, version, schema, layout, bucket count and incarnation.
+- Reject a migration, generation bump, generation map, loss counter or acknowledgment.
+  Check the current incarnation's loss rows too. The
+  [CLI allocator](../../packages/cli/src/directory-losses.ts) can crash after inserting
+  a row and before updating the counter (catalog decision 4b2-6).
+- Update only when the prior record still matches byte for byte. Compute the successor
+  with the shared issuer rule. Never insert on a miss. After a lost reply or failed
+  comparison, read under the same conditions and validate the winner against the
+  independent proof before sending. A changed target requires reconciliation.
+
+The fixture deliberately races two conflicting inventory observations. In both orders
+exactly one target survives. A lock takeover can resume that target. A previous holder
+cannot record a receipt. A recreated Worker cannot adopt the old row even if its layout
+and deployment are reproduced. Destroy leaves an inert record in this experiment.
+Do not automatically delete or reuse a record when the instance changes.
+
+**Limits.** The fixture trusts the registry and its writers. The shared database is
+already bound to Workers. It cannot serve as independent evidence of fleet exclusion
+or protect a decision from another writer with unrestricted registry access. The
+directory lock serializes cooperating CLI operations only. Neither it nor a successful
+read prevents drift before delivery. Production needs a trusted initialization and
+inventory procedure, exclusion of incompatible versions throughout, detection of
+registry loss or rollback, authenticated delivery and an explicit recovery policy.
+The experiment covers neither a second rollout nor a recovered environment. It leaves
+the production storage choice open.
+
 ### Physical catalog records
 
 For the preview, keep the #218 registration unchanged. Use two separate bucket tables,
