@@ -138,6 +138,16 @@ export const FAULTS: Record<string, Fault> = {
     what: "bind the retry history to the cuts but omit the physical owners",
     planted: [{ file: "runtime/src/range-fixed.ts", was: "=> [lo, hi, owner]", is: "=> [lo, hi]" }],
   },
+  "range-inspection-owner": {
+    symptom: /routing: inspection accepted another owner/,
+    what: "accept a different owner's check of the same snapshot",
+    planted: [{ file: "runtime/src/range-rpc.ts", was: "JSON.stringify([id, candidate])", is: "JSON.stringify([candidate])" }],
+  },
+  "range-inspection-epoch": {
+    symptom: /routing: inspection accepted another epoch/,
+    what: "reuse a deployment check across fixed epoch changes",
+    planted: [{ file: "runtime/src/range-fixed.ts", was: "return [version, entries.map(e => e.epoch)];", is: "return [version];" }],
+  },
   "range-fixed-preflight-directory": {
     symptom: /routing: fixed preflight missed stale directory epoch/,
     what: "check the candidate map version but ignore its interval epochs",

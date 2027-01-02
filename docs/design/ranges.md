@@ -923,7 +923,8 @@ Run the transaction guard check before serving either role. A partial
 write must leave the guard evidence intact and stop the object for
 recovery. A role mismatch requires correcting the deployment. No lookup
 creates or repairs a record. Directory peers expose only map reads
-and owner peers only application calls. Each call still verifies its
+and owner peers only application calls on the data path. Both support the
+private [deployment diagnostic](#inspecting-a-private-deployment). Each call still verifies its
 durable records inside admission.
 
 The [four-owner workerd test](../../packages/runtime/test/range-dispatch.test.ts)
@@ -1062,9 +1063,35 @@ A failed check stops rollout. Correct the candidate definitions or recover
 the original store before checking again. Do not restamp storage. A pass
 only describes one role at the time of inspection. It cannot certify the
 contents of individual rows, cover other objects or replace later admission.
-This is a local diagnostic. There is no peer method, CLI deployment gate,
-fleet inventory or permission to activate a tenant. Earlier definitions
-and a migration plan are still needed for incompatible upgrades.
+Earlier definitions and a migration plan are still needed for incompatible
+upgrades.
+
+#### Inspecting a private deployment
+
+The [deployment check](../../packages/runtime/src/range-object.ts) takes a
+trusted list of single-tenant installations and the private namespace. It
+builds the same role index as the object constructors. Reject an empty list
+or duplicate physical id before contacting any object. Walk the index in
+order, with one outstanding call at a time and no route cache. Each
+`inspectRange()` takes no arguments. The receiver repeats the local check
+above on its installed role, even on a warm object. Only then does it return
+its physical id and a digest of its own installation.
+
+Compare both fields with the caller's expectation. The digest covers a
+format tag, the trusted build version, mutation placement, sorted query
+and mutation allowlists and the publication or fixed stamp. For fixed
+ranges include the directory version and every epoch in interval order.
+The ordinary serving stamp deliberately omits these so traffic can follow
+a renewal. A build version must change when code or hooks change. The
+digest checks configuration agreement between trusted peers. It cannot
+attest to the code running on an untrusted peer.
+
+Return the number of roles only after every reply matches. On a refusal,
+missing method, lost reply or request limit, discard the pass. Recover the
+original store or fix the configuration and start again from the beginning.
+No result is cached. This checks only the supplied inventory at the times of
+the calls. It cannot discover omitted tenants or establish a simultaneous
+snapshot. There is no public endpoint, CLI gate or activation permission.
 
 ### Frozen history during an upgrade pause
 

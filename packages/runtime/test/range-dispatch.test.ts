@@ -7,6 +7,7 @@ import { groupToken } from "../../server/src/groups.ts";
 import { initialLocator } from "../../server/src/range-ids.ts";
 import { rootRangeEngine } from "../../server/src/range-storage.ts";
 import { rangeDispatch, type RangeInvocation } from "../src/range-dispatch.ts";
+import { inspectRangeDeployment } from "../src/range-object.ts";
 import { fixedRangeRpc } from "../src/range-rpc.ts";
 import { rangeStaticMutations, type PublishedMutation } from "../src/range-mutation.ts";
 import { rangeMutationPlan } from "../src/range-placement.ts";
@@ -133,6 +134,9 @@ it("runs the app's message mutations through a directory and four bound owners, 
     if (!entry) expect(await worker().mutation(send("empty", 1), actor)).toEqual({ ok: false, code: "WrongRange" });
   }
 
+  const inspect = () => inspectRangeDeployment([deployment], env.RESTART_BOX);
+  await evicted(box(directory));
+  expect(await inspect()).toBe(5);
   const client = worker();
   const sent = [];
   const mids = Array.from({ length: 256 }, (_, i) => String(i));
@@ -182,6 +186,7 @@ it("runs the app's message mutations through a directory and four bound owners, 
   expect(cold.metrics().mutation).toMatchObject({ loads: 1, hits: 3, ownerCalls: 4, lastRanges: 4 });
   expect(cold.metrics().query).toMatchObject({ loads: 0, hits: 4, ownerCalls: 4 });
 
+  expect(await inspect()).toBe(5);
   // Check retained stores after eviction. A version-only change is invisible to the installation stamp.
   for (const target of deployment.targets()) {
     const key = typeof target === "string" ? directory : rangeOwnerName(target);
@@ -196,6 +201,7 @@ it("runs the app's message mutations through a directory and four bound owners, 
       checkPreflight(state, env.RESTART_BOX, deployment, target, "Stale fixed range directory");
     });
   }
+  await expect(inspect()).rejects.toThrow("Stale fixed range directory");
   expect(await worker().query(sent[0]!.query, actor)).toEqual({ ok: true, value: "null" });
 
   // Reboot with a different durable installation. Even a retained answer needs the original stamp.

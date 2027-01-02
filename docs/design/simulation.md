@@ -165,6 +165,8 @@ or unconfirmed result fails the run.
 | `range-fixed-directory` | Accept a different owner on an unrelated interval (seed 0) |
 | `range-fixed-read` | Skip the durable installation check on a warm query (seed 0) |
 | `range-fixed-cuts` | Omit owner numbers from the fixed map stamp (seed 0) |
+| `range-inspection-owner` | Accept a check from another owner of the same fixed map (seed 0) |
+| `range-inspection-epoch` | Accept an installation whose fixed stamp matches but an epoch differs (seed 0) |
 | `range-fixed-preflight-directory` | Check the candidate version but ignore the directory's interval epochs (seed 0) |
 | `range-fixed-preflight-owner` | Pass a candidate whose route the fixed owner refused (seed 0) |
 | `range-boot-name` | Boot an owner with the directory's name (seed 0) |
@@ -513,6 +515,12 @@ keeping the version and installation stamp unchanged. Require separate refusals
 from the directory and that owner. No check may write. Count one
 `range fixed preflight` on these same seeds.
 
+Also [inspect the deployment](ranges.md#inspecting-a-private-deployment) through the bound peers.
+Lose the last reply and require a fresh check of all five roles. Count the physical addresses
+against the host disks. Substitute another owner for one call and separately try the candidate
+with a changed epoch against the original peers. Both must fail without writing. Count one
+`range deployment inspection` after these checks.
+
 Remove the child's forward and flush the damage.
 Verify that the child still has its new token and the forward is absent. Then
 repeat with a child and forward that agree on a remote token. In both states,
@@ -672,7 +680,8 @@ or a rerun cannot replace a failed night. Every part must report one cold call, 
 call and one sparse cut check per seed in aggregate and exercise both changes. Per 40,000 seeds, each part must also
 report exactly 2,500 of each of the following checks — narrow root draws, frozen history, registered patches,
 fixed RPC, concurrent refreshes and local deployment checks. Each part must also report
-exactly 1,250 static group checks, 1,250 static group RPC checks and 1,250 fixed deployment checks. Application operations and events must each
+exactly 1,250 each of static group checks, static group RPC checks, fixed deployment checks
+and deployment inspections. Application operations and events must each
 total at least the number of seeds in each part. Incomplete or repeated parts cannot qualify. Thirty
 consecutive green nights are required for range splitting to leave preview.
 

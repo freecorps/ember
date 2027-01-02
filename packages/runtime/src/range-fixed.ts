@@ -40,6 +40,12 @@ export class FixedRanges {
 
   single() { return this; }
 
+  // The serving stamp deliberately survives renewals. Deployment checks cannot.
+  snapshot() {
+    const { version, entries } = this.table.map;
+    return [version, entries.map(e => e.epoch)];
+  }
+
   *targets() {
     const { shard, generation, entries } = this.table.map;
     yield shard;
