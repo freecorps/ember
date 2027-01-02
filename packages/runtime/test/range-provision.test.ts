@@ -7,7 +7,7 @@ import { initialLocator } from "../../server/src/range-ids.ts";
 import { input, probes } from "./worker.ts";
 import { codeVersionOf } from "../src/behind.ts";
 import { rangeRpc, type RangeDelivery, type RangePeer } from "../src/range-rpc.ts";
-import { guardAtBoot } from "../src/turn-guard.ts";
+import { checkedRangeName, rangeStub, type RangeNamespace } from "../src/stubs.ts";
 import { rangeRootMutation, type PublishedMutation } from "../src/range-mutation.ts";
 import { DirBucket, DirRoot, refuse } from "../src/directory.ts";
 import { enableCatalog, prepareCatalog } from "../src/range-enrollment.ts";
@@ -439,11 +439,8 @@ async function rpcCalls(pin: CreationJournal) {
   });
   expect(() => deploy(pin, "worker", null)).toThrow("Missing range code version");
   const install = (name: string) => runInDurableObject(box(name), (instance, state) => {
-    const boot = guardAtBoot(state.storage.sql, state.id.toString());
-    if (boot.stop) throw boot.stop;
-    const db = new DoSqlDriver(state.storage);
-    db.guard.known(boot.exists);
-    instance.peer = deploy({ ...pin }, "object").object(db, state.id.name, p => state.waitUntil(p));
+    const target = name === directory ? shard : { shard, generation: 1, owner: 1 };
+    instance.peer = deploy({ ...pin }, "object").boot(state, env.RANGE_BOX, target);
   });
   for (const name of [directory, home]) await install(name);
 
@@ -642,11 +639,8 @@ async function publish(shard: string) {
     journal = await turn(directory, s => acknowledgeCreation(new DoSqlDriver(s.storage), s.id.name, ack));
   }
   for (const name of [directory, home]) await runInDurableObject(box(name), (instance, state) => {
-    const boot = guardAtBoot(state.storage.sql, state.id.toString());
-    if (boot.stop) throw boot.stop;
-    const db = new DoSqlDriver(state.storage);
-    db.guard.known(boot.exists);
-    instance.peer = multiRpc(journal).object(db, state.id.name);
+    const target = name === directory ? shard : { shard, generation: 1, owner: 1 };
+    instance.peer = multiRpc(journal).boot(state, env.RANGE_BOX, target);
   });
   return journal;
 }
@@ -654,6 +648,64 @@ async function publish(shard: string) {
 const at = 1_800_000_000_000;
 const sharedId = makeIdMicros(schema.manifest.tables.notes!.idPrefix, at * 1000, seededRandom(42));
 const peek = (shard: string) => ({ shard, generation: 1, time: at, fn: readFn, args: JSON.stringify({ id: sharedId }) });
+
+it("binds the installed role to the namespace and uses logical hints for directory and owner calls", async () => {
+  const shard = "org:bound";
+  const directory = rangeDirectoryName(shard), target = { shard, generation: 1, owner: 1 };
+  const name = rangeOwnerName(target);
+  const pin = await publish(shard);
+  const deployment = multiRpc(pin);
+  const calls: unknown[] = [];
+  const ns: RangeNamespace = {
+    idFromName: name => env.RANGE_BOX.idFromName(name),
+    get(id, options) {
+      calls.push([id.name, options?.locationHint]);
+      return env.RANGE_BOX.get(id, options);
+    },
+  };
+  const context = { SHARD: env.SHARD, EMBER_LOCATION_HINT: "weur" };
+  const client = deployment.boundWorker(context, ns);
+  for (const who of ["alex", "sam"])
+    expect(await client.query(peek(shard), "bound/" + who)).toEqual({ ok: true, value: JSON.stringify(who) });
+  expect(calls).toEqual([[directory, "weur"], [name, "weur"], [name, "weur"]]);
+  const manifest = defineSchema({ shards: { org: defineShard({ key: v.string(), locationHint: "sam" }) }, tables: {} }).manifest;
+  rangeStub(context, manifest, ns, shard, directory);
+  rangeStub(context, manifest, ns, target, name);
+  expect(calls.slice(3)).toEqual([[directory, "sam"], [name, "sam"]]);
+  expect(() => rangeStub(context, manifest, ns, target, directory)).toThrow("Wrong range stub destination");
+  expect(() => rangeStub(context, manifest, ns, "global:main", directory)).toThrow("Invalid logical shard");
+  expect(calls).toHaveLength(5);
+
+  const unnamed = env.RANGE_BOX.idFromString(env.RANGE_BOX.idFromName(name).toString());
+  expect(unnamed.name).toBeUndefined();
+  expect(checkedRangeName(ns, unnamed, target)).toBe(name);
+  await turn(name, async state => {
+    expect(() => deployment.boot(state, env.NO_SYNC_BOX, target)).toThrow("Wrong range object identity");
+    expect(() => deployment.boot(state, ns, shard)).toThrow("Wrong range object identity");
+    expect(() => deployment.boot(state, ns, { ...target, owner: 2 })).toThrow("Unknown range owner");
+    expect(() => deployment.boot(state, ns, { ...target, generation: 2 })).toThrow("Wrong published range scope");
+    const owner = deployment.boot(state, ns, target);
+    await expect(owner.publishedMap({ codeVersion: "unused", publication: "" })).rejects.toThrow("Expected range directory");
+  });
+  await turn(directory, async state => {
+    const peer = deployment.boot(state, ns, shard);
+    await expect(peer.publishedCall({ codeVersion: "unused", credential: "unused", kind: "query",
+      route: { ...target, lo: 0, hi: 65536, epoch: 1, version: 1, token: 0 },
+      request: { ...peek(shard), identity: "" } })).rejects.toThrow("Expected range owner");
+  });
+});
+
+it("stops before a new turn can clear evidence of a partial write on a range", async () => {
+  const shard = "org:interrupted", pin = await publish(shard);
+  await turn(rangeDirectoryName(shard), state => {
+    const sql = state.storage.sql;
+    // Reproduce a stored open guard without leaving a deferred key violation at commit.
+    sql.exec("INSERT INTO _ember_never(id) VALUES (1)");
+    sql.exec("UPDATE _ember_guard SET open = 1 WHERE one = 1");
+    expect(() => multiRpc(pin).boot(state, env.RANGE_BOX, shard)).toThrow(/saved halfway/);
+    expect(sql.exec("SELECT open FROM _ember_guard WHERE one = 1").one().open).toBe(1);
+  });
+});
 
 it("shares a Worker across tenants without sharing their publication, calls or results", async () => {
   const a = await publish("org:east"), b = await publish("org:west");

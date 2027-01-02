@@ -1,7 +1,7 @@
 // Real guarded patches and queries, internal test transport. The application is not exposed over HTTP.
 import { env, runInDurableObject } from "cloudflare:test";
 import { expect, it } from "vitest";
-import { frozenRangeMarker, rangeRetryKey, fromAuth, makeIdMicros, defineSchema, defineShard, defineTable, mutationGeneric, queryGeneric, seededRandom, v,
+import { frozenRangeMarker, rangeRetryKey, fromAuth, makeIdMicros, defineSchema, defineShard, defineTable, mutationGeneric, mutationHome, queryGeneric, seededRandom, v,
   type FrozenReply, type GenericId, type Identity, type RangeRoute } from "@freecorps/ember-server";
 import { groupToken } from "../../server/src/groups.ts";
 import { rootRangeEngine } from "../../server/src/range-storage.ts";
@@ -11,9 +11,10 @@ import { rangeStaticMutations, type PublishedMutation } from "../src/range-mutat
 import { rangeMutationPlan } from "../src/range-placement.ts";
 import { rangeRootQuery, type RangeQueryRequest } from "../src/range-query.ts";
 import { stageRangeOutcomes } from "../src/range-outcomes.ts";
-import { rangeOwnerName, RangeRouter } from "../src/ranges.ts";
+import { rangeDirectoryName, rangeOwnerName, RangeRouter } from "../src/ranges.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
-import { stringify } from "../src/wire.ts";
+import { parse, stringify } from "../src/wire.ts";
+import { functionsV1 } from "./app.ts";
 
 const schema = defineSchema({ shards: { org: defineShard({ key: v.string() }) }, tables: {
   notes: defineTable({ org: v.string(), n: v.int64() }).shard("org", "org"),
@@ -94,6 +95,78 @@ function fixedMap(org: string) {
   return { shard: "org:" + org, generation, version: 1,
     entries: Array.from({ length: 4 }, (_, i) => ({ lo: i * 16384, hi: (i + 1) * 16384, owner: i + 1, epoch: 1 })) };
 }
+
+it("runs the app's message mutations through a directory and four bound owners, including replay after deletion", async () => {
+  const channel = "messages", map = fixedMap(channel);
+  const { shard, entries, version } = map;
+  const messages = defineTable({ channel: v.string(), body: v.string(), author: v.optional(v.string()) }).shard("org", "channel");
+  const schema = defineSchema({ shards: { org: defineShard({ key: v.string() }) }, tables: { messages } });
+  const get = queryGeneric({ args: { id: v.id("messages") }, handler: ({ db }, { id }) => db.get(id)?.body ?? null });
+  const { send, edit, remove, perChannel } = functionsV1.messages;
+  const app = { schema, functions: { messages: { send, edit, remove, get, perChannel } } };
+  const deployment = fixedRangeRpc(app, map, "v1", {
+    queries: ["messages:get"], mutations: ["messages:send", "messages:edit", "messages:remove"],
+  }, { verifier: { async verify(subject) { return { subject }; } }, async admit(_who, call) { return call.shard === shard; } }, now);
+  const box = (name: string) => env.RANGE_BOX.get(env.RANGE_BOX.idFromName(name));
+  for (const entry of [undefined, ...entries]) {
+    const target = entry ? { shard, generation, owner: entry.owner } : shard;
+    const name = typeof target === "string" ? rangeDirectoryName(target) : rangeOwnerName(target);
+    await runInDurableObject(box(name), (installed, state) => {
+      const driver = new DoSqlDriver(state.storage);
+      const head = { shard, generation, staticStamp: deployment.stamp };
+      if (entry) {
+        const engine = rootRangeEngine({ ...app, driver, now }, shard, "create", { ...entry, draws: 256 });
+        // The original GROUP BY still runs on ordinary shards (rowdiff.test.ts).
+        // Exercise the SQL refusal here, before an id-less query could be rejected by point routing.
+        expect(() => engine.runQuery("messages:perChannel", { min: 2 })).toThrow(
+          expect.objectContaining({ code: "SplitSql", data: { operation: "ctx.db.sql" } }));
+        stageRangeOutcomes(driver, time);
+      }
+      driver.transaction(() => {
+        driver.exec("CREATE TABLE _ember_rt_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT");
+        const put = (key: string, value: object) => driver.exec("INSERT INTO _ember_rt_meta VALUES (?, ?)", key, JSON.stringify(value));
+        if (entry) put("range:binding", { ...head, ...entry, state: "serving" });
+        else {
+          put("range:head", { ...head, version });
+          entries.forEach((e, i) => put("range:entry:" + String(i).padStart(5, "0"), e));
+        }
+      });
+      installed.peer = deployment.boot(state, env.RANGE_BOX, target);
+    });
+  }
+
+  const client = deployment.boundWorker({ SHARD: env.SHARD }, env.RANGE_BOX);
+  const actor = "reader", clientId = "tab";
+  const mids = Array.from({ length: 256 }, (_, i) => String(i));
+  for (const { lo, hi, owner } of entries) {
+    const inRange = (token: number) => lo <= token && token < hi;
+    const mid = mids.find(m => inRange(mutationHome(shard, actor, clientId, m)));
+    if (mid === undefined) throw new Error("No message routed to owner " + owner);
+    const call = { shard, generation, clientId, time, seed: owner };
+    const post = () => client.mutation({ ...call, fn: "messages:send", mid, args: stringify({ channel, body: "original" }) }, actor);
+    const first = await post();
+    if (!first.ok || !first.value) throw new Error("Expected the new message id");
+    const id = parse(first.value);
+    if (typeof id !== "string") throw new Error("Invalid message id");
+    expect(inRange(groupToken(id))).toBe(true);
+    const body = "edited on " + owner;
+    const read = () => client.query({ shard, generation, time, fn: "messages:get", args: stringify({ id }) }, actor);
+    expect(await client.mutation({ ...call, fn: "messages:edit", mid: "edit" + mid, args: stringify({ id, body }) }, actor))
+      .toEqual({ ok: true, value: "null" });
+    expect(await read()).toEqual({ ok: true, value: stringify(body) });
+    const stub = box(rangeOwnerName({ shard, generation, owner }));
+    const rows = () => runInDurableObject(stub, (_, state) =>
+      state.storage.sql.exec("SELECT _id, _token, channel, body, author FROM messages").toArray());
+    expect(await rows()).toEqual([{ _id: id, _token: groupToken(id), channel, body, author: actor }]);
+    expect(await client.mutation({ ...call, fn: "messages:remove", mid: "remove" + mid, args: stringify({ id }) }, actor))
+      .toEqual({ ok: true, value: "null" });
+    expect(await post()).toEqual(first);
+    expect(await read()).toEqual({ ok: true, value: "null" });
+    expect(await rows()).toEqual([]);
+  }
+  expect(client.metrics().mutation).toMatchObject({ loads: 1, hits: 15, ownerCalls: 16, lastRanges: 4 });
+  expect(client.metrics().query).toMatchObject({ loads: 0, hits: 8, ownerCalls: 8 });
+});
 
 it("uses the installed generation and repeats admission on a fixed owner", async () => {
   const map = { ...fixedMap("renewed"), generation: 7 };

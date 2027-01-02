@@ -137,6 +137,23 @@ export const FAULTS: Record<string, Fault> = {
     what: "bind the retry history to the cuts but omit the physical owners",
     planted: [{ file: "runtime/src/range-fixed.ts", was: "=> [lo, hi, owner]", is: "=> [lo, hi]" }],
   },
+  "range-refresh-join": {
+    symptom: /routing: joined an already dispatched refresh/,
+    what: "join a map read that started before the second refusal",
+    planted: [{ file: "server/src/range-cache.ts", was: "prior.fresh && !prior.dispatched", is: "prior.fresh" }],
+  },
+  "range-refresh-late": {
+    symptom: /routing: retried on a superseded map/,
+    what: "return a superseded directory answer to its original caller",
+    planted: [{ file: "server/src/range-cache.ts",
+      was: "return this.replacement(shard);\n    this.pending.delete(shard);",
+      is: "return new RangeTable(shard, input);\n    this.pending.delete(shard);" }],
+  },
+  "range-refresh-revive": {
+    symptom: /routing: retried after the newer map failed/,
+    what: "revive the invalidated resident map when the newer fill fails",
+    planted: [{ file: "server/src/range-cache.ts", was: "if (hit && this.now() < hit.until)", is: "if (hit)" }],
+  },
   "range-metrics-join": {
     symptom: /routing: wrong shared cache counters/,
     what: "credit a pending directory join as a warm hit",

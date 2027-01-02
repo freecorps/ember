@@ -31,6 +31,8 @@ export class FixedRanges {
 
   single() { return this; }
 
+  hasOwner(owner: number) { return this.table.map.entries.some(entry => entry.owner === owner); }
+
   route(route: RangeRoute) {
     const { shard, generation } = this.table.map;
     const expected = this.table.route(route.token);

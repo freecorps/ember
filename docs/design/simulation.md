@@ -154,6 +154,9 @@ A missing witness, worker failure or unconfirmed result fails the run.
 | `range-fixed-directory` | Accept a different owner on an unrelated interval (seed 0) |
 | `range-fixed-read` | Skip the durable installation check on a warm query (seed 0) |
 | `range-fixed-cuts` | Omit owner numbers from the fixed map stamp (seed 0) |
+| `range-refresh-join` | Let a later refusal join an already dispatched refresh (seed 0) |
+| `range-refresh-late` | Retry on the delayed map after a newer one arrived (seed 0) |
+| `range-refresh-revive` | Resurrect an invalidated map when the newer read fails (seed 0) |
 | `range-metrics-join` | Count a pending caller as a resident hit (seed 0) |
 | `range-metrics-refresh` | Credit a stale route as a hit (seed 0) |
 | `range-metrics-owner` | Omit attempted mutation RPCs from the Worker snapshot (seed 0) |
@@ -498,8 +501,18 @@ with a separate directory disk. Reject a changed header stamp and a
 different assignment outside the target interval before any owner call.
 Expose a renewed epoch after the first refusal. Check the registered
 query, patch and replay against the stored value and count the loads,
-deliveries and direct hits. Change only the owner stamp and require a
-warm query to fail.
+deliveries and direct hits.
+
+On the warm map, renew the epoch and send a query and a patch as different
+users. Hold the patch refusal until the query has read the directory.
+Hold that map reply too. Renew the epoch again and release the refusal.
+The patch must start another read and commit exactly once. Release the
+earlier map last. Both retries must use the newest map and neither earns
+a direct hit. Repeat with a lost second map reply. Neither call may reach
+the owner again or use the invalidated map. The next query must load a
+fresh map. Count one `range refresh race` after both cases and recovery
+on every 16th seed. Only epochs and versions change on this fixed layout.
+Finally change only the owner stamp and require a warm query to fail.
 
 Every 32nd seed runs a separate socket history after the ordinary checks. Its
 events contribute to the replay digest and trace. The main event and operation
@@ -556,8 +569,9 @@ A manual dispatch with `simulation_only` runs just those ten parts. It does not 
 Each run prints how often each kind of frame and fault was met. The first scheduled attempt records its date, commit,
 coverage, run link and failing seeds in one monthly comment on #254 (`scripts/simulation-night.mjs`). A manual run
 or a rerun cannot replace a failed night. Every part must report one cold call, five warm calls and one stale
-call per seed in aggregate and exercise both changes. Each part must also report exactly
-6,250 frozen history checks, 6,250 registered patch traces and 6,250 fixed RPC traces per 100,000 seeds. Application operations and events must each
+call per seed in aggregate and exercise both changes. Per 100,000 seeds, each part must also
+report exactly 6,250 of each of the following checks — frozen history, registered patches,
+fixed RPC and concurrent refreshes. Application operations and events must each
 total at least the number of seeds in each part. Incomplete or repeated parts cannot qualify. Thirty
 consecutive green nights are required for range splitting to leave preview.
 

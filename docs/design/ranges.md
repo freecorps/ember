@@ -861,6 +861,35 @@ configuration and durable records before serving again. Never restamp a
 live owner to make a retry succeed. Only fresh root fixtures use this
 path. It provides no public enrollment, migration or online movement.
 
+### Binding the private objects
+
+The [bound Worker](../../packages/runtime/src/range-rpc.ts) receives a
+dedicated namespace from the deployment. It uses the logical tenant for
+the application, schema and environment location rules. The [stub](../../packages/runtime/src/stubs.ts)
+derives the physical directory or owner name from the admitted target
+and verifies that the router chose the same name. The existing Worker
+counters include these calls. No singleton or ordinary shard is involved.
+
+Each object starts with one installed publication or fixed map and an
+independently configured role. Match the target to that installation,
+then compare the local object id to the namespace's id for the expected
+name. Also compare the name if available. Never rely on the name alone.
+Run the transaction guard check before serving either role. A partial
+write must leave the guard evidence intact and stop the object for
+recovery. A role mismatch requires correcting the deployment. No lookup
+creates or repairs a record. Directory peers expose only map reads
+and owner peers only application calls. Each call still verifies its
+durable records inside admission.
+
+The [four-owner workerd test](../../packages/runtime/test/range-dispatch.test.ts)
+reuses the runtime app's send, edit and remove handlers with a dedicated
+channel-keyed table and a point query. It inspects every store and replays
+the original insert after deletion. It also checks `SplitSql` for the
+app's grouped SQL query alongside the ordinary suite's success case.
+The full forced suite remains open. It needs public routing, merged
+subscriptions and atomic multi-owner mutations. Only test deployments
+supply this namespace and trusted role configuration.
+
 ### One-shot native root queries
 
 After logical admission, the internal [query dispatcher](../../packages/runtime/src/range-query.ts)

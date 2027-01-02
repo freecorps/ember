@@ -1,5 +1,5 @@
 // #225: exercise the real router and guarded admission between two static snapshots. No move
-// algorithm here. The transport is synchronous apart from the router's own awaits.
+// algorithm here. The host also controls the order of overlapping directory replies.
 import { RangeTable, type CreationJournal, type FrozenReply, type RangeRestart, type FrozenRange, type RangePrior, type PointProof, type PointSource, type RangePoint, type RangeEntry, type RangeMap, type RangeRoute, type SqlDriver } from "@freecorps/ember-server";
 import { stableHash } from "../../../packages/server/src/hash.ts";
 import { makeIdMicros } from "../../../packages/server/src/ids.ts";
@@ -8,7 +8,7 @@ import type * as RangeIds from "../../../packages/server/src/range-ids.ts";
 import { checkCreation, type JournalRuntime } from "./range-creation.ts";
 import { checkFrozen } from "./range-history.ts";
 import { Disk } from "./storage.ts";
-import type { World } from "./world.ts";
+import { settled, type World } from "./world.ts";
 
 export type Invocation = { shard: string; generation: number; fn: string; args: string; mid: string;
   identity: string; clientId: string; time: number; seed: number };
@@ -682,6 +682,12 @@ async function checkFixedWriter(world: World, rt: RangeRuntime, disk: Disk, driv
   await checkFixedRpc(world, rt, disk, driver, map, updated, current, original, value);
 }
 
+function gate() {
+  let release!: () => void;
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  return { wait, release };
+}
+
 async function checkFixedRpc(world: World, rt: RangeRuntime, disk: Disk, driver: () => SqlDriver,
   map: RangeMap, updated: RangeMap, current: RangeEntry, original: Invocation, value: () => unknown) {
   const directory = new Disk();
@@ -702,19 +708,35 @@ async function checkFixedRpc(world: World, rt: RangeRuntime, disk: Disk, driver:
       directory.flush();
     };
     let loads = 0, attempts = 0;
+    let race: { old: number; fail: boolean; refusal: Promise<void>; map: Promise<void>; path: string[] } | undefined;
     // Expose the current epoch only after the old route is refused.
     const client = worker.worker(target => ({
-      publishedMap(expected) {
+      async publishedMap(expected) {
         if (target !== dir) throw new Error("wrong fixed directory");
         loads++;
-        return peer.object(db, dir).publishedMap(expected);
+        const snapshot = await peer.object(db, dir).publishedMap(expected);
+        if (race) {
+          race.path.push("map" + snapshot.version);
+          if (snapshot.version === race.old + 1) await race.map;
+          if (snapshot.version === race.old + 2 && race.fail) throw new Error("lost newer map");
+        }
+        return snapshot;
       },
       async publishedCall(delivery) {
         if (target !== name) throw new Error("wrong fixed RPC owner");
+        const { route, credential } = delivery;
+        if (race) race.path.push(credential + route.version);
         const reply = await peer.object(driver(), name).publishedCall(delivery);
         if (++attempts === 1) {
           if (reply.ok || disk.dirty) throw new Error("missing fixed RPC refusal");
           publish(updated);
+        }
+        if (race) {
+          if (route.version !== route.epoch) throw new Error("wrong refresh epoch");
+          if (route.version === race.old) {
+            if (reply.ok || reply.code !== "WrongRange" || disk.dirty) throw new Error("wrong concurrent refusal");
+            if (credential === "writer") await race.refusal;
+          }
         }
         return reply;
       },
@@ -745,8 +767,82 @@ async function checkFixedRpc(world: World, rt: RangeRuntime, disk: Disk, driver:
         loads !== 4 || attempts !== 4 || counts.query.refreshes !== 1 || counts.query.ownerCalls !== 2 ||
         counts.mutation.hits !== 2 || counts.mutation.ownerCalls !== 2 || disk.dirty || directory.dirty)
       throw new Error("wrong fixed RPC replay");
+
+    // Start on the warm map. The owner refuses both calls for the same
+    // epoch. The writer learns of its refusal only after the reader's map
+    // has been read. A new epoch is already serving by then.
+    const renew = (version: number) => {
+      const next = { ...current, epoch: version };
+      disk.exec("UPDATE _ember_rt_meta SET v = ? WHERE k = 'range:binding'",
+        JSON.stringify({ shard, generation, ...next, state: "serving", staticStamp: peer.stamp }));
+      disk.flush();
+      publish({ ...updated, version, entries: updated.entries.map(e => e.owner === next.owner ? next : e) });
+      return next;
+    };
+    let serving = current;
+    for (const fail of [false, true]) {
+      const old = serving.epoch, latest = old + 2;
+      const refusal = gate(), held = gate(), path: string[] = [];
+      const before = client.metrics();
+      renew(old + 1);
+      race = { old, fail, refusal: refusal.wait, map: held.wait, path };
+      const patch = { ...write, mid: "overlap:" + old };
+      const pending = Promise.allSettled([client.query(read, "reader"), client.mutation(patch, "writer")]);
+      // Drain only runnable microtasks. Always release both gates, even
+      // when a planted fault skips the second load or a caller fails.
+      try {
+        await settled();
+        if (path.slice(0, 2).sort().join() !== `reader${old},writer${old}` || path.slice(2).join() !== "map" + (old + 1))
+          throw new Error("missing concurrent map read");
+        serving = renew(latest);
+        refusal.release();
+        await settled();
+        if (path[3] !== "map" + latest) throw new Error("joined an already dispatched refresh");
+        if (!fail) {
+          if (path[4] !== "writer" + latest || !disk.dirty || value() !== 5)
+            throw new Error("missing concurrent patch before late reply");
+          disk.flush();
+        }
+      } finally {
+        refusal.release();
+        held.release();
+        await settled();
+        race = undefined;
+        world.note("range refresh " + path.join(" "));
+      }
+      // The transport has no other events. A stranded waiter is a failure.
+      const replies = await Promise.race([pending, Promise.resolve(null)]);
+      if (!replies) throw new Error("stranded concurrent refresh");
+      const [query, mutation] = replies;
+      if (fail) {
+        if (path.length !== 4) throw new Error("retried after the newer map failed");
+        if (query.status !== "rejected" || query.reason?.message !== "Range map fill superseded" ||
+            mutation.status !== "rejected" || mutation.reason?.message !== "lost newer map")
+          throw new Error("wrong concurrent refresh failure");
+      } else {
+        if (path.slice(4).join() !== `writer${latest},reader${latest}`) throw new Error("retried on a superseded map");
+        if (query.status !== "fulfilled" || !query.value.ok || query.value.value !== JSON.stringify({ n: 5, time, subject: "reader" }) ||
+            mutation.status !== "fulfilled" || !mutation.value.ok || mutation.value.value !== "5")
+          throw new Error("wrong concurrent refresh answers");
+      }
+      const after = client.metrics();
+      for (const kind of ["query", "mutation"] as const) {
+        const a = before[kind], b = after[kind];
+        if (b.calls !== a.calls + 1 || b.loads !== a.loads || b.joins !== a.joins || b.hits !== a.hits ||
+            b.refreshes !== a.refreshes + 1 || b.refreshLoads !== a.refreshLoads + 1 ||
+            b.ownerCalls !== a.ownerCalls + (fail ? 1 : 2)) throw new Error("wrong concurrent refresh counters");
+      }
+      if (value() !== 5 || disk.dirty || directory.dirty) throw new Error("wrong concurrent refresh effects");
+    }
+    // A failed refresh must leave a cold cache. Refill before the warm stamp check.
+    const priorLoads = loads, priorAttempts = attempts;
+    const recovered = await client.query(read, identity);
+    if (!recovered.ok || recovered.value !== JSON.stringify({ n: 5, time, subject: identity }) ||
+        loads !== priorLoads + 1 || attempts !== priorAttempts + 1 || disk.dirty || directory.dirty)
+      throw new Error("wrong recovery after failed refresh");
+    world.count("range refresh race");
     disk.exec("UPDATE _ember_rt_meta SET v = ? WHERE k = 'range:binding'",
-      JSON.stringify({ shard, generation, ...current, state: "serving", staticStamp: "other" }));
+      JSON.stringify({ shard, generation, ...serving, state: "serving", staticStamp: "other" }));
     disk.flush();
     await reject("Wrong fixed range installation", "queried under wrong fixed owner stamp");
     world.count("range fixed RPC");
