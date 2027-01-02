@@ -9,6 +9,7 @@ import type { DirBucket } from "../src/directory.ts";
 import { enableCatalog, prepareCatalog } from "../src/range-enrollment.ts";
 import { initialOwnerTurn } from "../src/range-owner.ts";
 import { rangeDirectoryName, rangeMutationTurn, rangeOwnerName } from "../src/ranges.ts";
+import { direct, effect, fixture as retentionFixture, route as retentionRoute, stageResults } from "./range-retention.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
 import { ADMIN_MODULE } from "../src/admin-data.ts";
 import { getEmberConfig } from "../src/config.ts";
@@ -16,7 +17,7 @@ import type { AcceptAnswer } from "../src/accept.ts";
 import type { ColdHost } from "../src/cold.ts";
 import { cutTest } from "../src/cut-test.ts";
 import { createEmberWorker, drainBroadcast, REPLICA_APPLY_FN, type EmberConfig, type Shard } from "../src/index.ts";
-import { forgetVerifiedInIsolate } from "../src/shard.ts";
+import { DEDUP_RETENTION_MS as week, forgetVerifiedInIsolate } from "../src/shard.ts";
 import { shardStub, sleep, SOON, soon } from "./helpers.ts";
 import { withoutNewer } from "./older-app.ts";
 import { config } from "./worker.ts";
@@ -473,6 +474,22 @@ export function createOwnerTurns(_i: unknown, state: DurableObjectState) {
   const copy = "00000000-0000-4000-8000-000000000002";
   initialOwnerTurn(db, name, schema, { ...key, phase: "stage", copy: null }, () => copy);
   initialOwnerTurn(db, name, schema, { ...key, phase: "activate", copy });
+}
+
+// Local #225 prototype. Initial creation and an idle rollover each have
+// to survive a stop between the two table definitions.
+export function stageOutcomeTurn(_i: unknown, state: DurableObjectState) {
+  stageResults(new DoSqlDriver(state.storage), 0);
+}
+
+export function rotateOutcomeTurn(step: "setup" | "next" | "idle") {
+  return (_i: unknown, state: DurableObjectState) => {
+    const db = new DoSqlDriver(state.storage);
+    if (step === "setup") retentionFixture(db);
+    const now = step === "setup" ? 0 : step === "next" ? week : 2 * week;
+    expect(direct(db, rangeOwnerName(retentionRoute), retentionRoute, step, now, () => effect(db)))
+      .toEqual({ ok: true, value: JSON.stringify({ version: step === "setup" ? 1 : 2 }) });
+  };
 }
 
 // The adapters here use test tables. The effect and its retry decision

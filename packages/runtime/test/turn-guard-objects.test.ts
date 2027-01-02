@@ -14,7 +14,7 @@ import { Shard } from "../src/shard.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
 import { drainReplication, enqueueReplica, ensureReplicationTables, requestSnapshot } from "../src/index.ts";
 import { catalogPermit, enableCatalog, prepareCatalog, readCatalogPreparation } from "../src/range-enrollment.ts";
-import { retryTurn, ordinaryCatalogTurn, createCatalogTurn, createEnrollmentTurns, createOwnerTurns, createDirectoryTurns, createRootTurn, groupTurn } from "./cut-turns.ts";
+import { stageOutcomeTurn, rotateOutcomeTurn, retryTurn, ordinaryCatalogTurn, createCatalogTurn, createEnrollmentTurns, createOwnerTurns, createDirectoryTurns, createRootTurn, groupTurn } from "./cut-turns.ts";
 import { freshOf, rowsWrittenBy, sweepObject, type OwnTurn } from "./cut-objects.ts";
 import { config, outbox, type OutboxBoxInstance, type SyncAuthBoxInstance } from "./worker.ts";
 
@@ -142,6 +142,15 @@ const turns: Record<string, OwnTurn> = {
   },
   "a range directory journals first creation and publishes its whole map": {
     units: ["_ember_rt_meta schema", "_ember_rt_meta", "_ember_rt_meta", "_ember_rt_meta"], stub: box, run: createDirectoryTurns,
+  },
+  "a static owner stages both outcome generations": {
+    units: ["schema"], stub: box, run: stageOutcomeTurn,
+  },
+  "an outcome rolls over one generation with the effect": {
+    units: ["_ember_range_results_2 effects schema"], stub: box, setup: rotateOutcomeTurn("setup"), run: rotateOutcomeTurn("next"),
+  },
+  "an idle owner replaces both expired outcome generations with the effect": {
+    units: ["_ember_range_results_1 _ember_range_results_3 effects schema"], stub: box, setup: rotateOutcomeTurn("setup"), run: rotateOutcomeTurn("idle"),
   },
   "a range mutation and its stored answer commit together": {
     units: ["effects outcomes"], stub: box, setup: retryTurn(true), run: retryTurn(false),

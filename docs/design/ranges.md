@@ -675,6 +675,58 @@ across transports and #226 transfer remain open. This assumes an immutable reque
 It cannot detect reuse of the same mid with changed arguments sent to a different
 owner. No public dispatch uses this path.
 
+### Direct outcome retention experiment
+
+Keep the ordinary [mutation window](contracts.md) of seven to fourteen days for
+directly persisted results. This [workerd prototype](../../packages/runtime/test/range-retention.ts)
+tests one static owner and a fresh tenant. It does not replace the socket ring,
+process acks or change the ordinary shard. Writing every socket answer separately
+would give up the savings from the ring. A row-by-row expiry sweep would need
+deletes and an index. Test two generation tables instead.
+
+Use the owner's trusted time at the synchronous turn, never client time or the
+original request timestamp. Let `W` be seven days in milliseconds and number
+windows from `1 + floor(now / W)` since the Unix epoch. Window zero is an empty
+predecessor at time zero. A result written in window N is visible in N and N+1
+and expires exactly at the start of N+2. A write in the last millisecond of N
+keeps its answer for seven days plus one millisecond. One in the first millisecond
+keeps it for fourteen days. Replaying an answer never restarts its clock.
+
+1. Stage exactly two consecutive `_ember_range_results_<n>` tables on a new owner.
+   Each is a strict table without a rowid, keyed by the serialized retry key with
+   the initial token and encoded answer as values. The names identify the two
+   windows. Never stage on lookup or to restore missing state.
+2. After guarded owner admission validate the pair and the exact table definitions,
+   even after a long idle period. Stop on damaged storage or a clock window behind
+   the newest stored window. Read only the intersection of the stored pair and
+   the two live windows. Reject two live records for one mid. Check the stored
+   token as in the static decision above. A hit needs no writes.
+3. On a new local effect in the next window, drop only the expired predecessor and
+   create the new table. After two or more windows, replace both tables directly.
+   Do all drops, creates, the effect and the result insert in the same guarded
+   transaction. If execution fails, the prior pair and its rows must remain intact.
+   A lost reply after commit reopens the new pair. A retry after expiry is a new
+   invocation. Logical expiry does not wait for maintenance. Physical reclamation
+   waits for another committed write in this experiment.
+
+The [bounded model](../../packages/runtime/test/range-retention.test.ts) checks
+two mids in every order at nine instants against the time of each last effect.
+It visits 384 states and checks 492 new effects and 276 replays. Six faulty
+variants expire early, replay stale data, discard a live predecessor, renew a
+retry, tear the pair or lose the inserted result. A separate 90-call workerd
+walk compares 28 new effects and 62 replays to a timestamp oracle. An outer rollback
+restores both old tables after replacing them. The guard sweep interrupts
+initial staging, a one-window rotation and a two-window replacement at each write.
+The same cuts without the guard must expose a partial transaction.
+
+**Limits.** Assume a nondecreasing owner clock and intact storage between turns.
+The table names cannot detect a complete rollback, selective row loss or a clock
+jump forward. No assumption of synchronized clocks across owners is justified by
+this test. Before shipping, measure schema checks, rollover time and bytes against
+ordinary direct outcomes, specify recovery and reclamation, and extend #234 when
+the runtime adapter lands. The socket spill policy, restore and transfer across
+owners need separate proofs. No production schema or migration changes here.
+
 ## Split signals
 
 Track physical database bytes, committed mutation rate and live subscriptions per owner. Sample rate in
