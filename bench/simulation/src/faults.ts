@@ -137,6 +137,18 @@ export const FAULTS: Record<string, Fault> = {
     what: "bind the retry history to the cuts but omit the physical owners",
     planted: [{ file: "runtime/src/range-fixed.ts", was: "=> [lo, hi, owner]", is: "=> [lo, hi]" }],
   },
+  "range-fixed-preflight-directory": {
+    symptom: /routing: fixed preflight missed stale directory epoch/,
+    what: "check the candidate map version but ignore its interval epochs",
+    planted: [{ file: "runtime/src/range-fixed.ts",
+      was: "map.entries.some((entry, i) => entry.epoch !== expected.entries[i]!.epoch)", is: "false" }],
+  },
+  "range-fixed-preflight-owner": {
+    symptom: /routing: fixed preflight missed stale owner epoch/,
+    what: "report a successful preflight after the fixed owner refused the candidate route",
+    planted: [{ file: "runtime/src/range-fixed.ts",
+      was: 'if (!result.ok) throw new Error("Wrong fixed range owner");', is: "" }],
+  },
   "range-boot-name": {
     symptom: /routing: accepted conflicting range name/,
     what: "boot an owner under a conflicting physical name",

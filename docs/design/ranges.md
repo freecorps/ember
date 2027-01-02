@@ -1036,6 +1036,18 @@ layout without repairs and inspects both generations of retained results
 on the owner clock. It never rotates a table or invokes an application
 handler. The workerd tests inspect SQL writes on success and refusal.
 
+For [fixed roots and groups](#private-rpc-on-fixed-intervals), install the
+same trusted candidate map in each check. Verify the metadata table definition
+on both roles so a duplicate key cannot hide a conflicting record. Require the directory to match
+its version and every epoch in addition to the stamp, owners and bounds.
+For each owner use the first token of its candidate interval to run the
+ordinary serving check. In that turn verify the installation stamp, open
+the exact interval with a read-only driver and inspect the outcome tables.
+Group installations also require the forward table. Repeat for every
+role returned by `targets()`. A renewal can invalidate the candidate while
+normal traffic keeps working. In that case obtain a current trusted map
+and check all roles again. Never use a cached route to certify a deployment.
+
 A failed check stops rollout. Correct the candidate definitions or recover
 the original store before checking again. Do not restamp storage. A pass
 only describes one role at the time of inspection. It cannot certify the

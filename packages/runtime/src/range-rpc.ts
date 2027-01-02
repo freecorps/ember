@@ -42,17 +42,7 @@ export function rangeRpc(app: App, publication: CreationJournal | readonly Creat
   codeVersion: string | null, allowed: Allowed, auth: Admission, now = Date.now) {
   const publications = new RangePublications(app.schema.manifest.version, publication);
   const plan = rangeMutationPlan(app);
-  return {
-    ...transport(plan, publications, codeVersion, allowed, auth, now),
-    // A local diagnostic on the candidate installation, never a peer RPC.
-    // Both roles must pass separately. Neither result authorizes a later call.
-    preflight(state: DurableObjectState, namespace: Pick<RangeNamespace, "idFromName">, target: RangeTarget): void {
-      const { pin } = publications.single();
-      const { db, name } = openLocal(state, namespace, target);
-      if (typeof target === "string") readPublishedRange(db, name, pin);
-      else preflightRangeOwner(db, name, pin, plan, now());
-    },
-  };
+  return transport(plan, publications, codeVersion, allowed, auth, now);
 }
 
 function openLocal(state: DurableObjectState, namespace: Pick<RangeNamespace, "idFromName">, target: RangeTarget) {
@@ -173,6 +163,15 @@ function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: Ran
 
   return {
     worker, object,
+    // Local diagnostic only. Check each role independently, never through a peer RPC.
+    preflight(state: DurableObjectState, namespace: Pick<RangeNamespace, "idFromName">, target: RangeTarget): void {
+      const binding = publications.single();
+      const { db, name } = openLocal(state, namespace, target);
+      if (binding instanceof FixedRanges) return binding.preflight(db, name, target);
+      const { pin } = binding;
+      if (typeof target === "string") readPublishedRange(db, name, pin);
+      else preflightRangeOwner(db, name, pin, plan, now());
+    },
     *targets(): IterableIterator<RangeTarget> {
       const binding = publications.single();
       if (binding instanceof FixedRanges) yield* binding.targets();
