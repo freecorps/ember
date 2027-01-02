@@ -1,11 +1,12 @@
 // Mutation outcomes in the change-log ring (feature "ack"): a socket mutation's outcome rides in its commit's ring
 // row, so retries are deduped with no dedup row; the client's ack lets the shard forget it, and only outcomes never
 // acknowledged move to the dedup generation tables when their slot is reused (test worker: changeLogVersions = 5).
-import { rangeRetryKey, type RangePrior } from "@freecorps/ember-server";
+import { frozenRangeMarker, rangeRetryKey, type RangePrior } from "@freecorps/ember-server";
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import type { ServerMessage } from "../src/protocol.ts";
 import { DEDUP_RETENTION_MS, type Shard } from "../src/shard.ts";
+import { readFrozenRange } from "../src/range-history.ts";
 import { directRangeMutation } from "../src/range-outcomes.ts";
 import { rangeOwnerName } from "../src/ranges.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
@@ -407,12 +408,22 @@ it("replays pre-upgrade outcomes from the old ring and both generations on a sta
   await commits(shard, RING);
   const ring = await mutate(client, "3", "ring");
   client.close();
+  if (!ring.ok) throw new Error("Missing last commit");
+  const pin = await runInDurableObject(stub, (i: Shard) => {
+    const db = source(i).driver;
+    const meta = (key: string) => String(db.exec("SELECT v FROM _ember_rt_meta WHERE k = ?", key).rows[0]!.v);
+    const inventory = { shard, generation: 1, activation: crypto.randomUUID(), schema: meta("schema_version"),
+      epoch: meta("epoch"), version: ring.version, dedup: 2, previous: true, ringRows: 1 };
+    const marker = frozenRangeMarker(inventory);
+    db.transaction(() => { db.exec("INSERT INTO _ember_rt_meta VALUES ('range:frozen', ?)", marker); });
+    return inventory;
+  });
   await evictDurableObject(stub);
   await stub.warm(shard);
 
   const route = { ...binding, shard };
   const who = (mid: string) => ({ identity: "anon", clientId, mid: JSON.stringify(mid), token: route.token });
-  const history = await runInDurableObject(stub, (i: Shard) => {
+  const history = await runInDurableObject(stub, (i: Shard, state) => {
     const old = source(i), db = old.driver;
     const before = [db.rowsWritten, db.guardRows.rowsWritten];
     expect(db.exec("SELECT mid FROM _ember_dedup_1").rows).toEqual([{ mid: who("1").mid }]);
@@ -424,7 +435,18 @@ it("replays pre-upgrade outcomes from the old ring and both generations on a sta
     expect(read("1")).toBeNull(); // Numeric mid 1 differs from string mid "1".
     expect(old.dedupLookup("anon", "other", who("1").mid)).toBeNull();
     expect(old.dedupLookup("other", clientId, who("3").mid)).toBeNull();
-    const result = ["1", "2", "3", "4"].map(mid => read(who(mid).mid));
+    const result = ["1", "2", "3", "4"].map(mid => {
+      const request = who(mid);
+      const found = readFrozenRange(db, state.id.name, pin, route, request);
+      expect(found).toEqual({ ...rangeRetryKey(route, request), result: read(request.mid) });
+      return found;
+    });
+    let reads = 0;
+    const changing = { ...who("3"), get mid() { return who(++reads === 1 ? "3" : "4").mid; } };
+    expect(readFrozenRange(db, state.id.name, pin, route, changing)).toEqual(result[2]);
+    expect(() => readFrozenRange(db, "chat:other", pin, route, who("4"))).toThrow("Unavailable frozen source");
+    expect(() => readFrozenRange(db, state.id.name, { ...pin, activation: crypto.randomUUID() }, route, who("4")))
+      .toThrow("Wrong frozen range source");
     expect([db.rowsWritten, db.guardRows.rowsWritten]).toEqual(before);
     return result;
   });
@@ -441,18 +463,17 @@ it("replays pre-upgrade outcomes from the old ring and both generations on a sta
     const writes = () => [db.rowsWritten, db.guardRows.rowsWritten];
     const before = writes();
     for (const [i, answer] of [previous, current, ring].entries()) {
-      const mid = String(i + 1), result = history[i];
-      if (!answer.ok || !result) throw new Error("Missing pre-upgrade success");
+      const mid = String(i + 1), prior = history[i];
+      if (!answer.ok || !prior?.result) throw new Error("Missing pre-upgrade success");
+      const { result } = prior;
       expect({ t: "mres", mid, ...JSON.parse(result) }).toEqual(answer);
-      const prior = { ...rangeRetryKey(route, who(mid)), result };
       expect(turn(mid, prior)).toEqual({ ok: true, value: result });
       expect(turn("4", prior)).toEqual({ ok: true, value: null });
     }
     expect(turn("4", null)).toEqual({ ok: true, value: null });
     expect(writes()).toEqual(before);
-    const result = history[3];
-    if (result !== null) throw new Error("Expected a verified legacy miss");
-    const miss = { ...rangeRetryKey(route, who("4")), result };
+    const miss = history[3];
+    if (miss?.result !== null) throw new Error("Expected a verified legacy miss");
     const first = turn("4", miss, true);
     expect(first).toEqual({ ok: true, value: '{"version":1}' });
     const committed = writes();

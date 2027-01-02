@@ -673,6 +673,44 @@ durable activation records, authenticated reads pinned to the original source,
 coverage of volatile results, a retirement rule and a tested restore procedure.
 No upgrade runs here. This pause does not apply to online movement under #226.
 
+#### Reading the pinned source
+
+The [internal reader](../../packages/runtime/src/range-history.ts) expects a
+trusted inventory from outside the old object. Bind the logical shard and target
+generation to one activation UUID, the old application schema, epoch, version,
+current dedup generation, presence of its predecessor and number of change-log
+rows carrying outcomes. The [server rule](../../packages/server/src/range-history.ts)
+encodes those fields in a fixed order. Only a fixture writes that value under
+`range:frozen` today. The marker alone cannot stop writers or authorize a lookup.
+
+After logical authorization and before ordinary boot in a serving implementation,
+compare the physical name, stored metadata and exact marker with that inventory.
+Require runtime schema 5, both guard locations present and clear, and the pinned
+set of generation tables. Some valid schema-5 shards have yet to create the
+ring guard column on their first guarded commit. This experiment refuses those
+sources even if all results are in generation tables. Generation one can have
+the original `_ember_dedup` as its predecessor. Use the greater of the metadata version and the newest logged
+version, as at ordinary boot. Read everything in one synchronous transaction.
+A stopped driver or nested call cannot serve this read.
+
+Capture identity, client and encoded mid once for both the reply key and
+the lookup. Search both generations when present. Walk the ring one
+occupied outcome slot at a time, including flagged entries, ignoring acks.
+Only after checking all stores can a miss authorize the ordinary range retry
+decision. Decode a match with the ordinary wire decoder for validation and
+preserve the original bytes. Reject duplicate matches even
+when identical, malformed result envelopes, conflicting evidence and read errors.
+Discard any failed lookup and retry against the same pin. A caller must still
+bind the reply to that activation and recompute the initial token independently.
+
+The test compares the new reader to the ordinary lookup after eviction. The
+[simulator](simulation.md) supplies independent marker bytes and damages one
+piece at a time. The reader assumes intact tables under continuous exclusion.
+Inventory checks cannot detect selective replacement or loss of individual
+outcomes with the same inventory. A count of occupied slots is not a content
+digest. The scan is linear in the retained ring and its cost is unmeasured.
+Do not use this experiment as a production freeze or a migration procedure.
+
 ### Static owner retry decision
 
 The [model](../../packages/runtime/test/range-retry.test.ts) considers two deliveries of

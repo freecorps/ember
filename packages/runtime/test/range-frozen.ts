@@ -1,6 +1,6 @@
 // #225. A planned upgrade, one immutable request inside its retention window.
 // A durable turn survives restart. Delivery and the update it admits are distinct.
-import { rangeRetry } from "@freecorps/ember-server";
+import { frozenRangeMarker, frozenRangePrior, rangeRetry, rangeRetryKey } from "@freecorps/ember-server";
 
 type Fault = "skip-drain" | "early-publish" | "forget-fence" | "late-ack" | "unknown-miss" | "lose-history" |
   "one-receipt" | "stuck-probe";
@@ -20,13 +20,19 @@ type State = {
 
 const initial: State = { source: "open", pending: false, legacy: false, receipt: false,
   published: false, probe: null, retained: false, effects: 0, first: null };
-const key = { key: "request", token: 17 };
+const pin = { shard: "org:upgrade", generation: 1, activation: "00000000-0000-4000-8000-000000000001",
+  epoch: "00000000-0000-4000-8000-000000000002", schema: "a".repeat(64), version: 1, dedup: 1, previous: false, ringRows: 0 };
+const marker = frozenRangeMarker(pin);
+const route = { ...pin, token: 17 };
+const request = { identity: "user", clientId: "tab", mid: "1" };
+const key = rangeRetryKey(route, request);
+const old = '{"ok":true,"value":"old","version":1}';
 const apply = (s: State, result: string) => ({ ...s, effects: s.effects + 1, first: s.first ?? result });
 
 function retry(s: State, probe: Probe, fault?: Fault) {
   const stored = s.retained ? { ...key, result: "new" } : null;
   const prior = probe === "unknown" && fault !== "unknown-miss" ? null
-    : { ...key, result: probe === "hit" ? "old" : null };
+    : frozenRangePrior(pin, marker, route, request, probe === "hit" ? [old] : []);
   return rangeRetry(key, stored, prior, () => true);
 }
 
@@ -63,7 +69,7 @@ function* steps(s: State, fault?: Fault): Generator<Step> {
   const decision = retry(s, s.probe, fault);
   const next = { ...s, probe: null };
   if (decision.kind === "execute") yield ["commit new", { ...apply(next, "new"), retained: true }, "new"];
-  else if (decision.kind === "replay") yield ["replay", next, decision.result];
+  else if (decision.kind === "replay") yield ["replay", next, decision.result === old ? "old" : decision.result];
   else yield ["refuse", fault === "stuck-probe" ? s : next];
 }
 

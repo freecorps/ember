@@ -3,6 +3,7 @@ import { DirBucket } from "../../../packages/runtime/src/directory.ts";
 import { readCatalogPreparation, prepareCatalog, enableCatalog, catalogPermit } from "../../../packages/runtime/src/range-enrollment.ts";
 import { resumeCatalogIssue, advanceCatalogIssue, catalogIssueTarget, catalogClaim, catalogIdentity, readCatalogRecords, ordinaryCatalogWrite } from "@freecorps/ember-server";
 import { createEmberWorker } from "@freecorps/ember-runtime";
+import { readFrozenRange } from "../../../packages/runtime/src/range-history.ts";
 import { rangeDispatch } from "../../../packages/runtime/src/range-dispatch.ts";
 import { schema as ownerSchema, checkPoint, writeGroup, writeRoot, increment, patchRoot } from "./range-storage.ts";
 import { locate } from "./range-arguments.ts";
@@ -21,4 +22,4 @@ export { Shard } from "@freecorps/ember-runtime";
 export const worker = (config: object) => createEmberWorker({ schema, functions, ...config });
 
 // Bundle the internal #225 path in the same program so source mutations reach the code under test.
-export const ranges = { patchRoot, patchDispatch: rangeDispatch(ownerSchema, "roots:increment", increment.args), resumeCatalogIssue, readCatalogPreparation, advanceCatalogIssue, catalogIssueTarget, provisionRange, DirBucket, prepareCatalog, enableCatalog, catalogPermit, catalogIdentity, readCatalogRecords, ordinaryCatalogWrite, catalogClaim, probeLegacyShard, ownerSchema, initialOwnerTurn, beginCreation, acknowledgeCreation, checkPoint, writeGroup, writeRoot, locate, signals, checkRangeSql, rangeIds, directRangeMutation, stageRangeOutcomes, RangeRouter, rangeDirectoryName, rangeOwnerName, readRangeMap, runOnRange, DoSqlDriver };
+export const ranges = { readFrozenRange, patchRoot, patchDispatch: rangeDispatch(ownerSchema, "roots:increment", increment.args), resumeCatalogIssue, readCatalogPreparation, advanceCatalogIssue, catalogIssueTarget, provisionRange, DirBucket, prepareCatalog, enableCatalog, catalogPermit, catalogIdentity, readCatalogRecords, ordinaryCatalogWrite, catalogClaim, probeLegacyShard, ownerSchema, initialOwnerTurn, beginCreation, acknowledgeCreation, checkPoint, writeGroup, writeRoot, locate, signals, checkRangeSql, rangeIds, directRangeMutation, stageRangeOutcomes, RangeRouter, rangeDirectoryName, rangeOwnerName, readRangeMap, runOnRange, DoSqlDriver };

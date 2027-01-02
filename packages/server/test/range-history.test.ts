@@ -1,0 +1,34 @@
+import { expect, it } from "vitest";
+import { frozenRangeMarker, frozenRangePrior } from "../src/range-history.ts";
+import { rangeRetryKey } from "../src/range-retry.ts";
+
+const pin = { shard: "org:a", generation: 2, activation: "00000000-0000-4000-8000-000000000001",
+  epoch: "00000000-0000-4000-8000-000000000002", schema: "a".repeat(64), version: 9, dedup: 2, previous: true, ringRows: 1 };
+const marker = frozenRangeMarker(pin);
+const route = { ...pin, token: 123 };
+const request = { identity: "a", clientId: "b", mid: '"1"' };
+const key = rangeRetryKey(route, request);
+const hit = '{"ok":true,"value":{"$int64":"42"},"version":9}';
+
+it("requires the expected activation before returning an outcome for the exact request", () => {
+  for (const result of [hit, '{"ok":false,"error":{"code":"Error","message":"failed"}}', null])
+    expect(frozenRangePrior(pin, marker, route, request, result ? [result] : [])).toEqual({ ...key, result });
+  for (const change of [{ activation: pin.epoch }, { epoch: pin.activation }, { schema: "b".repeat(64) },
+    { shard: "org:b" }, { generation: 3 }, { dedup: 3 }, { version: 10 }, { ringRows: 0 }])
+    expect(() => frozenRangePrior({ ...pin, ...change }, marker, route, request, [])).toThrow("Wrong frozen");
+  for (const change of [{ shard: "org:b" }, { generation: 1 }])
+    expect(() => frozenRangePrior(pin, marker, { ...route, ...change }, request, [])).toThrow("Wrong frozen");
+  expect(() => frozenRangePrior(pin, marker, route, { ...request, identity: "\ud800" }, [])).toThrow("lookup key");
+});
+
+it("refuses missing or invalid evidence, malformed answers and even identical duplicate hits", () => {
+  for (const change of [{ epoch: "" }, { activation: "invalid" }, { schema: "" }, { dedup: 0 }, { previous: false },
+    { version: -1 }, { ringRows: 10 }, { generation: 1.5 }])
+    expect(() => frozenRangeMarker({ ...pin, ...change })).toThrow("inventory");
+  for (const stored of [null, "", marker + " "])
+    expect(() => frozenRangePrior(pin, stored, route, request, [])).toThrow("Wrong frozen");
+  for (const matches of [[null], [hit, hit], [""], ["bad"], ["{}"], ['{"ok":false}'],
+    ['{"ok":true,"value":0,"version":10}'], ['{"ok":true,"value":{"$int64":"bad"},"version":1}'],
+    ['{"ok":true,"value":0,"version":1,"error":{"code":"Error","message":"failed"}}']])
+    expect(() => frozenRangePrior(pin, marker, route, request, matches)).toThrow();
+});

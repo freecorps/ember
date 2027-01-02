@@ -30,6 +30,7 @@ events on the same commit, so a failure in CI is run again on a laptop with its 
 | `checker.ts` | §4 |
 | `ranges.ts` | Linear token lookup and per-object receipts for a cold call, five warm calls and a stale route (§6) |
 | `range-creation.ts` | First directory, bucket enrollment and owner turns, old-name probe and claim decision with synthetic records, loss before flush and verification from SQLite (§6) |
+| `range-history.ts` | Independent frozen socket results in the ring and generation tables, lost marker and changed source (§6) |
 | `range-storage.ts` | Root and group writes on separate disks, including loss, reattachment and reopen (§6) |
 | `range-arguments.ts` | The declared id arguments used by the four-range routing probe (§6) |
 | `range-sql.ts` | SQL refusal in a mutation, a result getter or a batch with a conditional branch (§6) |
@@ -119,6 +120,10 @@ time (a text that must be there exactly once, so a fault that no longer fits fai
 | `ordinary-report` | Let a newer ordinary report update a split name (seed 0) |
 | `ordinary-batch` | Inspect only the first name in an import (seed 0) |
 | `ordinary-marker` | Omit the ordinary identity markers (seed 0) |
+| `range-no-freeze` | Accept a lookup after losing the marker before flush (seed 0) |
+| `range-foreign-source` | Accept a reply from another physical object (seed 0) |
+| `range-skip-ring` | Miss an unspilled socket result (seed 0) |
+| `range-skip-flagged` | Skip a flagged socket failure still in the ring (seed 0) |
 | `range-late-copy` | Read a caller's changed mid after waiting for a map (seed 0) |
 | `range-trust-token` | Accept the wrong token inside the right owner (seed 0) |
 | `range-other-generation` | Accept a patch from a different logical generation (seed 0) |
@@ -302,6 +307,14 @@ reattachment, then repeat it and flush. Delete the child while retaining the gra
 The host checks the child and grandchild tokens and the stored forward and deletion bit after
 each step. The single-owner probes do not move records between different owners.
 
+Every sixteenth seed also checks a [frozen lookup](ranges.md#reading-the-pinned-source)
+on a separate simulated disk. The host supplies the marker and answers independently.
+Lose the marker before flush, then persist it and change the requested object name.
+Neither attempt may prove absence. Check two generation hits, two ring successes, a flagged
+ring failure, one miss, the exact key and token, and zero writes. Damage the guard, ring, epoch and
+previous table separately. Check generation one with and without its legacy
+predecessor. The fixture supplies writer exclusion. There is no live upgrade.
+
 Every sixteenth seed exercises [mutation retries](ranges.md#static-owner-retry-decision)
 on a static owner's simulated disk. Check an unavailable lookup and a frozen answer
 for a restored call. For a different mid, refuse a new nonlocal effect, discard an
@@ -359,7 +372,8 @@ A manual dispatch with `simulation_only` runs just those ten parts. It does not 
 Each run prints how often each kind of frame and fault was met. The first scheduled attempt records its date, commit,
 coverage, run link and failing seeds in one monthly comment on #254 (`scripts/simulation-night.mjs`). A manual run
 or a rerun cannot replace a failed night. Every part must report one cold call, five warm calls and one stale
-call per seed in aggregate and exercise both changes. Application operations and events must each
+call per seed in aggregate and exercise both changes. Each part must also report exactly
+6,250 frozen history checks per 100,000 seeds. Application operations and events must each
 total at least the number of seeds in each part. Incomplete or repeated parts cannot qualify. Thirty
 consecutive green nights are required for range splitting to leave preview.
 
