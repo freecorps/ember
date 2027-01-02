@@ -25,3 +25,24 @@ export function faultSearch(names: string[], from: number, seeds: number, size: 
 
   return { next, took, searches };
 }
+
+/** A fresh control and an exact replay are both required, even when the
+ * original symptom already matched the fault's pattern. */
+export async function confirmWitness(fault: string, witness: Witness, symptom: RegExp,
+  run: (seed: number, fault?: string) => Promise<string | null>) {
+  const control = await run(witness.seed);
+  const replay = await run(witness.seed, fault);
+  if (control !== null || replay !== witness.violation || !symptom.test(witness.violation))
+    throw new Error(`unconfirmed ${fault} at seed ${witness.seed}: control=${control}, replay=${replay}`);
+}
+
+/** Compiled variants can stay resident after references are dropped. Only
+ * fault workers switch bundles. Wait for exit before replacing one. */
+const FAULT_TASKS = 8;
+export async function workerSlot<T extends { fault?: string | undefined }>(next: () => T | null,
+  launch: (first: T, more: () => T | null) => Promise<void>) {
+  for (let first = next(); first; first = next()) {
+    let remaining = first.fault === undefined ? Infinity : FAULT_TASKS - 1;
+    await launch(first, () => remaining-- > 0 ? next() : null);
+  }
+}

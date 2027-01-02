@@ -1,23 +1,24 @@
-// #225. Fixed root intervals or the complete initial owner (including children). Keep the original refusal and the draw
+// #225. Static points or the complete initial owner. Keep the original refusal and the draw
 // budget outside nested savepoints. Neither may reset when application code catches.
 import { groupToken } from "./groups.ts";
-import { drawRangeRoot } from "./range-ids.ts";
+import { drawRangeId, initialLocator } from "./range-ids.ts";
+import { storedPlacement, type PlacementReader } from "./range-groups.ts";
 
-export type PointInterval = Readonly<{ lo: number; hi: number; draws: number }>;
-export function pointInterval({ lo, hi, draws }: PointInterval): PointInterval {
+export type PointInterval = Readonly<{ lo: number; hi: number; draws: number; groups?: true }>;
+export function pointInterval({ lo, hi, draws, groups }: PointInterval): PointInterval {
   if (!Number.isInteger(lo) || !Number.isInteger(hi) || lo < 0 || lo >= hi || hi > 65536 ||
-      !Number.isSafeInteger(draws) || draws < 1 || draws > 32768)
+      !Number.isSafeInteger(draws) || draws < 1 || draws > 32768 || (groups !== undefined && groups !== true))
     throw new Error("Invalid static point interval or draw budget");
-  return Object.freeze({ lo, hi, draws });
+  return Object.freeze({ lo, hi, draws, ...(groups && { groups }) });
 }
 
-type Reason = "nonlocal id" | "scan" | "aggregate" | "service" | "draw budget" | "late access" | "operator";
+type Reason = "child placement" | "nonlocal id" | "scan" | "aggregate" | "service" | "draw budget" | "late access" | "operator";
 
 /** Internal signal only. Never turn a nonlocal point into a document miss or a retryable WrongRange. */
 export class PointAccess {
   private failure?: Reason;
   private remaining: number;
-  constructor(private readonly interval: PointInterval) {
+  constructor(private readonly interval: PointInterval, private readonly grouped?: ReadonlySet<string>) {
     this.remaining = interval.draws;
   }
 
@@ -31,13 +32,39 @@ export class PointAccess {
   }
 
   point(id: string): void {
-    const token = groupToken(id);
+    this.token(groupToken(id));
+  }
+
+  private token(token: number) {
     if (token < this.interval.lo || token >= this.interval.hi) this.refuse("nonlocal id");
   }
 
-  allocate(prefix: string, micros: number, random: () => number): string {
+  /** Check before even a cache hit or a miss. Fixed groups keep both ends on this disk. */
+  read(tx: PlacementReader, table: string, id: string) {
+    if (!this.grouped?.has(table)) return this.point(id);
+    this.groupPoint(tx, table, id);
+  }
+
+  groupPoint(tx: PlacementReader, table: string, id: string) {
+    if (!this.grouped) return;
+    const locator = initialLocator(id, "child");
+    this.token(locator);
+    const proof = storedPlacement(tx.exec, table, id, locator, "locator");
+    if (proof.kind === "unknown") this.refuse("child placement");
+    if (proof.kind === "forward") this.token(proof.token);
+  }
+
+  /** A root's assignment is fixed. A child parent's proof was checked before lookup. */
+  parent(table: string, id: string, token: number) {
+    if (!this.grouped) return;
+    this.token(token);
+    if (!this.grouped.has(table) && token !== groupToken(id)) this.refuse("child placement");
+  }
+
+  allocate(prefix: string, micros: number, random: () => number, child = false): string {
     this.check();
-    const draw = drawRangeRoot(prefix, micros, random, this.interval, this.remaining);
+    const draw = drawRangeId(prefix, micros, random, this.interval, this.remaining,
+      child && this.grouped ? "child" : "root");
     if (!draw) {
       this.remaining = 0;
       this.refuse("draw budget");

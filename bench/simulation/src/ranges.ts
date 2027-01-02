@@ -4,7 +4,7 @@ import { RangeTable, type CreationJournal, type FrozenReply, type RangeRestart, 
 import { stableHash } from "../../../packages/server/src/hash.ts";
 import { makeIdMicros } from "../../../packages/server/src/ids.ts";
 import type { RangeHistory } from "../../../packages/server/src/range-signals.ts";
-import type * as RangeIds from "../../../packages/server/src/range-ids.ts";
+import * as RangeIds from "../../../packages/server/src/range-ids.ts";
 import { checkCreation, localObject, rangeNamespace, type JournalRuntime } from "./range-creation.ts";
 import { checkFrozen } from "./range-history.ts";
 import { Disk } from "./storage.ts";
@@ -73,6 +73,7 @@ export interface RangeRuntime extends JournalRuntime {
       turn: { local(): boolean; apply(args: unknown, request: Invocation): string }, clock: () => number): Reply<string | null>;
   };
   checkPoint: typeof import("./range-storage.ts").checkPoint;
+  probeGroup: typeof import("./range-storage.ts").probeGroup;
   writeGroup: typeof import("./range-storage.ts").writeGroup;
   writeRoot: typeof import("./range-storage.ts").writeRoot;
   locate: typeof import("./range-arguments.ts").locate;
@@ -378,6 +379,7 @@ export async function checkRanges(world: World, rt: RangeRuntime): Promise<strin
     if (counts.calls !== 7 || counts.loads !== 1 || counts.hits !== 5 || counts.joins !== 0 ||
         counts.refreshes !== 1 || counts.refreshLoads !== 1 || counts.lastRanges !== 4)
       throw new Error("wrong four-range counters");
+    if (world.seed % 32 === 0) checkStaticGroup(world, rt, before);
     // Four distinct roles. The host knows the placement independently of the Worker's hint.
     // Change the assignment between completed reads, never during an operation.
     const pr = world.random("point placement");
@@ -434,6 +436,84 @@ export async function checkRanges(world: World, rt: RangeRuntime): Promise<strin
     return `routing: ${(e as Error).message}`;
   } finally {
     for (const { disk } of objects.values()) disk.close();
+  }
+}
+
+// A private disk on the widest interval (at least a quarter of the space).
+// Choose a remote child whose root hash would misleadingly place it here.
+function checkStaticGroup(world: World, rt: RangeRuntime, entries: RangeEntry[]) {
+  const bounds = entries.reduce((a, b) => a.hi - a.lo >= b.hi - b.lo ? a : b);
+  const { lo, hi } = bounds;
+  const random = world.random("static group").next;
+  const micros = world.now * 1000;
+  const token = (id: string) => stableHash(id) >>> 16;
+  const local = (t: number) => lo <= t && t < hi;
+  const choose = (draw: () => string, accept: (t: number) => boolean) => {
+    for (let n = 0; n < 128; n++) {
+      const id = draw();
+      if (accept(token(id))) return id;
+    }
+    throw new Error("could not draw static group fixture");
+  };
+  const root = () => makeIdMicros("root", micros, random);
+  const a = choose(root, local);
+  const b = choose(root, t => local(t) && t !== token(a));
+  const parent = choose(root, t => !local(t));
+  const locator = [lo, hi - 1, lo + 1].find(t => t !== token(a) && t !== token(b))!;
+  const remote = hi === END ? lo - 1 : hi;
+  const item = choose(() => RangeIds.makeRangeChild("item", micros, random, locator), t => !local(t));
+  const other = choose(() => RangeIds.makeRangeChild("item", micros, random, remote), local);
+  const disk = new Disk();
+  const driver = () => new rt.DoSqlDriver({ sql: disk, transactionSync: disk.transactionSync.bind(disk) });
+  const write = (step: "create" | "attach") => {
+    rt.writeGroup(driver(), world.now, [a, b, item], step, bounds);
+    disk.flush();
+  };
+  const refused = (run: () => unknown, reason = "nonlocal id") => {
+    try { run(); } catch (e) {
+      if ((e as Error).message === "Static range refused " + reason) return true;
+      throw e;
+    }
+    return false;
+  };
+  try {
+    world.note(`static group ${JSON.stringify({ bounds, a, b, item, other, parent })}`);
+    write("create");
+    const probe = rt.probeGroup(driver(), world.now, bounds, [b, item, other, parent]);
+    const check = (root: string) => {
+      const row = disk.exec("SELECT _id, _token, root FROM items").one();
+      const part = disk.exec("SELECT _id, _token FROM parts").one();
+      const forwards = disk.exec("SELECT tbl, id, assigned, deleted FROM _ember_range_forwards ORDER BY tbl").toArray();
+      world.note(`static group rows ${JSON.stringify({ row, part, forwards })}`);
+      if (disk.exec("SELECT _id FROM roots").one()._id !== b || row._id !== item || row.root !== root ||
+          row._token !== token(root) || part._token !== token(root) || RangeIds.initialLocator(String(part._id), "child") !== token(a) ||
+          forwards.length !== (root === a ? 1 : 2) || forwards[0]?.tbl !== "items" || forwards[0].id !== item ||
+          (root === b && (forwards[1]?.tbl !== "parts" || forwards[1].id !== part._id)) ||
+          forwards.some(f => f.assigned !== token(root) || f.deleted !== 0))
+        throw new Error("wrong static group or partial effect");
+    };
+    check(a);
+    if (probe.read(item) !== a) throw new Error("local child did not resolve");
+    if (!refused(() => probe.read(other))) throw new Error("remote child locator answered locally");
+    for (const op of ["get", "insert", "patch", "parent"] as const) {
+      const failed = refused(() => probe.attempt(op));
+      disk.flush();
+      world.note(`static group ${op} refused=${failed}`);
+      check(a);
+      if (!failed) throw new Error("remote group operation did not abort: " + op);
+    }
+    disk.exec("DELETE FROM _ember_range_forwards WHERE tbl = 'items'");
+    if (!refused(() => probe.read(item), "child placement")) throw new Error("accepted contradictory child placement");
+    disk.lose();
+    disk.exec("UPDATE items SET _token = ?", remote);
+    disk.exec("UPDATE _ember_range_forwards SET assigned = ? WHERE tbl = 'items'", remote);
+    if (!refused(() => probe.read(item))) throw new Error("accepted remote child assignment");
+    disk.lose();
+    write("attach");
+    check(b);
+    world.count("range static group");
+  } finally {
+    disk.close();
   }
 }
 

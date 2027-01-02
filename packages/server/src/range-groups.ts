@@ -1,10 +1,11 @@
-// #225. Local to one full-space owner. The parent index, row, and locator evidence
+// #225. Local to one owner. The parent index, row, and locator evidence
 // change in the writer's savepoint. No network, separate transaction or row-move protocol.
 import { rangeFor } from "@freecorps/ember-values";
 import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import { childrenOf } from "./groups.ts";
 import { initialLocator, makeRangeChild } from "./range-ids.ts";
 import { exception, localProof } from "./range-placement.ts";
+import type { PointAccess } from "./range-access.ts";
 import type { PointSource } from "./range-point.ts";
 import type { SchemaManifest } from "./schema.ts";
 import { CLASSIC_STORAGE, keyColumn } from "./storage.ts";
@@ -15,10 +16,12 @@ export const forwardSql = `CREATE TABLE "${forwardTable}" (
   deleted INTEGER NOT NULL CHECK (deleted IN (0, 1)), PRIMARY KEY (tbl, id)
 ) STRICT`;
 
-type Tx = {
-  exec(sql: string, ...params: SqlValue[]): SqlRow[];
+export type PlacementReader = { exec(sql: string, ...params: SqlValue[]): SqlRow[] };
+
+type Tx = PlacementReader & {
   rows: Map<string, SqlRow> | undefined;
   docs(n: number): void;
+  rangeSql?: { access?: PointAccess | undefined } | undefined;
 };
 
 function save(tx: Tx, table: string, id: string, token: number) {
@@ -35,8 +38,12 @@ function save(tx: Tx, table: string, id: string, token: number) {
 /** Only after admission and table/id validation, in the same turn as the application read.
  * The result proves placement of this id, never authorization to return the document. */
 export function childPlacement(driver: SqlDriver, table: string, id: string, asked: number, source: PointSource) {
-  const row = driver.exec(`SELECT _token FROM ${q(table)} WHERE _id = ?`, id).rows[0];
-  const f = driver.exec(`SELECT assigned, deleted FROM "${forwardTable}" WHERE tbl = ? AND id = ?`, table, id).rows[0];
+  return storedPlacement((sql, ...args) => driver.exec(sql, ...args).rows, table, id, asked, source);
+}
+
+export function storedPlacement(exec: Tx["exec"], table: string, id: string, asked: number, source: PointSource) {
+  const row = exec(`SELECT _token FROM ${q(table)} WHERE _id = ?`, id)[0];
+  const f = exec(`SELECT assigned, deleted FROM "${forwardTable}" WHERE tbl = ? AND id = ?`, table, id)[0];
   return localProof(initialLocator(id, "child"), asked, source, row && { token: Number(row._token), value: id },
     f && { token: Number(f.assigned), deleted: f.deleted === 1 });
 }
@@ -77,8 +84,9 @@ export class RangeGroups {
           WHERE ${key} > ? AND ${key} < ? ORDER BY ${key} LIMIT 64`, from, hi);
         tx.docs(batch.length);
         for (const row of batch) {
-          if (row._token === token) continue;
           const child = String(row._id);
+          tx.rangeSql?.access?.groupPoint(tx, edge.child, child);
+          if (row._token === token) continue;
           tx.exec(`UPDATE ${q(edge.child)} SET _token = ? WHERE _id = ?`, token, child);
           tx.rows?.delete(child);
           this.place(tx, edge.child, child, token);

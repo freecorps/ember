@@ -799,7 +799,27 @@ Known native root ids must hash inside that interval before a row or its cached 
 This also applies to supplied inserts, writes and equality lookups on `by_id`. Scans, plugin searches,
 aggregate reads, operator mode and services needing tenant-wide state remain unavailable. Physical
 occupancy cannot admit an operator. Require a logical occupancy proof before enabling that path.
-Child placement still requires the single full-space owner.
+A separate, internal engine fixture can create a fresh interval with `groups: true`.
+It requires a schema with children and uses a distinct `range-groups-v1` storage
+marker, even at full width. Existing fixed RPC installations still require root tables.
+
+For a child, check the embedded locator before a lookup, including a cache hit or
+an absent id. Read the row token and forwarding entry through the engine's
+[`tx.exec`](../../packages/server/src/engine.ts) in the same transaction.
+Both statements count the driver's reported SQLite rows toward `rowsRead`,
+including on a document cache hit. Neither lookup delivers an application
+document or increments `documentsRead`. Require a consistent [local proof](../../packages/server/src/range-placement.ts)
+and check the assignment of every forward, even a tombstone, against the same
+interval. Never turn a remote or contradictory answer into a local miss.
+Use the same checks for a supplied id, parent lookup, cascade, restrict and
+subtree reassignment. Check a root parent's stored assignment against its id
+before using it to place a child. A generated child takes its parent's token.
+When a builder needs an id first, draw by child locator from the shared candidate
+budget. Keep a local forward if its eventual parent has a different token.
+
+These local checks rely on fresh creation and immutable bounds. They cannot
+establish completeness after copying a subset of a group. Cross-owner placement,
+import, changes to an existing binding and online movement remain unavailable here.
 
 A refusal survives catches and nested savepoints. A late access from a result getter also invalidates
 the call. A refused mutation rolls back its writes without discarding unrelated batch items.

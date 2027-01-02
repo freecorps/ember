@@ -50,16 +50,19 @@ export class RootLayout {
       const classic = createTableSql(table, layout, t, CLASSIC_STORAGE);
       this.tables.set(table, classic.replace(/\) STRICT$/, ", " + column + ") STRICT"));
     }
-    if (names.some(name => manifest.tables[name]!.within)) {
+    const children = names.filter(name => manifest.tables[name]!.within);
+    if (children.length) {
       this.groups = new RangeGroups(manifest);
       this.tables.set(forwardTable, forwardSql);
     }
     if (interval) {
-      if (this.groups && interval !== "initial-points") throw new Error("Static point intervals do not support child placement");
       const bounds = pointInterval(interval === "initial-points" ? { lo: 0, hi: 65536, draws: 32768 } : interval);
-      this.access = () => new PointAccess(bounds);
+      if (interval !== "initial-points" && !!this.groups !== !!bounds.groups)
+        throw new Error("Static interval and schema disagree on child placement");
+      const grouped = bounds.groups ? new Set(children) : undefined;
+      this.access = () => new PointAccess(bounds, grouped);
       if (interval !== "initial-points") {
-        this.marker = "range-points-v1:" + JSON.stringify([shard, bounds.lo, bounds.hi]);
+        this.marker = (bounds.groups ? "range-groups-v1:" : "range-points-v1:") + JSON.stringify([shard, bounds.lo, bounds.hi]);
         return;
       }
     }

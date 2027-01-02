@@ -67,8 +67,15 @@ const grouped = defineSchema({ shards: { org: defineShard({ key: v.string() }) }
   parts: defineTable({ org: v.string(), item: v.id("items") }).shard("org", "org").within("items", "item"),
 } });
 
-export function writeGroup(driver: SqlDriver, time: number, ids: [string, string, string], step: "create" | "attach" | "delete") {
-  const engine = rootRangeEngine({ schema: grouped, driver, now: () => time, random: () => 0.5 }, "org:a", step === "create" ? "create" : "open");
+type Bounds = { lo: number; hi: number };
+
+function groupEngine(driver: SqlDriver, time: number, mode: "create" | "open", bounds?: Bounds) {
+  return rootRangeEngine({ schema: grouped, driver, now: () => time, random: () => 0.5 }, "org:a", mode,
+    bounds && { lo: bounds.lo, hi: bounds.hi, draws: 128, groups: true });
+}
+
+export function writeGroup(driver: SqlDriver, time: number, ids: [string, string, string], step: "create" | "attach" | "delete", bounds?: Bounds) {
+  const engine = groupEngine(driver, time, step === "create" ? "create" : "open", bounds);
   const [a, b, item] = ids as [GenericId<"roots">, GenericId<"roots">, GenericId<"items">];
   engine.runMutation(mutationGeneric({ handler: ({ db }) => {
     if (step === "attach") return db.patch(item, { root: b });
@@ -79,6 +86,26 @@ export function writeGroup(driver: SqlDriver, time: number, ids: [string, string
     db.insert("parts", { org: "a", item });
     db.delete(a);
   } }), {});
+}
+
+// Attempt an out-of-range operation after a local write. Even when the handler
+// catches the refusal, neither the earlier write nor its forwards may commit.
+export function probeGroup(driver: SqlDriver, time: number, bounds: Bounds, ids: [string, string, string, string]) {
+  const engine = groupEngine(driver, time, "open", bounds);
+  const [b, item, other, parent] = ids as [GenericId<"roots">, GenericId<"items">, GenericId<"items">, GenericId<"roots">];
+  return {
+    read: (id: string) => engine.runQuery(queryGeneric({ handler: ({ db }) => db.get(id as GenericId<"items">)?.root ?? null }), {}).value,
+    attempt: (op: "get" | "insert" | "patch" | "parent") => engine.runMutation(mutationGeneric({ handler: ({ db }) => {
+      if (op === "parent") db.delete(b);
+      else db.patch(item, { root: b });
+      try {
+        if (op === "get") db.get(other);
+        else if (op === "insert") db.insert("items", { org: "a", root: b }, { id: other });
+        else if (op === "patch") db.patch(other, { root: b });
+        else db.patch(item, { root: parent });
+      } catch { /* try to commit the earlier write */ }
+    } }), {}),
+  };
 }
 
 // The host picks the interval independently. Both wrong-range reads and writes are
