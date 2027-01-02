@@ -175,6 +175,7 @@ export async function runScheduled(
 
 /** The part of CI that runs the suite of a workspace. */
 const UNITS: Record<string, string> = {
+  "@freecorps/ember-bench-megatenant": "test_rest:@freecorps/ember-bench-megatenant",
   "@freecorps/ember-runtime": "test_runtime",
   "@freecorps/ember-cli": "test_cli",
   "@freecorps/ember-auth": "test_auth",
@@ -213,6 +214,10 @@ export function buildTestTasks(workspaceNames: string[], workspaces: WorkspaceIn
         { label: "test (@freecorps/ember-e2ee browser)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:browser"], weight: 15, unit: `test_browser:${name}` },
       );
     } else {
+      if (name === "@freecorps/ember-bench-megatenant") {
+        tasks.push({ label: `test (${name} browser)`, cmd: "bun", args: ["run", "--cwd", ws.dir, "test:browser"],
+          weight: 8, unit: `test_browser:${name}`, workerd: true });
+      }
       const meta = WORKSPACE_WEIGHTS[name] ?? { weight: DEDICATED_TEST_PACKAGES.has(name) ? 30 : 8 };
       tasks.push({
         label: `test (${name})`,

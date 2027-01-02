@@ -25,6 +25,14 @@ function importsOf(start: string[], src: string): Set<string> {
 }
 
 describe("ci-changes", () => {
+  test("the point fixture keeps its rest suite and runs Chromium for changes on either side of HTTP", () => {
+    for (const file of ["bench/megatenant/points/worker.ts", "packages/runtime/src/range-http.ts", "packages/client/src/http-mutation.ts"]) {
+      const plan = detectChanges([file], workspaces);
+      for (const list of [plan.rest_packages, plan.browser_packages])
+        expect(list.split(" "), file).toContain("@freecorps/ember-bench-megatenant");
+    }
+  });
+
   test("what only the tests of a package need does not reach the packages that depend on it", () => {
     // runtime has rate-limit in its devDependencies, and auth depends on runtime.
     const r = detectChanges(["packages/rate-limit/src/index.ts"], workspaces);

@@ -449,6 +449,7 @@ jobs:
               node scripts/ci-passes.mjs locked "test_browser:$1" "${@:2}"
             fi
           }
+          suite @freecorps/ember-bench-megatenant bun run --cwd bench/megatenant test:browser
           suite @freecorps/ember-offline bun run --cwd packages/offline test
           suite @freecorps/ember-dashboard bun run --cwd apps/dashboard test
           suite @freecorps/ember-e2ee bun run --cwd packages/e2ee test:browser

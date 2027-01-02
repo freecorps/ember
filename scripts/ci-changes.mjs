@@ -295,6 +295,7 @@ export const DEDICATED_TEST_PACKAGES = new Set([
 ]);
 
 export const BROWSER_PACKAGES = [
+  "@freecorps/ember-bench-megatenant",
   "@freecorps/ember-offline",
   "@freecorps/ember-dashboard",
   "@freecorps/ember-e2ee",

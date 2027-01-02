@@ -31,6 +31,14 @@ test("every workspace with tests has a task, and a suite in parts has each part 
   for (const shards of parts.values()) expect(shards).toEqual(shards.map((_, i) => `${i + 1}/${shards.length}`));
 });
 
+test("the points browser test and the benchmark tests cache separate results", () => {
+  const name = "@freecorps/ember-bench-megatenant";
+  const tasks = buildTestTasks([name]);
+  expect(tasks.map(t => [t.args.at(-1), t.unit])).toEqual(expect.arrayContaining([
+    ["test", `test_rest:${name}`], ["test:browser", `test_browser:${name}`],
+  ]));
+});
+
 test("the codemod's parts, which take four files at a time by themselves, take here as many as they have slots", () => {
   const parts = OWN_PATH_TASKS.filter((t) => t.unit === "test_codemod");
   expect(parts.length).toBe(2);

@@ -75,6 +75,7 @@
         "@freecorps/ember-testing": "workspace:*",
         "esbuild": "0.28.2",
         "miniflare": "5.20261103.0-beta",
+        "playwright-core": "1.64.1",
       },
     },
     "bench/simulation": {

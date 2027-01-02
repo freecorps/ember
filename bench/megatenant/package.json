@@ -13,6 +13,7 @@
     "bench:import": "node --conditions=@freecorps/ember-source --experimental-transform-types --no-warnings import-run.ts",
     "bench:cold": "node --conditions=@freecorps/ember-source --experimental-transform-types --no-warnings cold-run.ts",
     "codegen": "ember codegen",
+    "test:browser": "vitest run -c vitest.browser.config.ts",
     "test": "ember codegen && tsgo -p tsconfig.json && tsgo -p tsconfig.points.json && vitest run",
     "bench:outcomes": "node --conditions=@freecorps/ember-source --experimental-transform-types --no-warnings outcomes-run.ts",
     "bench:points": "node --conditions=@freecorps/ember-source --experimental-transform-types --no-warnings points-run.ts"
@@ -27,6 +28,7 @@
     "@freecorps/ember-runtime": "workspace:*",
     "@freecorps/ember-testing": "workspace:*",
     "@cloudflare/workers-types": "^5.20261104.1",
+    "playwright-core": "1.64.1",
     "esbuild": "0.28.2",
     "miniflare": "5.20261103.0-beta"
   }
