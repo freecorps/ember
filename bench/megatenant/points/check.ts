@@ -1,6 +1,6 @@
 // Keep the expected routes independent of the router's map lookup.
 export type Counts = { gets: number; patches: number; refused: number; replays: number };
-export type Config = { ranges: 0 | 1 | 4 | 64; operations: number; seed: number; retained?: boolean; dispatchQueries?: boolean; fixedRpc?: boolean };
+export type Config = { ranges: 0 | 1 | 4 | 64; operations: number; seed: number; retained?: boolean; dispatchQueries?: boolean; fixedRpc?: boolean; resident?: boolean };
 export const counts = (): Counts => ({ gets: 0, patches: 0, refused: 0, replays: 0 });
 
 export function checkPath(index: number, path: string[], owner: string, directory: string, stale: boolean) {

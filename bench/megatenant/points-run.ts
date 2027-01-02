@@ -33,6 +33,7 @@ for (const seed of [225000, 225001, 225002]) {
     const run = await measurePoints(script, {
       ranges, operations: retained ? 20_000 : 100_000, seed,
       ...((retained || bound) && { retained: true }),
+      ...(bound && { resident: true }),
       ...(bound && ranges !== 0 && { dispatchQueries: true, fixedRpc: true }),
     });
     if (cleanCommit() !== commit) throw new Error("Benchmark checkout changed during measurement");

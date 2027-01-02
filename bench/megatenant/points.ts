@@ -18,7 +18,10 @@ export async function pointBundle() {
 export async function measurePoints(script: string, config: Config) {
   const mf = new Miniflare(convertV4MiniflareOptions({ host: "127.0.0.1", logRequests: false,
     workers: [{ name: "points", modules: true, script, compatibilityDate: "2026-10-01", compatibilityFlags: ["nodejs_compat"],
-    durableObjects: { POINTS: { className: "PointOwner", useSQLite: true } } }] }));
+    // The directory goes idle after the last refresh. Keep its counters
+    // through the final audit without injecting traffic into the trace.
+    durableObjects: { POINTS: { className: "PointOwner", useSQLite: true,
+      ...(config.resident && { unsafePreventEviction: true }) } } }] }));
   try {
     const call = async (path: string, body = "") => {
       const response = await mf.dispatchFetch("https://localhost/" + path, { method: "POST", body });
