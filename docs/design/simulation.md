@@ -251,7 +251,9 @@ including partitioned queue stalls, and checks those assumptions in workerd befo
 
 ## 7. In CI
 
-`test (simulation)` runs 10,000 seeds and the planted bugs on every pull request, even with a cached pass or only docs changed.
+On every pull request, even with a cached pass or only docs changed, `test (simulation)` runs the simulator
+tests and 10,000 seeds. In parallel, `test (simulation faults)` must find each planted bug within 10,000
+seeds and confirm its witness against a clean run and a replay. Both rows must pass for `Check`.
 `nightly.yml` runs a million seeds that no night has run before (`run_number` × 1,000,000) and opens an issue when one finds something.
 A manual dispatch with `simulation_only` runs just those ten parts. It does not count as a green night.
 Each run prints how often each kind of frame and fault was met. The first scheduled attempt records its date, commit,
