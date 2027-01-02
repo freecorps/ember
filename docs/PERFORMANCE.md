@@ -541,6 +541,40 @@ schema inspection still accounts for 140,000 row reads in this small database.
 Both final single-call rotations had slightly higher median times. Five individual
 dispatches per case are insufficient to establish a change in rollover latency.
 
+#### Validate outcome definitions in SQLite
+
+The owner now compares each stored definition inside SQLite. It returns only a
+table name for an exact match and a null for a mismatch. An unexpected trigger
+still stops the call. The two prefix patterns are constant parts of the query.
+Nothing about the database is cached between calls.
+
+| Local time in ms, median (maximum) | Ordinary SQL | Combined lookup | SQLite check |
+|---|---:|---:|---:|
+| 20,000 effects with inserts | 458.00 (475.11) | 679.46 (692.57) | 543.88 (550.28) |
+| 20,000 replays | 154.52 (166.22) | 381.97 (394.55) | 266.96 (274.43) |
+| 20,000 schema inspections | — | 227.10 (240.39) | 112.16 (115.57) |
+| One effect expiring 10,000 results | 1.10 (1.38) | 1.32 (1.57) | 1.35 (1.43) |
+| One effect after four windows | — | 0.76 (0.89) | 0.76 (0.87) |
+
+[All 15 samples](../bench/megatenant/evidence/outcomes-schema.json), 2027-01-02,
+same local fixture, environment, seeds and alternating order as the combined
+lookup comparison. At `f8f82a2f9` with base `f4e84d9b7` available, run
+`cd bench/megatenant && bun run bench:outcomes --schema` under the heavy lock.
+The previous range path is the combined lookup. The comparison measures the
+definition check and the fixed patterns together.
+
+Against that base, median schema inspection time fell **50.6%**, write time
+**20.0%** and replay time **30.1%**. Both range paths had identical database
+sizes, statement counts, row reads and writes for each matched seed. Inspection
+still read 140,000 rows for 20,000 calls on this small schema. Every replay
+returned the expected answer with zero writes. Single-call samples do not
+establish a change in rotation latency.
+
+Ordinary SQL parity remains open. Growth was 146.84 versus 123.49 bytes per
+answer (+19%). Writes took 19% longer and replay took 1.73× as long. The control
+still excludes ordinary metadata maintenance, and neither path measures a full
+application mutation, sockets or network traffic.
+
 ### Catalog reservations for split tenants (#225, local)
 
 A separate [reservation](design/ranges.md#when-the-catalog-can-admit-a-first-creation)
