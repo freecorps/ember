@@ -675,6 +675,29 @@ transfer remain open. This assumes an immutable request.
 It cannot detect reuse of the same mid with changed arguments sent to a different
 owner. No public dispatch uses this path.
 
+### Internal mutation dispatch
+
+Bind [the dispatcher](../../packages/runtime/src/range-dispatch.ts) to one
+function and its frozen placement shape. After logical authorization the
+caller supplies the tenant and its admitted generation, the dedup tuple,
+the original encoded arguments, time and seed. Snapshot these primitive fields
+before the first map lookup. Decode with the existing wire codec and validate
+the whole argument object. Only an explicit stale binding before execution can
+cause a second send. Never carry a request into a different generation.
+
+The receiver checks the logical scope and independently decodes and locates the
+original request. Its token must match the route even if both tokens would reach
+the same owner. The guarded turn checks retained history before calling the
+local placement check. The engine still validates the arguments and enforces
+its interval on every access. The request time does not set the retention clock.
+
+The [four-owner test](../../packages/runtime/test/range-dispatch.test.ts) uses
+a test transport, a fresh history and real SQLite patches with tagged int64
+arguments and replies. It loses the first reply from each owner, commits a later
+edit and requires the exact original answer without a write. One owner changes
+epoch before the first patch. No physical move, authentication, durable placement
+schema, public handler, client acknowledgement or production RPC is supplied here.
+
 ### Direct outcome retention experiment
 
 Keep the ordinary [mutation window](contracts.md) of seven to fourteen days for

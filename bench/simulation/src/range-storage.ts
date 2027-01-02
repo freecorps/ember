@@ -5,8 +5,19 @@ import { rootRangeEngine } from "../../../packages/server/src/range-storage.ts";
 export const schema = defineSchema({ shards: { org: defineShard({ key: v.string() }) },
   tables: { roots: defineTable({ org: v.string(), n: v.number() }, { idPrefix: "root" }).shard("org", "org") } });
 
-export function writeRoot(driver: SqlDriver, time: number, key: string, n: number) {
-  const engine = rootRangeEngine({ schema, driver, now: () => time }, "org:a", n === 1 ? "create" : "open");
+export const increment = mutationGeneric({ args: { id: v.id("roots") }, handler: ({ db }, { id }) => {
+  const n = Number(db.get(id)!.n) + 1;
+  db.patch(id, { n });
+  return n;
+} });
+
+export function patchRoot(driver: SqlDriver, time: number, args: unknown, lo: number, hi: number) {
+  const engine = rootRangeEngine({ schema, driver, now: () => time }, "org:a", "open", { lo, hi, draws: 8 });
+  return JSON.stringify(engine.runMutation(increment, args).value);
+}
+
+export function writeRoot(driver: SqlDriver, time: number, key: string, n: number, interval?: { lo: number; hi: number; draws: number }) {
+  const engine = rootRangeEngine({ schema, driver, now: () => time }, "org:a", n === 1 ? "create" : "open", interval);
   const id = key as GenericId<"roots">;
   engine.runMutation(mutationGeneric({ handler: ctx => {
     if (n === 1) ctx.db.insert("roots", { org: "a", n }, { id });

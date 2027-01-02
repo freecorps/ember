@@ -9,11 +9,20 @@ import { checkCreation, type JournalRuntime } from "./range-creation.ts";
 import { Disk } from "./storage.ts";
 import type { World } from "./world.ts";
 
+type Invocation = { shard: string; generation: number; fn: string; args: string; mid: string;
+  identity: string; clientId: string; time: number; seed: number };
 type Reply<T = string> = { ok: true; value: T } | { ok: false; code: "WrongRange" };
 type Send = (name: string, route: RangeRoute, input: string) => Promise<Reply>;
 
 // Only the bundle sees Worker types (entry-runtime.ts).
 export interface RangeRuntime extends JournalRuntime {
+  patchRoot: typeof import("./range-storage.ts").patchRoot;
+  patchDispatch: {
+    dispatch(router: InstanceType<RangeRuntime["RangeRouter"]>, input: Invocation,
+      send: (name: string, route: RangeRoute, request: Invocation) => Promise<Reply<string | null>>): Promise<Reply<string | null>>;
+    receive(db: SqlDriver, name: string, route: RangeRoute, request: Invocation, prior: RangePrior,
+      turn: { local(): boolean; apply(args: unknown, request: Invocation): string }, clock: () => number): Reply<string | null>;
+  };
   checkPoint: typeof import("./range-storage.ts").checkPoint;
   writeGroup: typeof import("./range-storage.ts").writeGroup;
   writeRoot: typeof import("./range-storage.ts").writeRoot;
@@ -353,7 +362,10 @@ export async function checkRanges(world: World, rt: RangeRuntime): Promise<strin
     }
     // Both probes exercise runOnRange. Keep the stale-route witness first for
     // controls that remove the admission check from every owner.
-    if (world.seed % 16 === 0) await checkCreation(world, rt);
+    if (world.seed % 16 === 0) {
+      await checkCreation(world, rt);
+      await checkDispatch(world, rt, before);
+    }
     world.count(epochOnly ? "range epoch change" : "range boundary change");
     return null;
   } catch (e) {
@@ -511,4 +523,67 @@ function checkRetry(world: World, rt: RangeRuntime, disk: Disk, name: string, ro
   durable(idle, [answer, "2", "3", "4"]);
   if (attempt(idle * week, second, null) !== "4" || disk.dirty) throw new Error("lost idle answer");
   world.count("range outcome rollover");
+}
+
+// One real root on a seeded interval. The host owns the map, disk decisions,
+// expected token and patch count. Each delivery reopens the storage driver.
+async function checkDispatch(world: World, rt: RangeRuntime, entries: RangeEntry[]) {
+  const disk = new Disk();
+  const driver = () => new rt.DoSqlDriver({ sql: disk, transactionSync: disk.transactionSync.bind(disk) });
+  const id = makeIdMicros("root", world.now * 1000, world.random("routed patch").next);
+  const token = stableHash(id) >>> 16;
+  const entry = entries.find(e => e.lo <= token && token < e.hi)!;
+  const head = { shard: "org:a", generation: 1, version: 1 };
+  const name = rt.rangeOwnerName({ ...head, ...entry });
+  const route = { ...head, ...entry, token };
+  const original = { shard: head.shard, generation: 1, fn: "roots:increment", args: JSON.stringify({ id }),
+    mid: String(world.seed), identity: "a", clientId: "tab", time: world.now, seed: world.seed };
+  const deliver = (ask: RangeRoute, request: Invocation, local = true) => {
+    const db = driver();
+    return rt.patchDispatch.receive(db, name, ask, request, "fresh", {
+      local: () => local,
+      apply: (args, op) => rt.patchRoot(db, op.time, args, entry.lo, entry.hi),
+    }, () => world.now);
+  };
+  try {
+    rt.writeRoot(driver(), world.now, id, 1, { ...entry, draws: 8 });
+    disk.exec("CREATE TABLE _ember_rt_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT");
+    disk.exec("INSERT INTO _ember_rt_meta VALUES ('range:binding', ?)", JSON.stringify({ ...head, ...entry, state: "serving" }));
+    rt.stageRangeOutcomes(driver(), world.now);
+    disk.flush();
+    const generation = deliver(route, { ...original, generation: 2 });
+    if (!generation.ok || generation.value !== null || disk.dirty) throw new Error("accepted wrong patch generation");
+    if (entry.hi - entry.lo > 1) {
+      const wrong = deliver({ ...route, token: token === entry.lo ? token + 1 : token - 1 }, original);
+      if (!wrong.ok || wrong.value !== null || disk.dirty) throw new Error("accepted wrong patch token");
+    }
+    let maps = 0, calls = 0;
+    const router = new rt.RangeRouter(async () => { maps++; return { ...head, entries }; }, () => world.now);
+    const dispatch = (local: boolean) => {
+      const input = { ...original };
+      const result = rt.patchDispatch.dispatch(router, input, async (target, ask, request) => {
+        calls++;
+        if (target !== name || ask.token !== token || JSON.stringify(request) !== JSON.stringify(original))
+          throw new Error("changed range invocation");
+        return deliver(ask, request, local);
+      });
+      input.mid = "changed";
+      return result;
+    };
+    const value = () => disk.exec("SELECT n FROM roots WHERE _id = ?", id).one().n;
+    world.note(`range patch ${id} token=${token} owner=${entry.owner}`);
+    const pending = await dispatch(true);
+    if (!pending.ok || pending.value !== "2" || !disk.dirty) throw new Error("missing pending patch");
+    disk.lose();
+    if (value() !== 1) throw new Error("unflushed patch survived");
+    const lost = await dispatch(true);
+    disk.flush();
+    if (!lost.ok || lost.value !== "2" || value() !== 2) throw new Error("missing committed patch");
+    const replay = await dispatch(false);
+    if (!replay.ok || replay.value !== lost.value || disk.dirty || value() !== 2 || maps !== 1 || calls !== 3)
+      throw new Error("wrong routed patch replay");
+    world.count("range patch replay");
+  } finally {
+    disk.close();
+  }
 }

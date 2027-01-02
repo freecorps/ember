@@ -15,6 +15,21 @@ const client = "client/src/client.ts";
 const shard = "runtime/src/shard.ts";
 
 export const FAULTS: Record<string, Fault> = {
+  "range-late-copy": {
+    symptom: /routing: changed range invocation/,
+    what: "use mutable request fields after awaiting the map",
+    planted: [{ file: "runtime/src/range-dispatch.ts", was: "Object.freeze({ ...input })", is: "input" }],
+  },
+  "range-trust-token": {
+    symptom: /routing: accepted wrong patch token/,
+    what: "trust a token from the sender instead of the original arguments",
+    planted: [{ file: "runtime/src/range-dispatch.ts", was: "{ ...request, token }, prior", is: "{ ...request, token: route.token }, prior" }],
+  },
+  "range-other-generation": {
+    symptom: /routing: accepted wrong patch generation/,
+    what: "accept a request from a different tenant generation",
+    planted: [{ file: "runtime/src/range-dispatch.ts", was: "route.generation !== request.generation) return", is: "false) return" }],
+  },
   "range-early-expiry": {
     symptom: /routing: premature range expiry/,
     what: "ignore a live result in the preceding week",
