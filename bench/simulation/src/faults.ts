@@ -107,6 +107,21 @@ export const FAULTS: Record<string, Fault> = {
     what: "forget an effect-free socket failure still stored in the ring",
     planted: [{ file: "runtime/src/range-history.ts", was: "if (entry[0] === identity", is: "if (entry.length === 4 && entry[0] === identity" }],
   },
+  "range-child-query": {
+    symptom: /routing: ignored child proof on query/,
+    what: "serve a child despite missing forwarding evidence",
+    planted: [{ file: "runtime/src/range-query.ts", was: "checkInitialPoint(db, app.schema.manifest, point, token);", is: "" }],
+  },
+  "range-child-write": {
+    symptom: /routing: ignored child proof on mutation/,
+    what: "apply a new edit despite missing forwarding evidence",
+    planted: [{ file: "runtime/src/range-mutation.ts", was: "checkInitialPoint(db, app.schema.manifest, point, route.token);", is: "" }],
+  },
+  "range-child-home": {
+    symptom: /routing: changed child locator/,
+    what: "hash a native child as a root on the initial owner",
+    planted: [{ file: "server/src/range-arguments.ts", was: 'schema.manifest.tables[table]!.within ? "child"', is: 'mode !== "single-v1" && schema.manifest.tables[table]!.within ? "child"' }],
+  },
   "range-rpc-sensitive": {
     symptom: /routing: replay after revocation at worker/,
     what: "skip the authoritative session check for a sensitive mutation",

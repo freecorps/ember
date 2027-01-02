@@ -1,12 +1,13 @@
 // Real directory, enrollment, catalog admission and owner turns. Read the durable records from
 // outside the bundle. No unflushed response can authorize the next step.
 import { bucketOf, DIR_PROTOCOL, type CatalogDecision, type CatalogReply, type CatalogIssue, type CatalogScope, type CreationAck, type CreationJournal, type LegacyProbe, type RangeMap, type SqlDriver } from "@freecorps/ember-server";
+import { stableHash } from "../../../packages/server/src/hash.ts";
 import { makeIdMicros } from "../../../packages/server/src/ids.ts";
 import type { Invocation, RangeRuntime } from "./ranges.ts";
 import { Disk } from "./storage.ts";
 import type { World } from "./world.ts";
 
-type OwnerSchema = typeof import("./range-storage.ts").schema;
+type OwnerSchema = typeof import("./range-storage.ts").publishedSchema;
 type Deployment = Omit<CatalogScope, "storage">;
 type Answer = { ok: boolean; reason?: string; code?: string };
 type Layout = { p: number; b: number; n: number; incarnation: string };
@@ -637,6 +638,7 @@ async function checkProvision(world: World, rt: RangeRuntime, shard: string, uui
     if (owner.dirty || dir.dirty) throw new Error("publication mismatch wrote data");
     const { retry, op, original } = await checkPublishedMutation(world, rt, router, owner, home, result.publication, again.publication, id);
     await checkRpc(world, rt, result.publication, driver(dir), driver(owner), name, home, op, original);
+    await checkChild(world, rt, result.publication, dir, owner, name, home, id);
     const after = await query();
     if (!after.ok || after.value !== JSON.stringify({ n: 3, time: world.now, subject }) || owner.dirty || dir.dirty)
       throw new Error("wrong published root after replay");
@@ -824,4 +826,67 @@ async function checkRpc(world: World, rt: RangeRuntime, pin: CreationJournal, di
   await denied("replay after slow admission", 1);
   if (loads !== 1 || sends !== 7) throw new Error("wrong RPC trace");
   world.count("range private RPC");
+}
+
+// Keep the child locator distinct from the parent's stored token. A fresh owner
+// adapter on each delivery has to recover the original result from SQLite.
+async function checkChild(world: World, rt: RangeRuntime, pin: CreationJournal, dir: Disk, owner: Disk,
+  directory: string, home: string, root: string) {
+  const assigned = stableHash(root) >>> 16;
+  const locator = assigned ^ 1;
+  const id = rt.rangeIds.makeRangeChild("item", world.now * 1000, world.random("published child").next, locator);
+  const driver = (disk: Disk) => new rt.DoSqlDriver({ sql: disk, transactionSync: disk.transactionSync.bind(disk) });
+  const auth = { verifier: { verify: async () => ({ subject: "member", exp: world.now / 1000 + 30 }) }, admit: async () => true };
+  const peer = () => rt.rpc(pin, auth, () => world.now);
+  let loads = 0, sends = 0;
+  const client = peer().worker(target => ({
+    publishedMap(expected) {
+      if (target !== directory) throw new Error("wrong child directory");
+      loads++;
+      return peer().object(driver(dir), target).publishedMap(expected);
+    },
+    publishedCall(call) {
+      if (target !== home || call.route.token !== locator) throw new Error("changed child locator");
+      sends++;
+      return peer().object(driver(owner), target).publishedCall(call);
+    },
+  }));
+  const request = { shard: pin.shard, generation: 1, time: world.now };
+  const read = () => client.query({ ...request, fn: "items:get", args: JSON.stringify({ id }) }, "live");
+  const edit = (mid: string) => client.mutation({ ...request, fn: "items:edit", args: JSON.stringify({ id, root }),
+    mid, clientId: "child", seed: world.seed }, "live");
+  const expect = async (result: ReturnType<typeof edit>, value: string) => {
+    const answer = await result;
+    if (!answer.ok || answer.value !== value) throw new Error("wrong published child result");
+  };
+  await expect(read(), "null");
+  await expect(edit("1"), "1");
+  if (!owner.dirty) throw new Error("missing child write");
+  owner.flush();
+  owner.lose();
+  const row = owner.exec("SELECT _token FROM items WHERE _id = ?", id).one();
+  const f = owner.exec("SELECT assigned, deleted FROM _ember_range_forwards WHERE tbl = 'items' AND id = ?", id).one();
+  if (row._token !== assigned || f.assigned !== assigned || f.deleted !== 0) throw new Error("wrong published child placement");
+  await expect(edit("2"), "2");
+  owner.flush();
+  owner.lose();
+  await expect(edit("1"), "1");
+  await expect(read(), "2");
+  if (owner.dirty) throw new Error("published child replay wrote");
+  // Remove the forward temporarily. Replay must still work. A fresh call must
+  // refuse the contradiction instead of reading or editing the misplaced row.
+  owner.exec("DELETE FROM _ember_range_forwards WHERE tbl = 'items' AND id = ?", id);
+  await expect(edit("1"), "1");
+  for (const [kind, invoke] of [["query", read], ["mutation", () => edit("3")]] as const) {
+    try {
+      await invoke();
+      throw new Error("ignored child proof on " + kind);
+    } catch (e) {
+      if ((e as Error).message !== "Inconsistent initial child placement") throw e;
+    }
+  }
+  owner.lose();
+  await expect(read(), "2");
+  if (loads !== 1 || sends !== 9 || owner.dirty || dir.dirty) throw new Error("wrong published child trace");
+  world.count("range published child");
 }

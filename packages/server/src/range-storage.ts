@@ -55,7 +55,7 @@ export class RootLayout {
       this.tables.set(forwardTable, forwardSql);
     }
     if (interval) {
-      if (this.groups) throw new Error("Static point intervals do not support child placement");
+      if (this.groups && interval !== "initial-points") throw new Error("Static point intervals do not support child placement");
       const bounds = pointInterval(interval === "initial-points" ? { lo: 0, hi: 65536, draws: 32768 } : interval);
       this.access = () => new PointAccess(bounds);
       if (interval !== "initial-points") {

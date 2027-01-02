@@ -1,6 +1,6 @@
-// One-shot native root queries on fixed intervals (#225). Both ends require
+// One-shot native points on fixed intervals or the first owner (#225). Both ends require
 // independently authorized inputs. The string on the request grants no access.
-import { checkAnswer, flattenFunctions, queryRootStorage, rangeRootArguments,
+import { checkAnswer, checkInitialPoint, flattenFunctions, queryRootStorage, rangeQueryPoint,
   type CreateEngineOptions, type CreationJournal, type Identity, type RangeRoute } from "@freecorps/ember-server";
 import { rangeIdentityId } from "./identity.ts";
 import { bindPublication, checkPublishedOwner } from "./range-owner.ts";
@@ -22,16 +22,16 @@ export function rangeRootQuery(config: Pick<CreateEngineOptions, "schema" | "fun
     throw new Error("Expected a public root query");
   const app = { schema: config.schema, functions: Object.fromEntries(registry),
     ...(config.limits && { limits: config.limits }) };
-  const locate = rangeRootArguments(app.schema, fn, query.args);
+  const locate = rangeQueryPoint(app.schema, fn, query.args, pin?.plan);
   function decode(request: Input) {
     binding?.scope(request);
     if (request.fn !== fn || typeof request.args !== "string" || !Number.isSafeInteger(request.time) ||
         !Number.isSafeInteger(request.generation) || request.generation < 1)
       throw new Error("Invalid range query");
     const args = parse(request.args);
-    const token = locate(args, request.shard);
-    if (token === null) throw new Error("Expected a native root point");
-    return { args, token };
+    const point = locate(args, request.shard);
+    if (!point) throw new Error(pin ? "Expected a native group point" : "Expected a native root point");
+    return { args, point, token: point.token };
   }
 
   return {
@@ -52,7 +52,7 @@ export function rangeRootQuery(config: Pick<CreateEngineOptions, "schema" | "fun
     receive(db: DoSqlDriver, name: string | undefined, target: RangeRoute,
       input: RangeQueryRequest, verified: Identity | null): RangeAnswer<string> {
       const route = { ...target }, request = { ...input }, identity = structuredClone(verified);
-      const { token, args } = decode(request);
+      const { token, args, point } = decode(request);
       binding?.route(route);
       if (request.publication !== stamp || route.shard !== request.shard || route.generation !== request.generation ||
           route.token !== token || request.identity !== rangeIdentityId(identity))
@@ -60,7 +60,10 @@ export function rangeRootQuery(config: Pick<CreateEngineOptions, "schema" | "fun
       // A missing row can still have an application answer. Run authorization
       // and the handler inside admission even when that answer will be null.
       return runOnRange(db, name, route, () => {
-        if (pin) checkPublishedOwner(db, pin);
+        if (pin) {
+          checkPublishedOwner(db, pin);
+          checkInitialPoint(db, app.schema.manifest, point, token);
+        }
         const value = queryRootStorage({ ...app, driver: db }, route, request.time, fn, args, identity, pin?.plan);
         checkAnswer(fn, value);
         return stringify(value);

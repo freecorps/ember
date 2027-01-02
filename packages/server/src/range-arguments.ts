@@ -50,7 +50,7 @@ type Request = { shard: string; identity: string; clientId: string; mid: string 
 
 /** Internal Worker lookup after logical admission. Supply the effective wire shape for
  * the function. The receiving shard must still validate the arguments and prove placement. */
-export function rangeArguments(schema: Parameters<typeof scopesOf>[0], name: string, shape: ObjectShape, mode?: "native-roots") {
+export function rangeArguments(schema: Parameters<typeof scopesOf>[0], name: string, shape: ObjectShape, mode?: "native-roots" | "single-v1") {
   const scopes = scopesOf(schema);
   const scope = scopes.scopeOfFunction(name);
   if (!scope) throw new Error("Unknown range function scope");
@@ -71,26 +71,35 @@ export function rangeArguments(schema: Parameters<typeof scopesOf>[0], name: str
     }
     const table = scope.tables.get(found.table);
     if (!table) throw new Error("Unknown range argument table");
-    if (mode && mutation && !nativeRoot(schema, table, found.id, mutation.shard))
-      throw new Error("Expected a native root point");
+    if (mode && mutation && !nativePoint(schema, table, found.id, mutation.shard, mode))
+      throw new Error(mode === "single-v1" ? "Expected a native group point" : "Expected a native root point");
     const token = initialLocator(found.id, schema.manifest.tables[table]!.within ? "child" : "root");
     return { ok: true, token, point: { table, id: found.id } } as const;
   };
 }
 
-function nativeRoot(schema: Parameters<typeof scopesOf>[0], table: string, id: string, shard: string) {
-  const root = schema.manifest.tables[table];
-  return !!root?.shard && !root.within && shard.startsWith(root.shard.name + ":") && parseId(id)?.prefix === root.idPrefix;
+function nativePoint(schema: Parameters<typeof scopesOf>[0], table: string, id: string, shard: string,
+  mode: "native-roots" | "single-v1") {
+  const t = schema.manifest.tables[table];
+  return !!t?.shard && (!t.within || mode === "single-v1") &&
+    shard.startsWith(t.shard.name + ":") && parseId(id)?.prefix === t.idPrefix;
 }
 
-/** Internal static root queries. A child or foreign id needs its own placement
- * proof. Never skip the first point to route on a later, more convenient id. */
-export function rangeRootArguments(...definition: Parameters<typeof rangeArguments>) {
+/** Only the installed initial publication owns both ends of every local forward.
+ * Never skip a foreign or unsupported first point to route on a later id. */
+export function rangeQueryPoint(...definition: Parameters<typeof rangeArguments>) {
   const locate = rangeArguments(...definition);
-  return (args: unknown, shard: string): number | null => {
+  return (args: unknown, shard: string) => {
     const result = locate(args);
-    if (!result.ok || !result.point) return null;
+    if (!result.ok || !result.point || result.token === null) return null;
     const { table, id } = result.point;
-    return nativeRoot(definition[0], table, id, shard) ? result.token : null;
+    if (!nativePoint(definition[0], table, id, shard, definition[3] ?? "native-roots")) return null;
+    return { table, id, token: result.token };
   };
+}
+
+/** Static intervals stay root-only, even at full width. */
+export function rangeRootArguments(schema: Parameters<typeof scopesOf>[0], name: string, shape: ObjectShape, _mode?: "native-roots") {
+  const locate = rangeQueryPoint(schema, name, shape, "native-roots");
+  return (args: unknown, shard: string) => locate(args, shard)?.token ?? null;
 }

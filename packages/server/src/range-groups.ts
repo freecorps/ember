@@ -41,6 +41,16 @@ export function childPlacement(driver: SqlDriver, table: string, id: string, ask
     f && { token: Number(f.assigned), deleted: f.deleted === 1 });
 }
 
+/** Only for an admitted full-space owner. childPlacement checks the exact row
+ * and forward together, including the assigned token and deletion bit. Both
+ * ends of a valid forward are on this disk, so no second hop is needed. */
+export function checkInitialPoint(driver: SqlDriver, manifest: SchemaManifest,
+  point: { table: string; id: string } | null, token: number) {
+  if (!point || !manifest.tables[point.table]?.within) return;
+  const proof = childPlacement(driver, point.table, point.id, token, "locator");
+  if (proof.kind === "unknown") throw new Error("Inconsistent initial child placement");
+}
+
 export class RangeGroups {
   readonly childId = makeRangeChild;
   private readonly children;

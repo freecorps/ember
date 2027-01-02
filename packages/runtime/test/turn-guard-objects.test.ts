@@ -146,6 +146,10 @@ const turns: Record<string, OwnTurn> = {
   "a published owner commits its root insert and encoded answer together": {
     units: ["_ember_range_results_2 notes"], stub: box, setup: publishedTurn(true), run: publishedTurn(false),
   },
+  "a published owner commits a child, its forward and the answer with its parent": {
+    units: ["_ember_range_forwards _ember_range_results_2 notes replies"], stub: box,
+    setup: publishedTurn(true, true), run: publishedTurn(false, true),
+  },
   "a static owner stages both outcome generations": {
     units: ["schema"], stub: box, run: stageOutcomeTurn,
   },

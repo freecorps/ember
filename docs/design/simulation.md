@@ -148,6 +148,9 @@ A missing witness, worker failure or unconfirmed result fails the run.
 | `range-rejection-home` | Omit the encoded mid when locating a rejection (seed 0) |
 | `range-forward-foreign` | Forward a miss from another activation (seed 0) |
 | `range-accept-foreign` | Trust that miss at the owner (seed 0) |
+| `range-child-home` | Hash a child as a root on the first owner (seed 0) |
+| `range-child-query` | Read a child with its forward missing (seed 0) |
+| `range-child-write` | Edit a child with its forward missing (seed 0) |
 | `range-rpc-sensitive` | Replay a sensitive mutation after revocation (seed 0) |
 | `range-rpc-admission` | Ignore the logical policy refusal on replay (seed 0) |
 | `range-rpc-late-expiry` | Replay after the credential expires during owner admission (seed 0) |
@@ -324,6 +327,15 @@ refusal must take one delivery. Advance only the owner's clock to exact
 expiry, first before verification and then during admission. Both replays
 must fail. Check the directory separately with a different creation id.
 The host checks that neither disk was dirtied.
+
+Use another cold router for a child whose locator differs from the
+parent token by one bit. Start with a miss, commit two edits across
+restarts and check the assigned token and forward directly in SQLite.
+The first retry must return one while a query returns two. Temporarily
+remove the forward. The stored answer remains available, but both a
+query and a new edit must refuse the contradiction. Roll back the
+removal and read two again. Require one directory read, nine deliveries
+at the original locator and clean disks at the end.
 
 Enrollment also uses a separate simulated issuer disk. The host supplies an open record
 and independent inventory. Check that missing records and old writers block the pin.

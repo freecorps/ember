@@ -3,7 +3,7 @@ import { composeApp, defineApp, defineComponent, defineSchema, defineShard, defi
   mutationGeneric, seededRandom, v, type GenericId } from "../src/index.ts";
 import { groupToken } from "../src/groups.ts";
 import { makeRangeChild } from "../src/range-ids.ts";
-import { rangeArguments, rangeRootArguments } from "../src/range-arguments.ts";
+import { rangeArguments, rangeQueryPoint, rangeRootArguments } from "../src/range-arguments.ts";
 
 const schema = defineSchema({ tables: {
   orders: defineTable({ n: v.number() }, { idPrefix: "order_item" }),
@@ -101,6 +101,16 @@ test("a direct query requires the first declared point to be a native root of th
   }, handler: () => null }).args;
   const locate = rangeRootArguments(placed, "t:get", shape);
   const mutate = rangeArguments(placed, "t:write", shape, "native-roots");
+  const published = rangeQueryPoint(placed, "t:get", shape, "single-v1");
+  const write = rangeArguments(placed, "t:write", shape, "single-v1");
+  const args = { n: 1, child: line, root: order };
+  expect(published(args, request.shard)).toEqual({ ...first.point, token: 0 });
+  expect(write(args, request)).toEqual(first);
+  expect(published(args, "team:a")).toBeNull();
+  expect(() => write(args, { ...request, shard: "team:a" })).toThrow("native group point");
+  const foreign = { ...args, child: makeConvexId(7, seededRandom(33)) };
+  expect(published(foreign, request.shard)).toBeNull();
+  expect(() => write(foreign, request)).toThrow("native group point");
   expect(mutate({ n: 1 }, request)).toMatchObject({ ok: true, point: null });
   expect(mutate({ n: 1, root: order }, request)).toEqual(root);
   for (const bad of [{ child: line, root: order }, { root: makeConvexId(7, seededRandom(33)) }])

@@ -5,6 +5,26 @@ import { rootRangeEngine } from "../../../packages/server/src/range-storage.ts";
 export const schema = defineSchema({ shards: { org: defineShard({ key: v.string() }) },
   tables: { roots: defineTable({ org: v.string(), n: v.number() }, { idPrefix: "root" }).shard("org", "org") } });
 
+// Only the published first owner holds every child and every forwarding entry.
+export const publishedSchema = defineSchema({ shards: { org: defineShard({ key: v.string() }) }, tables: {
+  roots: defineTable({ org: v.string(), n: v.number() }, { idPrefix: "root" }).shard("org", "org"),
+  items: defineTable({ org: v.string(), root: v.id("roots"), n: v.number() }, { idPrefix: "item" })
+    .shard("org", "org").within("roots", "root"),
+} });
+
+export const readItem = queryGeneric({ args: { id: v.id("items") },
+  handler: ({ db }, { id }) => db.get(id)?.n ?? null });
+
+export const editItem = mutationGeneric({ args: { id: v.id("items"), root: v.id("roots") },
+  handler: ({ db }, { id, root }) => {
+    const item = db.get(id);
+    const n = item ? Number(item.n) + 1 : 1;
+    if (item) db.patch(id, { n });
+    else db.insert("items", { org: "new", root, n }, { id });
+    return n;
+  },
+});
+
 export const getRoot = queryGeneric({ args: { id: v.id("roots") }, handler: (ctx, { id }) => ({
   n: ctx.db.get(id)?.n ?? null, time: ctx.now, subject: ctx.auth.getUserIdentity()?.subject ?? null,
 }) });

@@ -1,6 +1,6 @@
-// Internal fresh single-v1 root mutations. Both peers have already admitted
+// Internal fresh single-v1 point mutations. Both peers have already admitted
 // the logical call and installed its publication from trusted configuration.
-import { checkShard, flattenFunctions, mutateRootStorage, type CreationJournal,
+import { checkInitialPoint, checkShard, flattenFunctions, mutateRootStorage, type CreationJournal,
   type CreateEngineOptions, type Identity, type RangeRoute } from "@freecorps/ember-server";
 import { withDefaults } from "@freecorps/ember-values";
 import { identityKey } from "./config.ts";
@@ -39,7 +39,7 @@ export function rangeRootMutation(config: Pick<CreateEngineOptions, "schema" | "
     ...(config.triggers && { triggers: config.triggers }),
     ...(config.maxIdAgeMs !== undefined && { maxIdAgeMs: config.maxIdAgeMs }),
     ...(config.limits && { limits: config.limits }) };
-  const calls = rangeDispatch("fresh", app.schema, fn, mutation.args, "native-roots");
+  const calls = rangeDispatch("fresh", app.schema, fn, mutation.args, binding.pin.plan);
 
   return {
     access: { args: mutation.args, shard: mutation.shard, sensitive: mutation.sensitive === true },
@@ -69,8 +69,11 @@ export function rangeRootMutation(config: Pick<CreateEngineOptions, "schema" | "
           const auth = checkShard(fn, mutation.shard, op.shard, withDefaults(mutation.args, args), { identity });
           if (auth?.identity?.operator) throw new Error("Static range refused operator");
         },
-        // Every native root is local to the sole full-space owner.
-        local: () => true,
+        // Consult current placement only after a verified dedup miss.
+        local(point) {
+          checkInitialPoint(db, app.schema.manifest, point, route.token);
+          return true;
+        },
         apply: args => mutateRootStorage({ ...app, driver: db }, op, args, identity),
       });
     },

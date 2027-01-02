@@ -116,7 +116,8 @@ test("a static point layout cannot open the single-owner forwarding path", () =>
   const { options } = fixture();
   const parts = defineTable({ org: v.string(), parent: v.id("items") }).shard("org", "org").within("items", "parent");
   const nestedSchema = defineSchema({ shards, tables: { items, parts } });
-  expect(() => rootRangeEngine({ ...options, schema: nestedSchema }, shard, "open", interval)).toThrow(/child placement/);
+  for (const bounds of [interval, { lo: 0, hi: 65536, draws: 8 }])
+    expect(() => rootRangeEngine({ ...options, schema: nestedSchema }, shard, "open", bounds)).toThrow(/child placement/);
 });
 
 test.each(["patch", "replace"] as const)("a %s getter cannot swap a different id into the selected rowid", op => {

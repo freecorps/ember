@@ -147,15 +147,18 @@ a SELECT-only driver. A fixed-interval marker remains distinct even at full widt
 Neither path tries the other layout after a failure. The [workerd test](../../packages/runtime/test/range-provision.test.ts)
 starts with lost creation replies and ends by replacing the copy under a warm route.
 The fixture supplies trusted publication delivery. Distribution, cache invalidation on
-deployment changes, grouped schemas and public transport remain open.
+deployment changes and public transport remain open.
 
 ### Mutations on the published first owner
 
 The [internal mutation adapter](../../packages/runtime/src/range-mutation.ts) binds
 one registered public mutation to the same fresh publication as the query.
 Both ends check the scope and fixed route. The first declared id must be a native
-root. An id-less call starts at its stable mutation home. Each generated id on
-this full-width owner needs one draw from the shared 32,768 draw allowance.
+root or a [local child](#group-calls-on-the-first-owner). An id-less call starts
+at its stable mutation home. Each generated root and each provisional id
+allocated before a callback supplies the parent costs one of the 32,768
+candidate draws on this full-width owner. A child with a known parent
+encodes its assigned token directly without using that allowance.
 
 The logical caller authorizes each delivery and supplies a verified identity
 on each peer. Compare the full identity for that delivery. Use a stable
@@ -192,8 +195,32 @@ a map between queries and mutations. The [cut sweep](../../packages/runtime/test
 stops a generated insert at every write and repeats with the guard disabled.
 
 This is a test transport. It does not handle sockets, application-level error
-replay, upgrades, operator access, grouped placement, encrypted arguments,
+replay, upgrades, operator access, multi-owner placement, encrypted arguments,
 public admission or delivery of the publication.
+
+### Group calls on the first owner
+
+A fresh `single-v1` publication owns the full token space. For a native
+`.within` child, use the locator embedded in the id on both peers, even
+after the child acquires a different parent. It remains the home of
+each retained answer. The assigned token travels with the group.
+
+Inside the admitted turn, check the first declared child's row and
+forward together. A disagreement stops the query or new mutation. A
+consistent forward, including a deletion, needs no extra owner call
+because the same disk owns both tokens. A verified missing row still
+runs the application handler. A retained mutation answer comes before
+this placement check, after current authorization and copy checks.
+Remaining document accesses are local by the full-space invariant.
+Point restrictions still apply, including refusal of scans and raw SQL.
+
+The [workerd fixture](../../packages/runtime/test/range-provision.test.ts)
+creates an orphan, aborts one reattachment, attaches to another parent
+and replays after deletion. The [cut sweep](../../packages/runtime/test/turn-guard-objects.test.ts)
+covers a parent, child, forward and result in one commit. This grants
+no child access to a fixed interval, even one that covers all tokens.
+Imported foreign ids, remote reservations and cross-owner reattachment
+remain outside this transport.
 
 ### Private first-owner RPC
 
@@ -728,7 +755,7 @@ values. The full suite, production RPC counts and cache measurements below remai
 
 After logical admission, the internal [query dispatcher](../../packages/runtime/src/range-query.ts)
 binds one public application query to its registered argument shape. Both ends validate the
-whole input. Require the first declared point to be a native root of the admitted shard kind.
+whole input. On a fixed interval require the first declared point to be a native root of the admitted shard kind.
 Child placement, imported ids and #248 hints need separate proof. Never substitute a later id.
 
 Snapshot the function, tenant, generation, tagged arguments, time and canonical identity
