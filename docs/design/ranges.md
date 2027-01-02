@@ -702,9 +702,10 @@ keeps it for fourteen days. Replaying an answer never restarts its clock.
 2. After guarded owner admission validate the pair and the exact table definitions,
    even after a long idle period. Check objects attached to the tables too. An
    unexpected trigger can suppress an insert without changing the table definition.
-   Stop on damaged storage or a clock window behind
-   the newest stored window. Read only the intersection of the stored pair and
-   the two live windows. Reject two live records for one mid. Check the stored
+   Stop on damaged storage or a clock window behind the newest stored window.
+   Read only the intersection of the stored pair and the two live windows. Use
+   `UNION ALL` for two lookups so identical rows remain distinguishable. Reject
+   two live records for one mid, even if their answers match. Check the stored
    token as in the static decision above. A hit needs no writes.
 3. On a new local effect in the next window, drop only the expired predecessor and
    create the new table. After two or more windows, replace both tables directly.
