@@ -15,6 +15,26 @@ const client = "client/src/client.ts";
 const shard = "runtime/src/shard.ts";
 
 export const FAULTS: Record<string, Fault> = {
+  "range-no-freeze": {
+    symptom: /routing: accepted frozen lost marker/,
+    what: "accept a missing freeze confirmation as authority for a miss",
+    planted: [{ file: "server/src/range-history.ts", was: "marker !== frozenRangeMarker(pin)", is: "false" }],
+  },
+  "range-foreign-source": {
+    symptom: /routing: accepted frozen wrong name/,
+    what: "accept an answer from the wrong physical object",
+    planted: [{ file: "runtime/src/range-history.ts", was: "name !== rangeLogicalName(pin.shard)", is: "false" }],
+  },
+  "range-skip-ring": {
+    symptom: /routing: wrong frozen answer 2/,
+    what: "omit a socket result still in the ring",
+    planted: [{ file: "runtime/src/range-history.ts", was: "i < pin.ringRows", is: "i < 0" }],
+  },
+  "range-skip-flagged": {
+    symptom: /routing: lost flagged failure/,
+    what: "forget an effect-free socket failure still stored in the ring",
+    planted: [{ file: "runtime/src/range-history.ts", was: "if (entry[0] === identity", is: "if (entry.length === 4 && entry[0] === identity" }],
+  },
   "range-late-copy": {
     symptom: /routing: changed range invocation/,
     what: "use mutable request fields after awaiting the map",

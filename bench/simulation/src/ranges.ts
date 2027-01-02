@@ -1,11 +1,12 @@
 // #225: exercise the real router and guarded admission between two static snapshots. No move
 // algorithm here. The transport is synchronous apart from the router's own awaits.
-import { RangeTable, type RangePrior, type PointProof, type PointSource, type RangePoint, type RangeEntry, type RangeMap, type RangeRoute, type SqlDriver } from "@freecorps/ember-server";
+import { RangeTable, type FrozenRange, type RangePrior, type PointProof, type PointSource, type RangePoint, type RangeEntry, type RangeMap, type RangeRoute, type SqlDriver } from "@freecorps/ember-server";
 import { stableHash } from "../../../packages/server/src/hash.ts";
 import { makeIdMicros } from "../../../packages/server/src/ids.ts";
 import type { RangeHistory } from "../../../packages/server/src/range-signals.ts";
 import type * as RangeIds from "../../../packages/server/src/range-ids.ts";
 import { checkCreation, type JournalRuntime } from "./range-creation.ts";
+import { checkFrozen } from "./range-history.ts";
 import { Disk } from "./storage.ts";
 import type { World } from "./world.ts";
 
@@ -39,6 +40,8 @@ export interface RangeRuntime extends JournalRuntime {
   rangeDirectoryName(shard: string): string;
   rangeOwnerName(entry: { shard: string; generation: number; owner: number }): string;
   readRangeMap(db: SqlDriver, name: string, shard: string): RangeMap;
+  readFrozenRange(db: SqlDriver, name: string, pin: FrozenRange, route: RangeRoute,
+    request: { identity: string; clientId: string; mid: string }): { key: string; token: number; result: string | null };
   stageRangeOutcomes(db: SqlDriver, now: number): void;
   directRangeMutation(db: SqlDriver, name: string, route: RangeRoute,
     request: { identity: string; clientId: string; mid: string; token: number }, prior: RangePrior,
@@ -348,7 +351,9 @@ export async function checkRanges(world: World, rt: RangeRuntime): Promise<strin
     }
     if (world.seed % 16 === 0) {
       const entry = at(after, locator), name = nameOf(entry);
-      checkRetry(world, rt, objects.get(name)!.disk, name, { shard, generation: 1, version: 2, ...entry, token: locator }, id);
+      const route = { shard, generation: 1, version: 2, ...entry, token: locator };
+      checkFrozen(world, rt, route);
+      checkRetry(world, rt, objects.get(name)!.disk, name, route, id);
     }
     await read(firstOwner, [stale, locator, firstOwner], { candidate: stale });
     await read(firstOwner, [firstOwner]);
