@@ -43,7 +43,7 @@ for (const seed of [225000, 225001, 225002, 225003, 225004]) {
     if (cleanCommit() !== commit) throw new Error("Benchmark checkout changed during measurement");
     if (!(run.bytesPerResult > 0)) throw new Error("No database growth");
     evidence.runs.push(compare ? { ...run, adapter } : run);
-    console.log(seed, adapter, run.bytesPerResult, run.write.elapsedMs, run.replay.elapsedMs);
+    console.log(seed, compare ? adapter : path, run.bytesPerResult, run.write.elapsedMs, run.replay.elapsedMs);
   }
 }
 const output = compare ? "evidence/outcomes-lookup.json" : "evidence/outcomes.json";
