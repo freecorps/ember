@@ -1,0 +1,688 @@
+{
+  "commit": "0ec520c8af507db027ba4eaa1c8d2aea090029f8",
+  "started": "2027-01-02T14:15:15.245Z",
+  "node": "v24.22.1",
+  "cpu": "Apple M3",
+  "platform": "darwin",
+  "arch": "arm64",
+  "release": "27.2.0",
+  "miniflare": "5.20261103.0-beta",
+  "workerd": "1.20261103.1",
+  "runs": [
+    {
+      "ranges": 0,
+      "operations": 100000,
+      "seed": 225000,
+      "retained": true,
+      "resident": true,
+      "completed": 100000,
+      "gets": 50000,
+      "patches": 50000,
+      "refused": 0,
+      "replays": 50000,
+      "ownerRPCs": 150000,
+      "directoryRPCs": 0,
+      "direct": 100000,
+      "verified": 1024,
+      "setupRPCs": 1,
+      "controlRPCs": 0,
+      "verificationRPCs": 1,
+      "elapsedMs": 7728,
+      "replayMs": 1813
+    },
+    {
+      "ranges": 1,
+      "operations": 100000,
+      "seed": 225000,
+      "retained": true,
+      "resident": true,
+      "dispatchQueries": true,
+      "fixedRpc": true,
+      "completed": 100000,
+      "gets": 50000,
+      "patches": 50000,
+      "refused": 2,
+      "replays": 50000,
+      "dispatchedGets": 50000,
+      "initialMetrics": {
+        "query": {
+          "calls": 50000,
+          "loads": 1,
+          "joins": 0,
+          "hits": 49998,
+          "refreshes": 1,
+          "refreshLoads": 1,
+          "lastRanges": 1,
+          "ownerCalls": 50001
+        },
+        "mutation": {
+          "calls": 50000,
+          "loads": 0,
+          "joins": 0,
+          "hits": 49999,
+          "refreshes": 1,
+          "refreshLoads": 1,
+          "lastRanges": 1,
+          "ownerCalls": 50001
+        }
+      },
+      "metrics": {
+        "query": {
+          "calls": 50000,
+          "loads": 1,
+          "joins": 0,
+          "hits": 49998,
+          "refreshes": 1,
+          "refreshLoads": 1,
+          "lastRanges": 1,
+          "ownerCalls": 50001
+        },
+        "mutation": {
+          "calls": 100000,
+          "loads": 0,
+          "joins": 0,
+          "hits": 99999,
+          "refreshes": 1,
+          "refreshLoads": 1,
+          "lastRanges": 1,
+          "ownerCalls": 100001
+        }
+      },
+      "ownerRPCs": 150002,
+      "directoryRPCs": 3,
+      "direct": 99997,
+      "verified": 1024,
+      "setupRPCs": 2,
+      "controlRPCs": 4,
+      "verificationRPCs": 2,
+      "elapsedMs": 15710,
+      "replayMs": 3564
+    },
+    {
+      "ranges": 4,
+      "operations": 100000,
+      "seed": 225000,
+      "retained": true,
+      "resident": true,
+      "dispatchQueries": true,
+      "fixedRpc": true,
+      "completed": 100000,
+      "gets": 50000,
+      "patches": 50000,
+      "refused": 2,
+      "replays": 50000,
+      "dispatchedGets": 50000,
+      "initialMetrics": {
+        "query": {
+          "calls": 50000,
+          "loads": 1,
+          "joins": 0,
+          "hits": 49998,
+          "refreshes": 1,
+          "refreshLoads": 1,
+          "lastRanges": 4,
+          "ownerCalls": 50001
+        },
+        "mutation": {
+          "calls": 50000,
+          "loads": 0,
+          "joins": 0,
+          "hits": 49999,
+          "refreshes": 1,
+          "refreshLoads": 1,
+          "lastRanges": 4,
+          "ownerCalls": 50001
+        }
+      },
+      "metrics": {
+        "query": {
+          "calls": 50000,
+          "loads": 1,
+          "joins": 0,
+          "hits": 49998,
+          "refreshes": 1,
+          "refreshLoads": 1,
+          "lastRanges": 4,
+          "ownerCalls": 50001
+        },
+        "mutation": {
+          "calls": 100000,
+          "loads": 0,
+          "joins": 0,
+          "hits": 99999,
+          "refreshes": 1,
+          "refreshLoads": 1,
+          "lastRanges": 4,
+          "ownerCalls": 100001
+        }
+      },
+      "ownerRPCs": 150002,
+      "directoryRPCs": 3,
+      "direct": 99997,
+      "verified": 1024,
+      "setupRPCs": 5,
+      "controlRPCs": 4,
+      "verificationRPCs": 5,
+      "elapsedMs": 15962,
+      "replayMs": 3613
+    },
+    {
+      "ranges": 64,
+      "operations": 100000,
+      "seed": 225000,
+      "retained": true,
+      "resident": true,
+      "dispatchQueries": true,
+      "fixedRpc": true,
+      "completed": 100000,
+      "gets": 50000,
+      "patches": 50000,
+      "refused": 2,
+      "replays": 50000,
+      "dispatchedGets": 50000,
+      "initialMetrics": {
+        "query": {
+          "calls": 50000,
+          "loads": 1,
+          "joins": 0,
+          "hits": 49998,
+          "refreshes": 1,
+          "refreshLoads": 1,
+          "lastRanges": 64,
+          "ownerCalls": 50001
+        },
+        "mutation": {
+          "calls": 50000,
+          "loads": 0,
+          "joins": 0,
+          "hits": 49999,
+          "refreshes": 1,
+          "refreshLoads": 1,
+          "lastRanges": 64,
+          "ownerCalls": 50001
+        }
+      },
+      "metrics": {
+        "query": {
+          "calls": 50000,
+          "loads": 1,
+          "joins": 0,
+          "hits": 49998,
+          "refreshes": 1,
+          "refreshLoads": 1,
+          "lastRanges": 64,
+          "ownerCalls": 50001
+        },
+        "mutation": {
+          "calls": 100000,
+          "loads": 0,
+          "joins": 0,
+          "hits": 99999,
+          "refreshes": 1,
+          "refreshLoads": 1,
+          "lastRanges": 64,
+          "ownerCalls": 100001
+        }
+      },
+      "ownerRPCs": 150002,
+      "directoryRPCs": 3,
+      "direct": 99997,
+      "verified": 1024,
+      "setupRPCs": 65,
+      "controlRPCs": 4,
+      "verificationRPCs": 65,
+      "elapsedMs": 16503,
+      "replayMs": 3644
+    },
+    {
+      "ranges": 64,
+      "operations": 100000,
+      "seed": 225001,
+      "retained": true,
+      "resident": true,
+      "dispatchQueries": true,
+      "fixedRpc": true,
+      "completed": 100000,
+      "gets": 50000,
+      "patches": 50000,
+      "refused": 2,
+      "replays": 50000,
+      "dispatchedGets": 50000,
+      "initialMetrics": {
+        "query": {
+          "calls": 50000,
+          "loads": 1,
+          "joins": 0,
+          "hits": 49998,
+          "refreshes": 1,
+          "refreshLoads": 1,
+          "lastRanges": 64,
+          "ownerCalls": 50001
+        },
+        "mutation": {
+          "calls": 50000,
+          "loads": 0,
+          "joins": 0,
+          "hits": 49999,
+          "refreshes": 1,
+          "refreshLoads": 1,
+          "lastRanges": 64,
+          "ownerCalls": 50001
+        }
+      },
+      "metrics": {
+        "query": {
+          "calls": 50000,
+          "loads": 1,
+          "joins": 0,
+          "hits": 49998,
+          "refreshes": 1,
+          "refreshLoads": 1,
+          "lastRanges": 64,
+          "ownerCalls": 50001
+        },
+        "mutation": {
+          "calls": 100000,
+          "loads": 0,
+          "joins": 0,
+          "hits": 99999,
+          "refreshes": 1,
+          "refreshLoads": 1,
+          "lastRanges": 64,
+          "ownerCalls": 100001
+        }
+      },
+      "ownerRPCs": 150002,
+      "directoryRPCs": 3,
+      "direct": 99997,
+      "verified": 1024,
+      "setupRPCs": 65,
+      "controlRPCs": 4,
+      "verificationRPCs": 65,
+      "elapsedMs": 16463,
+      "replayMs": 3628
+    },
+    {
+      "ranges": 4,
+      "operations": 100000,
+      "seed": 225001,
+      "retained": true,
+      "resident": true,
+      "dispatchQueries": true,
+      "fixedRpc": true,
+      "completed": 100000,
+      "gets": 50000,
+      "patches": 50000,
+      "refused": 2,
+      "replays": 50000,
+      "dispatchedGets": 50000,
+      "initialMetrics": {
+        "query": {
+          "calls": 50000,
+          "loads": 1,
+          "joins": 0,
+          "hits": 49998,
+          "refreshes": 1,
+          "refreshLoads": 1,
+          "lastRanges": 4,
+          "ownerCalls": 50001
+        },
+        "mutation": {
+          "calls": 50000,
+          "loads": 0,
+          "joins": 0,
+          "hits": 49999,
+          "refreshes": 1,
+          "refreshLoads": 1,
+          "lastRanges": 4,
+          "ownerCalls": 50001
+        }
+      },
+      "metrics": {
+        "query": {
+          "calls": 50000,
+          "loads": 1,
+          "joins": 0,
+          "hits": 49998,
+          "refreshes": 1,
+          "refreshLoads": 1,
+          "lastRanges": 4,
+          "ownerCalls": 50001
+        },
+        "mutation": {
+          "calls": 100000,
+          "loads": 0,
+          "joins": 0,
+          "hits": 99999,
+          "refreshes": 1,
+          "refreshLoads": 1,
+          "lastRanges": 4,
+          "ownerCalls": 100001
+        }
+      },
+      "ownerRPCs": 150002,
+      "directoryRPCs": 3,
+      "direct": 99997,
+      "verified": 1024,
+      "setupRPCs": 5,
+      "controlRPCs": 4,
+      "verificationRPCs": 5,
+      "elapsedMs": 16047,
+      "replayMs": 3585
+    },
+    {
+      "ranges": 1,
+      "operations": 100000,
+      "seed": 225001,
+      "retained": true,
+      "resident": true,
+      "dispatchQueries": true,
+      "fixedRpc": true,
+      "completed": 100000,
+      "gets": 50000,
+      "patches": 50000,
+      "refused": 2,
+      "replays": 50000,
+      "dispatchedGets": 50000,
+      "initialMetrics": {
+        "query": {
+          "calls": 50000,
+          "loads": 1,
+          "joins": 0,
+          "hits": 49998,
+          "refreshes": 1,
+          "refreshLoads": 1,
+          "lastRanges": 1,
+          "ownerCalls": 50001
+        },
+        "mutation": {
+          "calls": 50000,
+          "loads": 0,
+          "joins": 0,
+          "hits": 49999,
+          "refreshes": 1,
+          "refreshLoads": 1,
+          "lastRanges": 1,
+          "ownerCalls": 50001
+        }
+      },
+      "metrics": {
+        "query": {
+          "calls": 50000,
+          "loads": 1,
+          "joins": 0,
+          "hits": 49998,
+          "refreshes": 1,
+          "refreshLoads": 1,
+          "lastRanges": 1,
+          "ownerCalls": 50001
+        },
+        "mutation": {
+          "calls": 100000,
+          "loads": 0,
+          "joins": 0,
+          "hits": 99999,
+          "refreshes": 1,
+          "refreshLoads": 1,
+          "lastRanges": 1,
+          "ownerCalls": 100001
+        }
+      },
+      "ownerRPCs": 150002,
+      "directoryRPCs": 3,
+      "direct": 99997,
+      "verified": 1024,
+      "setupRPCs": 2,
+      "controlRPCs": 4,
+      "verificationRPCs": 2,
+      "elapsedMs": 15727,
+      "replayMs": 3545
+    },
+    {
+      "ranges": 0,
+      "operations": 100000,
+      "seed": 225001,
+      "retained": true,
+      "resident": true,
+      "completed": 100000,
+      "gets": 50000,
+      "patches": 50000,
+      "refused": 0,
+      "replays": 50000,
+      "ownerRPCs": 150000,
+      "directoryRPCs": 0,
+      "direct": 100000,
+      "verified": 1024,
+      "setupRPCs": 1,
+      "controlRPCs": 0,
+      "verificationRPCs": 1,
+      "elapsedMs": 7606,
+      "replayMs": 1763
+    },
+    {
+      "ranges": 0,
+      "operations": 100000,
+      "seed": 225002,
+      "retained": true,
+      "resident": true,
+      "completed": 100000,
+      "gets": 50000,
+      "patches": 50000,
+      "refused": 0,
+      "replays": 50000,
+      "ownerRPCs": 150000,
+      "directoryRPCs": 0,
+      "direct": 100000,
+      "verified": 1024,
+      "setupRPCs": 1,
+      "controlRPCs": 0,
+      "verificationRPCs": 1,
+      "elapsedMs": 7563,
+      "replayMs": 1745
+    },
+    {
+      "ranges": 1,
+      "operations": 100000,
+      "seed": 225002,
+      "retained": true,
+      "resident": true,
+      "dispatchQueries": true,
+      "fixedRpc": true,
+      "completed": 100000,
+      "gets": 50000,
+      "patches": 50000,
+      "refused": 2,
+      "replays": 50000,
+      "dispatchedGets": 50000,
+      "initialMetrics": {
+        "query": {
+          "calls": 50000,
+          "loads": 1,
+          "joins": 0,
+          "hits": 49998,
+          "refreshes": 1,
+          "refreshLoads": 1,
+          "lastRanges": 1,
+          "ownerCalls": 50001
+        },
+        "mutation": {
+          "calls": 50000,
+          "loads": 0,
+          "joins": 0,
+          "hits": 49999,
+          "refreshes": 1,
+          "refreshLoads": 1,
+          "lastRanges": 1,
+          "ownerCalls": 50001
+        }
+      },
+      "metrics": {
+        "query": {
+          "calls": 50000,
+          "loads": 1,
+          "joins": 0,
+          "hits": 49998,
+          "refreshes": 1,
+          "refreshLoads": 1,
+          "lastRanges": 1,
+          "ownerCalls": 50001
+        },
+        "mutation": {
+          "calls": 100000,
+          "loads": 0,
+          "joins": 0,
+          "hits": 99999,
+          "refreshes": 1,
+          "refreshLoads": 1,
+          "lastRanges": 1,
+          "ownerCalls": 100001
+        }
+      },
+      "ownerRPCs": 150002,
+      "directoryRPCs": 3,
+      "direct": 99997,
+      "verified": 1024,
+      "setupRPCs": 2,
+      "controlRPCs": 4,
+      "verificationRPCs": 2,
+      "elapsedMs": 15757,
+      "replayMs": 3539
+    },
+    {
+      "ranges": 4,
+      "operations": 100000,
+      "seed": 225002,
+      "retained": true,
+      "resident": true,
+      "dispatchQueries": true,
+      "fixedRpc": true,
+      "completed": 100000,
+      "gets": 50000,
+      "patches": 50000,
+      "refused": 2,
+      "replays": 50000,
+      "dispatchedGets": 50000,
+      "initialMetrics": {
+        "query": {
+          "calls": 50000,
+          "loads": 1,
+          "joins": 0,
+          "hits": 49998,
+          "refreshes": 1,
+          "refreshLoads": 1,
+          "lastRanges": 4,
+          "ownerCalls": 50001
+        },
+        "mutation": {
+          "calls": 50000,
+          "loads": 0,
+          "joins": 0,
+          "hits": 49999,
+          "refreshes": 1,
+          "refreshLoads": 1,
+          "lastRanges": 4,
+          "ownerCalls": 50001
+        }
+      },
+      "metrics": {
+        "query": {
+          "calls": 50000,
+          "loads": 1,
+          "joins": 0,
+          "hits": 49998,
+          "refreshes": 1,
+          "refreshLoads": 1,
+          "lastRanges": 4,
+          "ownerCalls": 50001
+        },
+        "mutation": {
+          "calls": 100000,
+          "loads": 0,
+          "joins": 0,
+          "hits": 99999,
+          "refreshes": 1,
+          "refreshLoads": 1,
+          "lastRanges": 4,
+          "ownerCalls": 100001
+        }
+      },
+      "ownerRPCs": 150002,
+      "directoryRPCs": 3,
+      "direct": 99997,
+      "verified": 1024,
+      "setupRPCs": 5,
+      "controlRPCs": 4,
+      "verificationRPCs": 5,
+      "elapsedMs": 15844,
+      "replayMs": 3560
+    },
+    {
+      "ranges": 64,
+      "operations": 100000,
+      "seed": 225002,
+      "retained": true,
+      "resident": true,
+      "dispatchQueries": true,
+      "fixedRpc": true,
+      "completed": 100000,
+      "gets": 50000,
+      "patches": 50000,
+      "refused": 2,
+      "replays": 50000,
+      "dispatchedGets": 50000,
+      "initialMetrics": {
+        "query": {
+          "calls": 50000,
+          "loads": 1,
+          "joins": 0,
+          "hits": 49998,
+          "refreshes": 1,
+          "refreshLoads": 1,
+          "lastRanges": 64,
+          "ownerCalls": 50001
+        },
+        "mutation": {
+          "calls": 50000,
+          "loads": 0,
+          "joins": 0,
+          "hits": 49999,
+          "refreshes": 1,
+          "refreshLoads": 1,
+          "lastRanges": 64,
+          "ownerCalls": 50001
+        }
+      },
+      "metrics": {
+        "query": {
+          "calls": 50000,
+          "loads": 1,
+          "joins": 0,
+          "hits": 49998,
+          "refreshes": 1,
+          "refreshLoads": 1,
+          "lastRanges": 64,
+          "ownerCalls": 50001
+        },
+        "mutation": {
+          "calls": 100000,
+          "loads": 0,
+          "joins": 0,
+          "hits": 99999,
+          "refreshes": 1,
+          "refreshLoads": 1,
+          "lastRanges": 64,
+          "ownerCalls": 100001
+        }
+      },
+      "ownerRPCs": 150002,
+      "directoryRPCs": 3,
+      "direct": 99997,
+      "verified": 1024,
+      "setupRPCs": 65,
+      "controlRPCs": 4,
+      "verificationRPCs": 65,
+      "elapsedMs": 16339,
+      "replayMs": 3632
+    }
+  ]
+}
