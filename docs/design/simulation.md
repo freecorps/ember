@@ -222,11 +222,16 @@ Every sixteenth seed also drives the internal creation loop on separate disks. R
 lost reply between claim, stage and activation after flushing the corresponding peer.
 Discard volatile writes on all three stores before retrying. The journal must still
 name the interrupted step. The catalog must have registered the shard, and a lost stage
-or activation reply must leave the owner staging or serving respectively. Replaying
-the committed step must write nothing. Check each outgoing request against the journal
-and the destination against the expected object. Return a delayed stage acknowledgement instead of an activation response. Only
-an explicit retry may continue. Compare the sequence of calls with the expected steps,
-then check the completed retry for the same map, no peer calls and no writes.
+or activation reply must leave the owner staging or serving respectively.
+
+On a repeated claim, check the catalog disk's dirty flag before flushing it (seed 0).
+For the owner, check its dirty flag before flushing only when repeating the step whose
+reply was lost (stage at seed 16, activation at seed 32). Either flag being set fails
+the check. The directory can still write the next journal step when it receives a valid
+reply. Check each outgoing request against the journal and the expected destination.
+Substitute a delayed stage acknowledgement for an activation response. Only an explicit
+retry may continue. Compare the calls with the expected sequence, then retry after
+publication and check for the same map, no peer calls and no directory writes.
 
 Before granting the claim, the host probes a third disk at the old logical name. Check that
 an empty database allows the first insertion and that even one table blocks it. A separate
