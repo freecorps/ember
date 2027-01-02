@@ -509,6 +509,38 @@ validation. Each final rotation was one dispatch per round. These samples do not
 establish tail latency, production throughput or the cost of a full mutation. They
 exclude application handlers, the socket ring, acknowledgements and network traffic.
 
+#### Combined result lookup
+
+One `UNION ALL` reads both live generations and keeps identical duplicates visible.
+The driver now returns arrays for schema and result rows. In five matched rounds
+this reduced median time for 20,000 writes by **5.1%** and for 20,000 replays by
+**9.6%** against the previous range adapter. Both times improved in every round.
+The cost gap to the SQL control remains open (+47% for writes, 2.46× for replay,
++19% for database growth). No ordinary shard uses the range lookup.
+
+| Local time in ms, median (maximum) | Ordinary SQL | Previous range | Combined lookup |
+|---|---:|---:|---:|
+| 20,000 effects with inserts | 463.10 (479.99) | 718.09 (747.37) | 681.15 (693.32) |
+| 20,000 replays | 158.51 (163.40) | 430.82 (437.43) | 389.39 (391.69) |
+| 20,000 schema inspections | — | 235.47 (239.42) | 232.82 (235.68) |
+| One effect expiring 10,000 results | 1.23 (1.35) | 1.44 (1.47) | 1.47 (1.51) |
+| One effect after four windows | — | 0.84 (0.87) | 0.89 (0.94) |
+
+[All 15 samples](../bench/megatenant/evidence/outcomes-lookup.json), 2027-01-02,
+same workload, machine and software as above. At `176e7e0b0` in a checkout with
+`5b84b0f25` available, run `cd bench/megatenant && bun run bench:outcomes --lookup`
+under the heavy lock. The runner builds the previous adapter from that base in the
+same fixture and rejects other changes to package code or the lockfile. Order was
+control, previous, combined for even seeds and the reverse for odd seeds.
+
+The two adapters produced identical database sizes, effect counts, row reads and
+row writes for each seed. All 300,000 replays returned the expected bytes without
+writes. Range replays took 60,000 statements instead of 80,000. The write phase
+saved 19,999 statements because one call found only one live table. Standalone
+schema inspection still accounts for 140,000 row reads in this small database.
+Both final single-call rotations had slightly higher median times. Five individual
+dispatches per case are insufficient to establish a change in rollover latency.
+
 ### Catalog reservations for split tenants (#225, local)
 
 A separate [reservation](design/ranges.md#when-the-catalog-can-admit-a-first-creation)

@@ -1,0 +1,710 @@
+{
+  "commit": "176e7e0b0f5ffb2522241b1ed5377b472b7c4aed",
+  "base": "5b84b0f25bef0cc6d67de3a6863862db36fc46e8",
+  "packagesTree": "09e333045ad6083a1a747f6d97b4082084415782",
+  "started": "2027-01-02T06:30:45.862Z",
+  "node": "v24.22.1",
+  "cpu": "Apple M3",
+  "platform": "darwin",
+  "arch": "arm64",
+  "release": "27.2.0",
+  "miniflare": "5.20261103.0-beta",
+  "workerd": "1.20261103.1",
+  "runs": [
+    {
+      "path": "ordinary",
+      "perWeek": 10000,
+      "seed": 225000,
+      "empty": 24576,
+      "full": 2494464,
+      "rotated": 1261568,
+      "afterIdle": null,
+      "bytesPerResult": 123.4944,
+      "write": {
+        "calls": 20000,
+        "statements": 120002,
+        "read": 80007,
+        "written": 40002,
+        "guardWrites": 40000,
+        "elapsedMs": 479.9890419999999
+      },
+      "replay": {
+        "calls": 20000,
+        "statements": 30000,
+        "read": 20000,
+        "written": 0,
+        "guardWrites": 0,
+        "elapsedMs": 162.3900000000001
+      },
+      "inspect": null,
+      "rotate": {
+        "calls": 1,
+        "statements": 8,
+        "read": 11,
+        "written": 4,
+        "guardWrites": 2,
+        "elapsedMs": 1.3537920000001122
+      },
+      "idle": null,
+      "adapter": "control"
+    },
+    {
+      "path": "range",
+      "perWeek": 10000,
+      "seed": 225000,
+      "empty": 32768,
+      "full": 2965504,
+      "rotated": 1503232,
+      "afterIdle": 32768,
+      "bytesPerResult": 146.6368,
+      "write": {
+        "calls": 20000,
+        "statements": 160001,
+        "read": 240009,
+        "written": 40002,
+        "guardWrites": 40000,
+        "elapsedMs": 718.0917920000002
+      },
+      "replay": {
+        "calls": 20000,
+        "statements": 80000,
+        "read": 180000,
+        "written": 0,
+        "guardWrites": 0,
+        "elapsedMs": 437.42720899999995
+      },
+      "inspect": {
+        "calls": 20000,
+        "statements": 20000,
+        "read": 140000,
+        "written": 0,
+        "guardWrites": 0,
+        "elapsedMs": 235.47345799999994
+      },
+      "rotate": {
+        "calls": 1,
+        "statements": 9,
+        "read": 21,
+        "written": 4,
+        "guardWrites": 2,
+        "elapsedMs": 1.4440410000001975
+      },
+      "idle": {
+        "calls": 1,
+        "statements": 10,
+        "read": 29,
+        "written": 6,
+        "guardWrites": 2,
+        "elapsedMs": 0.8717079999996713
+      },
+      "adapter": "base"
+    },
+    {
+      "path": "range",
+      "perWeek": 10000,
+      "seed": 225000,
+      "empty": 32768,
+      "full": 2965504,
+      "rotated": 1503232,
+      "afterIdle": 32768,
+      "bytesPerResult": 146.6368,
+      "write": {
+        "calls": 20000,
+        "statements": 140002,
+        "read": 240009,
+        "written": 40002,
+        "guardWrites": 40000,
+        "elapsedMs": 693.3194589999998
+      },
+      "replay": {
+        "calls": 20000,
+        "statements": 60000,
+        "read": 180000,
+        "written": 0,
+        "guardWrites": 0,
+        "elapsedMs": 391.69212500000003
+      },
+      "inspect": {
+        "calls": 20000,
+        "statements": 20000,
+        "read": 140000,
+        "written": 0,
+        "guardWrites": 0,
+        "elapsedMs": 232.8157500000002
+      },
+      "rotate": {
+        "calls": 1,
+        "statements": 9,
+        "read": 21,
+        "written": 4,
+        "guardWrites": 2,
+        "elapsedMs": 1.4277499999998327
+      },
+      "idle": {
+        "calls": 1,
+        "statements": 10,
+        "read": 29,
+        "written": 6,
+        "guardWrites": 2,
+        "elapsedMs": 0.8126250000004802
+      },
+      "adapter": "candidate"
+    },
+    {
+      "path": "range",
+      "perWeek": 10000,
+      "seed": 225001,
+      "empty": 32768,
+      "full": 2973696,
+      "rotated": 1531904,
+      "afterIdle": 32768,
+      "bytesPerResult": 147.0464,
+      "write": {
+        "calls": 20000,
+        "statements": 140002,
+        "read": 240009,
+        "written": 40002,
+        "guardWrites": 40000,
+        "elapsedMs": 671.2400420000004
+      },
+      "replay": {
+        "calls": 20000,
+        "statements": 60000,
+        "read": 180000,
+        "written": 0,
+        "guardWrites": 0,
+        "elapsedMs": 383.6213749999997
+      },
+      "inspect": {
+        "calls": 20000,
+        "statements": 20000,
+        "read": 140000,
+        "written": 0,
+        "guardWrites": 0,
+        "elapsedMs": 228.63758299999972
+      },
+      "rotate": {
+        "calls": 1,
+        "statements": 9,
+        "read": 21,
+        "written": 4,
+        "guardWrites": 2,
+        "elapsedMs": 1.3841659999998228
+      },
+      "idle": {
+        "calls": 1,
+        "statements": 10,
+        "read": 29,
+        "written": 6,
+        "guardWrites": 2,
+        "elapsedMs": 0.8962499999997817
+      },
+      "adapter": "candidate"
+    },
+    {
+      "path": "range",
+      "perWeek": 10000,
+      "seed": 225001,
+      "empty": 32768,
+      "full": 2973696,
+      "rotated": 1531904,
+      "afterIdle": 32768,
+      "bytesPerResult": 147.0464,
+      "write": {
+        "calls": 20000,
+        "statements": 160001,
+        "read": 240009,
+        "written": 40002,
+        "guardWrites": 40000,
+        "elapsedMs": 708.5527910000001
+      },
+      "replay": {
+        "calls": 20000,
+        "statements": 80000,
+        "read": 180000,
+        "written": 0,
+        "guardWrites": 0,
+        "elapsedMs": 420.63179200000013
+      },
+      "inspect": {
+        "calls": 20000,
+        "statements": 20000,
+        "read": 140000,
+        "written": 0,
+        "guardWrites": 0,
+        "elapsedMs": 231.89437499999985
+      },
+      "rotate": {
+        "calls": 1,
+        "statements": 9,
+        "read": 21,
+        "written": 4,
+        "guardWrites": 2,
+        "elapsedMs": 1.3319999999994252
+      },
+      "idle": {
+        "calls": 1,
+        "statements": 10,
+        "read": 29,
+        "written": 6,
+        "guardWrites": 2,
+        "elapsedMs": 0.7494580000002316
+      },
+      "adapter": "base"
+    },
+    {
+      "path": "ordinary",
+      "perWeek": 10000,
+      "seed": 225001,
+      "empty": 24576,
+      "full": 2494464,
+      "rotated": 1261568,
+      "afterIdle": null,
+      "bytesPerResult": 123.4944,
+      "write": {
+        "calls": 20000,
+        "statements": 120002,
+        "read": 80007,
+        "written": 40002,
+        "guardWrites": 40000,
+        "elapsedMs": 460.6098750000001
+      },
+      "replay": {
+        "calls": 20000,
+        "statements": 30000,
+        "read": 20000,
+        "written": 0,
+        "guardWrites": 0,
+        "elapsedMs": 146.14945799999987
+      },
+      "inspect": null,
+      "rotate": {
+        "calls": 1,
+        "statements": 8,
+        "read": 11,
+        "written": 4,
+        "guardWrites": 2,
+        "elapsedMs": 1.110791000000063
+      },
+      "idle": null,
+      "adapter": "control"
+    },
+    {
+      "path": "ordinary",
+      "perWeek": 10000,
+      "seed": 225002,
+      "empty": 24576,
+      "full": 2494464,
+      "rotated": 1261568,
+      "afterIdle": null,
+      "bytesPerResult": 123.4944,
+      "write": {
+        "calls": 20000,
+        "statements": 120002,
+        "read": 80007,
+        "written": 40002,
+        "guardWrites": 40000,
+        "elapsedMs": 463.554083
+      },
+      "replay": {
+        "calls": 20000,
+        "statements": 30000,
+        "read": 20000,
+        "written": 0,
+        "guardWrites": 0,
+        "elapsedMs": 163.3988330000011
+      },
+      "inspect": null,
+      "rotate": {
+        "calls": 1,
+        "statements": 8,
+        "read": 11,
+        "written": 4,
+        "guardWrites": 2,
+        "elapsedMs": 1.2746250000000146
+      },
+      "idle": null,
+      "adapter": "control"
+    },
+    {
+      "path": "range",
+      "perWeek": 10000,
+      "seed": 225002,
+      "empty": 32768,
+      "full": 2985984,
+      "rotated": 1536000,
+      "afterIdle": 32768,
+      "bytesPerResult": 147.6608,
+      "write": {
+        "calls": 20000,
+        "statements": 160001,
+        "read": 240009,
+        "written": 40002,
+        "guardWrites": 40000,
+        "elapsedMs": 719.9251250000016
+      },
+      "replay": {
+        "calls": 20000,
+        "statements": 80000,
+        "read": 180000,
+        "written": 0,
+        "guardWrites": 0,
+        "elapsedMs": 430.8189160000002
+      },
+      "inspect": {
+        "calls": 20000,
+        "statements": 20000,
+        "read": 140000,
+        "written": 0,
+        "guardWrites": 0,
+        "elapsedMs": 239.41525000000001
+      },
+      "rotate": {
+        "calls": 1,
+        "statements": 9,
+        "read": 21,
+        "written": 4,
+        "guardWrites": 2,
+        "elapsedMs": 1.4648340000003373
+      },
+      "idle": {
+        "calls": 1,
+        "statements": 10,
+        "read": 29,
+        "written": 6,
+        "guardWrites": 2,
+        "elapsedMs": 0.8511249999992287
+      },
+      "adapter": "base"
+    },
+    {
+      "path": "range",
+      "perWeek": 10000,
+      "seed": 225002,
+      "empty": 32768,
+      "full": 2985984,
+      "rotated": 1536000,
+      "afterIdle": 32768,
+      "bytesPerResult": 147.6608,
+      "write": {
+        "calls": 20000,
+        "statements": 140002,
+        "read": 240009,
+        "written": 40002,
+        "guardWrites": 40000,
+        "elapsedMs": 683.0796249999985
+      },
+      "replay": {
+        "calls": 20000,
+        "statements": 60000,
+        "read": 180000,
+        "written": 0,
+        "guardWrites": 0,
+        "elapsedMs": 389.3854169999995
+      },
+      "inspect": {
+        "calls": 20000,
+        "statements": 20000,
+        "read": 140000,
+        "written": 0,
+        "guardWrites": 0,
+        "elapsedMs": 235.68083299999853
+      },
+      "rotate": {
+        "calls": 1,
+        "statements": 9,
+        "read": 21,
+        "written": 4,
+        "guardWrites": 2,
+        "elapsedMs": 1.471292000000176
+      },
+      "idle": {
+        "calls": 1,
+        "statements": 10,
+        "read": 29,
+        "written": 6,
+        "guardWrites": 2,
+        "elapsedMs": 0.8892909999995027
+      },
+      "adapter": "candidate"
+    },
+    {
+      "path": "range",
+      "perWeek": 10000,
+      "seed": 225003,
+      "empty": 32768,
+      "full": 2969600,
+      "rotated": 1519616,
+      "afterIdle": 32768,
+      "bytesPerResult": 146.8416,
+      "write": {
+        "calls": 20000,
+        "statements": 140002,
+        "read": 240009,
+        "written": 40002,
+        "guardWrites": 40000,
+        "elapsedMs": 680.8581250000007
+      },
+      "replay": {
+        "calls": 20000,
+        "statements": 60000,
+        "read": 180000,
+        "written": 0,
+        "guardWrites": 0,
+        "elapsedMs": 390.0622079999994
+      },
+      "inspect": {
+        "calls": 20000,
+        "statements": 20000,
+        "read": 140000,
+        "written": 0,
+        "guardWrites": 0,
+        "elapsedMs": 233.74587500000052
+      },
+      "rotate": {
+        "calls": 1,
+        "statements": 9,
+        "read": 21,
+        "written": 4,
+        "guardWrites": 2,
+        "elapsedMs": 1.4801250000000437
+      },
+      "idle": {
+        "calls": 1,
+        "statements": 10,
+        "read": 29,
+        "written": 6,
+        "guardWrites": 2,
+        "elapsedMs": 0.9370829999988928
+      },
+      "adapter": "candidate"
+    },
+    {
+      "path": "range",
+      "perWeek": 10000,
+      "seed": 225003,
+      "empty": 32768,
+      "full": 2969600,
+      "rotated": 1519616,
+      "afterIdle": 32768,
+      "bytesPerResult": 146.8416,
+      "write": {
+        "calls": 20000,
+        "statements": 160001,
+        "read": 240009,
+        "written": 40002,
+        "guardWrites": 40000,
+        "elapsedMs": 747.3690420000003
+      },
+      "replay": {
+        "calls": 20000,
+        "statements": 80000,
+        "read": 180000,
+        "written": 0,
+        "guardWrites": 0,
+        "elapsedMs": 431.8743340000001
+      },
+      "inspect": {
+        "calls": 20000,
+        "statements": 20000,
+        "read": 140000,
+        "written": 0,
+        "guardWrites": 0,
+        "elapsedMs": 236.2783330000002
+      },
+      "rotate": {
+        "calls": 1,
+        "statements": 9,
+        "read": 21,
+        "written": 4,
+        "guardWrites": 2,
+        "elapsedMs": 1.4431250000016007
+      },
+      "idle": {
+        "calls": 1,
+        "statements": 10,
+        "read": 29,
+        "written": 6,
+        "guardWrites": 2,
+        "elapsedMs": 0.8189160000001721
+      },
+      "adapter": "base"
+    },
+    {
+      "path": "ordinary",
+      "perWeek": 10000,
+      "seed": 225003,
+      "empty": 24576,
+      "full": 2494464,
+      "rotated": 1261568,
+      "afterIdle": null,
+      "bytesPerResult": 123.4944,
+      "write": {
+        "calls": 20000,
+        "statements": 120002,
+        "read": 80007,
+        "written": 40002,
+        "guardWrites": 40000,
+        "elapsedMs": 460.96712500000103
+      },
+      "replay": {
+        "calls": 20000,
+        "statements": 30000,
+        "read": 20000,
+        "written": 0,
+        "guardWrites": 0,
+        "elapsedMs": 158.51475000000028
+      },
+      "inspect": null,
+      "rotate": {
+        "calls": 1,
+        "statements": 8,
+        "read": 11,
+        "written": 4,
+        "guardWrites": 2,
+        "elapsedMs": 1.2309170000007725
+      },
+      "idle": null,
+      "adapter": "control"
+    },
+    {
+      "path": "ordinary",
+      "perWeek": 10000,
+      "seed": 225004,
+      "empty": 24576,
+      "full": 2494464,
+      "rotated": 1261568,
+      "afterIdle": null,
+      "bytesPerResult": 123.4944,
+      "write": {
+        "calls": 20000,
+        "statements": 120002,
+        "read": 80007,
+        "written": 40002,
+        "guardWrites": 40000,
+        "elapsedMs": 463.1040830000002
+      },
+      "replay": {
+        "calls": 20000,
+        "statements": 30000,
+        "read": 20000,
+        "written": 0,
+        "guardWrites": 0,
+        "elapsedMs": 154.21679199999926
+      },
+      "inspect": null,
+      "rotate": {
+        "calls": 1,
+        "statements": 8,
+        "read": 11,
+        "written": 4,
+        "guardWrites": 2,
+        "elapsedMs": 1.201374999998734
+      },
+      "idle": null,
+      "adapter": "control"
+    },
+    {
+      "path": "range",
+      "perWeek": 10000,
+      "seed": 225004,
+      "empty": 32768,
+      "full": 2961408,
+      "rotated": 1495040,
+      "afterIdle": 32768,
+      "bytesPerResult": 146.432,
+      "write": {
+        "calls": 20000,
+        "statements": 160001,
+        "read": 240009,
+        "written": 40002,
+        "guardWrites": 40000,
+        "elapsedMs": 715.6072919999988
+      },
+      "replay": {
+        "calls": 20000,
+        "statements": 80000,
+        "read": 180000,
+        "written": 0,
+        "guardWrites": 0,
+        "elapsedMs": 428.174583
+      },
+      "inspect": {
+        "calls": 20000,
+        "statements": 20000,
+        "read": 140000,
+        "written": 0,
+        "guardWrites": 0,
+        "elapsedMs": 234.92733299999963
+      },
+      "rotate": {
+        "calls": 1,
+        "statements": 9,
+        "read": 21,
+        "written": 4,
+        "guardWrites": 2,
+        "elapsedMs": 1.4713749999973516
+      },
+      "idle": {
+        "calls": 1,
+        "statements": 10,
+        "read": 29,
+        "written": 6,
+        "guardWrites": 2,
+        "elapsedMs": 0.8410839999996824
+      },
+      "adapter": "base"
+    },
+    {
+      "path": "range",
+      "perWeek": 10000,
+      "seed": 225004,
+      "empty": 32768,
+      "full": 2961408,
+      "rotated": 1495040,
+      "afterIdle": 32768,
+      "bytesPerResult": 146.432,
+      "write": {
+        "calls": 20000,
+        "statements": 140002,
+        "read": 240009,
+        "written": 40002,
+        "guardWrites": 40000,
+        "elapsedMs": 681.1542500000032
+      },
+      "replay": {
+        "calls": 20000,
+        "statements": 60000,
+        "read": 180000,
+        "written": 0,
+        "guardWrites": 0,
+        "elapsedMs": 387.16033400000015
+      },
+      "inspect": {
+        "calls": 20000,
+        "statements": 20000,
+        "read": 140000,
+        "written": 0,
+        "guardWrites": 0,
+        "elapsedMs": 231.07254199999807
+      },
+      "rotate": {
+        "calls": 1,
+        "statements": 9,
+        "read": 21,
+        "written": 4,
+        "guardWrites": 2,
+        "elapsedMs": 1.5121670000007725
+      },
+      "idle": {
+        "calls": 1,
+        "statements": 10,
+        "read": 29,
+        "written": 6,
+        "guardWrites": 2,
+        "elapsedMs": 0.8809589999982563
+      },
+      "adapter": "candidate"
+    }
+  ]
+}
