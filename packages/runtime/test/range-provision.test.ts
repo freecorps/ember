@@ -11,7 +11,7 @@ import { guardAtBoot } from "../src/turn-guard.ts";
 import { rangeRootMutation, type PublishedMutation } from "../src/range-mutation.ts";
 import { DirBucket, DirRoot, refuse } from "../src/directory.ts";
 import { enableCatalog, prepareCatalog } from "../src/range-enrollment.ts";
-import { beginCreation, probeLegacyShard, readPublishedRange } from "../src/range-journal.ts";
+import { acknowledgeCreation, beginCreation, probeLegacyShard, readPublishedRange } from "../src/range-journal.ts";
 import { rangeMutationPlan } from "../src/range-placement.ts";
 import { initialOwnerTurn } from "../src/range-owner.ts";
 import { provisionRange, type CreationTransport } from "../src/range-provision.ts";
@@ -602,3 +602,136 @@ async function rpcCalls(pin: CreationJournal) {
   expect(await attach(false)).toEqual(value(next));
   expect(await worker.query({ ...read, args: JSON.stringify({ id: next }) }, current)).toEqual(answer(1));
 }
+
+// Only the catalog acknowledgement is synthetic. Install each real directory
+// and serving copy independently from the Worker that will address both.
+const readFn = "notes:peek", bumpFn = "notes:bump";
+const spec = { org: fromAuth("org") };
+const multiApp = { schema, functions: {
+  [readFn]: queryGeneric({ shard: spec, args: { id: v.id("notes") },
+    handler: ({ db, auth }, { id }) => db.get(id)?.n ?? auth.getUserIdentity()!.subject }),
+  [bumpFn]: mutationGeneric({ shard: spec, args: { id: v.id("notes"), by: v.int64() },
+    handler: ({ db, auth }, { id, by }) => {
+      const row = db.get(id);
+      const n = row ? (row.n as bigint) + by : by;
+      if (row) db.patch(id, { n });
+      else db.insert("notes", { org: auth.getUserIdentity()!.claims!.org, n }, { id });
+      return n;
+    } }),
+} };
+const multiRpc = (pins: CreationJournal | readonly CreationJournal[]) => rangeRpc(multiApp, pins, "cache-1",
+  { queries: [readFn], mutations: [bumpFn] }, {
+    verifier: { async verify(token) {
+      const [org, subject = "same"] = token.split("/");
+      return { subject, claims: { org } };
+    } },
+    async admit() { return true; },
+  });
+
+async function publish(shard: string) {
+  const directory = rangeDirectoryName(shard), home = rangeOwnerName({ shard, generation: 1, owner: 1 });
+  let journal = await turn(directory, s => {
+    const db = new DoSqlDriver(s.storage);
+    const claim = beginCreation(db, s.id.name, shard, schema.manifest.version);
+    return acknowledgeCreation(db, s.id.name, { ...claim, ok: true, kind: "claimed" });
+  });
+  for (const phase of ["stage", "activate"]) {
+    expect(journal.phase).toBe(phase);
+    const ack = await turn(home, s => initialOwnerTurn(new DoSqlDriver(s.storage), s.id.name, multiApp, journal));
+    journal = await turn(directory, s => acknowledgeCreation(new DoSqlDriver(s.storage), s.id.name, ack));
+  }
+  for (const name of [directory, home]) await runInDurableObject(box(name), (instance, state) => {
+    const boot = guardAtBoot(state.storage.sql, state.id.toString());
+    if (boot.stop) throw boot.stop;
+    const db = new DoSqlDriver(state.storage);
+    db.guard.known(boot.exists);
+    instance.peer = multiRpc(journal).object(db, state.id.name);
+  });
+  return journal;
+}
+
+const at = 1_800_000_000_000;
+const sharedId = makeIdMicros(schema.manifest.tables.notes!.idPrefix, at * 1000, seededRandom(42));
+const peek = (shard: string) => ({ shard, generation: 1, time: at, fn: readFn, args: JSON.stringify({ id: sharedId }) });
+
+it("shares a Worker across tenants without sharing their publication, calls or results", async () => {
+  const a = await publish("org:east"), b = await publish("org:west");
+  if (a.phase !== "published" || b.phase !== "published") throw new Error("Expected two publications");
+  const input = [{ ...a }, { ...b }];
+  const deployment = multiRpc(input);
+  input[0]!.copy = crypto.randomUUID();
+  input.pop();
+  expect(() => multiRpc([])).toThrow("Empty range installation");
+  expect(() => multiRpc([a, a])).toThrow("Duplicate range publication");
+  expect(() => multiRpc([a, { ...a, copy: b.copy }])).toThrow("Duplicate range publication");
+  expect(() => multiRpc([a, { ...b, shard: "global:main" }])).toThrow("Invalid logical shard");
+  expect(() => multiRpc([a, { ...b, phase: "activate" }])).toThrow("Expected a published range");
+  expect(() => multiRpc([a, { ...b, schema: "b".repeat(64) }])).toThrow("Expected a published range");
+  await turn(rangeDirectoryName(a.shard), s => {
+    expect(() => deployment.object(new DoSqlDriver(s.storage), s.id.name)).toThrow("one range publication");
+  });
+  const loads: string[] = [], sends: string[] = [];
+  const connect = (name: string): RangePeer => ({
+    publishedMap(version) {
+      loads.push(name);
+      return box(name).publishedMap(version);
+    },
+    publishedCall(call) {
+      sends.push(name);
+      return box(name).publishedCall(call);
+    },
+  });
+  const client = deployment.worker(connect);
+  await expect(client.query(peek("org:gone"), "gone")).rejects.toThrow("Wrong published range scope");
+  await expect(client.query(peek(a.shard), "west")).rejects.toThrow("runs in the shard");
+  expect([loads, sends]).toEqual([[], []]);
+  // The two cold east reads share only the directory lookup. On a miss
+  // this handler echoes its own verified subject.
+  const missing = (who: string) => ({ ok: true, value: JSON.stringify(who) });
+  expect(await Promise.all([client.query(peek(a.shard), "east/alex"), client.query(peek(b.shard), "west"),
+    client.query(peek(a.shard), "east/sam")])).toEqual([missing("alex"), missing("same"), missing("sam")]);
+  expect(loads.sort()).toEqual([rangeDirectoryName(a.shard), rangeDirectoryName(b.shard)]);
+  const bump = (shard: string, by: string) => ({ ...peek(shard), fn: bumpFn, clientId: "shared", mid: "1", seed: 42,
+    args: JSON.stringify({ id: sharedId, by: { $int64: by } }) });
+  const result = (n: string) => ({ ok: true, value: JSON.stringify({ $int64: n }) });
+  for (const [org, by] of [["east", "1"], ["west", "2"]] as const) {
+    const shard = "org:" + org;
+    const op = bump(shard, by);
+    expect(await client.mutation(op, org)).toEqual(result(by));
+    expect(await client.mutation(op, org)).toEqual(result(by));
+    expect(await client.query(peek(shard), org)).toEqual(result(by));
+  }
+  expect([loads.length, sends.length]).toEqual([2, 9]);
+  // A new installation must recheck even a publication with the same logical name.
+  const replaced = multiRpc([{ ...a, copy: crypto.randomUUID() }, b]).worker(connect);
+  await expect(replaced.query(peek(a.shard), "east")).rejects.toThrow("Wrong range directory deployment");
+  expect(await client.query(peek(a.shard), "east")).toEqual(result("1"));
+  expect([loads.length, sends.length]).toEqual([3, 10]);
+});
+
+it("evicts only the least recently used directory map after 256 tenants", async () => {
+  const pins = Array.from({ length: 257 }, (_, i) => ({ shard: "org:" + i, schema: schema.manifest.version,
+    plan: "single-v1", phase: "published", id: crypto.randomUUID(), copy: crypto.randomUUID() } as const));
+  const loads: string[] = [];
+  const client = multiRpc(pins).worker(name => ({
+    async publishedMap({ publication }) {
+      const { shard } = JSON.parse(publication);
+      expect(name).toBe(rangeDirectoryName(shard));
+      loads.push(shard);
+      return { shard, generation: 1, version: 1, entries: [{ lo: 0, hi: 65536, owner: 1, epoch: 1 }] };
+    },
+    async publishedCall({ route }) {
+      expect(name).toBe(rangeOwnerName(route));
+      return { ok: true, value: route.shard };
+    },
+  }));
+  const ask = async (i: number) => {
+    const { shard } = pins[i]!;
+    expect(await client.query(peek(shard), String(i))).toEqual({ ok: true, value: shard });
+  };
+  for (let i = 0; i < 256; i++) await ask(i);
+  expect(loads).toEqual(pins.slice(0, 256).map(p => p.shard));
+  loads.length = 0;
+  for (const i of [0, 256, 0, 1, 1]) await ask(i);
+  expect(loads).toEqual(["org:256", "org:1"]);
+});

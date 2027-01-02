@@ -225,8 +225,9 @@ remain outside this transport.
 ### Private first-owner RPC
 
 The [internal adapter](../../packages/runtime/src/range-rpc.ts) pairs a
-Worker with a directory and a single full-space owner. Install the same
-trusted publication and code version independently on each peer. A new
+Worker with a directory and a single full-space owner per logical tenant.
+Install each trusted publication and code version independently on the
+Worker and the two corresponding objects. A new
 installation creates a new router. A cold lookup sends only the expected
 version and publication to the directory. A mismatch fails before the
 map is read. Queries and mutations share that map.
@@ -265,6 +266,33 @@ with a fresh expiry on each lookup, integrate app admission and live
 revocation, distribute publications and handle deployment retries.
 Public routing remains open. This trace gives no fleet cache hit rate or
 cost for a verifier that needs another object.
+
+#### One Worker for several tenants
+
+Install a fixed list of trusted first-owner publications in the private
+Worker. Reject an empty list, duplicate logical names, invalid names and
+unpublished or incompatible journals. Each object installs exactly one
+publication. Both sides reject a request outside the installed scope.
+The directory and the owner still check their own durable records.
+
+One Worker instance shares its compiled placement plan and a single
+[map cache](#one-map-and-one-admission-rule) across all registered calls.
+Choose the publication by logical name for each directory load and each
+owner delivery. Concurrent calls to one cold tenant may share its fill.
+Credentials, admission decisions and answers remain local to each call.
+On a deployment or publication change replace the instance. Eviction
+removes only a cached map. A cold lookup must prove the same publication
+again and cannot start creation.
+
+The [workerd test](../../packages/runtime/test/range-provision.test.ts)
+uses two directories and two owners with synthetic catalog acknowledgements.
+The same document id, caller, client and mutation id produce independent
+effects. Two concurrent callers sharing a cold lookup receive their own subjects.
+The first nine admitted calls use two directory reads and nine owner calls.
+A separate test with 257 simulated tenants verifies eviction at the 256-map
+limit. The installed publication list itself takes space proportional to
+the configured tenants and is outside the map budget. Distribution of trusted
+publications at scale and the fleet cache hit rate remain open.
 
 ### When the catalog can admit a first creation
 

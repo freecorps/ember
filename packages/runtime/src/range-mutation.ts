@@ -7,7 +7,7 @@ import { identityKey } from "./config.ts";
 import { rangeIdentityId } from "./identity.ts";
 import { rangeDispatch, type RangeInvocation } from "./range-dispatch.ts";
 import type { rangeMutationPlan } from "./range-placement.ts";
-import { bindPublication, checkPublishedOwner } from "./range-owner.ts";
+import { publicationsFor, checkPublishedOwner, type RangePublications } from "./range-owner.ts";
 import type { RangeAnswer, RangeRouter } from "./ranges.ts";
 import type { DoSqlDriver } from "./sql-driver.ts";
 
@@ -30,22 +30,22 @@ function principal(identity: Identity | null) {
 }
 
 export function rangeRootMutation({ config, mutation: lookup, placement }: ReturnType<typeof rangeMutationPlan>,
-  fn: string, publication: CreationJournal) {
-  const binding = bindPublication(publication, config.schema.manifest.version);
+  fn: string, publication: CreationJournal | RangePublications) {
+  const publications = publicationsFor(publication, config.schema.manifest.version);
   const mutation = lookup(fn);
   if (!mutation) throw new Error("Expected a public root mutation");
   const app = { schema: config.schema, functions: config.functions,
     ...(config.triggers && { triggers: config.triggers }),
     ...(config.maxIdAgeMs !== undefined && { maxIdAgeMs: config.maxIdAgeMs }),
     ...(config.limits && { limits: config.limits }) };
-  const calls = rangeDispatch("fresh", app.schema, fn, mutation.args, binding.pin.plan);
+  const calls = rangeDispatch("fresh", app.schema, fn, mutation.args, "single-v1");
 
   return {
     access: { args: mutation.args, shard: mutation.shard, sensitive: mutation.sensitive === true },
     async dispatch(router: RangeRouter, input: Input, verified: Identity | null, send: Send) {
       const identity = structuredClone(verified);
       const request = { ...input, identity: principal(identity) };
-      binding.scope(request);
+      const binding = publications.get(request.shard, request.generation);
       const actor = rangeIdentityId(identity);
       return calls.dispatch(router, request, (name, route, op) => {
         binding.route(route);
@@ -56,7 +56,7 @@ export function rangeRootMutation({ config, mutation: lookup, placement }: Retur
     receive(db: DoSqlDriver, name: string | undefined, target: RangeRoute, request: PublishedMutation,
       verified: Identity | null) {
       const route = { ...target }, op = { ...request.op }, identity = structuredClone(verified);
-      binding.scope(op);
+      const binding = publications.get(op.shard, op.generation);
       binding.route(route);
       // A refreshed token may retry the same mid. Its current claims must
       // agree across this delivery, even when the stable dedup key matches.

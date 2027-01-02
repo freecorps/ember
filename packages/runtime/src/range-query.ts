@@ -3,7 +3,7 @@
 import { checkAnswer, checkInitialPoint, flattenFunctions, queryRootStorage, rangeQueryPoint,
   type CreateEngineOptions, type CreationJournal, type Identity, type RangeRoute } from "@freecorps/ember-server";
 import { rangeIdentityId } from "./identity.ts";
-import { bindPublication, checkPublishedOwner } from "./range-owner.ts";
+import { publicationsFor, checkPublishedOwner, type RangePublications } from "./range-owner.ts";
 import { runOnRange, type RangeAnswer, type RangeRouter } from "./ranges.ts";
 import type { DoSqlDriver } from "./sql-driver.ts";
 import { parse, stringify } from "./wire.ts";
@@ -13,34 +13,33 @@ export type RangeQueryRequest = Input & Readonly<{ identity: string; publication
 type Send = (name: string, route: RangeRoute, request: RangeQueryRequest) => Promise<RangeAnswer<string>>;
 
 export function rangeRootQuery(config: Pick<CreateEngineOptions, "schema" | "functions" | "limits">, fn: string,
-  publication?: CreationJournal) {
-  const binding = publication === undefined ? undefined : bindPublication(publication, config.schema.manifest.version);
-  const { pin, stamp } = binding ?? {};
+  publication?: CreationJournal | RangePublications) {
+  const publications = publication === undefined ? undefined : publicationsFor(publication, config.schema.manifest.version);
   const registry = flattenFunctions(config.functions);
   const query = registry.get(fn);
   if (query?.type !== "query" || query.visibility !== "public" || fn.startsWith("@"))
     throw new Error("Expected a public root query");
   const app = { schema: config.schema, functions: Object.fromEntries(registry),
     ...(config.limits && { limits: config.limits }) };
-  const locate = rangeQueryPoint(app.schema, fn, query.args, pin?.plan);
+  const locate = rangeQueryPoint(app.schema, fn, query.args, publications ? "single-v1" : "native-roots");
   function decode(request: Input) {
-    binding?.scope(request);
+    const binding = publications?.get(request.shard, request.generation);
     if (request.fn !== fn || typeof request.args !== "string" || !Number.isSafeInteger(request.time) ||
         !Number.isSafeInteger(request.generation) || request.generation < 1)
       throw new Error("Invalid range query");
     const args = parse(request.args);
     const point = locate(args, request.shard);
-    if (!point) throw new Error(pin ? "Expected a native group point" : "Expected a native root point");
-    return { args, point, token: point.token };
+    if (!point) throw new Error(binding ? "Expected a native group point" : "Expected a native root point");
+    return { args, point, token: point.token, binding };
   }
 
   return {
     access: { args: query.args, shard: query.shard, sensitive: false },
     async dispatch(router: RangeRouter, input: Input, identity: Identity | null, send: Send) {
       if (Object.hasOwn(input, "publication")) throw new Error("Unexpected publication in query input");
-      const request = Object.freeze({ ...input, identity: rangeIdentityId(structuredClone(identity)),
-        ...(stamp !== undefined && { publication: stamp }) });
-      const { token } = decode(request);
+      const snapshot = Object.freeze({ ...input, identity: rangeIdentityId(structuredClone(identity)) });
+      const { token, binding } = decode(snapshot);
+      const request = binding ? Object.freeze({ ...snapshot, publication: binding.stamp }) : snapshot;
       return router.call(request.shard, token, request.args, (name, route, bytes) => {
         if (route.shard !== request.shard || route.generation !== request.generation || bytes !== request.args)
           throw new Error("Range query changed during routing");
@@ -52,7 +51,8 @@ export function rangeRootQuery(config: Pick<CreateEngineOptions, "schema" | "fun
     receive(db: DoSqlDriver, name: string | undefined, target: RangeRoute,
       input: RangeQueryRequest, verified: Identity | null): RangeAnswer<string> {
       const route = { ...target }, request = { ...input }, identity = structuredClone(verified);
-      const { token, args, point } = decode(request);
+      const { token, args, point, binding } = decode(request);
+      const { pin, stamp } = binding ?? {};
       binding?.route(route);
       if (request.publication !== stamp || route.shard !== request.shard || route.generation !== request.generation ||
           route.token !== token || request.identity !== rangeIdentityId(identity))

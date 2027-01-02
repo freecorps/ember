@@ -1,5 +1,5 @@
 // Private, signed-in single-v1 transport. Each peer gets its own installed
-// publication and admission hook. Never accept either from an RPC argument.
+// publication set and admission hook. Never accept either from an RPC argument.
 import { checkShard, type CreationJournal, type Identity, type RangeMap, type RangeRoute } from "@freecorps/ember-server";
 import { withDefaults } from "@freecorps/ember-values";
 import { parse } from "./wire.ts";
@@ -8,7 +8,7 @@ import type { RangeInvocation } from "./range-dispatch.ts";
 import { readPublishedRange } from "./range-journal.ts";
 import { rangeRootMutation, type PublishedMutation } from "./range-mutation.ts";
 import { rangeMutationPlan } from "./range-placement.ts";
-import { bindPublication } from "./range-owner.ts";
+import { RangePublications } from "./range-owner.ts";
 import { rangeRootQuery, type RangeQueryRequest } from "./range-query.ts";
 import { RangeRouter, type RangeAnswer } from "./ranges.ts";
 import type { DoSqlDriver } from "./sql-driver.ts";
@@ -32,14 +32,13 @@ export interface RangePeer {
   publishedCall(delivery: RangeDelivery): Promise<RangeAnswer<string | null>>;
 }
 
-export function rangeRpc(app: Parameters<typeof rangeMutationPlan>[0], publication: CreationJournal,
+export function rangeRpc(app: Parameters<typeof rangeMutationPlan>[0], publication: CreationJournal | readonly CreationJournal[],
   codeVersion: string | null, allowed: { queries: readonly string[]; mutations: readonly string[] }, auth: Admission, now = Date.now) {
   if (typeof codeVersion !== "string" || !codeVersion) throw new Error("Missing range code version");
-  const binding = bindPublication(publication, app.schema.manifest.version);
-  const expected = Object.freeze({ codeVersion, publication: binding.stamp });
+  const publications = new RangePublications(app.schema.manifest.version, publication);
   const plan = rangeMutationPlan(app);
-  const queries = new Map(allowed.queries.map(fn => [fn, rangeRootQuery(plan.config, fn, binding.pin)]));
-  const mutations = new Map(allowed.mutations.map(fn => [fn, rangeRootMutation(plan, fn, binding.pin)]));
+  const queries = new Map(allowed.queries.map(fn => [fn, rangeRootQuery(plan.config, fn, publications)]));
+  const mutations = new Map(allowed.mutations.map(fn => [fn, rangeRootMutation(plan, fn, publications)]));
 
   function expired(identity: Identity) {
     return identity.exp !== undefined && (!Number.isFinite(identity.exp) || identity.exp * 1000 <= now());
@@ -47,7 +46,7 @@ export function rangeRpc(app: Parameters<typeof rangeMutationPlan>[0], publicati
 
   async function authorize<T>(credential: string, kind: Access["kind"], input: Read, context: Context,
     run: (identity: Identity) => T) {
-    binding.scope(input);
+    publications.get(input.shard, input.generation);
     const { fn, args, shard } = input;
     const access = (kind === "query" ? queries : mutations).get(fn)?.access;
     if (!access || typeof credential !== "string" || !credential || CREDENTIAL_CONTROL.test(credential) || typeof args !== "string")
@@ -76,13 +75,16 @@ export function rangeRpc(app: Parameters<typeof rangeMutationPlan>[0], publicati
     // A new deployment or publication gets a new cache. Credentials and
     // results live only for the duration of a call.
     worker(peer: (name: string) => RangePeer) {
-      const router = new RangeRouter(name => peer(name).publishedMap(expected), now);
+      const router = new RangeRouter((name, shard) => {
+        const { stamp } = publications.get(shard, 1);
+        return peer(name).publishedMap({ codeVersion, publication: stamp });
+      }, now);
       return {
         async query(input: Read, credential: string, context: Context = {}) {
           const call = { ...input };
           return authorize(credential, "query", call, context, who =>
             queries.get(call.fn)!.dispatch(router, call, who, async (name, route, request) => {
-              const reply = await peer(name).publishedCall({ codeVersion: expected.codeVersion, credential, route, kind: "query", request });
+              const reply = await peer(name).publishedCall({ codeVersion, credential, route, kind: "query", request });
               if (!reply.ok) return reply;
               if (typeof reply.value !== "string") throw new Error("Missing range query result");
               return { ok: true as const, value: reply.value };
@@ -92,17 +94,18 @@ export function rangeRpc(app: Parameters<typeof rangeMutationPlan>[0], publicati
           const call = { ...input };
           return authorize(credential, "mutation", call, context, who =>
             mutations.get(call.fn)!.dispatch(router, call, who, (name, route, request) =>
-              peer(name).publishedCall({ codeVersion: expected.codeVersion, credential, route, kind: "mutation", request })));
+              peer(name).publishedCall({ codeVersion, credential, route, kind: "mutation", request })));
         },
       };
     },
 
     // The receiving object supplies its actual name and boot-checked driver.
     object(db: DoSqlDriver, name: string | undefined, waitUntil?: Context["waitUntil"]): RangePeer {
+      const binding = publications.single();
       const context = waitUntil ? { waitUntil } : {};
       return {
         async publishedMap(version) {
-          if (version.codeVersion !== codeVersion || version.publication !== expected.publication)
+          if (version.codeVersion !== codeVersion || version.publication !== binding.stamp)
             throw new Error("Wrong range directory deployment");
           return readPublishedRange(db, name, binding.pin);
         },

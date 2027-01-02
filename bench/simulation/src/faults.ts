@@ -107,6 +107,21 @@ export const FAULTS: Record<string, Fault> = {
     what: "forget an effect-free socket failure still stored in the ring",
     planted: [{ file: "runtime/src/range-history.ts", was: "if (entry[0] === identity", is: "if (entry.length === 4 && entry[0] === identity" }],
   },
+  "range-worker-fill": {
+    symptom: /routing: wrong shared cache trace/,
+    what: "dispatch another directory read instead of joining a cold fill",
+    planted: [{ file: "server/src/range-cache.ts", was: "if (prior && (!fresh || ", is: "if (prior && (false || " }],
+  },
+  "range-worker-duplicate": {
+    symptom: /routing: accepted duplicate publication/,
+    what: "allow repeated logical names to overwrite a publication at installation",
+    planted: [{ file: "runtime/src/range-owner.ts", was: "if (this.#bindings.has(shard))", is: "if (false)" }],
+  },
+  "range-worker-tenant": {
+    symptom: /routing: crossed directory publications/,
+    what: "use the first publication for every tenant in the Worker",
+    planted: [{ file: "runtime/src/range-owner.ts", was: "this.#bindings.get(shard)", is: "this.#bindings.values().next().value" }],
+  },
   "range-placement-stage": {
     symptom: /routing: rebound staged placement/,
     what: "acknowledge an existing owner under changed placement rules",
@@ -165,7 +180,7 @@ export const FAULTS: Record<string, Fault> = {
   "range-rpc-map": {
     symptom: /routing: accepted foreign directory deployment/,
     what: "allow a directory fill for a different publication",
-    planted: [{ file: "runtime/src/range-rpc.ts", was: " || version.publication !== expected.publication", is: "" }],
+    planted: [{ file: "runtime/src/range-rpc.ts", was: " || version.publication !== binding.stamp", is: "" }],
   },
   "range-empty-issuer": {
     symptom: /routing: merged empty issuer/,
