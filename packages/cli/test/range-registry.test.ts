@@ -1,10 +1,10 @@
 // #225. Only this local fixture creates the issuer table and initializes a slot.
 import { expect, it } from "vitest";
-import { advanceCatalogIssue, catalogIssueTarget, type CatalogIssue, type CatalogScope } from "@freecorps/ember-server";
+import { advanceCatalogIssue, bucketOf, catalogIssueTarget, type CatalogIssue, type CatalogScope } from "@freecorps/ember-server";
 import { confirmRecreation, forgetEnvironment, instanceHash, reserveInstance } from "../src/directory-instance.ts";
 import { allocateLoss } from "../src/directory-losses.ts";
 import { DirectoryLock, type RegistryExec } from "../src/directory-registry.ts";
-import { rangeArgs, rangeDecision, rangeRead, rangeUpdate, resumeRangeEnrollment, type RangeRollout } from "../src/range-registry.ts";
+import { inspectRangeEnrollment, rangeArgs, rangeDecision, rangeRead, rangeUpdate, resumeRangeEnrollment, type RangeRollout } from "../src/range-registry.ts";
 import { D1Registry } from "../src/registry.ts";
 import { localBucket } from "./range-bucket.ts";
 import { fakeAccount } from "./fake-account.ts";
@@ -395,3 +395,94 @@ it("refuses replies from the wrong step even when a concurrent decision would ac
   expect(await read()).toEqual(receipt);
   expect(await resumeRangeEnrollment(exec, rollout(), proof, { prepared: unexpected, enable: unexpected })).toBe(true);
 });
+
+async function inventory(n = 32, kinds = ["org", "shop"], phase: "open" | "confirmed" = "confirmed") {
+  const { exec, rollout, environment } = await fixture();
+  const deployment = { layout: "buckets", n, incarnation, schema } as const;
+  const storage = Array.from({ length: n }, (_, i) => "10000000-0000-4000-8000-" + String(i).padStart(12, "0"));
+  const input = { ...rollout(), deployment, kinds, storage, writersExcluded: true };
+  const pins = kinds.flatMap(kind => storage.map((id, bucket) =>
+    ({ environment, layout: "buckets" as const, n, incarnation, bucket, kind, schema, storage: id })));
+  const rows = pins.map(({ storage, ...deployment }) => ({
+    kind: deployment.kind, bucket: deployment.bucket,
+    record: JSON.stringify({ deployment, phase, target: phase === "open" ? null : { ...deployment, storage } }),
+  }));
+  await exec("UPDATE environments SET dir_buckets = ?", n);
+  await exec("DELETE FROM range_issue");
+  await exec(`INSERT INTO range_issue SELECT ?, ?, value ->> 'kind', value ->> 'bucket', ?, 'v1', value ->> 'record'
+    FROM json_each(?)`, project, env, environment, JSON.stringify(rows));
+  return { input, exec, pins };
+}
+
+it("checks the enrolled catalog with 32 local workerd buckets including 31 empty peers", async () => {
+  const { input, exec, pins } = await inventory(32, ["org"], "open");
+  const fleet = await localBucket(pins[0]!, pins);
+  try {
+    for (const scope of pins) {
+      const { storage: _, environment: _env, ...deployment } = scope;
+      const peer = fleet.at(scope.bucket);
+      await peer.setup();
+      expect(await resumeRangeEnrollment(exec, { ...input, deployment },
+        { inventory: scope, writersExcluded: true }, peer)).toBe(true);
+    }
+    const publication = { plan: "single-v1", shard: "org:a", schema, id: storage, phase: "published", copy: replacement } as const;
+    const inspect = () => inspectRangeEnrollment(exec, input, scopes => fleet.inspect(publication, scopes));
+    await expect(inspect()).rejects.toThrow("Missing range catalog claim");
+    await fleet.at(bucketOf(publication.shard, 32)).claim(publication);
+    expect(await inspect()).toEqual({ split: 1, ordinary: 0, pages: 32 });
+  } finally {
+    await fleet.dispose();
+  }
+});
+
+it("pins both kinds and the original authority across bounded read-only passes", async () => {
+  const { input, exec, pins } = await inventory(256);
+  const pages: number[] = [];
+  const read: RegistryExec = async (sql, ...args) => {
+    expect(sql.startsWith("SELECT ")).toBe(true);
+    const rows = await exec(sql, ...args);
+    if (rows.length > 1) pages.push(rows.length);
+    input.kinds.pop();
+    input.storage.fill(replacement);
+    input.holder = "other";
+    return rows;
+  };
+  const result = await inspectRangeEnrollment(read, input, async scopes => {
+    expect(scopes).toEqual(pins);
+    expect(Object.isFrozen(scopes) && scopes.every(Object.isFrozen)).toBe(true);
+    return 42;
+  });
+  expect(result).toBe(42);
+  expect(pages).toEqual(Array(8).fill(128));
+});
+
+it("refuses incomplete, omitted, duplicate and substituted kinds before calling the reader", async () => {
+  const { input, exec } = await inventory();
+  const fail = async (): Promise<never> => { throw new Error("Unexpected inspection"); };
+  for (const change of [{ writersExcluded: false }, { storage: input.storage.slice(1) },
+    { kinds: [] }, { kinds: ["org", "org"] }])
+    await expect(inspectRangeEnrollment(exec, { ...input, ...change }, fail)).rejects.toThrow("Incomplete range enrollment evidence");
+  await expect(inspectRangeEnrollment(exec, { ...input, kinds: ["org"] }, fail)).rejects.toThrow("Unexpected range enrollment size");
+  await expect(inspectRangeEnrollment(exec, { ...input, kinds: ["org", "team"] }, fail)).rejects.toThrow("Missing range enrollment");
+  await expect(inspectRangeEnrollment(exec, { ...input, storage: [...input.storage].reverse() }, fail)).rejects.toThrow("Wrong range enrollment receipt");
+  await exec("UPDATE range_issue SET version = 'old' WHERE kind = 'shop'");
+  await expect(inspectRangeEnrollment(exec, { ...input, kinds: ["org"] }, fail)).rejects.toThrow("Unexpected range enrollment size");
+  await expect(inspectRangeEnrollment(exec, input, fail)).rejects.toThrow("Missing range enrollment");
+});
+
+it.each(["takeover", "loss", "missing", "unconfirmed", "changed"] as const)(
+  "discards the inspection after %s during the catalog read", async change => {
+    const { input, exec } = await inventory();
+    let inspected = false;
+    await expect(inspectRangeEnrollment(exec, input, async () => {
+      inspected = true;
+      if (change === "takeover") await DirectoryLock.acquire(exec, project, env, "range-test", { rerun: true });
+      if (change === "loss") await allocateLoss(exec,
+        { project, env, incarnation, cause: "flip:1", kind: "legacy", scope: "all", gen: null, holder: null });
+      if (change === "missing") await exec("DELETE FROM range_issue WHERE kind = 'shop' AND bucket = 31");
+      if (change === "unconfirmed") await exec("UPDATE range_issue SET record = replace(record, 'confirmed', 'pinned') WHERE bucket = 31");
+      if (change === "changed") await exec("UPDATE range_issue SET record = record || ' ' WHERE kind = 'shop' AND bucket = 31");
+      return "ok";
+    })).rejects.toThrow(/range enrollment/);
+    expect(inspected).toBe(true);
+  });

@@ -703,6 +703,29 @@ only. The local test couples the fake registry to one SQLite bucket in workerd w
 a simulated root. It discards both bucket replies and both committed update replies
 in turn. This transport exists only in the test.
 
+**Checking all receipts.** For the first deployment, call
+`inspectRangeEnrollment` with the expected rollout, current lock holder,
+complete list of kinds and independently recorded storage UUID for each
+bucket. Keep all registry, enrollment and catalog writers excluded for the
+whole attempt. The adapter builds one immutable scope per kind and bucket.
+Pass those scopes to [catalog inspection](#checking-the-published-tenant-list-against-the-catalog)
+through the trusted read-only callback.
+
+Before calling the reader and again before returning its result, count **all**
+issuer rows for the project and environment, including stale versions. Require
+the exact number of slots. For every kind, read consecutive groups of up to
+128 bucket numbers under the same authority checks as enrollment. Require
+every bucket and the canonical confirmed receipt for its specific scope.
+Together with the primary key this rules out extra slots, including an
+enrolled kind omitted from both the Worker and the proposed inventory.
+Discard the result on any disagreement or interrupted read.
+
+These passes do not form a transaction with each other or with the buckets.
+They cannot detect a change that is reverted between observations, replace
+external exclusion, or prove completeness if both trusted history and the
+registry lost a kind. The local test uses a fake registry, 32 workerd buckets,
+a simulated root and one synthetic publication. No command enables traffic.
+
 **Limits.** The fixture trusts the registry and its writers. The shared database is
 already bound to Workers. It cannot serve as independent evidence of fleet exclusion
 or protect a decision from another writer with unrestricted registry access. The
