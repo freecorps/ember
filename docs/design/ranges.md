@@ -717,8 +717,12 @@ Worker rollback. Close or hold the connection without a terminal `mres`
 until the compatibility proxy can replay the original mid. The old object
 refuses before deduplication. The [client](../../packages/client/src/client.ts)
 removes a settled mid from storage even when it reports an unknown outcome.
-Before activation, lose a committed reply, reconnect an older client with its
-persisted queue and require the original answer with exactly one effect.
+The [reconnect simulation](../../bench/simulation/src/range-reconnect.ts)
+loses a committed reply, restarts the current client with its persisted queue
+and closes its first new socket while history is unavailable. The second socket
+obtains the original answer from the sealed shard through a static owner.
+The test checks one effect and removal of the pending mid after settlement.
+Before activation repeat with supported older builds and the production proxy.
 
 The [existing no-effect rule](contracts.md) applies until the seal commits.
 Eviction before commit can lose a resident error or no-op answer. It cannot
@@ -870,7 +874,8 @@ The old dedup key contains no function or argument hash. As with ordinary
 retries, a matching stored answer wins, including a success. This requires
 the same immutable, authorized invocation. The workerd fixture replays the
 stored error twice without writing and checks that an unseen mid stops before
-the owner. Public socket delivery and reconnect remain open.
+the owner. Public socket delivery and reconnect remain open. The reconnect
+simulation above covers a successful mutation on a test transport.
 
 The receiver checks the logical scope and independently decodes and locates the
 original request. Its token must match the route even if both tokens would reach

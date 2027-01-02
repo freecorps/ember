@@ -31,6 +31,7 @@ events on the same commit, so a failure in CI is run again on a laptop with its 
 | `ranges.ts` | Linear token lookup and per-object receipts for a cold call, five warm calls and a stale route (§6) |
 | `range-creation.ts` | First directory, bucket enrollment and owner turns, old-name probe and claim decision with synthetic records, loss before flush and verification from SQLite (§6) |
 | `range-history.ts` | Guarded seal, restart receipts, resident results, ring and generation tables, lost marker and changed source (§6) |
+| `range-reconnect.ts` | Lost socket answer, restored client queue, unavailable history and delivery through a test proxy (§6) |
 | `range-storage.ts` | Root and group writes on separate disks, including loss, reattachment and reopen (§6) |
 | `range-arguments.ts` | The declared id arguments used by the four-range routing probe (§6) |
 | `range-sql.ts` | SQL refusal in a mutation, a result getter or a batch with a conditional branch (§6) |
@@ -107,9 +108,9 @@ relative to the requested delay or rollback of a failed scheduling mutation.
 
 ## 5. Planted bugs
 
-A simulation that finds nothing says nothing until it has been seen to find something. `faults.ts` breaks the shipped code in one place at a
-time (a text that must be there exactly once, so a fault that no longer fits fails the run), and CI requires each to be found within
-10,000 seeds. Each witness must reproduce with its expected symptom and pass without the fault.
+A simulation that finds nothing says nothing until it has been seen to find something. Each fault in `faults.ts` changes
+one behavior in the shipped code, simulated platform or test proxy. A source replacement must match exactly once.
+CI requires each fault to be found within 10,000 seeds. Each witness must reproduce with its expected symptom and pass without the fault.
 
 The parent assigns one batch of up to 50 seeds per fault before assigning second batches.
 This avoids starting every worker on one fault that the first seed already exposes.
@@ -139,6 +140,9 @@ A missing witness, worker failure or unconfirmed result fails the run.
 | `range-foreign-source` | Accept a reply from another physical object (seed 0) |
 | `range-skip-ring` | Miss an unspilled socket result (seed 0) |
 | `range-skip-flagged` | Skip a flagged socket failure still in the ring (seed 0) |
+| `range-rewrite-sealed` | Flush a metadata rewrite on the sealed source before reconnect (seed 0) |
+| `range-premature-answer` | The test proxy sends a terminal error when history is unavailable (seed 0) |
+| `range-wrong-answer` | The test proxy substitutes a different value for the original mid (seed 0) |
 | `range-route-invalid` | Forward invalid arguments on a frozen miss (seed 0) |
 | `range-run-invalid` | Permit placement of invalid arguments on a frozen miss at the owner (seed 0) |
 | `range-rejection-home` | Omit the encoded mid when locating a rejection (seed 0) |
@@ -380,6 +384,26 @@ mutation home independently from the retry identity. A missing reply, verified
 miss or wrong marker, token or key must stop at either end. Replay an old
 validation error through one stale epoch with a single history lookup and two
 owner sends. Neither placement nor execution may run, and the disk stays clean.
+
+Every 32nd seed runs a separate socket history after the ordinary checks. Its
+events contribute to the replay digest and trace. The main event and operation
+counts exclude them. The unmodified client submits an append and read over a
+socket. Suppress the reply at the output gate after flush, kill the app and
+retain its storage. Seal the real simulated shard, wait for the next flush,
+crash it and verify the new instance's refusal and restart receipt.
+
+Start the same client build in a new isolate. A test proxy forwards restored
+requests through the internal dispatcher. On the first reconnect, withhold
+history and close without a terminal answer. Require the pending mid after
+each turn until settlement. On the second, read the sealed shard and deliver
+the answer through one static owner. Compare the client id and mid with the
+old ring, check the frame against the suppressed reply and require the original
+value in the restored callback, an empty queue, a single receipt and one
+appended row. The owner must stay clean. Compare SQLite's total changes and
+schema version since the seal so an automatic flush cannot hide a source
+write. Rearming an alarm does not affect these counters. The proxy assumes anonymous
+admission and supplies the ready frame. It exercises one outstanding call
+without publication, subscriptions or a production upgrade.
 
 Every sixteenth seed also runs a mutation on a separate range engine and simulated disk
 (`range-sql.ts`). Seeds 0, 16 and 32 try `ctx.db.sql`, `ctx.sql.exec` and `ctx.sql.transaction`

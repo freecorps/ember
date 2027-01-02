@@ -23,7 +23,7 @@ export class Device {
 
   constructor(
     readonly world: World,
-    readonly platform: Platform,
+    readonly platform: Pick<Platform, "fetch">,
     readonly program: Program,
     readonly name: string,
     /** Of a request, or of its answer: how likely it is lost. */
@@ -31,6 +31,10 @@ export class Device {
     private readonly restored: (args: any, result: { ok: true; value: unknown } | { ok: false; error: unknown }) => void,
   ) {
     this.random = world.random(`device ${name}`);
+  }
+
+  pendingMids(): string[] {
+    return [...this.pending.keys()];
   }
 
   start(): void {

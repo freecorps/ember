@@ -33,7 +33,7 @@ const STUCK_MS = 60_000;
 const programs = async (fault?: string): Promise<Programs> => {
   if (fault && !Object.hasOwn(FAULTS, fault)) throw new Error(`no such fault: ${fault} (there are ${Object.keys(FAULTS).join(", ")})`);
   const f = fault ? FAULTS[fault]! : undefined;
-  return { ...programsOf(await buildCode(f?.planted)), noOutputGate: f?.noOutputGate ?? false };
+  return { ...programsOf(await buildCode(f?.planted)), noOutputGate: f?.noOutputGate ?? false, reconnectFault: f?.reconnectFault };
 };
 
 async function child(): Promise<void> {

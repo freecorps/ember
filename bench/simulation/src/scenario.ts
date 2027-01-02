@@ -7,6 +7,7 @@ import { check, type Op } from "./checker.ts";
 import { Device } from "./device.ts";
 import { programOf, type Program } from "./isolate.ts";
 import { Platform } from "./platform.ts";
+import { checkReconnect, type ReconnectFault } from "./range-reconnect.ts";
 import { checkRanges, type RangeRuntime } from "./ranges.ts";
 import { settled, World } from "./world.ts";
 
@@ -15,6 +16,7 @@ export interface Programs {
   client: Program;
   /** Planted in the platform: an object's sends do not wait for its writes. */
   noOutputGate?: boolean;
+  reconnectFault?: ReconnectFault | undefined;
 }
 export const programsOf = (code: Code): Programs => ({ runtime: programOf(code.runtime), client: programOf(code.client) });
 
@@ -300,6 +302,7 @@ export async function simulate(seed: number, programs: Programs, trace = false):
   platform.close();
   // No change to the scheduler or random streams of the original history.
   if (!violation && !world.broken.length) violation = ranges ? await checkRanges(world, ranges) : "routing: no runtime bundle";
+  if (!violation && !world.broken.length && seed % 32 === 0) violation = await checkReconnect(world, programs);
   // A detached rejection from the last dispatch belongs to this seed, even on the last run of a worker.
   await settled();
   if (world.broken.length) violation = [...(violation ? [violation] : []), ...world.broken].join("\n");

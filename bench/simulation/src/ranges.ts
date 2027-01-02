@@ -18,6 +18,7 @@ type Send = (name: string, route: RangeRoute, input: string) => Promise<Reply>;
 // Only the bundle sees Worker types (entry-runtime.ts).
 export interface RangeRuntime extends JournalRuntime {
   patchRoot: typeof import("./range-storage.ts").patchRoot;
+  txnActivation(pin: FrozenRange): RangeRuntime["patchDispatch"];
   patchActivation(pin: FrozenRange): RangeRuntime["patchDispatch"];
   patchDispatch: {
     dispatch(router: InstanceType<RangeRuntime["RangeRouter"]>, input: Invocation,

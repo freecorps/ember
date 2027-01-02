@@ -130,6 +130,21 @@ test.each([[64, 0], [32, 1], [16, 2], [0, 3]])("seed %i loses creation step %i b
   expect(outcome.counts[seed % 32 === 0 ? "range lost stage" : "range lost activation"]).toBe(1);
 });
 
+test.each([0, 32, 64])("seed %i restores an unanswered mutation through a static range", async seed => {
+  const clean = await simulate(seed, programs, true);
+  expect(clean.violation).toBeNull();
+  expect(clean.counts["range socket replay"]).toBe(1);
+  expect(await simulate(seed, programs, true)).toEqual(clean);
+});
+
+test.each(["range-premature-answer", "range-wrong-answer", "range-rewrite-sealed"])("seed 0 detects %s on reconnect", async name => {
+  const fault = FAULTS[name]!;
+  const probe = { ...programs, reconnectFault: fault.reconnectFault };
+  const witness = await simulate(0, probe, true);
+  expect(witness.violation).toMatch(fault.symptom);
+  expect(await simulate(0, probe, true)).toEqual(witness);
+});
+
 test("a delayed ordinary registration wins a different name", async () => {
   const o = await simulate(112, programs);
   expect(o.violation).toBeNull();
