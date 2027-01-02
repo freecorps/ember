@@ -846,6 +846,11 @@ async function checkRpc(world: World, rt: RangeRuntime, pin: CreationJournal, di
   expireDuringAdmission = true;
   await denied("replay after slow admission", 1);
   if (loads !== 1 || sends !== 7) throw new Error("wrong RPC trace");
+  const { query, mutation } = client.metrics();
+  if (query.calls !== 1 || query.loads !== loads || query.hits !== 0 || query.ownerCalls !== 1 ||
+      mutation.calls !== 6 || mutation.loads !== 0 || mutation.joins !== 0 || mutation.hits !== 1 ||
+      mutation.ownerCalls !== sends - 1 || mutation.refreshes !== 0 || mutation.refreshLoads !== 0)
+    throw new Error("wrong private RPC counters");
   world.count("range private RPC");
 }
 
@@ -908,6 +913,11 @@ async function checkSharedRpc(world: World, rt: RangeRuntime, first: CreationJou
     await Promise.all([ask(first, "ann"), ask(second, "ann"), ask(first, "bob")]);
     await ask(second, "bob");
     if (loads !== 2 || calls !== 4 || data.dirty || directory.dirty) throw new Error("wrong shared cache trace");
+    const { query, mutation } = client.metrics();
+    if (query.calls !== 4 || query.loads !== loads || query.joins !== 1 || query.hits !== 1 ||
+        query.refreshes !== 0 || query.refreshLoads !== 0 || query.ownerCalls !== calls ||
+        query.lastRanges !== 1 || mutation.calls !== 0 || mutation.ownerCalls !== 0)
+      throw new Error("wrong shared cache counters");
     world.count("range shared Worker");
   } finally {
     directory.close();

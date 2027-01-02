@@ -120,7 +120,8 @@ it("routes warm calls directly and refreshes only after an explicit refusal, pre
     calls.push(name);
     return inside(name, (db, own) => runOnRange(db, own, ask, () => ask.owner));
   };
-  const call = () => router.call(shard, token, input, send);
+  const measured = router.measured();
+  const call = () => measured.call(shard, token, input, send);
   expect(await call()).toEqual({ ok: true, value: 3 });
   expect(await call()).toEqual({ ok: true, value: 3 });
   expect(calls.splice(0)).toEqual([directory, old, old]);
@@ -132,16 +133,19 @@ it("routes warm calls directly and refreshes only after an explicit refusal, pre
   expect(calls.splice(0)).toEqual([old, directory, next]);
   expect(await call()).toEqual({ ok: true, value: 9 });
   expect(calls).toEqual([next]);
+  expect(measured.snapshot()).toEqual({ calls: 4, loads: 1, joins: 0, hits: 2, refreshes: 1, refreshLoads: 1, lastRanges: 4 });
 });
 
 it("stops after a second refusal and never replays a lost answer", async () => {
   let loads = 0, sends = 0;
-  const router = new RangeRouter(async () => { loads++; return map; }, () => 0);
+  const router = new RangeRouter(async () => { loads++; return map; }, () => 0).measured();
   const refuse = async (): Promise<RangeAnswer<never>> => { sends++; return { ok: false, code: "WrongRange" }; };
   expect(await router.call(shard, token, input, refuse)).toEqual({ ok: false, code: "WrongRange" });
   expect([loads, sends]).toEqual([2, 2]);
   await expect(router.call(shard, token, input, async () => { sends++; throw new Error("lost"); })).rejects.toThrow("lost");
   expect([loads, sends]).toEqual([2, 3]);
+  expect(await router.call(shard, token, input, async () => ({ ok: true, value: null }))).toEqual({ ok: true, value: null });
+  expect(router.snapshot()).toEqual({ calls: 3, loads: 1, joins: 0, hits: 0, refreshes: 1, refreshLoads: 1, lastRanges: 4 });
 });
 
 it("does not interpret an application answer as a refusal or fall back when refresh fails", async () => {
@@ -149,13 +153,28 @@ it("does not interpret an application answer as a refusal or fall back when refr
   const router = new RangeRouter(async () => {
     if (++loads > 1) throw new Error("directory unavailable");
     return map;
-  }, () => 0);
+  }, () => 0).measured();
   const app = { ok: false, code: "WrongRange" };
   expect(await router.call(shard, token, input, async () => ({ ok: true, value: app }))).toEqual({ ok: true, value: app });
   const call = () => router.call(shard, token, input, async () => { sends++; return { ok: false, code: "WrongRange" }; });
   await expect(call()).rejects.toThrow("directory unavailable");
   await expect(call()).rejects.toThrow("directory unavailable");
   expect([loads, sends]).toEqual([3, 1]);
+  expect(router.snapshot()).toEqual({ calls: 3, loads: 2, joins: 0, hits: 0, refreshes: 1, refreshLoads: 1, lastRanges: 4 });
+});
+
+it("charges one shared refresh to its initiator and no hit to either stale caller", async () => {
+  let loads = 0;
+  const router = new RangeRouter(async () => ({ ...map, version: ++loads }), () => 0);
+  const a = router.measured(), b = router.measured();
+  await router.call(shard, token, input, async () => ({ ok: true, value: input }));
+  const send = async (_name: string, route: RangeRoute): Promise<RangeAnswer<number>> =>
+    route.version === 1 ? { ok: false, code: "WrongRange" } : { ok: true, value: route.version };
+  const calls = [a, b].map(c => c.call(shard, token, input, send));
+  expect(await Promise.all(calls)).toEqual([{ ok: true, value: 2 }, { ok: true, value: 2 }]);
+  expect(loads).toBe(2);
+  expect(a.snapshot().refreshLoads + b.snapshot().refreshLoads).toBe(1);
+  for (const c of [a, b]) expect(c.snapshot()).toMatchObject({ calls: 1, hits: 0, joins: 0, loads: 0, refreshes: 1 });
 });
 
 it("refreshes when a stale map reaches a pristine object without even a metadata table", async () => {

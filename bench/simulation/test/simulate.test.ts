@@ -172,6 +172,7 @@ test.each([
   ["range-no-freeze", 0], ["range-foreign-source", 0], ["range-skip-ring", 0], ["range-skip-flagged", 0],
   ["range-route-invalid", 0], ["range-run-invalid", 0], ["range-rejection-home", 0],
   ["range-forward-foreign", 0], ["range-accept-foreign", 0],
+  ["range-metrics-join", 0], ["range-metrics-refresh", 0], ["range-metrics-owner", 0],
   ["range-worker-fill", 0], ["range-worker-duplicate", 0], ["range-worker-tenant", 0],
   ["range-placement-stage", 0], ["range-placement-peer", 0], ["range-placement-disk", 0],
   ["range-child-query", 0], ["range-child-write", 0], ["range-child-home", 0],

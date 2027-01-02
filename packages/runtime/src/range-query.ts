@@ -4,7 +4,7 @@ import { checkAnswer, checkInitialPoint, flattenFunctions, queryRootStorage, ran
   type CreateEngineOptions, type CreationJournal, type Identity, type RangeRoute } from "@freecorps/ember-server";
 import { rangeIdentityId } from "./identity.ts";
 import { publicationsFor, checkPublishedOwner, type RangePublications } from "./range-owner.ts";
-import { runOnRange, type RangeAnswer, type RangeRouter } from "./ranges.ts";
+import { runOnRange, type RangeAnswer, type RangeCaller } from "./ranges.ts";
 import type { DoSqlDriver } from "./sql-driver.ts";
 import { parse, stringify } from "./wire.ts";
 
@@ -35,7 +35,7 @@ export function rangeRootQuery(config: Pick<CreateEngineOptions, "schema" | "fun
 
   return {
     access: { args: query.args, shard: query.shard, sensitive: false },
-    async dispatch(router: RangeRouter, input: Input, identity: Identity | null, send: Send) {
+    async dispatch(router: RangeCaller, input: Input, identity: Identity | null, send: Send) {
       if (Object.hasOwn(input, "publication")) throw new Error("Unexpected publication in query input");
       const snapshot = Object.freeze({ ...input, identity: rangeIdentityId(structuredClone(identity)) });
       const { token, binding } = decode(snapshot);

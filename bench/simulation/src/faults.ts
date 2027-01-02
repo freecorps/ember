@@ -107,6 +107,21 @@ export const FAULTS: Record<string, Fault> = {
     what: "forget an effect-free socket failure still stored in the ring",
     planted: [{ file: "runtime/src/range-history.ts", was: "if (entry[0] === identity", is: "if (entry.length === 4 && entry[0] === identity" }],
   },
+  "range-metrics-join": {
+    symptom: /routing: wrong shared cache counters/,
+    what: "credit a pending directory join as a warm hit",
+    planted: [{ file: "server/src/range-cache.ts", was: 'source: "join", result: prior.result', is: 'source: "resident", result: prior.result' }],
+  },
+  "range-metrics-refresh": {
+    symptom: /routing: wrong four-range counters/,
+    what: "count an obsolete cached route as a successful hit on refresh",
+    planted: [{ file: "runtime/src/ranges.ts", was: "counts.refreshes++;", is: "counts.refreshes++; counts.hits++;" }],
+  },
+  "range-metrics-owner": {
+    symptom: /routing: wrong private RPC counters/,
+    what: "omit attempted mutation deliveries from the Worker snapshot",
+    planted: [{ file: "runtime/src/range-rpc.ts", was: "mutationOwners++;", is: "" }],
+  },
   "range-worker-fill": {
     symptom: /routing: wrong shared cache trace/,
     what: "dispatch another directory read instead of joining a cold fill",
@@ -531,7 +546,7 @@ export const FAULTS: Record<string, Fault> = {
     symptom: /unhandled rejection: detached range retry/,
     what: "a rejected background task during routing escapes its seed",
     // A stable reason, independent of the worker process's stack. Run in the CLI, which owns rejection handling.
-    planted: [{ file: "runtime/src/ranges.ts", was: "const retry = (await this.cache.refresh", is: 'void Promise.reject("detached range retry"); const retry = (await this.cache.refresh' }],
+    planted: [{ file: "runtime/src/ranges.ts", was: "const refresh = this.cache.lookup", is: 'void Promise.reject("detached range retry"); const refresh = this.cache.lookup' }],
   },
   "change-retry": {
     symptom: /routing: range dispatch changed the operation/,

@@ -31,6 +31,22 @@ test("coalesce misses per tenant, never across cache owners, expire from fill wi
   expect(reads).toEqual([shard, shard, "org:b", shard]);
 });
 
+test("classifies initial and refresh callers independently before any fill settles", async () => {
+  const cache = new RangeCache(async () => map(), () => 0);
+  const first = cache.lookup(shard, "initial");
+  const joined = cache.lookup(shard, "initial");
+  expect(joined.result).toBe(first.result);
+  const retry = cache.lookup(shard, "refresh");
+  const second = cache.lookup(shard, "refresh");
+  const next = cache.lookup(shard, "initial");
+  expect([first.source, joined.source, retry.source, second.source, next.source])
+    .toEqual(["load", "join", "load", "join", "join"]);
+  expect(second.result).toBe(retry.result);
+  expect(next.result).toBe(retry.result);
+  expect(await first.result).toBe(await retry.result);
+  expect(cache.lookup(shard, "initial").source).toBe("resident");
+});
+
 test("a refresh bypasses an older fill and a delayed answer cannot replace the restored map", async () => {
   for (const newestFirst of [true, false]) {
     const old = held();

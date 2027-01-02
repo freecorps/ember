@@ -67,6 +67,15 @@ export function runOnRange<T>(db: DoSqlDriver, name: string | undefined, route: 
   return admitted ? { ok: true, value: value as T } : wrong;
 }
 
+type Send<T> = (name: string, route: RangeRoute, input: string) => Promise<RangeAnswer<T>>;
+export interface RangeCaller {
+  call<T>(shard: string, token: number, input: string, send: Send<T>): Promise<RangeAnswer<T>>;
+}
+
+function routeCounts() {
+  return { calls: 0, loads: 0, joins: 0, hits: 0, refreshes: 0, refreshLoads: 0, lastRanges: null as number | null };
+}
+
 /** One instance per environment and deployment. The opaque immutable input includes the identity,
  * request id, time and seed. Only a definite pre-execution refusal allows another dispatch.
  * Static maps only. Online cuts need the separate per-request retry grant in #226. */
@@ -85,12 +94,41 @@ export class RangeRouter {
     return this.points.read<T>(rangeLogicalName(shard), point, (route, source) => send(rangeOwnerName(route), route, input, source));
   }
 
-  async call<T>(shard: string, token: number, input: string,
-    send: (name: string, route: RangeRoute, input: string) => Promise<RangeAnswer<T>>): Promise<RangeAnswer<T>> {
-    const first = (await this.cache.get(rangeLogicalName(shard))).route(token);
+  /** Separate totals per operation, sharing the same cache. No tenant or request labels. */
+  measured(): RangeCaller & { snapshot(): ReturnType<typeof routeCounts> } {
+    const counts = routeCounts();
+    return {
+      snapshot: () => ({ ...counts }),
+      call: (shard, token, input, send) => this.route(shard, token, input, send, counts),
+    };
+  }
+
+  call<T>(shard: string, token: number, input: string, send: Send<T>) {
+    return this.route(shard, token, input, send);
+  }
+
+  private async route<T>(shard: string, token: number, input: string, send: Send<T>, counts?: ReturnType<typeof routeCounts>) {
+    const initial = this.cache.lookup(rangeLogicalName(shard), "initial");
+    if (counts) {
+      counts.calls++;
+      if (initial.source === "load") counts.loads++;
+      if (initial.source === "join") counts.joins++;
+    }
+    const table = await initial.result;
+    if (counts) counts.lastRanges = table.map.entries.length;
+    const first = table.route(token);
     const answer = await send(rangeOwnerName(first), first, input);
+    // Only a usable resident answer gets credit. Null is a refused mutation.
+    if (counts && initial.source === "resident" && answer.ok && answer.value !== null) counts.hits++;
     if (answer.ok !== false || answer.code !== "WrongRange") return answer;
-    const retry = (await this.cache.refresh(shard)).route(token);
+    const refresh = this.cache.lookup(shard, "refresh");
+    if (counts) {
+      counts.refreshes++;
+      if (refresh.source === "load") counts.refreshLoads++;
+    }
+    const updated = await refresh.result;
+    if (counts) counts.lastRanges = updated.map.entries.length;
+    const retry = updated.route(token);
     return send(rangeOwnerName(retry), retry, input);
   }
 }

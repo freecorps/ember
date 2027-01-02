@@ -2,7 +2,7 @@
 // the frozen placement rule on each side. Never use an id hint for a mutation.
 import { frozenRangeMarker, mutationHome, rangeArguments, verifyRangeHistory, type FrozenRange, type FrozenReply, type RangeRoute } from "@freecorps/ember-server";
 import { directRangeMutation } from "./range-outcomes.ts";
-import type { RangeAnswer, RangeRouter } from "./ranges.ts";
+import type { RangeAnswer, RangeCaller } from "./ranges.ts";
 import type { DoSqlDriver } from "./sql-driver.ts";
 import { isPlainObject } from "./protocol.ts";
 import { parse } from "./wire.ts";
@@ -43,7 +43,7 @@ export function rangeDispatch(activation: "fresh" | FrozenRange, ...definition: 
   };
 
   return {
-    async dispatch(router: RangeRouter, input: RangeInvocation, send: Send, lookup?: Lookup): Promise<Answer> {
+    async dispatch(router: RangeCaller, input: RangeInvocation, send: Send, lookup?: Lookup): Promise<Answer> {
       // Snapshot before awaiting even a warm cache. Every field is a primitive.
       const request = Object.freeze({ ...input });
       const { token, mode } = decode(request);

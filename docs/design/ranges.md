@@ -294,6 +294,38 @@ limit. The installed publication list itself takes space proportional to
 the configured tenants and is outside the map budget. Distribution of trusted
 publications at scale and the fleet cache hit rate remain open.
 
+#### Counting private Worker calls
+
+Read `worker.metrics()` on the installed private Worker. Each snapshot
+copies two sets of counters, one for queries and one for mutations, with
+no tenant, function, credential or request labels. A replacement Worker
+starts from zero. The counters are local to this instance and do not
+include the separate hint reader or verification RPCs.
+
+- `calls` starts at the first map lookup. A refusal before routing adds
+  nothing. An initial directory load increments `loads` even on failure.
+  A caller waiting on an existing fill increments `joins` instead.
+- `hits` counts a resident map that produced a usable first answer.
+  A retained mutation result qualifies. A refusal, lost answer or stale
+  route does not. A query returning the encoded string `"null"` still
+  answered. For a drained trace divide `hits` by all `calls`, including
+  cold starts. Do not infer hits from the number of directory reads.
+- `refreshes` counts first WrongRange replies. `refreshLoads` counts
+  new reads they start. Concurrent refreshes can share one read.
+  `loads + refreshLoads` counts directory fills initiated, including a
+  failure before reaching the directory. `ownerCalls` counts attempted
+  owner RPCs, including retries and lost replies, after obtaining the stub.
+- `lastRanges` is the width of the last validated map observed by that
+  operation kind, initially null. It cannot describe every tenant on
+  a shared Worker.
+
+In the two-tenant trace above the five queries start two loads, join
+one and get two hits. The four mutations get four hits. All nine make
+one owner call each. In the separate [four-range trace](simulation.md#6-what-each-protocol-adds)
+seven calls yield five hits, one initial load and one refresh. These
+are accounting checks. Fleet measurements, per-tenant range counts in
+`ember dev` and cross-range share remain open.
+
 ### When the catalog can admit a first creation
 
 The [catalog model](../../packages/runtime/test/range-catalog.test.ts) refines step 2 above.

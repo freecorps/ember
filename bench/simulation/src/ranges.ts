@@ -30,6 +30,9 @@ interface RootQuery {
   receive(db: SqlDriver, name: string, route: RangeRoute, request: QueryRequest, verified: { subject: string }): Reply;
 }
 
+type RouteCounts = { calls: number; loads: number; joins: number; hits: number;
+  refreshes: number; refreshLoads: number; lastRanges: number | null };
+
 interface Peer {
   publishedMap(expected: { codeVersion: string; publication: string }): Promise<RangeMap>;
   publishedCall(call: { codeVersion: string; credential: string; route: RangeRoute }): Promise<Reply<string | null>>;
@@ -43,6 +46,7 @@ export interface RangeRuntime extends JournalRuntime {
   }, now: () => number): {
     object(db: SqlDriver, name: string): Peer;
     worker(peer: (name: string) => Peer): {
+      metrics(): Record<"query" | "mutation", RouteCounts & { ownerCalls: number }>;
       query(input: Query, credential: string): Promise<Reply>;
       mutation(input: Omit<Invocation, "identity">, credential: string): Promise<Reply<string | null>>;
     };
@@ -69,6 +73,7 @@ export interface RangeRuntime extends JournalRuntime {
   checkRangeSql: typeof import("./range-sql.ts").checkRangeSql;
   rangeIds: typeof RangeIds;
   RangeRouter: new (load: (name: string, shard: string) => Promise<RangeMap>, now: () => number) => {
+    measured(): { call(shard: string, token: number, input: string, send: Send): Promise<Reply>; snapshot(): RouteCounts };
     call(shard: string, token: number, input: string, send: Send): Promise<Reply>;
     readPoint(shard: string, point: RangePoint, input: string,
       send: (name: string, route: RangeRoute, input: string, source: PointSource) => Promise<Reply<PointProof<string>>>): Promise<Reply<string | null>>;
@@ -156,6 +161,7 @@ export async function checkRanges(world: World, rt: RangeRuntime): Promise<strin
     if (disk.dirty) throw new Error("directory read wrote data");
     return map;
   }, () => world.now);
+  const measured = router.measured();
   // Judge actual object selection by linear containment, independent of the runtime's cut search.
   const at = (entries: RangeEntry[], t: number) => entries.find((e) => e.lo <= t && t < e.hi)!;
   const childRandom = world.random("range children");
@@ -181,7 +187,7 @@ export async function checkRanges(world: World, rt: RangeRuntime): Promise<strin
     world.count("range argument replay");
     const input = JSON.stringify({ id: serial++, time: world.now, seed: world.seed, args, identity: "a" });
     const attempts: { route: RangeRoute; sent: string; runs: number; reply?: Reply; dirty?: boolean }[] = [];
-    const result = await router.call(shard, locator, input, async (name, ask, sent) => {
+    const result = await measured.call(shard, locator, input, async (name, ask, sent) => {
       path.push(name);
       // Keep observations outside the runtime's transaction, including a call it rolls back or catches.
       const attempt: (typeof attempts)[number] = { route: { ...ask }, sent, runs: 0 };
@@ -361,6 +367,10 @@ export async function checkRanges(world: World, rt: RangeRuntime): Promise<strin
     await call(after[(i + 2) % 4]!.lo, after, "warm");
     await call(token, after, "stale");
     await call(token, after, "warm");
+    const counts = measured.snapshot();
+    if (counts.calls !== 7 || counts.loads !== 1 || counts.hits !== 5 || counts.joins !== 0 ||
+        counts.refreshes !== 1 || counts.refreshLoads !== 1 || counts.lastRanges !== 4)
+      throw new Error("wrong four-range counters");
     // Four distinct roles. The host knows the placement independently of the Worker's hint.
     // Change the assignment between completed reads, never during an operation.
     const pr = world.random("point placement");
