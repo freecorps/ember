@@ -1,6 +1,6 @@
 // Real directory, enrollment, catalog admission and owner turns. Read the durable records from
 // outside the bundle. No unflushed response can authorize the next step.
-import { bucketOf, DIR_PROTOCOL, type CatalogScope, type CreationAck, type CreationJournal, type LegacyProbe, type SqlDriver } from "@freecorps/ember-server";
+import { bucketOf, DIR_PROTOCOL, type CatalogScope, type CreationAck, type CreationJournal, type LegacyProbe, type RangeMap, type SqlDriver } from "@freecorps/ember-server";
 import type { RangeRuntime } from "./ranges.ts";
 import { Disk } from "./storage.ts";
 import type { World } from "./world.ts";
@@ -18,6 +18,11 @@ type Bucket = { db: { sql: Pick<Disk, "exec">; transaction<T>(run: () => T): T }
     report: { dbSize: number; lastWrite: number; schemaVersion: string } }): Answer & { applied?: boolean };
 };
 export interface JournalRuntime {
+  provisionRange(db: SqlDriver, name: string, shard: string, pin: CatalogScope, io: {
+    probe(name: string, scope: CatalogScope, j: CreationJournal): Promise<LegacyProbe | null>;
+    claim(b: number, j: CreationJournal, proof: LegacyProbe): ReturnType<Bucket["claimRange"]>;
+    owner(name: string, j: CreationJournal): Promise<CreationAck>;
+  }, fresh: () => string): Promise<{ ok: true; map: RangeMap } | { ok: false }>;
   DirBucket: new (storage: { sql: Disk; transactionSync: Disk["transactionSync"] }, role: { kind: "bucket"; b: number },
     persisted: boolean, root: (request: { pairs: unknown[]; b: number; rootDoId?: string }) => Promise<unknown>, deployments: Deployment[]) => Bucket;
   prepareCatalog(bucket: Bucket, deployment: Deployment, fresh: () => string): CatalogScope;
@@ -368,8 +373,125 @@ export async function checkCreation(world: World, rt: RangeRuntime) {
     checkAdmission(false);
     world.count(loseStage ? "range lost stage" : "range lost activation");
     world.count("range creation cut " + cut);
+    await checkProvision(world, rt, key.shard, uuid);
   } finally {
     owner.close();
     disk.close();
   }
+}
+
+// Drive the actual retry loop separately from the individual crash cuts above.
+// The host loses a durable reply and substitutes a late stage for an activation.
+async function checkProvision(world: World, rt: RangeRuntime, shard: string, uuid: (i: number) => string) {
+  const dir = new Disk(), catalog = new Disk(), old = new Disk(), owner = new Disk();
+  const driver = (d: Disk) => new rt.DoSqlDriver({ sql: d, transactionSync: d.transactionSync.bind(d) });
+  const name = rt.rangeDirectoryName(shard);
+  const home = rt.rangeOwnerName({ shard, generation: 1, owner: 1 });
+  const phases = ["claim", "stage", "activate"];
+  const cut = phases[(world.seed / 16) % 3]!;
+  const lost = new Error("lost " + cut);
+  try {
+    const { deployment, pin } = enroll(rt, catalog, { layout: "buckets", n: 32, incarnation: "one",
+      environment: "sim", bucket: bucketOf(shard, 32), storage: uuid(21), kind: "org", schema: rt.ownerSchema.manifest.version });
+    const bucket = openBucket(rt, catalog, deployment, true, () => originalRoot);
+    catalog.flush();
+    let dropped = false, stale = false, sent = false, started = false;
+    let staged: CreationAck | undefined;
+    const calls: string[] = [];
+    function check(j: CreationJournal) {
+      dir.flush();
+      const rows = dir.exec("SELECT k, v FROM _ember_rt_meta").toArray();
+      if (rows.length !== 1 || rows[0]?.k !== "range:creation" || rows[0].v !== JSON.stringify(j) ||
+          j.id !== uuid(22) || j.shard !== shard) throw new Error("wrong journal at send");
+      world.note("provision " + cut + " " + j.phase);
+    }
+    function deliver(j: CreationJournal, ack: CreationAck) {
+      if (!dropped && j.phase === cut) {
+        dropped = true;
+        throw lost;
+      }
+      if (j.phase === "activate" && !stale) {
+        stale = true;
+        return staged!;
+      }
+      return ack;
+    }
+    const run = () => rt.provisionRange(driver(dir), name, shard, pin, {
+      async probe(target, scope, j) {
+        check(j);
+        if (target !== shard || sent) throw new Error("wrong old-name probe");
+        sent = true;
+        return rt.probeLegacyShard(driver(old), target, scope, j);
+      },
+      async claim(b, j, proof) {
+        check(j);
+        if (!sent || b !== pin.bucket) throw new Error("wrong catalog target");
+        sent = false;
+        calls.push(j.phase);
+        const ack = await bucket.claimRange(2, j, proof);
+        if (!ack.ok) throw new Error("provision refused");
+        if (dropped && catalog.dirty) throw new Error("claim replay wrote after reply loss");
+        catalog.flush();
+        return deliver(j, ack);
+      },
+      async owner(target, j) {
+        if (stale) throw new Error("accepted stale stage reply");
+        check(j);
+        if (target !== home) throw new Error("wrong first owner");
+        calls.push(j.phase);
+        const ack = rt.initialOwnerTurn(driver(owner), target, rt.ownerSchema, j, () => uuid(23));
+        if (dropped && j.phase === cut && owner.dirty) throw new Error("owner replay wrote after reply loss");
+        owner.flush();
+        if (j.phase === "stage") staged = ack;
+        return deliver(j, ack);
+      },
+    }, () => {
+      if (started) throw new Error("redrew provision identity");
+      started = true;
+      return uuid(22);
+    });
+    try { await run(); throw new Error("lost reply ignored"); }
+    catch (e) { if (e !== lost) throw e; }
+    // Lose only the reply. Discard volatile writes on both sides and inspect
+    // the committed gap before a retry can hide it by finishing the work.
+    dir.lose();
+    catalog.lose();
+    owner.lose();
+    const row = dir.exec("SELECT k, v FROM _ember_rt_meta").one();
+    const saved = JSON.parse(String(row.v));
+    if (row.k !== "range:creation" || saved.phase !== cut || saved.copy !== (cut === "activate" ? uuid(23) : null))
+      throw new Error("directory advanced on lost reply");
+    if (catalog.exec("SELECT shards FROM _ember_dir_stats WHERE kind = 'org'").one().shards !== 1)
+      throw new Error("missing committed claim after reply loss");
+    if (cut !== "claim") {
+      const binding = owner.exec("SELECT v FROM _ember_rt_meta WHERE k = 'range:binding'").one();
+      const stored = JSON.parse(String(binding.v));
+      if (stored.id !== uuid(22) || stored.copy !== uuid(23) || stored.state !== (cut === "activate" ? "serving" : "staging"))
+        throw new Error("wrong committed owner after reply loss");
+    }
+    try { await run(); throw new Error("stale reply ignored"); }
+    catch (e) { if ((e as Error).message !== "Unexpected range creation reply" || !stale) throw e; }
+    dir.lose();
+    const result = await rt.provisionRange(driver(dir), name, shard, pin, {
+      probe: unexpected, claim: unexpected,
+      async owner(target, j) {
+        check(j);
+        if (target !== home || j.phase !== "activate" || j.copy !== uuid(23)) throw new Error("wrong resumed activation");
+        calls.push(j.phase);
+        return rt.initialOwnerTurn(driver(owner), target, rt.ownerSchema, j, unexpected);
+      },
+    }, unexpected);
+    const expected = phases.flatMap(p => p === cut ? [p, p] : [p]).concat("activate");
+    if (!result.ok || calls.join() !== expected.join() || old.dirty || owner.dirty || catalog.dirty)
+      throw new Error("wrong provision replay");
+    dir.flush();
+    const again = await rt.provisionRange(driver(dir), name, shard, pin,
+      { probe: unexpected, claim: unexpected, owner: unexpected }, unexpected);
+    if (!again.ok || dir.dirty || JSON.stringify(again.map) !== JSON.stringify(rt.readRangeMap(driver(dir), name, shard)) ||
+        JSON.stringify(again.map) !== JSON.stringify(result.map)) throw new Error("changed published map");
+    world.count("range provision lost " + cut);
+  } finally {
+    for (const disk of [dir, catalog, old, owner]) disk.close();
+  }
+  function unexpected(): never { throw new Error("unexpected provision retry"); }
 }

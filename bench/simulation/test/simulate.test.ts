@@ -116,6 +116,7 @@ test.each([[64, 0], [32, 1], [16, 2], [0, 3]])("seed %i loses creation step %i b
   expect(outcome.counts["range enrollment replay"]).toBe(1);
   expect(outcome.counts["range catalog replay"]).toBe(1);
   expect(outcome.counts["range creation cut " + cut]).toBe(1);
+  expect(outcome.counts["range provision lost " + ["claim", "stage", "activate"][(seed / 16) % 3]]).toBe(1);
   expect(outcome.counts[seed % 32 === 0 ? "range lost stage" : "range lost activation"]).toBe(1);
 });
 
@@ -132,6 +133,7 @@ test.each([[0, "range cold pair"], [128, "range cold gap"]] as const)("seed %i c
 });
 
 test.each([
+  ["wrong-first-owner", 0], ["late-stage-reply", 0],
   ["reopen-root", 0], ["ordinary-report", 0], ["ordinary-batch", 0], ["ordinary-marker", 0],
   ["other-claim-root", 0], ["early-claim-check", 0], ["skip-claim-group", 0],
   ["unheld-claim", 0], ["skip-reservation-write", 0], ["skip-catalog-debt", 0],
