@@ -124,6 +124,7 @@ test.each([[64, 0], [32, 1], [16, 2], [0, 3]])("seed %i loses creation step %i b
   expect(outcome.counts["range published mutation"]).toBe(1);
   expect(outcome.counts[seed % 32 === 0 ? "range principal empty issuer" : "range principal separator"]).toBe(1);
   expect(outcome.counts["range root query"]).toBe(1);
+  expect(outcome.counts["range registered patch"]).toBe(1);
   expect(outcome.counts["range patch replay"]).toBe(1);
   expect(outcome.counts["range cold claim"]).toBe(1);
   expect(outcome.counts["range held claim"]).toBe(1);
@@ -172,6 +173,7 @@ test.each([
   ["range-no-freeze", 0], ["range-foreign-source", 0], ["range-skip-ring", 0], ["range-skip-flagged", 0],
   ["range-route-invalid", 0], ["range-run-invalid", 0], ["range-rejection-home", 0],
   ["range-forward-foreign", 0], ["range-accept-foreign", 0],
+  ["range-fixed-disk", 0], ["range-fixed-owner", 0], ["range-fixed-cuts", 0],
   ["range-metrics-join", 0], ["range-metrics-refresh", 0], ["range-metrics-owner", 0],
   ["range-worker-fill", 0], ["range-worker-duplicate", 0], ["range-worker-tenant", 0],
   ["range-placement-stage", 0], ["range-placement-peer", 0], ["range-placement-disk", 0],

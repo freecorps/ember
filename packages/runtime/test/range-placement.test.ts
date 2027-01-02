@@ -1,5 +1,6 @@
 import { defineSchema, defineShard, defineTable, makeIdMicros, mutationGeneric, rangeArguments, seededRandom, v } from "@freecorps/ember-server";
 import { expect, it } from "vitest";
+import { rangeStaticMutations } from "../src/range-mutation.ts";
 import { rangeMutationPlan } from "../src/range-placement.ts";
 
 const schema = defineSchema({ shards: { org: defineShard({ key: v.string() }) }, tables: {
@@ -40,6 +41,25 @@ it("needs both placement comparisons even when the current delivery selects the 
   expect([misses("none"), misses("peer"), misses("disk")]).toEqual([0, 2, 2]);
 });
 
+it("pins static cuts, owners and placement while allowing epoch and version refreshes", () => {
+  const map = { shard: "org:a", generation: 1, version: 1, entries: [
+    { lo: 0, hi: 100, owner: 1, epoch: 1 }, { lo: 100, hi: 65536, owner: 2, epoch: 1 },
+  ] };
+  const stamp = (def = variants[0]!) =>
+    rangeStaticMutations(rangeMutationPlan({ schema, functions: { [fn]: def } }), map).stamp;
+  const initial = stamp();
+  map.version++;
+  map.entries[0]!.epoch++;
+  expect(stamp()).toBe(initial);
+  expect(stamp(variants[1]!)).not.toBe(initial);
+  map.entries[0]!.hi++;
+  map.entries[1]!.lo++;
+  expect(stamp()).not.toBe(initial);
+  const changed = stamp();
+  map.entries[1]!.owner++;
+  expect(stamp()).not.toBe(changed);
+});
+
 it("pins complete union checks and order, independently of module order and handler code", () => {
   const plan = (limit = 1, reverse = false) => {
     const a = v.object({ value: v.number().min(limit), id: v.id("notes") });
@@ -63,6 +83,8 @@ it("detaches the installed edges and fields and rejects a stale manifest version
   const edit = mutationGeneric({ args: { id: v.id("replies"), note: v.id("notes") }, handler: () => null });
   const app = { schema: local, functions: { "replies:edit": edit } };
   const plan = rangeMutationPlan(app);
+  expect(() => rangeStaticMutations(plan, { shard: "org:a", generation: 1, version: 1,
+    entries: [{ lo: 0, hi: 65536, owner: 1, epoch: 1 }] })).toThrow("Expected fixed root tables");
   expect(Reflect.deleteProperty(edit.args.fields, "id")).toBe(true);
   expect(Reflect.deleteProperty(local.manifest.tables.replies!, "within")).toBe(true);
   expect(Object.keys(plan.mutation("replies:edit")!.args.fields)).toEqual(["id", "note"]);

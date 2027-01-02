@@ -107,6 +107,21 @@ export const FAULTS: Record<string, Fault> = {
     what: "forget an effect-free socket failure still stored in the ring",
     planted: [{ file: "runtime/src/range-history.ts", was: "if (entry[0] === identity", is: "if (entry.length === 4 && entry[0] === identity" }],
   },
+  "range-fixed-disk": {
+    symptom: /routing: replayed under changed fixed installation/,
+    what: "skip the durable fixed map check on a retained patch",
+    planted: [{ file: "runtime/src/range-mutation.ts", was: " || JSON.parse(raw)?.staticStamp !== binding.stamp", is: "" }],
+  },
+  "range-fixed-owner": {
+    symptom: /routing: sent to changed fixed owner/,
+    what: "route a registered patch to an owner outside the fixed installation",
+    planted: [{ file: "runtime/src/range-mutation.ts", was: "route.owner !== expected.owner ||", is: "" }],
+  },
+  "range-fixed-cuts": {
+    symptom: /routing: replayed under changed fixed installation/,
+    what: "bind the retry history to the cuts but omit the physical owners",
+    planted: [{ file: "runtime/src/range-mutation.ts", was: "=> [lo, hi, owner]", is: "=> [lo, hi]" }],
+  },
   "range-metrics-join": {
     symptom: /routing: wrong shared cache counters/,
     what: "credit a pending directory join as a warm hit",

@@ -51,6 +51,7 @@ export interface RangeRuntime extends JournalRuntime {
       mutation(input: Omit<Invocation, "identity">, credential: string): Promise<Reply<string | null>>;
     };
   };
+  fixed(map: RangeMap, clock: () => number): { stamp: string; writer: RootWriter };
   writer(pin: CreationJournal, changed?: boolean): RootWriter;
   reader(pin: CreationJournal): RootQuery;
   queryWorker: RootQuery;
@@ -622,6 +623,63 @@ async function checkRootQuery(world: World, rt: RangeRuntime, disk: Disk, driver
   world.count("range root query");
 }
 
+// Same physical disk and result history as the callback probe. Install the
+// registered handler independently at each end and retry through a stale map.
+async function checkFixedWriter(world: World, rt: RangeRuntime, disk: Disk, driver: () => SqlDriver,
+  map: RangeMap, current: RangeEntry, token: number, original: Invocation, value: () => unknown) {
+  const clock = () => world.now;
+  const { shard, generation } = map;
+  const updated = { shard, generation, version: 2, entries: map.entries.map(e => e.owner === current.owner ? current : e) };
+  const sender = rt.fixed(map, clock).writer, owner = rt.fixed(updated, clock).writer;
+  const actor = { subject: original.identity, claims: { rev: 1 } };
+  const { fn, args, clientId, seed, time } = original;
+  const op = { shard, generation, fn, args, clientId, seed, time, mid: "fixed:" + original.mid };
+  let loads = 0, sends = 0;
+  const router = new rt.RangeRouter(async () => ++loads === 1 ? map : updated, clock);
+  const run = (from: RootWriter, to: RootWriter) => from.dispatch(router, op, actor, async (name, route, request) => {
+    sends++;
+    if (route.owner !== current.owner || route.token !== token || name !== rt.rangeOwnerName({ shard, generation, owner: current.owner }))
+      throw new Error("wrong registered patch destination");
+    const answer = to.receive(driver(), name, route, request, actor);
+    if (sends === 1 && (answer.ok || answer.code !== "WrongRange" || disk.dirty))
+      throw new Error("wrong registered patch refusal");
+    return answer;
+  });
+  const pending = await run(sender, owner);
+  if (!pending.ok || pending.value !== "3" || !disk.dirty || value() !== 3) throw new Error("missing registered patch");
+  disk.lose();
+  if (value() !== 2) throw new Error("unflushed registered patch survived");
+  const committed = await run(sender, owner);
+  disk.flush();
+  const replay = await run(sender, owner);
+  if (!committed.ok || committed.value !== "3" || !replay.ok || replay.value !== committed.value ||
+      value() !== 3 || disk.dirty || loads !== 2 || sends !== 4) throw new Error("wrong registered patch replay");
+
+  // Same token, same owner. Change two other owners at both peers and
+  // prove the on-disk stamp is checked even on a dedup hit.
+  const drift = updated.entries.map(e => ({ ...e }));
+  const [a, b] = drift.filter(e => e.owner !== current.owner);
+  [a!.owner, b!.owner] = [b!.owner, a!.owner];
+  const changed = rt.fixed({ ...updated, entries: drift }, clock).writer;
+  try {
+    await run(changed, changed);
+    throw new Error("replayed under changed fixed installation");
+  } catch (e) {
+    if ((e as Error).message !== "Wrong fixed range installation") throw e;
+  }
+  const selected = drift.find(e => e.owner === current.owner)!;
+  [selected.owner, a!.owner] = [a!.owner, selected.owner];
+  const misplaced = rt.fixed({ ...updated, entries: drift }, clock).writer;
+  try {
+    await misplaced.dispatch(router, op, actor, async () => { throw new Error("sent to changed fixed owner"); });
+    throw new Error("accepted changed fixed owner");
+  } catch (e) {
+    if ((e as Error).message !== "Changed fixed range route") throw e;
+  }
+  if (value() !== 3 || disk.dirty) throw new Error("changed fixed installation wrote data");
+  world.count("range registered patch");
+}
+
 // One real root on a seeded interval. The host owns the map, disk decisions,
 // expected token and patch count. Each delivery reopens the storage driver.
 async function checkDispatch(world: World, rt: RangeRuntime, entries: RangeEntry[]) {
@@ -643,9 +701,11 @@ async function checkDispatch(world: World, rt: RangeRuntime, entries: RangeEntry
     }, () => world.now);
   };
   try {
+    const map = { ...head, entries };
+    const staticStamp = rt.fixed(map, () => world.now).stamp;
     rt.writeRoot(driver(), world.now, id, 1, { ...entry, draws: 8 });
     disk.exec("CREATE TABLE _ember_rt_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT");
-    disk.exec("INSERT INTO _ember_rt_meta VALUES ('range:binding', ?)", JSON.stringify({ ...head, ...entry, state: "serving" }));
+    disk.exec("INSERT INTO _ember_rt_meta VALUES ('range:binding', ?)", JSON.stringify({ ...head, ...entry, staticStamp, state: "serving" }));
     rt.stageRangeOutcomes(driver(), world.now);
     disk.flush();
     const generation = deliver(route, { ...original, generation: 2 });
@@ -707,7 +767,7 @@ async function checkDispatch(world: World, rt: RangeRuntime, entries: RangeEntry
     }
     const current = { ...entry, epoch: entry.epoch + 1 };
     disk.exec("UPDATE _ember_rt_meta SET v = ? WHERE k = 'range:binding'",
-      JSON.stringify({ ...head, version: 2, ...current, state: "serving" }));
+      JSON.stringify({ ...head, version: 2, ...current, staticStamp, state: "serving" }));
     disk.flush();
     // A refreshed route can also reach an owner with a different trusted pin.
     // Even an authentic miss from the first activation must stop there.
@@ -745,6 +805,7 @@ async function checkDispatch(world: World, rt: RangeRuntime, entries: RangeEntry
     world.count("range activated replay");
     await checkInvalidReplay(world, rt, entries, pin, hit.marker, original);
     await checkRootQuery(world, rt, disk, driver, name, entries, current, token, original);
+    await checkFixedWriter(world, rt, disk, driver, map, current, token, original, value);
   } finally {
     disk.close();
   }

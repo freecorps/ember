@@ -163,12 +163,13 @@ export function queryRootStorage(options: Pick<CreateEngineOptions, "schema" | "
   return engine.runQuery(name, args, { identity }).value;
 }
 
-/** @internal A fresh single-v1 owner. The outer guarded turn retains these exact
+/** @internal A fresh single-v1 owner or a fixed root interval. The outer guarded turn retains these exact
  * bytes together with the effect. Encoding failures roll the mutation back. */
 export function mutateRootStorage(options: Pick<CreateEngineOptions, "schema" | "driver" | "functions" | "limits" | "triggers" | "maxIdAgeMs">,
-  request: { shard: string; time: number; seed: number; fn: string }, args: unknown, identity: Identity | null): string {
+  request: { shard: string; time: number; seed: number; fn: string }, args: unknown, identity: Identity | null,
+  interval?: PointInterval): string {
   const engine = openRoot({ ...options, now: () => request.time, random: seededRandom(request.seed) },
-    request.shard, "open", "initial-points");
+    request.shard, "open", interval ?? "initial-points");
   const result = engine.runMutation(request.fn, args, { identity }, { answer: answerText });
   if (typeof result.value !== "string") throw new Error("Expected encoded range outcome");
   return result.value;
