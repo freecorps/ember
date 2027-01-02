@@ -27,6 +27,19 @@ const eligible = `project = ? AND env = ? AND kind = ? AND bucket = ? AND enviro
       AND NOT EXISTS (SELECT 1 FROM dir_losses l WHERE l.project = e.project AND l.env = e.env
         AND l.incarnation = e.dir_incarnation))`;
 
+const identity = (id: string) => JSON.stringify([project, env, instanceHash(id), "namespace", "root"]);
+
+function proposal(instance: string, storage: string) {
+  const environment = identity(instance);
+  const deployment = { environment, layout: "buckets", n: 32, incarnation, bucket, kind, schema } as const;
+  const open: CatalogIssue = { deployment, phase: "open", target: null };
+  const scope: CatalogScope = { ...deployment, storage };
+  const proof = { inventory: scope, writersExcluded: true };
+  const pin = advanceCatalogIssue(open, proof, { kind: "prepared", scope })!;
+  const receipt = advanceCatalogIssue(pin, proof, { kind: "enabled", scope })!;
+  return { environment, scope, proof, open, pin, receipt };
+}
+
 async function fixture() {
   const cf = fakeAccount();
   const registry = await D1Registry.open(cf.client);
@@ -40,12 +53,8 @@ async function fixture() {
   }
   await configure();
   const lock = await DirectoryLock.acquire(exec, project, env, "range-test");
-  const identity = (id: string) => JSON.stringify([project, env, instanceHash(id), "namespace", "root"]);
-  const environment = identity(instance);
-  const deployment = { environment, layout: "buckets", n: 32, incarnation, bucket, kind, schema } as const;
-  const open: CatalogIssue = { deployment, phase: "open", target: null };
-  const scope: CatalogScope = { ...deployment, storage };
-  const proof = { inventory: scope, writersExcluded: true };
+  const original = proposal(instance, storage);
+  const { environment, open } = original;
   await exec(`CREATE TABLE range_issue (project TEXT NOT NULL, env TEXT NOT NULL, kind TEXT NOT NULL,
     bucket INTEGER NOT NULL, environment TEXT NOT NULL, version TEXT NOT NULL, record TEXT NOT NULL, PRIMARY KEY (project, env, kind, bucket)) STRICT`);
   await exec("INSERT INTO range_issue VALUES (?, ?, ?, ?, ?, 'v1', ?)", ...key, environment, JSON.stringify(open));
@@ -61,28 +70,29 @@ async function fixture() {
       JSON.stringify(after), JSON.stringify(before), ...args(holder, id));
     return rows.length === 1;
   }
-  const pin = advanceCatalogIssue(open, proof, { kind: "prepared", scope })!;
-  const receipt = advanceCatalogIssue(pin, proof, { kind: "enabled", scope })!;
-  return { exec, instance, configure, lock, scope, proof, open, pin, receipt, read, write };
+  return { exec, instance, configure, lock, ...original, read, write };
 }
 
 it("commits one competing decision in either order and recovers a lost decision and receipt", async () => {
   for (const reverse of [false, true]) {
-    const { read, write, scope, open, pin } = await fixture();
-    const other = { ...scope, storage: replacement };
-    const rival = advanceCatalogIssue(open, { inventory: other, writersExcluded: true }, { kind: "prepared", scope: other })!;
-    const winner = reverse ? rival : pin, loser = reverse ? pin : rival;
-    const inventory = reverse ? other : scope;
-    const proof = { inventory, writersExcluded: true };
+    const original = await fixture();
+    const { read, write, instance } = original;
+    const rival = proposal(instance, replacement);
+    const winner = reverse ? rival : original, loser = reverse ? original : rival;
+    const { scope: inventory, proof } = winner;
     const a = (await read())!, b = (await read())!;
+    expect(a).toEqual(winner.open);
+    expect(b).toEqual(loser.open);
+    expect(catalogIssueTarget(winner.pin, proof)).toEqual(inventory);
+    expect(catalogIssueTarget(loser.pin, loser.proof)).toEqual(loser.scope);
     expect(catalogIssueTarget(a, proof)).toBeNull();
-    await write(a, winner); // response lost
-    expect(await write(b, loser)).toBe(false);
-    expect(await write(a, winner)).toBe(false);
+    await write(a, winner.pin); // response lost
+    expect(await write(b, loser.pin)).toBe(false);
+    expect(await write(a, winner.pin)).toBe(false);
     const saved = await read();
-    expect(saved).toEqual(winner);
+    expect(saved).toEqual(winner.pin);
     expect(catalogIssueTarget(saved, proof)).toEqual(inventory);
-    expect(catalogIssueTarget(saved, { ...proof, inventory: reverse ? scope : other })).toBeNull();
+    expect(catalogIssueTarget(saved, loser.proof)).toBeNull();
     const ack = { kind: "enabled", scope: inventory } as const;
     const confirmed = advanceCatalogIssue(saved, proof, ack)!;
     await write(saved!, confirmed); // response lost
@@ -133,16 +143,30 @@ it("blocks a fresh loss before the counter update and ignores an unrelated incar
   expect(await write(pin, receipt)).toBe(false);
 });
 
-it("cannot acquire a fresh target by losing a slot or recreating a Worker", async () => {
+it("rejects both callers after recreation even with the exact stored comparison bytes", async () => {
   const { exec, read, write, instance, configure, open, pin, receipt } = await fixture();
   expect(await write(open, pin)).toBe(true);
   const fresh = await confirmRecreation(exec, project, env, instance, {});
   expect(fresh).not.toBe(instance);
   await configure(); // same layout, root, namespace, deployment and lock
+  const current = proposal(fresh, storage);
+  expect(catalogIssueTarget(current.pin, current.proof)).toEqual(current.scope);
+  expect(catalogIssueTarget(pin, current.proof)).toBeNull();
+  expect(advanceCatalogIssue(pin, current.proof, { kind: "enabled", scope: current.scope })).toBeNull();
+
+  // The old caller matches the stored identity but fails the live instance check.
+  // The current caller matches the live instance but fails the stored identity check.
+  // Both SQL probes must compare the exact prior bytes or the CAS could fail on bytes alone.
+  const record = JSON.stringify(pin);
+  expect(await exec("SELECT record FROM range_issue")).toEqual([{ record }]);
   expect(await read()).toBeNull();
   expect(await write(pin, receipt)).toBe(false);
   expect(await read(undefined, fresh)).toBeNull();
-  expect(await write(pin, receipt, undefined, fresh)).toBe(false);
+  expect(await write(pin, current.receipt, undefined, fresh)).toBe(false);
+  expect(await exec("SELECT record FROM range_issue")).toEqual([{ record }]);
+});
+
+it("does not create a missing slot on retry", async () => {
   const other = await fixture();
   await other.exec("DELETE FROM range_issue");
   expect(await other.read()).toBeNull();
