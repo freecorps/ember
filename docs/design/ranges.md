@@ -661,9 +661,10 @@ aborts and lost lookups. The reverse search for a path to replay excludes them.
 A committed answer can be lost without changing either store.
 
 The [local workerd test](../../packages/runtime/test/dedup-ring.test.ts) obtains three
-unacknowledged socket results, reuses ring slots and rotates the generation tables
-once. After eviction it checks the old shard's lookup against one ring entry and
-one row in each live generation. The guarded range turn returns each stored answer
+unacknowledged socket successes and a validation error, reuses ring slots and
+rotates the generation tables once. After eviction it checks the old shard's
+lookup against a ring entry carrying both the last success and the flagged
+error, plus one row in each live generation. The guarded range turn returns each stored answer
 unchanged before placement, refuses unavailable or mismatched evidence and executes
 a verified miss once. The fixture stops traffic itself. It first supplies a fixed token and then
 repeats the old socket calls using the dispatcher's derived tokens. A new
@@ -857,10 +858,19 @@ before the first map lookup. Decode with the existing wire codec and validate
 the whole argument object. Only an explicit stale binding before execution can
 cause a second send. Never carry a request into a different generation.
 
-This experimental path requires an invocation that validates against the frozen
-shape. An old socket may have stored a validation error for arguments that
-never passed that check. Such a call stops before lookup here and cannot run a
-handler. Replaying those original error bytes remains open for socket integration.
+An old socket can have a retained answer even when its argument object failed
+validation. In that case both ends independently select replay only. Ignore any
+id in a partial match and use the stable home of the shard, identity, client
+and encoded mid. Require a frozen hit at each end and check owner admission
+and conflicts with live history before returning its bytes. Even a verified
+miss stops before placement or execution. Fresh tenants and malformed argument
+frames reject invalid input before lookup.
+
+The old dedup key contains no function or argument hash. As with ordinary
+retries, a matching stored answer wins, including a success. This requires
+the same immutable, authorized invocation. The workerd fixture replays the
+stored error twice without writing and checks that an unseen mid stops before
+the owner. Public socket delivery and reconnect remain open.
 
 The receiver checks the logical scope and independently decodes and locates the
 original request. Its token must match the route even if both tokens would reach

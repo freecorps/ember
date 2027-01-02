@@ -18,12 +18,27 @@ export const FAULTS: Record<string, Fault> = {
   "range-forward-foreign": {
     symptom: /routing: forwarded foreign miss/,
     what: "send an earlier activation's miss to the owner",
-    planted: [{ file: "runtime/src/range-dispatch.ts", was: "const verified = verifyRangeHistory(source, { shard: request.shard, generation: request.generation, token }, request, reply);", is: "const verified = reply;" }],
+    planted: [{ file: "runtime/src/range-dispatch.ts", was: "const verified = verifyRangeHistory(source, { shard: request.shard, generation: request.generation, token }, request, reply, mode);", is: "const verified = reply;" }],
   },
   "range-accept-foreign": {
     symptom: /routing: unexpected upgrade effect/,
     what: "trust a delayed miss instead of checking the owner's own activation",
-    planted: [{ file: "runtime/src/range-dispatch.ts", was: "const prior = verifyRangeHistory(source, { ...route, token }, request, history);", is: "const prior = history;" }],
+    planted: [{ file: "runtime/src/range-dispatch.ts", was: "const prior = verifyRangeHistory(source, { ...route, token }, request, history, mode);", is: "const prior = history;" }],
+  },
+  "range-route-invalid": {
+    symptom: /routing: forwarded invalid invocation without a hit/,
+    what: "route an invalid invocation on a verified miss",
+    planted: [{ file: "runtime/src/range-dispatch.ts", was: "request, reply, mode);", is: "request, reply);" }],
+  },
+  "range-run-invalid": {
+    symptom: /routing: invalid arguments reached placement or execution/,
+    what: "let a frozen miss reach placement despite invalid arguments at the owner",
+    planted: [{ file: "runtime/src/range-dispatch.ts", was: "request, history, mode);", is: "request, history);" }],
+  },
+  "range-rejection-home": {
+    symptom: /routing: wrong rejection home/,
+    what: "drop the encoded mid when locating an old rejection",
+    planted: [{ file: "runtime/src/range-dispatch.ts", was: 'request.clientId, request.mid);', is: 'request.clientId, "");' }],
   },
   "range-drop-resident": {
     symptom: /routing: lost resident result/,

@@ -126,7 +126,7 @@ const bad = (msg: string): never => {
   throw new ProtocolError("bad_frame", msg);
 };
 
-function isPlainObject(v: unknown): v is Record<string, unknown> {
+export function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v) && !(v instanceof Uint8Array);
 }
 

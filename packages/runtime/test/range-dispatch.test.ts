@@ -71,8 +71,9 @@ it("keeps a private activation and refuses lost or substituted history before ro
   const router = new RangeRouter(unexpected, now);
   const request = { ...identity, fn: "notes:add", args: "{}" };
   const no = { ok: true, value: null };
-  await expect(insert.dispatch(router, { ...request, args: "[]" }, unexpected, unexpected))
-    .rejects.toThrow("Invalid range mutation arguments");
+  for (const args of ["[]", "null", '{"$bytes":"AA=="}', "42"])
+    await expect(insert.dispatch(router, { ...request, args }, unexpected, unexpected))
+      .rejects.toThrow("Invalid range mutation arguments");
   pin.activation = pin.epoch;
   expect(await insert.dispatch(router, request, unexpected)).toEqual(no);
   expect(await insert.dispatch(router, { ...request, generation: 2 }, unexpected, unexpected)).toEqual(no);

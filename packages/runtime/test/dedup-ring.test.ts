@@ -408,6 +408,8 @@ it("replays pre-upgrade outcomes from the old ring and both generations on a sta
     source(i).rotateDedup(Date.now() + DEDUP_RETENTION_MS + 1))).toBe(true);
   const current = await mutate(client, "2", "current");
   await commits(shard, RING);
+  const invalid = await call(client, "bad", "messages:send", { channel: "ring", body: 404 });
+  expect(invalid).toMatchObject({ ok: false, error: { code: "ValidationError" } });
   const ring = await mutate(client, "3", "ring");
   client.close();
   if (!ring.ok) throw new Error("Missing last commit");
@@ -429,12 +431,15 @@ it("replays pre-upgrade outcomes from the old ring and both generations on a sta
     expect(db.exec("SELECT mid FROM _ember_dedup_2").rows).toEqual([{ mid: who("2").mid }]);
     const entries = db.exec("SELECT dedup FROM _ember_changes WHERE dedup IS NOT NULL").rows;
     expect(entries).toHaveLength(1);
-    expect(JSON.parse(String(entries[0]!.dedup))).toEqual([["anon", clientId, who("3").mid, expect.any(String)]]);
+    expect(JSON.parse(String(entries[0]!.dedup))).toEqual([
+      ["anon", clientId, who("3").mid, expect.any(String)],
+      ["anon", clientId, who("bad").mid, expect.any(String), 1],
+    ]);
     const read = (mid: string) => old.dedupLookup("anon", clientId, mid);
     expect(read("1")).toBeNull(); // Numeric mid 1 differs from string mid "1".
     expect(old.dedupLookup("anon", "other", who("1").mid)).toBeNull();
     expect(old.dedupLookup("other", clientId, who("3").mid)).toBeNull();
-    const results = ["1", "2", "3", "4"].map(mid => read(who(mid).mid));
+    const results = ["1", "2", "3", "4", "bad"].map(mid => read(who(mid).mid));
     expect([db.rowsWritten, db.guardRows.rowsWritten]).toEqual(before);
     sealRangeTurn(db, state.id.name, pin, old.instance, [], Date.now());
     expect(() => readSealedRange(db, state.id.name, pin, source(i).instance, route, who("4"))).toThrow("Unavailable frozen source");
@@ -445,7 +450,7 @@ it("replays pre-upgrade outcomes from the old ring and both generations on a sta
   const history = await runInDurableObject(stub, (i: Shard, state) => {
     const db = source(i).driver;
     const before = [db.rowsWritten, db.guardRows.rowsWritten];
-    const result = ["1", "2", "3", "4"].map((mid, index) => {
+    const result = ["1", "2", "3", "4", "bad"].map((mid, index) => {
       const request = who(mid);
       const found = readSealedRange(db, state.id.name, pin, source(i).instance, route, request);
       expect(found).toEqual({ ...rangeRetryKey(route, request), result: ordinary[index], marker: frozenRangeMarker(pin) });
@@ -503,16 +508,18 @@ it("replays pre-upgrade outcomes from the old ring and both generations on a sta
     entries: [{ lo: 0, hi: 65536, owner: 1, epoch: 1 }] }), () => 0);
   const path: string[] = [];
   let executed = 0;
-  const invoke = (mid: string, body: string) => worker.dispatch(router, {
+  const invoke = (mid: string, body: string | number) => worker.dispatch(router, {
     shard, generation: 1, fn, identity: "anon", clientId, mid: JSON.stringify(mid),
     args: JSON.stringify({ channel: "ring", body }), time: 0, seed: 0,
   }, async (to, ask, request, reply) => {
     path.push(to);
     return runInDurableObject(target, (_i, state) => {
       const db = new DoSqlDriver(state.storage);
-      return owner.receive(db, state.id.name, ask, request, reply, {
+      const result = owner.receive(db, state.id.name, ask, request, reply, {
         local: () => true, apply: () => { executed++; return effect(db); },
       }, () => 0);
+      if (mid === "bad") expect([db.rowsWritten, db.guardRows.rowsWritten]).toEqual([0, 0]);
+      return result;
     });
   }, async (sourcePin, token, request) => {
     path.push(sourcePin.shard);
@@ -526,6 +533,15 @@ it("replays pre-upgrade outcomes from the old ring and both generations on a sta
     expect(await invoke("5", "new")).toEqual({ ok: true, value: '{"version":2}' });
   expect(executed).toBe(1);
   expect(path).toEqual(Array(5).fill([shard, name]).flat());
+  const rejection = ordinary[4];
+  if (!rejection) throw new Error("Missing old validation result");
+  expect({ t: "mres", mid: "bad", ...JSON.parse(rejection) }).toEqual(invalid);
+  path.length = 0;
+  for (let i = 0; i < 2; i++)
+    expect(await invoke("bad", 404)).toEqual({ ok: true, value: rejection });
+  expect(await invoke("unseen", 404)).toEqual({ ok: true, value: null });
+  expect(path).toEqual([shard, name, shard, name, shard]);
+  expect(executed).toBe(1);
 });
 
 // #225. Seal the old shard under a test-only pause. The warm query
