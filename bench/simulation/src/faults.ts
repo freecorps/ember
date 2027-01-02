@@ -35,10 +35,25 @@ export const FAULTS: Record<string, Fault> = {
     what: "an ordinary first writer omits both markers",
     planted: [{ file: "runtime/src/directory.ts", was: "for (const ordinary of insert) insertCatalogCopies(this.db, { ordinary });", is: "" }],
   },
+  "other-claim-root": {
+    symptom: /routing: claim under another root/,
+    what: "a first claim accepts a different root with the same layout",
+    planted: [{ file: "runtime/src/directory.ts", was: "if (!this.sameOpenRoot(acks)) return false;", is: "" }],
+  },
+  "early-claim-check": {
+    symptom: /routing: ignored permit loss during occupancy/,
+    what: "the bucket reuses the claim decision made before occupancy",
+    planted: [{ file: "runtime/src/directory.ts", was: "const decision = decide();", is: "const decision = before;" }],
+  },
+  "skip-claim-group": {
+    symptom: /routing: claim lost group/,
+    what: "a cold claim leaves out its local occupancy record",
+    planted: [{ file: "runtime/src/directory.ts", was: "this.holdKinds([kind], now);\n      if (!this.upsert", is: "if (!this.upsert" }],
+  },
   "unheld-claim": {
     symptom: /routing: grant without occupancy/,
     what: "a registration proceeds without the held group",
-    planted: [{ file: "runtime/src/directory.ts", was: ' || !this.rows("SELECT 1 FROM _ember_dir_kinds WHERE ns = ? AND grp = ?", SHARDS, permit.kind).length', is: "" }],
+    planted: [{ file: "runtime/src/directory.ts", was: 'if (decision === "replay") return held;', is: 'if (decision === "replay") return true;' }],
   },
   "skip-reservation-write": {
     symptom: /routing: wrong stored catalog copies/,

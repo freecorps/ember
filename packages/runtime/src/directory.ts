@@ -933,10 +933,7 @@ export class DirBucket extends DirectoryObject {
         if (!catalogPermit(this, deployment)) return false;
         // commitOccupied must not replace the root or close the bucket
         // underneath the permission we just read.
-        if (!checked.size && acks.length) {
-          const root = this.meta("root_do_id");
-          if (acks.some(ack => ack.dirDoId !== root || ack.state !== "open")) return false;
-        }
+        if (!checked.size && !this.sameOpenRoot(acks)) return false;
         checked.add(kind);
       }
       const pair = catalogRecords(this.db, shard);
@@ -948,28 +945,67 @@ export class DirBucket extends DirectoryObject {
     return true;
   }
 
-  /** Internal final turn only (#225). The caller supplies the local catalog
-   * generation after admission and occupancy. No RPC invokes this turn. */
-  claimHeldRange(gen: number, request: CreationJournal, probe: LegacyProbe | null): CreationAck | null {
+  private sameOpenRoot(acks: readonly Occupied[]): boolean {
+    if (!acks.length) return true;
+    const root = this.meta("root_do_id");
+    return acks.every(ack => ack.dirDoId === root && ack.state === "open");
+  }
+
+  /** First creation only (#225). The bucket supplies its layout. The caller
+   * supplies the local catalog generation and an authenticated legacy probe.
+   * No RPC invokes this method yet. */
+  async claimRange(gen: number, request: CreationJournal, evidence: LegacyProbe | null):
+    Promise<DirAnswer<Extract<CreationAck, { kind: "claimed" }>>> {
     const j = creationJournal(request);
     const { plan, shard, schema, id } = j;
-    const deployment = this.rangeKinds?.get(shard.slice(0, shard.indexOf(":")));
-    if (!deployment || !isValidShardName(shard) || !Number.isSafeInteger(gen) || gen < 0) return null;
-    const granted = this.db.transaction(() => {
+    const kind = shard.slice(0, shard.indexOf(":"));
+    const deployment = this.rangeKinds?.get(kind);
+    const conflict = () => refuse("DirectoryMismatch", "range-identity", "Cannot confirm a first range claim");
+    if (!deployment || !isCount(gen) || !evidence) return conflict();
+    const probe = { ...evidence, scope: { ...evidence.scope } };
+    const a = { p: DIR_PROTOCOL, b: this.b, n: deployment.n, incarnation: deployment.incarnation };
+    const bad = this.check(a, [shard]);
+    if (bad) return bad;
+
+    // Existing names use the lower limit. A creation retry never registers
+    // a recovery generation or advances the stored generation.
+    const existing = this.rows("SELECT 1 FROM _ember_dir_shards WHERE kind = ? AND key = ?", ...canonicalId(shard)).length > 0;
+    const now = dirNow();
+    const wait = this.admission.admit(existing ? "rereg" : "first", now, dirRandom());
+    if (wait !== null) return { ...refuse("DirectoryBusy", "admission", "Catalog bucket is busy"), retryAfterMs: wait };
+    if (this.meta("dir_state") === "closed") {
+      const closed = await this.closedRefusal([], a, false);
+      if (closed) return closed;
+    }
+
+    const decide = () => {
       const permit = catalogPermit(this, deployment);
-      if (!permit || !this.rows("SELECT 1 FROM _ember_dir_kinds WHERE ns = ? AND grp = ?", SHARDS, permit.kind).length)
-        return false;
+      if (!permit) return null;
       const pair = catalogRecords(this.db, shard);
-      if (!pair) return false;
-      const decision = catalogClaim(j, { local: permit, permit, probe, ...pair });
-      if (decision !== "insert") return decision === "replay";
+      return pair && catalogClaim(j, { local: permit, permit, probe, ...pair });
+    };
+    // Do not occupy a group for an ineligible request. No result from
+    // this preliminary read can authorize the later commit.
+    const before = this.db.transaction(decide);
+    if (!before) return conflict();
+    const acks = await this.occupyAll(a, [kind]);
+    if (!Array.isArray(acks)) return acks;
+    const closed = await this.closedRefusal(acks, a, false);
+    if (closed) return closed;
+    const granted = this.db.transaction(() => {
+      if (!this.sameOpenRoot(acks)) return false;
+      const decision = decide();
+      const held = this.rows("SELECT 1 FROM _ember_dir_kinds WHERE ns = ? AND grp = ?", SHARDS, kind).length > 0;
+      if (decision === "replay") return held;
+      if (decision !== "insert" || before !== "insert" || (!held && !acks.length)) return false;
       const now = dirNow();
+      this.holdKinds([kind], now);
       if (!this.upsert(shard, now, gen, "shard").inserted) throw new Error("Expected an unused range name");
       insertCatalogCopies(this.db, j);
       this.markAggregates(now);
       return true;
     });
-    return granted ? { ok: true, kind: "claimed", plan, shard, schema, id } : null;
+    return granted ? { ok: true, kind: "claimed", plan, shard, schema, id } : conflict();
   }
 
   /** A failed re-registration that reached this code (DD9): recorded best-effort, a failure ignored. */

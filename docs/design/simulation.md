@@ -119,6 +119,9 @@ time (a text that must be there exactly once, so a fault that no longer fits fai
 | `ordinary-report` | Let a newer ordinary report update a split name (seed 0) |
 | `ordinary-batch` | Inspect only the first name in an import (seed 0) |
 | `ordinary-marker` | Omit the ordinary identity markers (seed 0) |
+| `other-claim-root` | Use another root's occupancy answer on the same layout (seed 0) |
+| `early-claim-check` | Reuse a decision after losing the permit during occupancy (seed 0) |
+| `skip-claim-group` | Commit the split registration without the group (seed 0) |
 | `unheld-claim` | Admit a claim after losing the held group (seed 0) |
 | `skip-reservation-write` | Commit the claim without its reservation (seed 0) |
 | `skip-catalog-debt` | Omit the aggregate update after registration (seed 0) |
@@ -215,12 +218,15 @@ and check that the original activation cannot open this new copy.
 
 Before granting the claim, the host probes a third disk at the old logical name. Check that
 an empty database allows the first insertion and that even one table blocks it. A separate
-disk runs a real catalog bucket with synthetic adoption and occupancy. Prepare and enable
-the kind, lose one unflushed activation and discard the durable replies. Check read-only
-retries. A claim without occupancy must fail. Lose a claim before flush, check all six tables
-for surviving rows, retry and flush. Read both stored BLOBs against bytes computed by the
-host, then check the registration, counters and aggregate debt. Discard the reply. Only a
-read-only replay supplies the acknowledgement sent to the directory.
+disk runs a real catalog bucket with synthetic adoption and root replies. Prepare and
+enable the kind, lose one unflushed activation and discard the durable replies. Check
+read-only retries. Start with no held group. Refuse a replacement root and separately
+remove the permit during occupancy. Lose a root reply and retry. Lose the resulting
+claim before flush, check all seven tables for surviving rows, reopen the bucket, retry
+and flush. Read both stored BLOBs against bytes computed by the host, then check the
+held group, registration, counters and aggregate debt. Discard the reply and reopen
+again. Only a read-only replay with no further root call supplies the acknowledgement
+sent to the directory. A missing group must block this replay.
 
 Remove or damage one stored record at a time and retry the claim. The turn must refuse.
 Separately probe the rules for a competing id, either missing record, a changed bucket
@@ -235,7 +241,7 @@ Discard that change. A second free name in that bucket
 can be won by an ordinary registration (seed 112), fence (0) or duplicate import (32).
 Lose the first write before flush, retry, check both zero markers, apply one report and
 replay it without writes. Remove the reservation and try a newer report and registration.
-Both must refuse. The issuer, deployment distribution, occupancy traffic and delivery over
+Both must refuse. The issuer, deployment distribution, root persistence and delivery over
 RPC are outside this probe.
 
 Another probe every sixteenth seed uses one interval of the seeded four-owner map. The host

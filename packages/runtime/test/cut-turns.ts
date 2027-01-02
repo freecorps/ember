@@ -448,10 +448,10 @@ export function createEnrollmentTurns(bucket: DirBucket, deployment: Parameters<
 }
 
 // The registration, counters, aggregate debt and two copies must survive together.
-export function createCatalogTurn(bucket: DirBucket, deployment: Parameters<typeof prepareCatalog>[1], shard: string) {
+export async function createCatalogTurn(bucket: DirBucket, deployment: Parameters<typeof prepareCatalog>[1], shard: string) {
   const key = { plan: "single-v1", shard, schema: deployment.schema, id: "00000000-0000-4000-8000-000000000001" } as const;
   const scope = { ...deployment, storage: "00000000-0000-4000-8000-000000000003" };
-  expect(bucket.claimHeldRange(2, { ...key, phase: "claim", copy: null }, { ...key, pristine: true, scope }))
+  expect(await bucket.claimRange(2, { ...key, phase: "claim", copy: null }, { ...key, pristine: true, scope }))
     .toEqual({ ...key, ok: true, kind: "claimed" });
 }
 
