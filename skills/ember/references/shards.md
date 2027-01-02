@@ -31,6 +31,10 @@ A split shard refuses `ctx.db.sql`, `ctx.sql.exec` and `ctx.sql.transaction` wit
 Use document APIs for point reads. The internal preview reports `RangeCoordinatorRequired` for a nonlocal id,
 scan or aggregate. A retry on the same map cannot make the operation local. Keep workloads that need these
 operations on ordinary shards until the corresponding coordinator is available.
+For `mutateOverHttp`, a 400 system refusal with this code, `ok: false`, a string `error.message`
+and a recognized `error.data.operation` means
+`outcome: "rejected"`. The transaction rolled back. Older clients report `"unknown"`.
+When the outcome is unknown, check the effect before sending another POST.
 
 ## The shard of a call
 

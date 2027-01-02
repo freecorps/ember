@@ -182,9 +182,11 @@ try {
 }
 ```
 
-`"rejected"` is for the refusals that Ember is known to give instead of a commit (`NOTHING_WRITTEN` in
-`src/http-mutation.ts`) and for application errors (`defineErrors`); any other answer, a gateway's own error included, is
-`"unknown"`.
+`"rejected"` covers known refusals before commit and application errors (`defineErrors`).
+The [HTTP outcome check](src/http-mutation.ts) also recognizes a 400 `RangeCoordinatorRequired`
+from the private range preview with `ok: false`, a string `error.message` and a nonlocal id, scan or aggregate
+in `error.data.operation`. The owner rolled back the
+write. Other answers, including a lost response, leave the outcome `"unknown"`.
 
 It runs as who called it, or not at all: a `setAuth` or `clearAuth` between the call and the request, or a token source
 that now answers for someone else, rejects it with `identity_changed`, and a source that fails, with no token still good,

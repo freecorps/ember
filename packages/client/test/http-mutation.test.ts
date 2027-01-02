@@ -48,6 +48,36 @@ describe("mutateOverHttp", () => {
     c.close();
   });
 
+  it("keeps a coordinator refusal distinct from an app error with that name", async () => {
+    const code = "RangeCoordinatorRequired";
+    const { c, sent } = client([
+      json(refusal(code, { data: { operation: "nonlocal id" } }), 400),
+      json(refusal(code, { kind: "app", data: { reason: "quota" } }), 400),
+    ]);
+    await expect(mutateOverHttp(c, send, {})).rejects.toMatchObject({
+      code, kind: "system", outcome: "rejected", data: { operation: "nonlocal id" },
+    });
+    await expect(mutateOverHttp(c, send, {})).rejects.toMatchObject({
+      code, kind: "app", outcome: "rejected", data: { reason: "quota" },
+    });
+    expect(sent).toHaveLength(2);
+    c.close();
+  });
+
+  const range = refusal("RangeCoordinatorRequired", { data: { operation: "scan" } });
+  it.each([
+    ["missing ok", { error: range.error }],
+    ["null ok", { ...range, ok: null }],
+    ["numeric ok", { ...range, ok: 0 }],
+    ["missing message", { ...range, error: { ...range.error, message: undefined } }],
+    ["non-string message", { ...range, error: { ...range.error, message: 42 } }],
+  ] as const)("a 400 range refusal with %s leaves the write unknown", async (_, body) => {
+    const { c, sent } = client([json(body, 400), json({ ok: true, value: "twice" })]);
+    await expect(mutateOverHttp(c, send, {})).rejects.toMatchObject({ code: range.error.code, outcome: "unknown" });
+    expect(sent).toHaveLength(1);
+    c.close();
+  });
+
   it.each<[string, () => Response | Promise<Response>, string]>([
     ["the connection drops", () => Promise.reject(new TypeError("fetch failed")), "network_error"],
     ["the answer is cut short", () => new Response('{"ok":tr'), "bad_response"],

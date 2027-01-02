@@ -49,7 +49,7 @@ const fixedAuth: Parameters<typeof fixedRangeRpc>[4] = {
   verifier: { async verify(subject) { return { subject }; } }, async admit() { return true; },
 };
 const groupRpc = (map: Parameters<typeof fixedRangeRpc>[1], now: () => number) =>
-  fixedRangeRpc(groupApp, map, "fixed-sim", { queries: ["items:parent"], mutations: ["items:attach"] },
+  fixedRangeRpc(groupApp, map, "fixed-sim", { queries: ["items:parent"], mutations: ["items:attach", "items:touch"] },
     fixedAuth, now, "groups");
 const fixedRpc = (map: Parameters<typeof fixedRangeRpc>[1], now: () => number) =>
   fixedRangeRpc({ schema: ownerSchema, functions: { "roots:get": getRoot, "roots:increment": increment } },

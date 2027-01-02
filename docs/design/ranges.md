@@ -383,6 +383,18 @@ the same application error limits as a query. An application code named
 A raw null from the outcome check is an internal refusal. Only the
 encoded string `"null"` means a successful null result.
 
+The [HTTP client](../../packages/client/src/http-mutation.ts) reports
+`outcome: "rejected"` for a system `RangeCoordinatorRequired` on 400
+with `ok: false`, a string `error.message` and the owner's operation
+(`nonlocal id`, `scan` or `aggregate`). A gateway can return incomplete
+JSON after commit. The client's fallback message cannot establish a
+rollback. An incomplete refusal or unknown operation leaves the outcome unknown.
+An application error using the same code keeps its app kind and payload.
+Earlier clients report the system refusal as unknown and send no extra
+POST. After a lost answer, reconcile the effect before resubmitting.
+The [client simulation](simulation.md#6-what-each-protocol-adds) checks rollback and
+commit against SQLite across the private Worker.
+
 Both entries are internal. They have no public mount, origin or CORS
 integration, batch, GET or resumption support. The
 [four-owner fixture](../../packages/runtime/test/range-dispatch.test.ts)

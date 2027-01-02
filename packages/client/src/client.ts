@@ -1,5 +1,5 @@
 import { browserConnectivity, type ConnectivityEvent, type ConnectivitySource } from "./connectivity.ts";
-import type { Asker } from "./http-mutation.ts";
+import type { Asker, httpOutcome } from "./http-mutation.ts";
 import { EmberError, errorFromWire, type WireErrorLike } from "./errors.ts";
 import { isRateLimited } from "./rate-limited.ts";
 import { CHANNEL_KEEPALIVE_MS, Channels, type Channel, type ChannelOptions } from "./channels.ts";
@@ -913,12 +913,6 @@ function jwtIdentity(token: string): LocalIdentity | null {
   const id = jwtInfo(token).identity;
   // A copy: callers may keep or compare it, never share the cached object.
   return id ? { ...id } : null;
-}
-
-function toArgs(args: unknown): Record<string, unknown> {
-  if (args === undefined) return {};
-  if (!args || typeof args !== "object" || Array.isArray(args)) throw new EmberError("bad_args", "args must be an object");
-  return args as Record<string, unknown>;
 }
 
 /** `client.files`: uploads (PLAN §7). `ClientFiles` (`@freecorps/ember-client/files`) is one. */
@@ -2744,6 +2738,12 @@ export class EmberClient {
 
   // ---------------------------------------------------------------------------------------------- queries
 
+  private toArgs(args: unknown): Record<string, unknown> {
+    if (args === undefined) return {};
+    if (!args || typeof args !== "object" || Array.isArray(args)) throw new EmberError("bad_args", "args must be an object");
+    return args as Record<string, unknown>;
+  }
+
   /**
    * Rejects args that cannot be sent (`wireArgs`), before anything is stored or sent, and invalid ones when the client
    * knows the function's shape (`validate` option). With a plugin that has `hook`, which may make values of them, the
@@ -2903,7 +2903,7 @@ export class EmberClient {
       );
       return { subscribe: store.subscribe, getSnapshot: store.getSnapshot };
     }
-    let a = toArgs(args);
+    let a = this.toArgs(args);
     const shard = this.shardOf(opts, ref, a);
     const fn = getFunctionName(ref);
     try {
@@ -2955,7 +2955,7 @@ export class EmberClient {
    * that paginate): keys, ref-counted listeners that may start from another page's confirmed value, snapshots.
    */
   pageHost(ref: QueryReference, args: Record<string, unknown>, opts: ShardOptions & { initialNumItems: number }): PageHost | EmberError {
-    const a = toArgs(args);
+    const a = this.toArgs(args);
     const fn = getFunctionName(ref);
     const shard = this.shardOf(opts, ref, a);
     // Plugins' `queryArgs` too (after the client checks the args the app passed).
@@ -3440,7 +3440,7 @@ export class EmberClient {
   async fetchForHydration<Q extends QueryReference>(ref: Q, ...rest: ArgsAndOptions<Q, ShardOptions>): Promise<HydratedQuery<Q["_returnType"]>> {
     const [args, opts] = rest as unknown as [Q["_args"] | undefined, ShardOptions | undefined];
     const fn = getFunctionName(ref);
-    let a = toArgs(args);
+    let a = this.toArgs(args);
     this.checkArgs(fn, a, "queryArgs");
     const routed = this.shardOrWait(opts, ref, a);
     const shard = typeof routed === "string" ? routed : await routed;
@@ -3471,7 +3471,7 @@ export class EmberClient {
     const waits: Promise<void>[] = [];
     for (const h of entries) {
       if (!h || typeof h.fn !== "string" || typeof h.shard !== "string") continue;
-      const key = this.subKey(h.shard, h.fn, stableStringify(toArgs(h.args)));
+      const key = this.subKey(h.shard, h.fn, stableStringify(this.toArgs(h.args)));
       // Read here (`fetchForHydration`) under a source `setAuth` replaced since (its new token may still be on its
       // way), or for someone the token no longer is: never shown to who it is now, loading subscription or not.
       // (A renewed JWT of the same source keeps its `authGen`; an entry from the server takes the first token's owner.)
@@ -3660,7 +3660,7 @@ export class EmberClient {
   async query<Q extends QueryReference>(ref: Q, ...rest: ArgsAndOptions<Q, QueryOptions>): Promise<Q["_returnType"]> {
     const [args, opts] = rest as unknown as [Q["_args"] | undefined, QueryOptions | undefined];
     const fn = getFunctionName(ref);
-    let a = toArgs(args);
+    let a = this.toArgs(args);
     this.checkArgs(fn, a, "queryArgs");
     const routed = this.shardOrWait(opts, ref, a);
     const shard = typeof routed === "string" ? routed : await routed;
@@ -3704,11 +3704,12 @@ export class EmberClient {
     return (await this.out("query", fn, shard, await this.http("query", fn, a, shard))) as Q["_returnType"];
   }
 
-  private async http(kind: "query" | "action", fn: string, args: Record<string, unknown>, shard: string, by?: Asker): Promise<unknown> {
+  // Only mutateOverHttp brings the refusal list into the bundle.
+  private async http(kind: "query" | "action" | "mutation", fn: string, args: Record<string, unknown>, shard: string, by?: Asker, outcome?: typeof httpOutcome): Promise<unknown> {
     const { status, body } = kind === "query" ? await this.postQuery(fn, args, shard) : await this.post(kind, stringify({ fn, args, shard }), kind, by);
-    const b = body as { ok?: boolean; value?: unknown; error?: WireErrorLike };
-    if (b && b.ok === true) return b.value;
-    throw errorFromWire(b?.error ? { message: `HTTP ${status}`, ...b.error } : { message: `HTTP ${status}` }, `http_${status}`);
+    const b = body as { ok?: boolean; value?: unknown; error?: WireErrorLike } | null;
+    if (b?.ok === true) return b.value;
+    throw errorFromWire({ message: `HTTP ${status}`, ...b?.error }, `http_${status}`, outcome?.(status, b));
   }
 
   /**
@@ -3939,7 +3940,7 @@ export class EmberClient {
     try {
       // The arguments as they are now: the frame may go out much later (a token to wait for, offline), and the object
       // is the caller's. Not of args the plugin made: it finds what it knows of them by the object (`ownsArgs`).
-      a = toArgs(args);
+      a = this.toArgs(args);
       if (!this.px?.ownsArgs?.(a)) a = copyArgs(a);
     } catch (e) {
       return Promise.reject(e);
@@ -4059,7 +4060,7 @@ export class EmberClient {
   private async runAction<A extends ActionReference>(ref: A, ...rest: ArgsAndOptions<A, ShardOptions>): Promise<A["_returnType"]> {
     const [args, opts] = rest as unknown as [A["_args"] | undefined, ShardOptions | undefined];
     const by = this.asker();
-    const a = toArgs(args);
+    const a = this.toArgs(args);
     const fn = getFunctionName(ref);
     this.checkArgs(fn, a, "actionArgs");
     const routed = this.shardOrWait(opts, ref, a);
@@ -4172,7 +4173,7 @@ export class EmberClient {
       const defaultShard = p.record.shard;
       // A `fromAuth` query lives on the shard of the current token's claim, whatever shard the mutation was sent to.
       const keyOf = (ref: AnyFunctionReference, args: unknown, o?: ShardOptions) => {
-        const a = toArgs(args);
+        const a = this.toArgs(args);
         const fn = getFunctionName(ref);
         const shard = this.currentClaimShard(ref, o) ?? routeShard(ref, a, o?.shard, defaultShard) ?? defaultShard;
         // The key the subscription has: its args after plugins' `queryArgs`.

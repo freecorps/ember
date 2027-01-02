@@ -94,12 +94,27 @@ export function writeRoot(driver: SqlDriver, time: number, key: string, n: numbe
 
 const grouped = defineSchema({ shards: { org: defineShard({ key: v.string() }) }, tables: {
   roots: defineTable({ org: v.string() }, { idPrefix: "root" }).shard("org", "org"),
-  items: defineTable({ org: v.string(), root: v.id("roots") }, { idPrefix: "item" }).shard("org", "org").within("roots", "root"),
+  items: defineTable({ org: v.string(), root: v.id("roots"), n: v.optional(v.number()) }, { idPrefix: "item" }).shard("org", "org").within("roots", "root"),
   parts: defineTable({ org: v.string(), item: v.id("items") }).shard("org", "org").within("items", "item"),
 } });
 
+const collision = defineErrors({ RangeCoordinatorRequired: { message: "Blocked", data: v.int64() } });
+
 // A proof must hold even when the handler skips the id entirely.
 export const groupApp = { schema: grouped, functions: {
+  "items:touch": mutationGeneric({ args: { id: v.id("items"), other: v.id("roots"), mode: v.string() },
+    errors: [collision.RangeCoordinatorRequired],
+    handler: ({ db }, { id, other, mode }) => {
+      const n = Number(db.get(id)!.n ?? 0) + 1;
+      db.patch(id, { n });
+      if (mode === "app") throw collision.RangeCoordinatorRequired(BigInt(n));
+      try {
+        if (mode === "nonlocal id") db.get(other);
+        if (mode === "scan") db.query("roots").first();
+        if (mode === "sql") db.sql`SELECT 1`;
+      } catch { /* Try to commit the patch despite the refusal. */ }
+      return n;
+    } }),
   "items:parent": queryGeneric({ args: { id: v.id("items"), skip: v.boolean() },
     handler: ({ db }, { id, skip }) => skip ? true : db.get(id)?.root ?? null }),
   "items:attach": mutationGeneric({ args: { id: v.id("items"), root: v.id("roots"), skip: v.boolean() },

@@ -202,6 +202,17 @@ export const FAULTS: Record<string, Fault> = {
     what: "omit attempted mutation deliveries from the Worker snapshot",
     planted: [{ file: "runtime/src/range-rpc.ts", was: "mutationOwners++;", is: "" }],
   },
+  "range-client-rollback": {
+    symptom: /routing: wrong range client rollback for nonlocal id: unknown/,
+    what: "use the earlier client's unknown outcome for a rolled back nonlocal mutation",
+    planted: [{ file: "client/src/http-mutation.ts", was: 'code === "RangeCoordinatorRequired"', is: "false" }],
+  },
+  "range-client-loss": {
+    symptom: /routing: wrong range client outcome after loss/,
+    what: "tell the caller a committed HTTP mutation was rejected when its answer disappeared",
+    planted: [{ file: client, was: '?? "network error", undefined, kind === "query" ? {} : { outcome: "unknown" });',
+      is: '?? "network error", undefined, kind === "query" ? {} : { outcome: "rejected" });' }],
+  },
   "range-http-rekey": {
     symptom: /routing: HTTP changed the invocation during refresh/,
     what: "allocate a new mutation id on each delivery of the same HTTP request",

@@ -414,6 +414,17 @@ it("routes fixed groups by the child's original locator and checks placement onl
   });
   expect(await read(id)).toEqual({ ok: true, value: stringify(ids[0]) });
   expect(path.splice(0)).toEqual([name, name]);
+  const refusedPost = await client.fetchMutation(new Request("https://app.test/api/mutation", {
+    method: "POST", headers: { authorization: "Bearer " + actor },
+    body: stringify({ fn: "replies:attach", shard, args: { id, note: ids[1] } }),
+  }), { SHARD: env.SHARD }, createExecutionContext());
+  expect(refusedPost.status).toBe(400);
+  expect(refusedPost.headers.has("retry-after")).toBe(false);
+  expect(await refusedPost.json()).toEqual({ ok: false, error: {
+    code: "RangeCoordinatorRequired", message: "Static range refused nonlocal id", data: { operation: "nonlocal id" },
+  } });
+  expect(await read(id)).toEqual({ ok: true, value: stringify(ids[0]) });
+  expect(path.splice(0)).toEqual([name, name]);
   const attach = () => write("replies:attach", "local", { id });
   const moved = await attach();
   if (!moved.ok || !moved.value) throw new Error("Expected a new local parent");
