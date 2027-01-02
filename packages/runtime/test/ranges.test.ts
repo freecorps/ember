@@ -60,6 +60,24 @@ it("reads the complete directory or fails without creating a replacement", async
   });
 });
 
+it("a lookup cannot initialize a missing directory or owner", async () => {
+  const logical = "org:no-journal";
+  const ask = { ...route, shard: logical };
+  await inside(rangeDirectoryName(logical), (db, name) => {
+    const writes = db.rowsWritten;
+    expect(() => readRangeMap(db, name, logical)).toThrow(/Missing range directory/);
+    expect(db.rowsWritten).toBe(writes);
+    expect(db.exec("SELECT name FROM sqlite_master WHERE name = '_ember_rt_meta'").rows).toEqual([]);
+  });
+  await inside(rangeOwnerName(ask), (db, name) => {
+    const writes = db.rowsWritten;
+    expect(runOnRange(db, name, ask, () => { throw new Error("Unbound handler ran"); }))
+      .toEqual({ ok: false, code: "WrongRange" });
+    expect(db.rowsWritten).toBe(writes);
+    expect(db.exec("SELECT name FROM sqlite_master WHERE name = '_ember_rt_meta'").rows).toEqual([]);
+  });
+});
+
 it("rejects stale, foreign and fenced calls before any effect, including a dedup lookup", async () => {
   await inside(rangeOwnerName(route), (db, name) => {
     const unexpected = () => { throw new Error("reached the handler"); };

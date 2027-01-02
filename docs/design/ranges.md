@@ -57,6 +57,47 @@ with catalog admission can initialize a new one. Concurrent creators join the sa
 A map lookup on every hit would put one object in every tenant's critical path. A TTL-only cache could serve
 stale data. The range's own durable check lets a warm point call go straight to its owner.
 
+### First tenant creation model
+
+This is a prerequisite for implementation. A normal #218 registration upserts an existing row.
+Its success cannot authorize a new empty tenant. A missing directory may mean data loss.
+The [model](../../packages/runtime/test/range-creation.test.ts) assumes a healthy bucket with
+authoritative absence, a fleet that excludes old writers, one initial interval and a fixed schema.
+Neither a lookup nor a cache miss starts creation. The caller must already have permission to
+create the logical tenant.
+
+1. In one directory turn record a fresh creation id, or join the durable attempt already there.
+   Never take the id from a retrying client. A replacement directory cannot reuse the lost id.
+2. In the bucket's registration transaction, claim the logical tenant only if provably new.
+   Record the creation id with registration. Only the exact same claim can replay success.
+   An existing unmarked row, a different claim or uncertain membership blocks creation. Record
+   the matching acknowledgement in the directory before sending anything to an owner.
+3. Stage on a pristine owner. In that turn the owner generates a fresh value identifying this
+   copy of its storage. A repeated stage for the same creation returns the stored value without
+   changing the binding. The directory records its choice once. It can never select a replacement
+   after a lost reply.
+4. Activate only an existing stage matching both values. Repeat activation idempotently. Publish
+   the map only on the matching acknowledgement. A late stage after loss may leave an inaccessible
+   empty stage. Its fresh value prevents an old activation from making it serve. A late reply can
+   expose a route to a lost object, which must refuse access. Recovery is explicit.
+
+Between turns discard all volatile state and retry the outstanding step from the journal. This
+recovers from a crash with intact stores. Storage loss can instead require operator recovery.
+The model leaves sent messages available for arbitrary delay and duplication. It explores two
+callers, one tenant and at most one loss (directory or owner). It checks 127 states for a fresh
+tenant, including 28 cuts with stores intact where all in-flight messages can be discarded and
+a fair retry must finish. Existing and uncertain membership each cover 11 states without a
+publication. Seven faulty variants expose journal replacement, ordinary upsert as admission, missing
+admission, changing the recorded choice, ignoring the owner value, publication before activation
+and accepting a delayed stage reply in place of the activation acknowledgement.
+
+Before runtime use, prove the catalog claim survives re-registration or stops safely after
+catalog loss, define how to detect pre-existing uncatalogued data, and bind each reply to the
+logical name, schema, generation and initial plan. The model abstracts those checks and assumes
+fresh unique values. It excludes catalog loss during creation, restore and online movement.
+Run `bunx vitest run test/range-creation.test.ts test/ranges.test.ts` in `packages/runtime`
+under the heavy lock. Only the lookup tests exercise the runtime against missing state.
+
 ## Ids, groups and storage
 
 The routing unit is the **assigned** 16-bit token of a [group](within.md#3-what-splits-archives-and-imports-may-rely-on).
