@@ -109,6 +109,7 @@ test.each([[0, "ctx.db.sql"], [16, "ctx.sql.exec"], [32, "ctx.sql.transaction"]]
 test.each([[64, 0], [32, 1], [16, 2], [0, 3]])("seed %i loses creation step %i before flush", async (seed, cut) => {
   const outcome = await simulate(seed, programs);
   expect(outcome.violation).toBeNull();
+  expect(outcome.counts["range mutation replay"]).toBe(1);
   expect(outcome.counts["range cold claim"]).toBe(1);
   expect(outcome.counts["range held claim"]).toBe(1);
   expect(outcome.counts[seed < 32 ? "range ordinary fence" : "range ordinary import"]).toBe(1);
@@ -136,6 +137,7 @@ test.each([[0, "range cold pair"], [128, "range cold gap"]] as const)("seed %i c
 });
 
 test.each([
+  ["range-change-answer", 0], ["range-drop-outcome", 0], ["range-ignore-outcome", 0], ["range-forward-first", 0], ["range-ignore-frozen", 0],
   ["issuer-skip-pin", 0], ["issuer-repeat-preparation", 16],
   ["issuer-first-send", 0], ["issuer-old-writers", 0], ["issuer-other-kind", 0],
   ["wrong-first-owner", 0], ["late-stage-reply", 0],

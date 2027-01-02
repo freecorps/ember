@@ -33,6 +33,7 @@ export {
   type GlobalIndexSpec,
 } from "./global-index.ts";
 /** @internal Range routing between a Worker and its objects (#225). */
+export { rangeRetryKey, rangeRetry, type RangeRetryKey, type RangeOutcome, type RangePrior, type RangeRetry } from "./range-retry.ts";
 export { RangeCache } from "./range-cache.ts";
 export { RangePointReader, type RangePoint, type PointSource, type PointProof } from "./range-point.ts";
 export { pristineRangeStorage, prepareRootStorage } from "./range-storage.ts";

@@ -1,10 +1,10 @@
 // Real DO SQLite, with the directory and owner reached through test callbacks. No application RPC.
 import { env, runInDurableObject } from "cloudflare:test";
 import { expect, it } from "vitest";
-import { type RangeAnswer, RangeRouter, rangeDirectoryName, rangeOwnerName, readRangeMap, runOnRange } from "../src/ranges.ts";
+import { type RangeAnswer, rangeMutationTurn, RangeRouter, rangeDirectoryName, rangeOwnerName, readRangeMap, runOnRange } from "../src/ranges.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
 import { isValidShardName } from "../src/shard-name.ts";
-import { defineSchema, defineShard, defineTable, mutationGeneric, queryGeneric, v, type GenericId, type RangeMap, type RangeRoute } from "@freecorps/ember-server";
+import { rangeRetryKey, defineSchema, defineShard, defineTable, mutationGeneric, queryGeneric, v, type GenericId, type RangeMap, type RangeRoute } from "@freecorps/ember-server";
 import { rootRangeEngine } from "../../server/src/range-storage.ts";
 import { groupToken } from "../../server/src/groups.ts";
 
@@ -288,4 +288,62 @@ it("four fixed owners serve native gets and patches and refuse a stale epoch bef
   for (let i = 0; i < 4; i++) await call(i, false);
   expect(admitted).toBe(204);
   expect(count).toEqual([25, 25, 25, 25]);
+});
+
+it("rolls a real patch back on a missing outcome and replays its committed bytes before placement", async () => {
+  const tenant = "org:retry";
+  const entry = entries[1]!;
+  const name = rangeOwnerName({ shard: tenant, generation: 1, owner: entry.owner });
+  const schema = defineSchema({ shards: { org: defineShard({ key: v.string() }) }, tables: {
+    notes: defineTable({ org: v.string(), n: v.number() }).shard("org", "org"),
+  } });
+  const now = () => 1_800_000_000_000;
+  const engine = (driver: DoSqlDriver, mode: "create" | "open") =>
+    rootRangeEngine({ driver, schema, now, random: () => 0.25 }, tenant, mode, { ...entry, draws: 256 });
+  const id = await inside(name, db => {
+    const e = engine(db, "create");
+    fixture(db, { ...entry, shard: tenant, generation: 1, state: "serving" });
+    db.transaction(() => db.exec("CREATE TABLE outcomes (k TEXT PRIMARY KEY, token INTEGER, result TEXT) STRICT"));
+    return e.runMutation(mutationGeneric({ handler: ({ db }) => db.insert("notes", { org: "retry", n: 0 }) }), {}).value as GenericId<"notes">;
+  });
+  const ask = { ...entry, generation: 1, shard: tenant, token: groupToken(id), version: 1 };
+  const who = { identity: "ann", clientId: "device", mid: "1", token: ask.token };
+  const k = rangeRetryKey(ask, who);
+  const read = () => inside(name, db => engine(db, "open").runQuery(queryGeneric({ handler: ({ db }) => db.get(id)!.n })).value);
+  const call = (step: "abort" | "commit" | "retry" | "stale" | "wrong-token") => inside(name, (db, own) => {
+    const writes = db.rowsWritten;
+    const result = rangeMutationTurn(db, own, step === "stale" ? { ...ask, epoch: 2 } : ask,
+      step === "wrong-token" ? { ...who, token: who.token ^ 1 } : who, { ...k, result: null }, {
+        load(key) {
+          if (step === "stale" || step === "wrong-token") throw new Error("Lookup before admission");
+          const row = db.exec("SELECT token, result FROM outcomes WHERE k = ?", key).rows[0];
+          return row ? { key, token: Number(row.token), result: String(row.result) } : null;
+        },
+        local() {
+          if (step === "retry") throw new Error("Followed a forward before replay");
+          return true;
+        },
+        apply() {
+          const { value } = engine(db, "open").runMutation(mutationGeneric({ handler: ({ db }) => {
+            const n = Number(db.get(id)!.n) + 1;
+            db.patch(id, { n });
+            return n;
+          } }), {});
+          return JSON.stringify({ value, version: 17 });
+        },
+        insert({ key, token, result }) {
+          db.exec("INSERT INTO outcomes VALUES (?, ?, ?)", key, token, result);
+          return step !== "abort";
+        },
+      });
+    if (step !== "commit") expect(db.rowsWritten).toBe(writes);
+    return result;
+  });
+  await expect(call("abort")).rejects.toThrow("Missing range mutation outcome");
+  expect(await read()).toBe(0);
+  await call("commit"); // The client never gets the answer.
+  expect(await call("stale")).toEqual({ ok: false, code: "WrongRange" });
+  expect(await call("wrong-token")).toEqual({ ok: true, value: null });
+  expect(await call("retry")).toEqual({ ok: true, value: '{"value":1,"version":17}' });
+  expect(await read()).toBe(1);
 });

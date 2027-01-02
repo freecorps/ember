@@ -14,7 +14,7 @@ import { Shard } from "../src/shard.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
 import { drainReplication, enqueueReplica, ensureReplicationTables, requestSnapshot } from "../src/index.ts";
 import { catalogPermit, enableCatalog, prepareCatalog, readCatalogPreparation } from "../src/range-enrollment.ts";
-import { ordinaryCatalogTurn, createCatalogTurn, createEnrollmentTurns, createOwnerTurns, createDirectoryTurns, createRootTurn, groupTurn } from "./cut-turns.ts";
+import { retryTurn, ordinaryCatalogTurn, createCatalogTurn, createEnrollmentTurns, createOwnerTurns, createDirectoryTurns, createRootTurn, groupTurn } from "./cut-turns.ts";
 import { freshOf, rowsWrittenBy, sweepObject, type OwnTurn } from "./cut-objects.ts";
 import { config, outbox, type OutboxBoxInstance, type SyncAuthBoxInstance } from "./worker.ts";
 
@@ -142,6 +142,9 @@ const turns: Record<string, OwnTurn> = {
   },
   "a range directory journals first creation and publishes its whole map": {
     units: ["_ember_rt_meta schema", "_ember_rt_meta", "_ember_rt_meta", "_ember_rt_meta"], stub: box, run: createDirectoryTurns,
+  },
+  "a range mutation and its stored answer commit together": {
+    units: ["effects outcomes"], stub: box, setup: retryTurn(true), run: retryTurn(false),
   },
   "a range group reattaches with its descendants": {
     units: ["_ember_range_forwards items parts"], stub: box, setup: groupTurn("create"), run: groupTurn("open"),

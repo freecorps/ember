@@ -8,7 +8,7 @@ import { acknowledgeCreation, beginCreation } from "../src/range-journal.ts";
 import type { DirBucket } from "../src/directory.ts";
 import { enableCatalog, prepareCatalog } from "../src/range-enrollment.ts";
 import { initialOwnerTurn } from "../src/range-owner.ts";
-import { rangeDirectoryName, rangeOwnerName } from "../src/ranges.ts";
+import { rangeDirectoryName, rangeMutationTurn, rangeOwnerName } from "../src/ranges.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
 import { ADMIN_MODULE } from "../src/admin-data.ts";
 import { getEmberConfig } from "../src/config.ts";
@@ -473,6 +473,30 @@ export function createOwnerTurns(_i: unknown, state: DurableObjectState) {
   const copy = "00000000-0000-4000-8000-000000000002";
   initialOwnerTurn(db, name, schema, { ...key, phase: "stage", copy: null }, () => copy);
   initialOwnerTurn(db, name, schema, { ...key, phase: "activate", copy });
+}
+
+// The adapters here use test tables. The effect and its retry decision
+// must survive together, including a kill between these two writes.
+export function retryTurn(setup: boolean) {
+  return (_i: unknown, state: DurableObjectState) => {
+    const db = new DoSqlDriver(state.storage);
+    const route = { shard: "org:a", generation: 1, version: 1, owner: 1, epoch: 1, lo: 0, hi: 65536, token: 4 };
+    if (setup) return db.transaction(() => {
+      db.exec("CREATE TABLE _ember_rt_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT");
+      db.exec("INSERT INTO _ember_rt_meta VALUES ('range:binding', ?)", JSON.stringify({ ...route, state: "serving" }));
+      db.exec("CREATE TABLE effects (n INTEGER NOT NULL) STRICT");
+      db.exec("CREATE TABLE outcomes (k TEXT PRIMARY KEY, token INTEGER NOT NULL, result TEXT NOT NULL) STRICT");
+    });
+    const request = { identity: "user", clientId: "client", mid: "1", token: 4 };
+    expect(rangeMutationTurn(db, rangeOwnerName(route), route, request, "fresh", {
+      load: () => null, local: () => true,
+      apply() { db.exec("INSERT INTO effects VALUES (1)"); return "answer"; },
+      insert({ key, token, result }) {
+        db.exec("INSERT INTO outcomes VALUES (?, ?, ?)", key, token, result);
+        return true;
+      },
+    })).toEqual({ ok: true, value: "answer" });
+  };
 }
 
 // A parent field, its index keys, the descendant tokens and their forwards are one change.
