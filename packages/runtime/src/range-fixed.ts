@@ -1,6 +1,6 @@
 // Fresh test installations only. A directory can renew epochs, never
 // reassign a token or change which owner holds its retained outcomes.
-import { prepareRootStorage, RangeTable, sha256Hex, type RangeMap, type RangeRoute } from "@freecorps/ember-server";
+import { EmberError, prepareRootStorage, RangeTable, sha256Hex, type RangeMap, type RangeRoute } from "@freecorps/ember-server";
 import type { rangeMutationPlan } from "./range-placement.ts";
 import { rangeMetaDdl } from "./range-journal.ts";
 import { inspectRangeOutcomes } from "./range-outcomes.ts";
@@ -34,7 +34,7 @@ export class FixedRanges {
   get generation() { return this.table.map.generation; }
 
   get(shard: string, generation: number) {
-    if (shard !== this.table.map.shard || generation !== this.generation) throw new Error("Wrong fixed range scope");
+    if (shard !== this.table.map.shard || generation !== this.generation) throw new EmberError("bad_shard", "Wrong fixed range scope");
     return this;
   }
 

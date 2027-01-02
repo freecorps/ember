@@ -44,7 +44,7 @@ export class RangePublications {
 
   get(shard: string, generation: number) {
     const binding = this.#bindings.get(shard);
-    if (!binding || generation !== 1) throw new Error("Wrong published range scope");
+    if (!binding || generation !== 1) throw new EmberError("bad_shard", "Wrong published range scope");
     return binding;
   }
 

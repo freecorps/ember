@@ -947,7 +947,9 @@ async function checkSharedRpc(world: World, rt: RangeRuntime, first: CreationJou
     } catch (e) {
       if ((e as Error).message !== "Duplicate range publication") throw e;
     }
-    const a = rt.rpc(first, auth, now), b = rt.rpc(second, auth, now);
+    let refuseRead = false;
+    const ownerAuth = { ...auth, async admit() { return !refuseRead; } };
+    const a = rt.rpc(first, ownerAuth, now), b = rt.rpc(second, ownerAuth, now);
     const maps = new Map([
       [rt.rangeDirectoryName(first.shard), { pin: first, peer: a.object(dir, rt.rangeDirectoryName(first.shard)) }],
       [name, { pin: second, peer: b.object(d, name) }],
@@ -1018,6 +1020,34 @@ async function checkSharedRpc(world: World, rt: RangeRuntime, first: CreationJou
         loads !== totals.loads || Number(calls) !== totals.ownerCalls || data.dirty || directory.dirty)
       throw new Error("wrong derived query traffic");
     world.count("range derived query");
+
+    const post = (body: object, suffix = "") => client.fetchQuery(new Request("https://app.test/api/query" + suffix, {
+      method: "POST", headers: { authorization: "Bearer empty" }, body: JSON.stringify(body),
+    }), {}, { waitUntil() { throw new Error("unexpected HTTP background work"); } });
+    const request = { fn: byClaim.fn, args: JSON.parse(byClaim.args) };
+    const conflict = await post({ ...request, shard: second.shard });
+    if (conflict.status !== 400 || (await conflict.json()).error?.code !== "WrongShard")
+      throw new Error("HTTP ignored conflicting tenant");
+    const injected = await post({ ...request, generation: 1 });
+    if (injected.status !== 400 || (await injected.json()).error?.code !== "bad_request")
+      throw new Error("HTTP accepted caller generation");
+    const invalid = await post({ ...request.args, tenant: { toString: null } }, "/roots%3AbyArgument?shard=org:empty");
+    if (invalid.status !== 400 || (await invalid.json()).error?.code !== "bad_shard")
+      throw new Error("HTTP coerced a routing argument");
+    refuseRead = true;
+    const denied = await post(request);
+    refuseRead = false;
+    if (denied.status !== 403 || (await denied.json()).error?.code !== "shard_refused")
+      throw new Error("HTTP lost owner refusal");
+    const full = await post(request), empty = await post(JSON.parse(argument.args), "/roots%3AbyArgument");
+    const got = await full.json(), absent = await empty.json();
+    if (full.status !== 200 || empty.status !== 200 || got.ok !== true || got.value !== 3 ||
+        absent.ok !== true || absent.value !== null) throw new Error("wrong HTTP point answer");
+    const after = client.metrics().query;
+    if (after.hits !== 6 || after.calls !== 10 || after.ownerCalls !== 10 || after.loads !== 2 || after.refreshes !== 0 ||
+        loads !== after.loads || Number(calls) !== after.ownerCalls || data.dirty || directory.dirty)
+      throw new Error("wrong HTTP point traffic");
+    world.count("range HTTP query");
   } finally {
     directory.close();
     data.close();

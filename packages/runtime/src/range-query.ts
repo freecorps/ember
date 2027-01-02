@@ -1,6 +1,6 @@
 // One-shot native points on fixed intervals or the first owner (#225). Both ends require
 // independently authorized inputs. The string on the request grants no access.
-import { checkAnswer, checkInitialPoint, flattenFunctions, queryRootStorage, rangeQueryPoint,
+import { EmberError, checkAnswer, checkInitialPoint, flattenFunctions, queryRootStorage, rangeQueryPoint,
   type CreateEngineOptions, type CreationJournal, type Identity, type RangeRoute } from "@freecorps/ember-server";
 import { FixedRanges, checkFixedOwner } from "./range-fixed.ts";
 import { rangeIdentityId } from "./identity.ts";
@@ -33,7 +33,7 @@ export function rangeRootQuery(config: Pick<CreateEngineOptions, "schema" | "fun
       throw new Error("Invalid range query");
     const args = parse(request.args);
     const point = locate(args, request.shard);
-    if (!point) throw new Error(mode === "native-roots" ? "Expected a native root point" : "Expected a native group point");
+    if (!point) throw new EmberError("bad_request", mode === "native-roots" ? "Expected a native root point" : "Expected a native group point");
     return { args, point, token: point.token, binding };
   }
 
