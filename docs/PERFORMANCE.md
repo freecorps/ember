@@ -910,6 +910,26 @@ Into a real runtime (Miniflare, SQLite on disk, the same machine): 100,282 docum
 - **Past the budget nothing changes**: three times the rows takes 4 ms with and without it, and 30 rows of 1 MB take 11 against 9.
 - **Not measured:** the same on Cloudflare. An earlier try on a busy laptop (load average 22; its evidence was not kept) had plain indexes at 1.5 to 2 times these numbers, and search far noisier, above the target (158 to 272 ms).
 
+## Simulation fault search (#234, local)
+
+On 2027-01-02, the [checker](design/simulation.md#5-planted-bugs) on `2fb16e616` started
+four processes per fault. Sharing the four workers across searches cut the median time
+for six faults from 12.6 to 7.9 seconds. The times include the clean control and the
+faulty replay for each witness. These are local runner times on an Apple M3 with
+Node 24.22.1 and Bun 1.4.2. The full CI sweep runs more faults on different hardware.
+
+| Scheduler | Elapsed seconds in run order | First failing seeds in argument order |
+|---|---|---|
+| Per fault | 13.0, 12.5, 12.6 | 0, 0, 0, 7, 56, 161 |
+| Shared workers | 7.9, 7.8, 7.9 | 0, 0, 0, 7, 56, 161 |
+
+Run three times per version in `bench/simulation` with the same seed window and compare
+the output except the last timing line. All six runs agreed on every symptom and seed.
+
+```sh
+bun run sim --faults range-self-confirm,range-trust-restart,range-drop-resident,batch-dedup,stale-resume,log-gap --seeds 10000 --jobs 4
+```
+
 ## Reproducing
 
 ```sh

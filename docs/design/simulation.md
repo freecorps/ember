@@ -35,7 +35,7 @@ events on the same commit, so a failure in CI is run again on a laptop with its 
 | `range-arguments.ts` | The declared id arguments used by the four-range routing probe (§6) |
 | `range-sql.ts` | SQL refusal in a mutation, a result getter or a batch with a conditional branch (§6) |
 | `build.ts`, `faults.ts` | The bundles from the sources, with a planted bug when one is asked for (§5) |
-| `run.ts` | Seeds over all cores |
+| `run.ts`, `fault-search.ts` | Seed batches and parallel searches for the earliest witness per fault |
 
 ```
 cd bench/simulation
@@ -110,6 +110,15 @@ relative to the requested delay or rollback of a failed scheduling mutation.
 A simulation that finds nothing says nothing until it has been seen to find something. `faults.ts` breaks the shipped code in one place at a
 time (a text that must be there exactly once, so a fault that no longer fits fails the run), and CI requires each to be found within
 10,000 seeds. Each witness must reproduce with its expected symptom and pass without the fault.
+
+The parent assigns one batch of up to 50 seeds per fault before assigning second batches.
+This avoids starting every worker on one fault that the first seed already exposes.
+Each search advances from the requested starting seed in contiguous batches. A hit stops
+new assignments for that search. Wait for all outstanding batches because an earlier
+seed may still be running. Report the lowest failing seed for each request in input order.
+The parent rebuilds both the clean control and the faulty replay for every witness.
+A missing witness, worker failure or unconfirmed result fails the run.
+[Local comparison](../PERFORMANCE.md#simulation-fault-search-234-local).
 
 | Fault | What is broken |
 |---|---|
