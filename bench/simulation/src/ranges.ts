@@ -1038,12 +1038,27 @@ async function checkFixedTenants(world: World, rt: RangeRuntime, map: RangeMap, 
     rt.stageRangeOutcomes(driver, world.now);
     second.flush();
     publishFixed(otherDirectory, other, b.stamp);
-    const stores = new Map([[rt.rangeDirectoryName(map.shard), directory], [rt.rangeDirectoryName(other.shard), otherDirectory],
+    const dirA = rt.rangeDirectoryName(map.shard), dirB = rt.rangeDirectoryName(other.shard);
+    const stores = new Map([[dirA, directory], [dirB, otherDirectory],
       [name, first], [owner, second]]);
+    // Count actual peer methods even when a stub is reused or Worker metrics miss a send.
+    const traffic = new Map<string, string[]>();
     const client = rt.fixedRpc([map, other], clock).worker(target => {
       const disk = stores.get(target);
       if (!disk) throw new Error("unexpected fixed tenant target");
-      return boot(localObject(target, disk), rangeNamespace);
+      const peer = boot(localObject(target, disk), rangeNamespace);
+      const calls = traffic.get(target) ?? [];
+      traffic.set(target, calls);
+      return {
+        publishedMap(expected) {
+          calls.push("map");
+          return peer.publishedMap(expected);
+        },
+        publishedCall(call) {
+          calls.push(call.kind);
+          return peer.publishedCall(call);
+        },
+      };
     });
     const read = async (shard: string, n: number) => {
       const reply = await client.fetch(new Request("https://app.test/api/query", { method: "POST",
@@ -1064,6 +1079,9 @@ async function checkFixedTenants(world: World, rt: RangeRuntime, map: RangeMap, 
     await patch(request, 2);
     await Promise.all([read(other.shard, 2), read(map.shard, 4)]);
     const { query, mutation } = client.metrics();
+    if (traffic.get(dirA)?.join() !== "map" || traffic.get(dirB)?.join() !== "map" ||
+        traffic.get(name)?.join() !== "query,mutation,query" || traffic.get(owner)?.join() !== "query,mutation,mutation,query")
+      throw new Error("wrong fixed tenant deliveries");
     if (query.loads !== 2 || query.ownerCalls !== 4 || query.hits !== 2 || mutation.ownerCalls !== 3 ||
         mutation.hits !== 3 || [...stores.values()].some(d => d.dirty) ||
         first.exec("SELECT n FROM roots WHERE _id = ?", id).one().n !== 4 ||

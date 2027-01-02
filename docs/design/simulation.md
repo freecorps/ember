@@ -173,6 +173,7 @@ or unconfirmed result fails the run.
 | `range-fixed-header` | Read through an unrelated directory stamp (seed 0) |
 | `range-fixed-directory` | Accept a different owner on an unrelated interval (seed 0) |
 | `range-fixed-read` | Skip the durable installation check on a warm query (seed 0) |
+| `range-fixed-duplicate-read` | Repeat an owner query without charging the Worker counter (seed 0) |
 | `range-fixed-generation` | Force generation one on fresh HTTP calls to every fixed tenant (seed 0) |
 | `range-fixed-cuts` | Omit owner numbers from the fixed map stamp (seed 0) |
 | `range-inspection-owner` | Accept a check from another owner of the same fixed map (seed 0) |
@@ -689,9 +690,12 @@ On every 16th seed, install that map and a second tenant at generation
 seven in a shared Worker. Read the same document id through HTTP on
 both cold maps concurrently. Use the first tenant's committed mutation
 key on the second, then replay both keys. Compare responses with both
-SQLite rows and require clean disks after replay. Four reads and
-three mutation calls must take seven owner calls and two map loads.
-Count one `range fixed tenants` check.
+SQLite rows and require clean disks after replay. Count peer deliveries
+independently of the Worker metrics. Each directory must see one load
+and each selected owner must see two reads. The first owner receives
+one replay between its reads, the second receives a patch and a replay.
+Check the order within each target without ordering concurrent reads
+across tenants. Count one `range fixed tenants` check.
 
 On the warm map, renew the epoch and send a query and a patch as different
 users. Hold the patch refusal until the query has read the directory.

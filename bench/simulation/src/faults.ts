@@ -133,6 +133,14 @@ export const FAULTS: Record<string, Fault> = {
     what: "route a registered patch to an owner outside the fixed installation",
     planted: [{ file: "runtime/src/range-fixed.ts", was: "route.owner !== expected.owner ||", is: "" }],
   },
+  "range-fixed-duplicate-read": {
+    symptom: /routing: wrong fixed tenant deliveries/,
+    what: "send a second owner query outside the Worker counter for a later generation",
+    planted: [{ file: "runtime/src/range-rpc.ts",
+      was: 'const reply = await deliver(owner, { codeVersion, credential, route, kind: "query", request });',
+      is: 'if (route.generation > 1) await deliver(owner, { codeVersion, credential, route, kind: "query", request }); ' +
+        'const reply = await deliver(owner, { codeVersion, credential, route, kind: "query", request });' }],
+  },
   "range-fixed-generation": {
     symptom: /routing: wrong fixed tenant read/,
     what: "use generation one for fresh HTTP calls to every tenant",
