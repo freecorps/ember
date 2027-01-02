@@ -662,6 +662,12 @@ export const FAULTS: Record<string, Fault> = {
     what: "a root accepts the first candidate even outside the request's owner",
     planted: [{ file: "server/src/range-ids.ts", was: "lo <= token && token < hi", is: "true" }],
   },
+  "root-narrow-token": {
+    symptom: /routing: wrong root candidate in range narrow root/,
+    what: "after a miss the byte hash gives the next token on a 64-token interval",
+    planted: [{ file: "server/src/range-ids.ts", was: "const token = murmur3x86_32(bytes) >>> 16;",
+      is: "const token = ((murmur3x86_32(bytes) >>> 16) + Number(hi - lo === 64)) & 65535;" }],
+  },
   "skip-owner": {
     symptom: /routing: stale range entered the handler/,
     what: "an object serves a stale route without checking its durable binding",

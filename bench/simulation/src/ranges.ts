@@ -8,7 +8,7 @@ import * as RangeIds from "../../../packages/server/src/range-ids.ts";
 import { checkCreation, localObject, rangeNamespace, type JournalRuntime } from "./range-creation.ts";
 import { checkFrozen } from "./range-history.ts";
 import { Disk } from "./storage.ts";
-import { settled, type World } from "./world.ts";
+import { settled, START, type World } from "./world.ts";
 
 export type Invocation = { shard: string; generation: number; fn: string; args: string; mid: string;
   identity: string; clientId: string; time: number; seed: number };
@@ -236,9 +236,33 @@ export async function checkRanges(world: World, rt: RangeRuntime): Promise<strin
     world.count("range " + kind);
   }
 
+  // Generate complete reference ids outside the faulted bundle, including every rejected candidate.
+  function checkRoot(stream: string, micros: number, interval: Pick<RangeEntry, "lo" | "hi">, budget: number,
+    accepts: (token: number) => boolean) {
+    const source = world.random(stream);
+    let digits = 0;
+    const root = rt.rangeIds.drawRangeRoot("order", micros, () => {
+      if (++digits > 16 * budget) throw new Error("root draw budget exceeded");
+      return source.next();
+    }, { ...interval }, budget);
+    const reference = world.random(stream);
+    let first: typeof root = null;
+    let draws = 0;
+    while (draws < budget && !first) {
+      draws++;
+      const id = makeIdMicros("order", micros, reference.next);
+      const token = stableHash(id) >>> 16;
+      if (accepts(token)) first = { id, token, draws };
+    }
+    const matches = first === null ? root === null : root?.id === first.id && root.token === first.token &&
+      root.draws === first.draws && rt.rangeIds.initialLocator(root.id, "root") === root.token;
+    if (!matches || digits !== 16 * draws || source.next() !== reference.next())
+      throw new Error(`wrong root candidate in ${stream} ${JSON.stringify({ first, root, draws, digits })}`);
+    return { root, draws, budget };
+  }
+
   try {
-    // The request and the new root can have different tokens in one interval. Draw the
-    // reference candidates from an independent copy of the stream, outside the faulted bundle.
+    // The request and the new root can have different tokens in one interval.
     const mid = String(world.seed);
     const placement = rt.locate({}, { shard, identity: "a", clientId: "device", mid });
     if (!placement.ok || placement.point || placement.token === null) throw new Error("missing mutation home");
@@ -248,24 +272,17 @@ export async function checkRanges(world: World, rt: RangeRuntime): Promise<strin
     const micros = world.now * 1000;
     // Some turns have already spent all but one draw. Exercise exhaustion even on broad intervals.
     const budget = world.seed % 8 === 1 ? 1 : 64;
-    const source = world.random("range root");
-    let digits = 0;
-    const root = rt.rangeIds.drawRangeRoot("order", micros, () => {
-      if (++digits > 16 * budget) throw new Error("root draw budget exceeded");
-      return source.next();
-    }, { ...owner }, budget);
-    const reference = world.random("range root");
-    let first: string | undefined;
-    let draws = 0;
-    while (draws < budget && !first) {
-      draws++;
-      const id = makeIdMicros("order", micros, reference.next);
-      if (at(before, stableHash(id) >>> 16) === owner) first = id;
-    }
-    if (digits !== 16 * draws || root?.id !== first || (root && (root.draws !== draws || root.token !== (stableHash(root.id) >>> 16) ||
-        rt.rangeIds.initialLocator(root.id, "root") !== root.token))) throw new Error("wrong root candidate");
+    const { root, draws } = checkRoot("range root", micros, owner, budget, t => at(before, t) === owner);
     world.note(`range root ${JSON.stringify({ home, root, draws, budget })}`);
     world.count(root ? "root placed" : "root budget exhausted");
+    if (world.seed % 16 === 0) {
+      // One of 1,024 equal intervals. Keep this clock independent of the application history.
+      const lo = home - home % 64, hi = lo + 64;
+      const time = START * 1000 + world.seed % 1000;
+      const probe = checkRoot("range narrow root", time, { lo, hi }, 128, t => lo <= t && t < hi);
+      world.note(`range narrow root ${JSON.stringify({ home, lo, hi, ...probe })}`);
+      world.count("range narrow root");
+    }
     // Keep the engine probe separate from the directory and the application history.
     if (world.seed % 16 === 0) {
       const disk = new Disk();

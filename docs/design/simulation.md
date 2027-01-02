@@ -260,7 +260,8 @@ or unconfirmed result fails the run.
 | `hint-miss` | An outdated placement hint returns false absence without visiting the locator (seed 0) |
 | `argument-order` | A caller reorders two ids and changes the selected point (seed 0) |
 | `child-token` | A child encodes the wrong low bit of its assigned token (seed 0) |
-| `root-outside` | A new root accepts a candidate outside the request's owner (seed 1) |
+| `root-outside` | A new root accepts a candidate outside the request's owner (seed 0 on the narrow probe, seed 1 on four owners) |
+| `root-narrow-token` | After the first miss on a 64-token interval, shift the byte hash's token by one (seed 112) |
 | `skip-owner` | The handler runs without checking the receiving object's binding (seed 0) |
 | `skip-epoch` | With unchanged owner and bounds, a stale epoch returns a frozen hit (seed 0) or enters the handler (seed 1) |
 | `detached-retry` | A background task rejects during refresh. The same seed must report the failure (seed 0) |
@@ -300,6 +301,14 @@ checks the mutation home and the first acceptable id against a seeded reference 
 one candidate left, the others have 64. The budgets are specific to the probe. A production turn budget
 is still open. [Local measurements](../PERFORMANCE.md#generating-a-root-id-in-its-assigned-range-225-local)
 include the single-token exhaustion case.
+
+Every sixteenth seed also draws from a separate stream for the 64-token interval containing
+the mutation home in a layout of 1,024 equal ranges. A clock based on the seed keeps this
+probe independent of the application's duration. The host builds each complete id and hashes
+its string. It checks the first accepted id, token and draw count, or exact exhaustion at 128
+candidates. Both root probes check 16 random values per candidate and the next value in the
+stream. Seed 0 exhausts the narrow budget. Seed 112 succeeds on draw 92 with token 9679.
+Count one `range narrow root` after either result passes.
 
 Each seed then probes five point reads. Four owners play the locator, a stale candidate and two successive
 assignments. The host checks the owner and token sequence and the answer after an outdated candidate,
@@ -646,7 +655,7 @@ Each run prints how often each kind of frame and fault was met. The first schedu
 coverage, run link and failing seeds in one monthly comment on #254 (`scripts/simulation-night.mjs`). A manual run
 or a rerun cannot replace a failed night. Every part must report one cold call, five warm calls and one stale
 call per seed in aggregate and exercise both changes. Per 40,000 seeds, each part must also
-report exactly 2,500 of each of the following checks — frozen history, registered patches,
+report exactly 2,500 of each of the following checks — narrow root draws, frozen history, registered patches,
 fixed RPC, concurrent refreshes and local deployment checks. Each part must also report
 exactly 1,250 static group checks, 1,250 static group RPC checks and 1,250 fixed deployment checks. Application operations and events must each
 total at least the number of seeds in each part. Incomplete or repeated parts cannot qualify. Thirty

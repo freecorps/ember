@@ -2,7 +2,7 @@
 import { expect, test } from "vitest";
 import { groupToken } from "../src/groups.ts";
 import { idMicros, makeIdMicros, parseId, seededRandom } from "../src/ids.ts";
-import { drawRangeRoot, initialLocator, makeRangeChild, mutationHome } from "../src/range-ids.ts";
+import { drawRangeId, drawRangeRoot, initialLocator, makeRangeChild, mutationHome } from "../src/range-ids.ts";
 
 const time = 1798761967123999;
 const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -100,6 +100,14 @@ test("narrow roots keep the exact candidate, cost and next random value across b
       }
     }
   }
+});
+
+test("a narrow child retry still uses the embedded locator after the first miss", () => {
+  const random = seededRandom(225);
+  const id = "child_000000000100Q3WTGEXKMMKKHP";
+  expect(groupToken(id)).toBe(513);
+  expect(drawRangeId("child", 1000, random, { lo: 47353, hi: 47354 }, 2, "child"))
+    .toEqual({ id, token: 47353, draws: 2 });
 });
 
 test("invalid placement never consumes the deterministic random stream", () => {
