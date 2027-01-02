@@ -428,9 +428,16 @@ describe("range enrollment in an adopted bucket", () => {
       expect(await rowsWrittenBy(s.storage, async () => {
         const reopened = bucket(s);
         expect(claim(reopened)).toEqual({ ...key, ok: true, kind: "claimed" });
-        // Even with its own matching probe, a rival cannot replay the winner's registration.
+        // With the stored identity fixed, vary only the probe. Then use a valid
+        // request/probe pair for the same name and vary only the creation id.
+        expect(reopened.claimHeldRange(deployment, 2, request(key), probe(rival))).toBeNull();
         expect(reopened.claimHeldRange(deployment, 2, request(rival), probe(rival))).toBeNull();
       })).toBe(0);
+      // A different free name in this bucket is a first insert, not a replay.
+      const independent = { ...rival, shard: B };
+      expect(b.claimHeldRange(deployment, 2, request(independent), probe(independent)))
+        .toEqual({ ...independent, ok: true, kind: "claimed" });
+      expect(b.stats().shards).toBe(3);
       for (const sql of ["DELETE FROM _ember_dir_kinds", "DELETE FROM _ember_dir_shards",
         "UPDATE _ember_dir_shards SET malformed = 1", "DELETE FROM _ember_range_claims", "DELETE FROM _ember_range_reservations",
         "UPDATE _ember_range_claims SET identity = x'00'", "UPDATE _ember_range_reservations SET identity = x'ff'"]) {
