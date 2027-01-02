@@ -1,4 +1,4 @@
-// First enrollment only (#225). All three calls take local deployment data.
+// First enrollment only (#225). All calls take local deployment data.
 // The separate target of enableCatalog must come from a trusted, durable pin.
 import { canEnableCatalog, sameDirLayout, validCatalogScope, type CatalogScope } from "@freecorps/ember-server";
 import { GUARD_READ, isSavedHalfway } from "@freecorps/ember-server/turn-guard";
@@ -72,6 +72,14 @@ export function prepareCatalog(bucket: Bucket, deployment: Deployment, fresh: ()
       bucket.db.sql.exec(insert, enrollment(local.kind), encode(local, false));
     }
     return local;
+  });
+}
+
+/** Recovery may observe an existing preparation, never create or repair it. */
+export function readCatalogPreparation(bucket: Bucket, deployment: Deployment): CatalogScope | null {
+  return bucket.db.transaction(() => {
+    const { local, prepared } = inspect(bucket, deployment);
+    return prepared ? local : null;
   });
 }
 

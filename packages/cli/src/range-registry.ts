@@ -1,6 +1,7 @@
 // #225. The caller owns inventory, continuous writer exclusion and authenticated
 // replies. No CLI command initializes these records or calls this adapter yet.
 import { advanceCatalogIssue, canEnableCatalog, catalogIssueTarget, validCatalogScope,
+  resumeCatalogIssue, type CatalogDecision, type CatalogReply, type CatalogTransport,
   type CatalogIssue, type CatalogProof, type CatalogScope } from "@freecorps/ember-server";
 import { instanceHash } from "./directory-instance.ts";
 import type { RegistryExec } from "./directory-registry.ts";
@@ -44,14 +45,19 @@ export function rangeArgs(at: RangeRollout) {
   return [project, env, kind, bucket, rangeEnvironment(at), version, holder, worker, instance, namespace, root, schema, n, incarnation];
 }
 
-type Reply = Parameters<typeof advanceCatalogIssue>[2];
-type Decision = { phase: "open" | "confirmed" } | { phase: "pinned"; target: CatalogScope };
+/** Keep the same rollout and independent evidence across every registry read.
+ * Callers must maintain writer exclusion throughout delivery. */
+export function resumeRangeEnrollment(exec: RegistryExec, at: RangeRollout, evidence: CatalogProof, io: CatalogTransport) {
+  const rollout = { ...at, deployment: { ...at.deployment } };
+  const proof = { inventory: evidence.inventory && { ...evidence.inventory }, writersExcluded: evidence.writersExcluded };
+  return resumeCatalogIssue(reply => rangeDecision(exec, rollout, proof, reply), io);
+}
 
 /** Resume or apply one reply. A refusal or uncertainty never produces a send.
  * Transport errors escape. Retry with the original proof and deployment.
  * Read committed state again even when the UPDATE reported success. */
 export async function rangeDecision(exec: RegistryExec, at: RangeRollout, evidence: CatalogProof,
-  reply?: Reply): Promise<Decision | null> {
+  reply?: CatalogReply): Promise<CatalogDecision | null> {
   const { inventory, writersExcluded } = evidence;
   if (!inventory || writersExcluded !== true || !validCatalogScope(inventory) ||
       ![at.project, at.env, at.version, at.holder, at.worker, at.instance, at.namespace, at.root]

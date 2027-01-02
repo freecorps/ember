@@ -119,6 +119,8 @@ time (a text that must be there exactly once, so a fault that no longer fits fai
 | `ordinary-report` | Let a newer ordinary report update a split name (seed 0) |
 | `ordinary-batch` | Inspect only the first name in an import (seed 0) |
 | `ordinary-marker` | Omit the ordinary identity markers (seed 0) |
+| `issuer-skip-pin` | Enable from a preparation without a committed pin (seed 0) |
+| `issuer-repeat-preparation` | Read preparation again after losing the committed pin reply (seed 16) |
 | `issuer-first-send` | Send an enable request from an open issuer record (seed 0) |
 | `issuer-old-writers` | Pin a target while earlier writers remain (seed 0) |
 | `issuer-other-kind` | Confirm activation from another kind on the same bucket (seed 0) |
@@ -242,6 +244,13 @@ Roll back an unflushed decision, then commit one, lose its reply and require a r
 retry. Send the committed target to the bucket. Drop its activation reply, reload the
 target and retry. Reject another kind's receipt on the same storage UUID. Lose a receipt
 before flush and replay it after commit. A confirmed record must need no further send.
+
+The provision trace drives the shared enrollment loop with the same two kinds of disk.
+Rotate the lost reply between preparation, pin, activation and confirmation every
+16 seeds. On retry check the stored phase at each delivery, require read-only
+preparation and activation replay, and compare the confirmed storage UUID with the
+local permit. A second resume must not contact the bucket. The host supplies registry
+reads and updates. The CLI test covers the SQL predicates and workerd transport.
 
 Before granting the claim, the host probes a third disk at the old logical name. Check that
 an empty database allows the first insertion and that even one table blocks it. A separate

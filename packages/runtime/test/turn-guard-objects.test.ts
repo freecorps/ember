@@ -13,7 +13,7 @@ import { INDEX_SENDER, IndexSender } from "../src/index-sender.ts";
 import { Shard } from "../src/shard.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
 import { drainReplication, enqueueReplica, ensureReplicationTables, requestSnapshot } from "../src/index.ts";
-import { catalogPermit, enableCatalog, prepareCatalog } from "../src/range-enrollment.ts";
+import { catalogPermit, enableCatalog, prepareCatalog, readCatalogPreparation } from "../src/range-enrollment.ts";
 import { ordinaryCatalogTurn, createCatalogTurn, createEnrollmentTurns, createOwnerTurns, createDirectoryTurns, createRootTurn, groupTurn } from "./cut-turns.ts";
 import { freshOf, rowsWrittenBy, sweepObject, type OwnTurn } from "./cut-objects.ts";
 import { config, outbox, type OutboxBoxInstance, type SyncAuthBoxInstance } from "./worker.ts";
@@ -696,12 +696,17 @@ describe("range enrollment in an adopted bucket", () => {
       await adoptBucket(s);
       const b = bucket(s);
       expect(() => catalogPermit(b, deployment)).toThrow(/Missing/);
+      expect(() => readCatalogPreparation(b, deployment)).toThrow(/Missing/);
       const pin = prepareCatalog(b, deployment);
       expect(catalogPermit(b, deployment)).toBeNull();
       expect(enableCatalog(b, deployment, { ...pin, environment: "other" })).toBe(false);
       expect(catalogPermit(b, deployment)).toBeNull();
       expect(enableCatalog(b, deployment, pin)).toBe(true);
       const other = { ...deployment, kind: "team" };
+      expect(await rowsWrittenBy(s.storage, async () => {
+        expect(readCatalogPreparation(b, deployment)).toEqual(pin);
+        expect(readCatalogPreparation(b, other)).toBeNull();
+      })).toBe(0);
       expect(enableCatalog(b, other, { ...pin, kind: other.kind })).toBe(false);
       const noDraw = (): never => { throw new Error("redrew storage UUID"); };
       const team = prepareCatalog(b, other, noDraw);

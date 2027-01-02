@@ -4,8 +4,9 @@ import { advanceCatalogIssue, catalogIssueTarget, type CatalogIssue, type Catalo
 import { confirmRecreation, forgetEnvironment, instanceHash, reserveInstance } from "../src/directory-instance.ts";
 import { allocateLoss } from "../src/directory-losses.ts";
 import { DirectoryLock, type RegistryExec } from "../src/directory-registry.ts";
-import { rangeArgs, rangeDecision, rangeRead, rangeUpdate, type RangeRollout } from "../src/range-registry.ts";
+import { rangeArgs, rangeDecision, rangeRead, rangeUpdate, resumeRangeEnrollment, type RangeRollout } from "../src/range-registry.ts";
 import { D1Registry } from "../src/registry.ts";
+import { localBucket } from "./range-bucket.ts";
 import { fakeAccount } from "./fake-account.ts";
 
 const project = "notes", env = "test", worker = "ember-notes-test", incarnation = "first";
@@ -274,4 +275,123 @@ it("keeps the original proof and reply across the registry read", async () => {
   const decision = await rangeDecision(change, at, { inventory, writersExcluded: true }, offer);
   expect(decision).toEqual({ phase: "pinned", target: scope });
   expect(await read()).toEqual(pin);
+});
+
+it("resumes the committed enrollment after losing each reply from the registry and workerd", async () => {
+  const { exec, rollout, scope, proof, read, open, pin, receipt } = await fixture();
+  const bucket = await localBucket(scope);
+  try {
+    await bucket.setup();
+    expect(await bucket.permit()).toBeNull();
+    const calls: string[] = [];
+    const drops = new Set(["prepared", "pinned", "enabled", "confirmed"]);
+    function deliver(step: string) {
+      calls.push(step);
+      if (drops.delete(step)) throw new Error("lost " + step);
+    }
+    const registry: RegistryExec = async (sql, ...p) => {
+      const rows = await exec(sql, ...p);
+      if (sql === rangeUpdate) deliver((await read())!.phase);
+      return rows;
+    };
+    const run = () => resumeRangeEnrollment(registry, rollout(), proof, {
+      async prepared() {
+        const reply = await bucket.prepared();
+        deliver("prepared");
+        return reply;
+      },
+      async enable(target) {
+        expect(await read()).toEqual(pin);
+        expect(target).toEqual(scope);
+        const reply = await bucket.enable(target);
+        deliver("enabled");
+        return reply;
+      },
+    });
+    await expect(run()).rejects.toThrow("lost prepared");
+    expect(await read()).toEqual(open);
+    await expect(run()).rejects.toThrow("lost pinned");
+    expect(await read()).toEqual(pin);
+    expect(await bucket.permit()).toBeNull();
+    await expect(run()).rejects.toThrow("lost enabled");
+    expect(await bucket.permit()).toEqual({ kind: "enabled", scope });
+    expect(await read()).toEqual(pin);
+    await expect(run()).rejects.toThrow("lost confirmed");
+    expect(await read()).toEqual(receipt);
+    expect(await run()).toBe(true);
+    expect(calls).toEqual(["prepared", "prepared", "pinned", "enabled", "enabled", "confirmed"]);
+    expect(await bucket.permit()).toEqual({ kind: "enabled", scope });
+  } finally {
+    await bucket.dispose();
+  }
+});
+
+it("does not call a peer without a verified record or send after losing authority", async () => {
+  const { exec, rollout, scope, proof, lock } = await fixture();
+  const unexpected = async (): Promise<never> => { throw new Error("Unexpected delivery"); };
+  const io = { prepared: unexpected, enable: unexpected };
+  expect(await resumeRangeEnrollment(exec, rollout(), { ...proof, inventory: null }, io)).toBe(false);
+  expect(await resumeRangeEnrollment(exec, rollout("other"), proof, io)).toBe(false);
+  expect(await resumeRangeEnrollment(exec, rollout(), proof, {
+    async prepared() {
+      expect(await lock.release()).toBe(true);
+      return { kind: "prepared", scope };
+    },
+    enable: unexpected,
+  })).toBe(false);
+});
+
+it("rejects stale replies and keeps the original rollout and independent inventory across delivery", async () => {
+  const { exec, rollout, scope, proof, read, open, pin } = await fixture();
+  const at = rollout(), inventory = { ...scope };
+  const prepared = { kind: "prepared", scope } as const;
+  const enabled = { kind: "enabled", scope } as const;
+  const wrong = { ...scope, storage: replacement };
+  for (const reply of [null, enabled, { ...prepared, scope: wrong }]) {
+    expect(await resumeRangeEnrollment(exec, at, proof, {
+      prepared: async () => reply, enable: async () => { throw new Error("Unexpected enable"); },
+    })).toBe(false);
+    expect(await read()).toEqual(open);
+  }
+  expect(await resumeRangeEnrollment(exec, at, { inventory, writersExcluded: true }, {
+    async prepared() {
+      at.holder = "other";
+      at.deployment = { ...at.deployment, bucket: 4 };
+      inventory.storage = replacement;
+      return prepared;
+    },
+    async enable(target) {
+      expect(target).toEqual(scope);
+      return prepared;
+    },
+  })).toBe(false);
+  expect(await read()).toEqual(pin);
+  for (const reply of [null, { ...enabled, scope: wrong }]) {
+    expect(await resumeRangeEnrollment(exec, rollout(), proof, {
+      prepared: async () => { throw new Error("Unexpected preparation"); }, enable: async () => reply,
+    })).toBe(false);
+    expect(await read()).toEqual(pin);
+  }
+});
+
+it("refuses replies from the wrong step even when a concurrent decision would accept them", async () => {
+  const { exec, rollout, scope, proof, read, open, pin, receipt, write } = await fixture();
+  const unexpected = async (): Promise<never> => { throw new Error("Unexpected delivery"); };
+  expect(await resumeRangeEnrollment(exec, rollout(), proof, {
+    async prepared() {
+      expect(await write(open, pin)).toBe(true);
+      return { kind: "enabled", scope };
+    },
+    enable: unexpected,
+  })).toBe(false);
+  expect(await read()).toEqual(pin);
+  expect(await resumeRangeEnrollment(exec, rollout(), proof, {
+    prepared: unexpected,
+    async enable() {
+      expect(await write(pin, receipt)).toBe(true);
+      return { kind: "prepared", scope };
+    },
+  })).toBe(false);
+  expect(await read()).toEqual(receipt);
+  expect(await resumeRangeEnrollment(exec, rollout(), proof, { prepared: unexpected, enable: unexpected })).toBe(true);
 });
