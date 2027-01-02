@@ -200,6 +200,22 @@ it.each(["missing", "extra", "schema", "duplicate"] as const)("refuses %s storag
   }, target);
 });
 
+it("rejects a lookalike generation even with the exact columns", async () => {
+  const at = { ...route, shard: route.shard + ":lookalike" };
+  const target = rangeOwnerName(at);
+  await turn(db => {
+    fixture(db, at);
+    const ddl = db.exec("SELECT sql FROM sqlite_master WHERE name = '_ember_range_results_1'").rows[0]!.sql;
+    if (typeof ddl !== "string") throw new Error("Missing test table");
+    db.transaction(() => {
+      db.exec("DROP TABLE _ember_range_results_1");
+      db.exec(ddl.replace("_results_1", "_results_01"));
+    });
+    expect(() => direct(db, target, at, "1", 0, () => effect(db))).toThrow("Invalid outcome table");
+    expect(db.exec("SELECT n FROM effects").rows).toEqual([{ n: 0 }]);
+  }, target);
+});
+
 it("reads both live generations in one statement even when the hit is in the older table", async () => {
   const at = { ...route, shard: route.shard + ":lookup" };
   const target = rangeOwnerName(at);

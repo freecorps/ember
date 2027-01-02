@@ -6,10 +6,13 @@ import { rangeMutationTurn, type RangeMutationRequest } from "./ranges.ts";
 import type { DoSqlDriver } from "./sql-driver.ts";
 
 const prefix = "_ember_range_results_";
-const ddl = (n: number) => `CREATE TABLE ${prefix}${n} (k TEXT PRIMARY KEY, token INTEGER NOT NULL CHECK (token BETWEEN 0 AND 65535), result TEXT NOT NULL) STRICT, WITHOUT ROWID`;
-// A trigger under another name could silently skip the insert with RAISE(IGNORE).
-const tables = (db: DoSqlDriver) => db.execRaw(
-  "SELECT name, sql FROM sqlite_master WHERE name GLOB ? OR tbl_name GLOB ? LIMIT 3", prefix + "*", prefix + "*").rows;
+const columns = "(k TEXT PRIMARY KEY, token INTEGER NOT NULL CHECK (token BETWEEN 0 AND 65535), result TEXT NOT NULL) STRICT, WITHOUT ROWID";
+const ddl = (n: number) => `CREATE TABLE ${prefix}${n} ${columns}`;
+// Return only the names. Keep mismatches as NULL rows, including triggers with
+// unrelated names that could suppress an insert with RAISE(IGNORE).
+const inspect = `SELECT CASE WHEN sql = 'CREATE TABLE ' || name || ' ${columns}' THEN name END
+  FROM sqlite_master WHERE name GLOB '${prefix}*' OR tbl_name GLOB '${prefix}*' LIMIT 3`;
+const tables = (db: DoSqlDriver) => db.execRaw(inspect).rows;
 
 export function stageRangeOutcomes(db: DoSqlDriver, now: number) {
   const current = rangeOutcomeGeneration(now, week);
@@ -22,9 +25,10 @@ export function stageRangeOutcomes(db: DoSqlDriver, now: number) {
 
 /** Reopening or activating an owner must never repair its outcome history. */
 export function inspectRangeOutcomes(db: DoSqlDriver, now: number) {
-  const pair = tables(db).map(([name, sql]) => {
-    const n = Number(String(name).slice(prefix.length));
-    if (!Number.isSafeInteger(n) || n < 0 || name !== prefix + n || sql !== ddl(n))
+  const pair = tables(db).map(([name]) => {
+    if (typeof name !== "string") throw new Error("Invalid outcome table");
+    const n = Number(name.slice(prefix.length));
+    if (!Number.isSafeInteger(n) || n < 0 || name !== prefix + n)
       throw new Error("Invalid outcome table");
     return n;
   }).sort((a, b) => a - b);

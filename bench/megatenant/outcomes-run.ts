@@ -15,8 +15,10 @@ function cleanCommit() {
   return head;
 }
 const commit = cleanCommit();
-const compare = process.argv.includes("--lookup");
-const base = "5b84b0f25bef0cc6d67de3a6863862db36fc46e8";
+const schema = process.argv.includes("--schema");
+if (schema && process.argv.includes("--lookup")) throw new Error("Select one comparison");
+const compare = schema || process.argv.includes("--lookup");
+const base = schema ? "f4e84d9b7f1a40919c34c01f0058bdeedada40d1" : "5b84b0f25bef0cc6d67de3a6863862db36fc46e8";
 const file = "packages/runtime/src/range-outcomes.ts";
 function baseline() {
   // Rebuild the original adapter in the very same harness. Never mix other package changes into this comparison.
@@ -46,5 +48,5 @@ for (const seed of [225000, 225001, 225002, 225003, 225004]) {
     console.log(seed, compare ? adapter : path, run.bytesPerResult, run.write.elapsedMs, run.replay.elapsedMs);
   }
 }
-const output = compare ? "evidence/outcomes-lookup.json" : "evidence/outcomes.json";
+const output = schema ? "evidence/outcomes-schema.json" : compare ? "evidence/outcomes-lookup.json" : "evidence/outcomes.json";
 writeFileSync(new URL(output, import.meta.url), JSON.stringify(evidence, null, 2) + "\n");
