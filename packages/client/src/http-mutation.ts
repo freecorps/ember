@@ -25,7 +25,7 @@ interface Host {
 /**
  * The refusals of `POST /api/mutation` that say that nothing was written, by status: what the Worker answers before the
  * shard is asked, and what the shard answers instead of a commit. A list and not a rule, because a gateway in between
- * answers JSON of its own, with any status. The separate range refusal below also requires a known operation.
+ * answers JSON of its own, with any status. The range refusal also needs a complete error response and a known operation.
  * Other system codes are unknown outcomes. `test/workerd/http-outcome.workerd.test.ts` exercises the ordinary
  * runtime. `test/http-outcome.test.ts` holds the list against the server's codes.
  */
@@ -47,13 +47,15 @@ export const NOTHING_WRITTEN: Readonly<Record<number, string>> = {
 };
 
 /** An application error (`defineErrors`) is the function's own, whatever its code: only Ember says `kind: "app"`. */
-export function httpOutcome(status: number, error: WireErrorLike | undefined): Outcome {
+export function httpOutcome(status: number, body: { ok?: unknown; error?: WireErrorLike | undefined } | null): Outcome {
+  const error = body?.error;
   const code = error?.code;
   if (typeof code !== "string") return "unknown";
   if (status === 400 && error?.kind === "app") return "rejected";
   // The private range owner reports these operations only after rollback.
-  // A bare code or a future operation gives no such guarantee.
-  if (status === 400 && code === "RangeCoordinatorRequired" && error?.kind === undefined && isPlainObject(error?.data)) {
+  // Check the wire message before errorFromWire supplies a fallback for missing text.
+  if (status === 400 && code === "RangeCoordinatorRequired" && error?.kind === undefined) {
+    if (body?.ok !== false || typeof error?.message !== "string" || !isPlainObject(error.data)) return "unknown";
     if (!Object.hasOwn(error.data, "operation")) return "unknown";
     const { operation } = error.data;
     if (operation === "nonlocal id" || operation === "scan" || operation === "aggregate") return "rejected";
@@ -93,7 +95,7 @@ export async function mutateOverHttp<M extends MutationReference>(client: EmberC
   if (by.token === undefined) by.token = c.asker().token;
   const { status, body } = await c.post("mutation", stringify({ fn, args, shard }), "mutation", by);
   const b = body as { ok?: boolean; value?: unknown; error?: WireErrorLike } | null;
-  if (b?.ok !== true) throw errorFromWire({ message: `HTTP ${status}`, ...b?.error }, `http_${status}`, httpOutcome(status, b?.error));
+  if (b?.ok !== true) throw errorFromWire({ message: `HTTP ${status}`, ...b?.error }, `http_${status}`, httpOutcome(status, b));
   try {
     return (await c.out("mutation", fn, shard, b.value)) as M["_returnType"];
   } catch (e) {

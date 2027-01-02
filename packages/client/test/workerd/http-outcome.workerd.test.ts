@@ -10,7 +10,7 @@ const shard = `org:outcome-${crypto.randomUUID()}`;
 const post = async (body: unknown, token?: string) => {
   const res = await SELF.fetch("http://ember/api/mutation", { method: "POST", headers: token ? { authorization: `Bearer ${token}` } : {}, body: typeof body === "string" ? body : JSON.stringify(body) });
   const { ok, error } = (await res.json()) as { ok: boolean; error?: { code?: string; kind?: string } };
-  return { ok, code: error?.code, status: res.status, outcome: httpOutcome(res.status, error) };
+  return { ok, code: error?.code, status: res.status, outcome: httpOutcome(res.status, { ok, error }) };
 };
 const send = (args: object, more: object = {}) => ({ fn: "messages:send", args, shard, ...more });
 const rows = async () => ((await (await SELF.fetch("http://ember/api/query", { method: "POST", body: JSON.stringify({ fn: "typed:count", args: { channel: "c" }, shard }) })).json()) as { value: number }).value;

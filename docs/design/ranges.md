@@ -385,8 +385,10 @@ encoded string `"null"` means a successful null result.
 
 The [HTTP client](../../packages/client/src/http-mutation.ts) reports
 `outcome: "rejected"` for a system `RangeCoordinatorRequired` on 400
-with the owner's operation (`nonlocal id`, `scan` or `aggregate`).
-An unrecognized operation or missing data leaves the outcome unknown.
+with `ok: false`, a string `error.message` and the owner's operation
+(`nonlocal id`, `scan` or `aggregate`). A gateway can return incomplete
+JSON after commit. The client's fallback message cannot establish a
+rollback. An incomplete refusal or unknown operation leaves the outcome unknown.
 An application error using the same code keeps its app kind and payload.
 Earlier clients report the system refusal as unknown and send no extra
 POST. After a lost answer, reconcile the effect before resubmitting.

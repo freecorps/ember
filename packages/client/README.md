@@ -184,7 +184,8 @@ try {
 
 `"rejected"` covers known refusals before commit and application errors (`defineErrors`).
 The [HTTP outcome check](src/http-mutation.ts) also recognizes a 400 `RangeCoordinatorRequired`
-from the private range preview when it names a nonlocal id, scan or aggregate. The owner rolled back the
+from the private range preview with `ok: false`, a string `error.message` and a nonlocal id, scan or aggregate
+in `error.data.operation`. The owner rolled back the
 write. Other answers, including a lost response, leave the outcome `"unknown"`.
 
 It runs as who called it, or not at all: a `setAuth` or `clearAuth` between the call and the request, or a token source

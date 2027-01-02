@@ -64,6 +64,20 @@ describe("mutateOverHttp", () => {
     c.close();
   });
 
+  const range = refusal("RangeCoordinatorRequired", { data: { operation: "scan" } });
+  it.each([
+    ["missing ok", { error: range.error }],
+    ["null ok", { ...range, ok: null }],
+    ["numeric ok", { ...range, ok: 0 }],
+    ["missing message", { ...range, error: { ...range.error, message: undefined } }],
+    ["non-string message", { ...range, error: { ...range.error, message: 42 } }],
+  ] as const)("a 400 range refusal with %s leaves the write unknown", async (_, body) => {
+    const { c, sent } = client([json(body, 400), json({ ok: true, value: "twice" })]);
+    await expect(mutateOverHttp(c, send, {})).rejects.toMatchObject({ code: range.error.code, outcome: "unknown" });
+    expect(sent).toHaveLength(1);
+    c.close();
+  });
+
   it.each<[string, () => Response | Promise<Response>, string]>([
     ["the connection drops", () => Promise.reject(new TypeError("fetch failed")), "network_error"],
     ["the answer is cut short", () => new Response('{"ok":tr'), "bad_response"],
