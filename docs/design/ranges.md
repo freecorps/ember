@@ -214,6 +214,73 @@ pin and an authenticated local deployment. Never retry by discovering a new targ
 An uncertain history, including the loss of both records for a kind, requires operator
 reconciliation. These turns do not handle a schema change, a restore or a second rollout.
 
+### Physical catalog records
+
+For the preview, keep the #218 registration unchanged. Use two separate bucket tables,
+`_ember_range_claims` and `_ember_range_reservations`, each keyed by the same canonical
+`(kind, key)` as the registration. Each stores one non-null identity BLOB. No other
+kind needs these rows. For a split name, both values contain the same 49 bytes in order.
+
+| Bytes | Meaning |
+|---|---|
+| 0 | Plan tag 1 for `single-v1` |
+| 1–16 | Creation UUID in printed hex order, without hyphens |
+| 17–48 | Initial schema digest in printed hex order |
+
+For an ordinary name of an enrolled kind, each value is a single zero byte. A missing
+record never means ordinary. Reject unknown tags, wrong lengths, invalid UUIDs and
+ambiguous names. Use the key of the row for the logical name. Never derive the initial
+schema from a current report or a dictionary entry.
+
+The [capacity comparison](../PERFORMANCE.md#mixed-catalog-buckets-225-local) favors a
+nullable column when most names are split. It also grows ordinary rows and requires
+altering the shared table. Separate tables avoid that change at the cost of another
+lookup and write per new split name. Size the bucket layout before enrollment. At
+1B all-split logical names, the projected footprint of separate tables exceeds 10 GB
+per bucket with 32 buckets. Neither this projection nor the local experiment measures
+the cost of protecting existing ordinary names.
+
+**Admission.** Prepare the tables before enabling a kind. Validate the expected schema
+and inventory, including both markers for existing ordinary names, before issuing the
+external pin. Never recreate a missing table on lookup. After occupancy, read the permit
+and all three records in one guarded transaction before writing. The registration and
+claim together represent the logical registration in the admission rule above.
+
+| Registration | Claim and reservation | Permitted identity operation |
+|---|---|---|
+| Absent | Both absent | First eligible writer inserts all three |
+| Present | Both ordinary | Ordinary writer may update #218 metadata only |
+| Present | Both match the exact creation key | Replay that creation without writes |
+| Any other combination | Including unreadable evidence | Stop and reconcile |
+
+A delayed ordinary registration, import or report fence can win an empty name only
+under the same enrollment checks. Once a split creation wins, these ordinary operations
+must refuse that name, even when one of its records is lost. Check every affected name
+before writing a batch. Check standalone ordinary reports separately, before applying
+the report sequence rule. Only a complete ordinary triple permits a metadata update.
+A newer report cannot insert a name, update a split registration or repair damage.
+A later split-aware report or re-registration must verify ownership before changing
+mutable metadata. This model does not authorize either. Preserve the default path for
+unenrolled kinds.
+
+The first writer commits the registration, #218 accounting and both identity copies
+together. Acknowledge only after commit. On reply loss retry the original creation key.
+On damage block writes to the affected name and reconcile against independently trusted
+inventory and directory history. Loss of all three records with a surviving permit looks
+exactly like an unused name. If that is possible, stop grants for the kind before recovery.
+Neither an empty scan nor a report proves that the name can be reused.
+
+**Model evidence.** The [physical refinement](../../packages/runtime/test/range-catalog.test.ts)
+checks 324 decisions for a fixed name and valid permit. It crosses three registration
+states (absent, present, malformed), six states of each identity copy (absent, ordinary,
+either creator, stale schema, invalid) and three writers. Only three inserts and three
+replays are legal. The separate ordinary report check accepts one of the 108 images.
+Another 135 cases cross the three writers at each of five cuts with a second writer and
+a retry. Seven faulty interpretations, checking only registration for reports, torn
+writes and early replies must each fail. The cuts assume a working transaction guard. This is a design model.
+SQLite encoding, guard sweeps, catalog accounting, actual inventory and recovery still
+need implementation and tests before activation.
+
 ## Ids, groups and storage
 
 The routing unit is the **assigned** 16-bit token of a [group](within.md#3-what-splits-archives-and-imports-may-rely-on).

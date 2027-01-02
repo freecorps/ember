@@ -239,3 +239,137 @@ it.each(["row", "reservation"] as const)("even the winner cannot repair a lost %
   commit(s, 1);
   expect(s).toEqual(before);
 });
+
+// Physical refinement for an enrolled kind. The registration is still #218's.
+// Model the immutable claim and reservation separately, after checking the
+// physical keys. "old" is creator 1 under a different initial schema.
+type Cell = Row | "old" | "invalid";
+type Name = Readonly<{
+  registration: "absent" | "present" | "malformed";
+  claim: Cell;
+  reservation: Cell;
+}>;
+type Writer = Attempt | "ordinary";
+type Damage = "infer-row" | "infer-claim" | "infer-reservation" | "ignore-malformed" | "current-schema" |
+  "repair-ordinary" | "discard-orphans" | "torn" | "early-ack";
+const writers = [1, 2, "ordinary"] as const;
+const cells = ["absent", "ordinary", 1, 2, "old", "invalid"] as const;
+const vacant: Name = { registration: "absent", claim: "absent", reservation: "absent" };
+const occupied = (writer: Writer): Name => ({ registration: "present", claim: writer, reservation: writer });
+
+// Project a physical snapshot onto the two records of the admission model.
+// The ordinary writer represents the identity effect of register, fence or
+// import. Their mutable report fields and counters are outside this model.
+function decide(name: Name, writer: Writer, damage?: Damage) {
+  const { registration } = name;
+  let { claim, reservation } = name;
+  if (damage === "discard-orphans" && registration === "absent") claim = reservation = "absent";
+  if (damage === "infer-claim") claim = reservation;
+  if (damage === "infer-reservation") reservation = claim;
+  if (damage === "repair-ordinary" && writer === "ordinary" && registration === "present" &&
+      claim === "ordinary" && reservation === "absent") return "replay";
+  if (registration === "malformed" && damage !== "ignore-malformed") return null;
+  if (damage !== "infer-row" && (registration === "absent") !== (claim === "absent")) return null;
+  if (claim === "invalid" || reservation === "invalid") return null;
+  if (writer === "ordinary") {
+    if (claim === "absent" && reservation === "absent") return "insert";
+    return claim === "ordinary" && reservation === "ordinary" ? "replay" : null;
+  }
+  const read = (cell: Exclude<Cell, "invalid">) => cell !== "old" ? record(cell) :
+    damage === "current-schema" ? key(1) : { ...key(1), schema: "d".repeat(64) };
+  return catalogClaim({ ...key(writer), phase: "claim", copy: null }, {
+    local: scope, permit: scope, probe: { ...key(writer), scope, pristine: true },
+    registration: read(claim), reservation: read(reservation),
+  });
+}
+
+// The oracle names all valid images directly. One free name, one ordinary
+// owner or one of two creators. Every other image must stop every writer.
+function sameImage(a: Name, b: Name) {
+  return a.registration === b.registration && a.claim === b.claim && a.reservation === b.reservation;
+}
+
+function checkImages(damage?: Damage) {
+  let checked = 0, inserts = 0, replays = 0;
+  for (const registration of ["absent", "present", "malformed"] as const)
+    for (const claim of cells) for (const reservation of cells) for (const writer of writers) {
+      const name = { registration, claim, reservation };
+      const want = sameImage(name, vacant) ? "insert" : sameImage(name, occupied(writer)) ? "replay" : null;
+      const got = decide(name, writer, damage);
+      if (got !== want) return { name, writer, want, got };
+      checked++;
+      if (got === "insert") inserts++;
+      if (got === "replay") replays++;
+    }
+  return { checked, inserts, replays };
+}
+
+it("refines three physical records into one logical winner", () => {
+  expect(checkImages()).toEqual({ checked: 324, inserts: 3, replays: 3 });
+});
+
+it.each(["infer-row", "infer-claim", "infer-reservation", "ignore-malformed", "current-schema",
+  "repair-ordinary", "discard-orphans"] as const)("detects unsafe catalog interpretation %s", damage => {
+  const result = checkImages(damage);
+  expect(result).toMatchObject({ want: null, got: expect.stringMatching(/^(insert|replay)$/) });
+});
+
+// Standalone ordinary reports do not run through the registration upsert.
+// Even a newer (epoch, seq) cannot authorize a report over a split name.
+function checkReports(rowOnly = false) {
+  let checked = 0, allowed = 0;
+  for (const registration of ["absent", "present", "malformed"] as const)
+    for (const claim of cells) for (const reservation of cells) {
+      const name = { registration, claim, reservation };
+      const accept = rowOnly ? registration === "present" : decide(name, "ordinary") === "replay";
+      if (accept !== sameImage(name, occupied("ordinary"))) return { error: "wrong report authority", name };
+      if (accept) allowed++;
+      checked++;
+    }
+  return { checked, allowed };
+}
+
+it("allows an ordinary report to update only a complete ordinary registration", () => {
+  expect(checkReports()).toEqual({ checked: 108, allowed: 1 });
+  expect(checkReports(true)).toMatchObject({ error: "wrong report authority" });
+});
+
+// Cut a first insertion at each prefix, then race a retry against a different
+// writer. An interrupted guard rolls back even the last write until commit.
+function interrupted(writer: Writer, prefix: number, damage?: Damage) {
+  const staged = { ...vacant };
+  if (prefix >= 1) staged.registration = "present";
+  if (prefix >= 2) staged.claim = writer;
+  if (prefix >= 3) staged.reservation = writer;
+  const committed = prefix === 4;
+  return { disk: committed || damage === "torn" ? staged : vacant, ack: committed || damage === "early-ack" };
+}
+
+function checkCuts(damage?: Damage) {
+  let checked = 0;
+  for (const first of writers) for (let prefix = 0; prefix <= 4; prefix++) {
+    const { disk, ack } = interrupted(first, prefix, damage);
+    if (ack && decide(disk, first) !== "replay") return { error: "unbacked reply", first, prefix };
+    for (const next of writers) {
+      // Discard the first reply even on success. The next caller has only
+      // the durable state. Either the first commit or the next one must win.
+      const winner = prefix === 4 ? first : next;
+      const decision = decide(disk, next);
+      if (decision !== (prefix < 4 ? "insert" : first === next ? "replay" : null))
+        return { error: "wrong decision after crash", first, prefix, next };
+      const after = decision === "insert" ? interrupted(next, 4).disk : disk;
+      for (const retry of writers) {
+        if (decide(after, retry) !== (retry === winner ? "replay" : null))
+          return { error: "wrong winner after retry", first, prefix, next, retry };
+        checked++;
+      }
+    }
+  }
+  return { checked };
+}
+
+it("loses an uncommitted prefix or a committed reply and preserves the first durable writer", () => {
+  expect(checkCuts()).toEqual({ checked: 135 });
+  expect(checkCuts("torn")).toMatchObject({ error: "wrong decision after crash" });
+  expect(checkCuts("early-ack")).toMatchObject({ error: "unbacked reply" });
+});
