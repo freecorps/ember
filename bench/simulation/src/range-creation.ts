@@ -1,18 +1,25 @@
 // Real directory, enrollment, held catalog claim and owner turns. Read the durable records from
 // outside the bundle. No unflushed response can authorize the next step.
-import { bucketOf, type CatalogScope, type CreationAck, type CreationJournal, type LegacyProbe, type SqlDriver } from "@freecorps/ember-server";
+import { bucketOf, DIR_PROTOCOL, type CatalogScope, type CreationAck, type CreationJournal, type LegacyProbe, type SqlDriver } from "@freecorps/ember-server";
 import type { RangeRuntime } from "./ranges.ts";
 import { Disk } from "./storage.ts";
 import type { World } from "./world.ts";
 
 type OwnerSchema = typeof import("./range-storage.ts").schema;
 type Deployment = Omit<CatalogScope, "storage">;
+type Answer = { ok: boolean; reason?: string; code?: string };
+type Layout = { p: number; b: number; n: number; incarnation: string };
 type Bucket = { db: { sql: Pick<Disk, "exec">; transaction<T>(run: () => T): T }; b: number;
-  claimHeldRange(deployment: Deployment, gen: number, request: CreationJournal, probe: LegacyProbe | null): CreationAck | null;
+  claimHeldRange(gen: number, request: CreationJournal, probe: LegacyProbe | null): CreationAck | null;
+  register(args: Layout & { shard: string }): Promise<Answer>;
+  fence(args: Layout & { shard: string }): Promise<Answer>;
+  import(args: Layout & { rows: { shard: string; registeredAt: number }[] }): Promise<Answer>;
+  report(args: Layout & { shard: string; epoch: number; seq: number;
+    report: { dbSize: number; lastWrite: number; schemaVersion: string } }): Answer & { applied?: boolean };
 };
 export interface JournalRuntime {
   DirBucket: new (storage: { sql: Disk; transactionSync: Disk["transactionSync"] }, role: { kind: "bucket"; b: number },
-    persisted: boolean, root: () => never) => Bucket;
+    persisted: boolean, root: (request: { pairs: unknown[] }) => Promise<unknown>, deployments: Deployment[]) => Bucket;
   prepareCatalog(bucket: Bucket, deployment: Deployment, fresh: () => string): CatalogScope;
   enableCatalog(bucket: Bucket, deployment: Deployment, target: CatalogScope): boolean;
   catalogPermit(bucket: Bucket, deployment: Deployment): CatalogScope | null;
@@ -27,10 +34,15 @@ export interface JournalRuntime {
   acknowledgeCreation(db: SqlDriver, name: string, ack: CreationAck): CreationJournal;
 }
 
-// Fixture for an already adopted bucket. No rollout or occupancy traffic.
-function adopted(rt: RangeRuntime, disk: Disk, { layout, n, incarnation, bucket }: Deployment): Bucket {
+// Fixture for an already adopted bucket. Only a simulated recheck reaches the root.
+function adopted(rt: RangeRuntime, disk: Disk, deployment: Deployment): Bucket {
+  const { layout, n, incarnation, bucket } = deployment;
   const object = new rt.DirBucket({ sql: disk, transactionSync: disk.transactionSync.bind(disk) },
-    { kind: "bucket", b: bucket }, false, () => { throw new Error("unexpected occupancy call"); });
+    { kind: "bucket", b: bucket }, false, async ({ pairs }) => {
+      if (pairs.length) throw new Error("unexpected occupancy call");
+      return { ok: true, adopted: true, record: { layout, n, incarnation }, p: DIR_PROTOCOL,
+        state: "open", dirDoId: "00000000-0000-4000-8000-000000000008" };
+    }, [deployment]);
   const { db } = object;
   db.transaction(() => {
     db.sql.exec("INSERT INTO _ember_rt_meta VALUES ('dir_layout',?),('root_do_id',?)",
@@ -59,7 +71,49 @@ function enroll(rt: RangeRuntime, disk: Disk, local: CatalogScope) {
   return { bucket, deployment, pin };
 }
 
-export function checkCreation(world: World, rt: RangeRuntime) {
+// The first name already belongs to a split creator. A different name in
+// this same bucket may instead be won by a delayed ordinary registration.
+async function checkOrdinary(world: World, bucket: Bucket, disk: Disk, scope: CatalogScope, shard: string) {
+  const { n, incarnation, bucket: b } = scope;
+  const layout = { p: DIR_PROTOCOL, n, incarnation, b };
+  const other = Array.from({ length: 1024 }, (_, i) => "org:ordinary" + i).find(name => bucketOf(name, n) === b);
+  if (!other) throw new Error("missing ordinary fixture");
+  const report = { epoch: 4, seq: 1, report: { schemaVersion: "v1", dbSize: 100, lastWrite: 1 } };
+  const denied = (answer: Answer, op: string) => {
+    if (answer.ok || answer.reason !== "range-identity" || disk.dirty) throw new Error("unsafe ordinary " + op);
+  };
+  denied(bucket.report({ ...layout, ...report, shard }), "report");
+  denied(await bucket.register({ ...layout, shard }), "registration");
+  denied(await bucket.fence({ ...layout, shard }), "fence");
+  denied(await bucket.import({ ...layout, rows: [other, shard].map(shard => ({ shard, registeredAt: 1 })) }), "batch");
+  denied(bucket.report({ ...layout, ...report, shard: other }), "report insert");
+  const args = { ...layout, shard: other };
+  // Counterfactual recheck. The same layout now belongs to another root.
+  disk.exec("INSERT INTO _ember_rt_meta VALUES ('dir_state','closed')");
+  if ((await bucket.fence(args)).code !== "DirectoryClosed") throw new Error("replacement root reopened bucket");
+  disk.lose();
+  const op = world.random("ordinary winner").pick(["register", "fence", "import"] as const);
+  const first = () => op === "import" ? bucket.import({ ...layout, rows: [1, 2].map(registeredAt => ({ shard: other, registeredAt })) })
+    : bucket[op](args);
+  if (!(await first()).ok) throw new Error("ordinary first attempt refused");
+  disk.lose();
+  if (!(await first()).ok) throw new Error("ordinary retry refused");
+  disk.flush();
+  for (const table of ["_ember_range_claims", "_ember_range_reservations"]) {
+    const row = disk.exec(`SELECT hex(identity) AS v FROM ${table} WHERE kind = 'org' AND key = ?`, other.slice(4)).toArray()[0];
+    if (row?.v !== "00") throw new Error("missing ordinary marker");
+  }
+  if (bucket.report({ ...args, ...report }).applied !== true) throw new Error("ordinary report refused");
+  disk.flush();
+  if (bucket.report({ ...args, ...report }).applied !== false || disk.dirty) throw new Error("repeated ordinary report");
+  disk.exec("DELETE FROM _ember_range_reservations WHERE kind = 'org' AND key = ?", other.slice(4));
+  disk.flush();
+  denied(bucket.report({ ...args, ...report, seq: 2 }), "report repair");
+  denied(await bucket.register(args), "registration repair");
+  world.count("range ordinary " + op);
+}
+
+export async function checkCreation(world: World, rt: RangeRuntime) {
   const disk = new Disk();
   let owner = new Disk();
   const name = rt.rangeDirectoryName("org:new");
@@ -69,7 +123,7 @@ export function checkCreation(world: World, rt: RangeRuntime) {
   const uuid = (i: number) => `00000000-0000-4000-8000-${i.toString(16).padStart(12, "0")}`;
   const key = { plan: "single-v1", shard: "org:new", schema: rt.ownerSchema.manifest.version, id: uuid(1) } as const;
   const copy = uuid(2);
-  function claim(request: CreationJournal): CreationAck {
+  async function claim(request: CreationJournal): Promise<CreationAck> {
     const local = { layout: "buckets", n: 32, incarnation: "one", environment: "sim", bucket: bucketOf(key.shard, 32),
       storage: uuid(10), kind: "org", schema: key.schema } as const;
     const old = new Disk(), catalog = new Disk(), replacement = new Disk();
@@ -83,7 +137,7 @@ export function checkCreation(world: World, rt: RangeRuntime) {
         if (rt.catalogClaim(request, evidence) !== "insert") throw new Error("first claim refused");
         return evidence;
       });
-      const write = () => bucket.claimHeldRange(deployment, 2, request, probe);
+      const write = () => bucket.claimHeldRange(2, request, probe);
       catalog.exec("DELETE FROM _ember_dir_kinds");
       if (write() !== null) throw new Error("grant without occupancy");
       catalog.lose();
@@ -137,6 +191,7 @@ export function checkCreation(world: World, rt: RangeRuntime) {
         if (write() !== null) throw new Error("accepted damaged catalog storage");
         catalog.lose();
       }
+      await checkOrdinary(world, bucket, catalog, local, key.shard);
       // Counterfactual old-name storage. A table alone must block creation.
       old.exec("CREATE TABLE legacy (v INTEGER)");
       old.flush();
@@ -220,7 +275,7 @@ export function checkCreation(world: World, rt: RangeRuntime) {
     let staged: CreationJournal | undefined, activation: CreationJournal | undefined;
     for (let i = 0; i < 4; i++) {
       if (i === 1) {
-        const granted = claim(begin(uuid(6)));
+        const granted = await claim(begin(uuid(6)));
         steps.push(() => ack(granted));
       }
       if (i >= 2) {

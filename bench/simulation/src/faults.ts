@@ -15,6 +15,26 @@ const client = "client/src/client.ts";
 const shard = "runtime/src/shard.ts";
 
 export const FAULTS: Record<string, Fault> = {
+  "reopen-root": {
+    symptom: /routing: replacement root reopened bucket/,
+    what: "a replacement root can reopen a closed bucket on the original pin",
+    planted: [{ file: "runtime/src/directory.ts", was: ' || (!!this.rangeKinds && ans.dirDoId !== this.meta("root_do_id"))', is: "" }],
+  },
+  "ordinary-report": {
+    symptom: /routing: unsafe ordinary report$/,
+    what: "a newer ordinary report overwrites split metadata",
+    planted: [{ file: "runtime/src/directory.ts", was: "if (this.rangeKinds && !this.ordinaryNames([a.shard], [], true)) return null;", is: "" }],
+  },
+  "ordinary-batch": {
+    symptom: /routing: unsafe ordinary batch/,
+    what: "an import checks only the first name",
+    planted: [{ file: "runtime/src/directory.ts", was: "this.ordinaryNames(a.rows.map(r => r.shard), acks)", is: "this.ordinaryNames(a.rows.slice(0, 1).map(r => r.shard), acks)" }],
+  },
+  "ordinary-marker": {
+    symptom: /routing: missing ordinary marker/,
+    what: "an ordinary first writer omits both markers",
+    planted: [{ file: "runtime/src/directory.ts", was: "for (const ordinary of insert) insertCatalogCopies(this.db, { ordinary });", is: "" }],
+  },
   "unheld-claim": {
     symptom: /routing: grant without occupancy/,
     what: "a registration proceeds without the held group",

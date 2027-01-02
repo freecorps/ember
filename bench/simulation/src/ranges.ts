@@ -344,7 +344,7 @@ export async function checkRanges(world: World, rt: RangeRuntime): Promise<strin
     }
     // Both probes exercise runOnRange. Keep the stale-route witness first for
     // controls that remove the admission check from every owner.
-    if (world.seed % 16 === 0) checkCreation(world, rt);
+    if (world.seed % 16 === 0) await checkCreation(world, rt);
     world.count(epochOnly ? "range epoch change" : "range boundary change");
     return null;
   } catch (e) {

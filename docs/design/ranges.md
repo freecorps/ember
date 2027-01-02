@@ -296,17 +296,36 @@ preparation, enable and permit read checks their definitions. A missing or chang
 blocks the bucket. Stop and reconcile before proceeding.
 
 [DirBucket.claimHeldRange](../../packages/runtime/src/directory.ts) handles only the final
-turn for a group the bucket already holds. The caller supplies trusted local deployment
-and catalog generation after admission and occupancy. That generation is independent of
-the range map generation. The turn rereads the permit, held group and three records before
-the first write. A first insert also updates the #218 counters and marks the aggregate
-update due. A retry returns the same acknowledgement without modifying the registration
+turn for a group the bucket already holds. The bucket takes a snapshot of local deployments
+when constructed. The caller supplies the catalog generation after admission and occupancy.
+That generation is independent of the range map generation. The turn rereads the permit,
+held group and three records before the first write. A first insert also updates the #218
+counters and marks the aggregate update due. A retry returns the same acknowledgement without modifying the registration
 or counters. The [workerd sweep](../../packages/runtime/test/turn-guard-objects.test.ts)
-cuts preparation and the claim at every write.
+cuts preparation, the claim and an ordinary import at every write.
 
-No RPC invokes this turn. Inventory, the issuer, admission and occupancy calls, alarm
-scheduling, protection of all ordinary writers and recovery are still required. Never
-enable a kind on a live bucket with these internal calls alone.
+**Ordinary writers in a configured bucket.** Use the same local snapshot for both kinds
+of writer. A missing kind cannot claim a split name. Without a range deployment the
+bucket runs the existing #218 path with no identity lookups. For a configured kind,
+check the enabled permit and every name inside the final write transaction. Refuse a
+pending permission, a conflicting identity or an incomplete triple with
+`DirectoryMismatch` and reason `range-identity`. A failed read or invalid enrollment
+stops the turn. Keep #218 admission and shed accounting, including a watched failure.
+
+An ordinary first registration, fence or import writes both markers once per distinct
+new name. An import can contain both configured and ordinary kinds. Check the entire
+batch before any marker, including whether an occupancy reply would replace the root
+or close the bucket. A closed bucket may reopen on a held group only when the answering
+root matches the stored identity, even if the layout is unchanged. A standalone report
+needs a complete ordinary triple even when its sequence number is newer. A configured
+bucket also refuses the migration abort wipe.
+
+Only tests and simulation supply this snapshot. Production boot still needs a trusted,
+complete deployment on every writer before enrollment, including after restart. Omitting
+a kind from the snapshot leaves its ordinary path unprotected. No RPC invokes the split
+claim. Inventory, the issuer, writer exclusion, split admission and occupancy calls,
+alarm scheduling and recovery are still required. Never enable a kind on a live bucket
+with these internal calls alone.
 
 ## Ids, groups and storage
 

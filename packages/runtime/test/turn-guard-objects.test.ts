@@ -14,7 +14,7 @@ import { Shard } from "../src/shard.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
 import { drainReplication, enqueueReplica, ensureReplicationTables, requestSnapshot } from "../src/index.ts";
 import { catalogPermit, enableCatalog, prepareCatalog } from "../src/range-enrollment.ts";
-import { createCatalogTurn, createEnrollmentTurns, createOwnerTurns, createDirectoryTurns, createRootTurn, groupTurn } from "./cut-turns.ts";
+import { ordinaryCatalogTurn, createCatalogTurn, createEnrollmentTurns, createOwnerTurns, createDirectoryTurns, createRootTurn, groupTurn } from "./cut-turns.ts";
 import { freshOf, rowsWrittenBy, sweepObject, type OwnTurn } from "./cut-objects.ts";
 import { config, outbox, type OutboxBoxInstance, type SyncAuthBoxInstance } from "./worker.ts";
 
@@ -91,6 +91,12 @@ const drainTo = (s: DurableObjectState, deliver: () => Promise<unknown>, more: o
 const applied = async () => ({ seq: 3, applied: 3, skipped: 0 });
 
 const deployment = { ...REC, bucket: 3, environment: "test", kind: "org", schema: "a".repeat(64) };
+const rangeBucket = (s: DurableObjectState, occupy: ConstructorParameters<typeof DirBucket>[3] = async () =>
+  ({ ok: true, adopted: true, p: DIR_PROTOCOL, record: REC, dirDoId: ROOT, state: "open" })) =>
+  new DirBucket(s.storage, { kind: "bucket", b: 3 }, true, occupy, [deployment]);
+const names = (kind: string) => Array.from({ length: 512 }, (_, i) => kind + ":extra" + i)
+  .filter(name => bucketOf(name, REC.n) === 3);
+const [C, D] = names("org") as [string, string];
 const adoptBucket = async (s: DurableObjectState) => ok(await bucket(s, false).register({ ...L, b: 3, shard: A } as never));
 
 const turns: Record<string, OwnTurn> = {
@@ -106,7 +112,15 @@ const turns: Record<string, OwnTurn> = {
       createEnrollmentTurns(b, deployment);
       b.db.transaction(() => b.db.sql.exec("DELETE FROM _ember_rt_meta WHERE k IN ('agg_due', 'agg_dirty')"));
     },
-    run: (_i, s) => createCatalogTurn(bucket(s), deployment, B),
+    run: (_i, s) => createCatalogTurn(rangeBucket(s), deployment, B),
+  },
+  "a catalog import protects each distinct name of the enrolled kind": {
+    units: ["_ember_dir_gen_counts _ember_dir_origin_counts _ember_dir_shards _ember_dir_stats _ember_range_claims _ember_range_reservations"],
+    stub: box, setup: async (_i, s) => {
+      await adoptBucket(s);
+      createEnrollmentTurns(bucket(s), deployment);
+    },
+    run: (_i, s) => ordinaryCatalogTurn(rangeBucket(s), deployment, [B, C, B]),
   },
   "a range owner stages its schema and binding before activation": {
     units: ["_ember_meta _ember_rt_meta schema", "_ember_rt_meta"], stub: box, run: createOwnerTurns,
@@ -405,7 +419,7 @@ describe("range enrollment in an adopted bucket", () => {
   it("commits one held claim, refuses conflicting or damaged records and replays without writes", async () => {
     await runInDurableObject(box()(), async (_i, s) => {
       await adoptBucket(s);
-      const b = bucket(s);
+      const b = rangeBucket(s);
       const scope = prepareCatalog(b, deployment);
       const shard = Array.from({ length: 512 }, (_, i) => "org:x:\0" + i).find(name => bucketOf(name, REC.n) === b.b)!;
       const key = { plan: "single-v1", shard, schema: deployment.schema, id: "00000000-0000-4000-8000-000000000001" } as const;
@@ -414,28 +428,28 @@ describe("range enrollment in an adopted bucket", () => {
       // Claim precedes owner selection. Only the creation id exists at this point.
       const request = (creator: CreationKey) => ({ ...creator, phase: "claim", copy: null } as const);
       const probe = (creator: CreationKey) => ({ ...creator, scope, pristine: true } as const);
-      const claim = (target = b) => target.claimHeldRange(deployment, 2, request(key), probe(key));
+      const claim = (target = b) => target.claimHeldRange(2, request(key), probe(key));
       expect(claim()).toBeNull();
       expect(enableCatalog(b, deployment, scope)).toBe(true);
-      expect(b.claimHeldRange(deployment, 2, request(existing), probe(existing))).toBeNull();
+      expect(b.claimHeldRange(2, request(existing), probe(existing))).toBeNull();
       // The name is still free. A different creator's probe cannot authorize a first insert.
-      expect(b.claimHeldRange(deployment, 2, request(key), probe(rival))).toBeNull();
+      expect(b.claimHeldRange(2, request(key), probe(rival))).toBeNull();
       expect(claim()).toEqual({ ...key, ok: true, kind: "claimed" });
       expect(b.stats().shards).toBe(2);
       for (const table of ["_ember_range_claims", "_ember_range_reservations"])
         expect(s.storage.sql.exec(`SELECT hex(identity) AS v FROM ${table} WHERE kind = 'org' AND key = ?`, shard.slice(4)).one().v)
           .toBe(("01" + key.id.replaceAll("-", "") + key.schema).toUpperCase());
       expect(await rowsWrittenBy(s.storage, async () => {
-        const reopened = bucket(s);
+        const reopened = rangeBucket(s);
         expect(claim(reopened)).toEqual({ ...key, ok: true, kind: "claimed" });
         // With the stored identity fixed, vary only the probe. Then use a valid
         // request/probe pair for the same name and vary only the creation id.
-        expect(reopened.claimHeldRange(deployment, 2, request(key), probe(rival))).toBeNull();
-        expect(reopened.claimHeldRange(deployment, 2, request(rival), probe(rival))).toBeNull();
+        expect(reopened.claimHeldRange(2, request(key), probe(rival))).toBeNull();
+        expect(reopened.claimHeldRange(2, request(rival), probe(rival))).toBeNull();
       })).toBe(0);
       // A different free name in this bucket is a first insert, not a replay.
       const independent = { ...rival, shard: B };
-      expect(b.claimHeldRange(deployment, 2, request(independent), probe(independent)))
+      expect(b.claimHeldRange(2, request(independent), probe(independent)))
         .toEqual({ ...independent, ok: true, kind: "claimed" });
       expect(b.stats().shards).toBe(3);
       for (const sql of ["DELETE FROM _ember_dir_kinds", "DELETE FROM _ember_dir_shards",
@@ -447,6 +461,112 @@ describe("range enrollment in an adopted bucket", () => {
           throw new Error("rollback fixture");
         })).toThrow("rollback fixture");
       }
+    });
+  });
+
+  it.each(["_ember_dir_shards", "_ember_range_claims", "_ember_range_reservations"])("protects a split name before and after losing its row in %s", async table => {
+    await runInDurableObject(box()(), async (_i, s) => {
+      await adoptBucket(s);
+      const b = rangeBucket(s);
+      createEnrollmentTurns(b, deployment);
+      createCatalogTurn(b, deployment, B);
+      const args = { ...L, b: 3, shard: B };
+      const denied = { ok: false, code: "DirectoryMismatch", reason: "range-identity" };
+      const again = rangeBucket(s);
+      expect(await again.register({ ...args, rereg: true, gen: 3 })).toMatchObject(denied);
+      expect(s.storage.sql.exec("SELECT gen FROM _ember_dir_shards WHERE kind = 'org' AND key = ?", B.slice(4)).one().gen).toBe(2);
+      const old = { ...report, epoch: 9, seq: 10 };
+      expect(await rowsWrittenBy(s.storage, async () => {
+        expect(await b.register({ ...args, report: old })).toMatchObject(denied);
+        expect(await b.fence(args)).toMatchObject(denied);
+        expect(b.report({ ...args, report, epoch: 9, seq: 10 })).toMatchObject(denied);
+        expect(await b.import({ ...args, rows: [C, D, B].map(shard => ({ shard, registeredAt: 1 })) })).toMatchObject(denied);
+        expect(await b.wipe()).toMatchObject(denied);
+      })).toBe(0);
+      expect(b.stats()).toMatchObject({ shards: 2, bytes: 0 });
+      createCatalogTurn(b, deployment, B);
+      b.db.transaction(() => b.db.sql.exec(`DELETE FROM ${table} WHERE kind = 'org' AND key = ?`, B.slice(4)));
+      expect(await b.register(args)).toMatchObject(denied);
+      expect(await b.fence(args)).toMatchObject(denied);
+      expect(b.report({ ...args, report, epoch: 9, seq: 10 })).toMatchObject(denied);
+      expect(await b.import({ ...args, rows: [{ shard: B, registeredAt: 1 }] })).toMatchObject(denied);
+    });
+  });
+
+  it("reserves an ordinary winner once, preserves report ordering and rejects partial evidence", async () => {
+    await runInDurableObject(box()(), async (_i, s) => {
+      await adoptBucket(s);
+      const b = rangeBucket(s);
+      const pin = prepareCatalog(b, deployment);
+      const args = { ...L, b: 3, shard: B };
+      const denied = { ok: false, reason: "range-identity" };
+      expect(await b.register(args)).toMatchObject(denied);
+      expect(enableCatalog(b, deployment, pin)).toBe(true);
+      expect(b.report({ ...args, report, epoch: 1, seq: 1 })).toMatchObject(denied);
+      const carried = { ...report, epoch: 1, seq: 1 };
+      ok(await b.register({ ...args, report: carried }));
+      expect(b.report({ ...args, report, epoch: 1, seq: 1 })).toMatchObject({ ok: true, applied: false });
+      expect(b.report({ ...args, report, epoch: 1, seq: 2 })).toMatchObject({ ok: true, applied: true });
+      expect(await b.fence(args)).toMatchObject({ ok: true, epoch: 2 });
+      const creator = { plan: "single-v1", shard: B, schema: pin.schema, id: "00000000-0000-4000-8000-000000000001" } as const;
+      expect(b.claimHeldRange(2, { ...creator, phase: "claim", copy: null }, { ...creator, scope: pin, pristine: true })).toBeNull();
+      const other = names("team")[0]!;
+      ok(await b.fence({ ...args, shard: C }));
+      await ordinaryCatalogTurn(b, deployment, [D, other, D]);
+      expect(await rowsWrittenBy(s.storage, async () => {
+        ok(await b.register(args));
+        expect(await b.import({ ...args, rows: [{ shard: D, registeredAt: 100 }] })).toMatchObject({ ok: true, inserted: 0 });
+      })).toBe(0);
+      for (const table of ["_ember_range_claims", "_ember_range_reservations"])
+        expect(b.db.sql.exec(`SELECT kind, key, hex(identity) AS v FROM ${table} ORDER BY key`).toArray())
+          .toEqual([B, C, D].sort().map(shard => ({ kind: "org", key: shard.slice(4), v: "00" })));
+      b.db.transaction(() => b.db.sql.exec("DELETE FROM _ember_range_reservations WHERE key = ?", B.slice(4)));
+      expect(b.report({ ...args, report, epoch: 3, seq: 1 })).toMatchObject(denied);
+      expect(await b.register(args)).toMatchObject(denied);
+      expect(await b.fence(args)).toMatchObject(denied);
+    });
+  });
+
+  it("reopens a configured bucket only on confirmation from its original root", async () => {
+    await runInDurableObject(box()(), async (_i, s) => {
+      await adoptBucket(s);
+      const b = rangeBucket(s);
+      createEnrollmentTurns(b, deployment);
+      b.db.transaction(() => b.db.sql.exec("INSERT INTO _ember_rt_meta VALUES ('dir_state', 'closed')"));
+      const args = { ...L, b: 3, shard: B };
+      const rechecks: string[] = [];
+      const reopen = (dirDoId: string) => rangeBucket(s, async a => {
+        if (!a.pairs.length) rechecks.push(dirDoId);
+        return { ok: true, adopted: true, p: DIR_PROTOCOL, record: REC, dirDoId, state: "open" };
+      });
+      const other = "22222222-2222-4222-8222-222222222222";
+      expect(await reopen(other).fence(args)).toMatchObject({ ok: false, code: "DirectoryClosed" });
+      expect(await reopen(other).register(args)).toMatchObject({ ok: false, code: "DirectoryClosed" });
+      expect(b.sum()).toMatchObject({ state: "closed", count: 1 });
+      ok(await reopen(ROOT).register(args));
+      expect(rechecks).toEqual([other, other, ROOT]);
+      expect(b.sum()).toMatchObject({ state: "open", count: 2 });
+    });
+  });
+
+  it("checks ownership after occupancy and rejects a different root in the same batch", async () => {
+    await runInDurableObject(box()(), async (_i, s) => {
+      await adoptBucket(s);
+      const b = rangeBucket(s);
+      createEnrollmentTurns(b, deployment);
+      const rows = [names("team")[0]!, B].map(shard => ({ shard, registeredAt: 1 }));
+      const late = rangeBucket(s, async () => {
+        createCatalogTurn(b, deployment, B);
+        return { ok: true, adopted: true, p: DIR_PROTOCOL, record: REC, dirDoId: ROOT, state: "open" };
+      });
+      expect(await late.import({ ...L, b: 3, rows })).toMatchObject({ ok: false, reason: "range-identity" });
+      expect(b.stats().shards).toBe(2);
+      const replaced = rangeBucket(s, async () =>
+        ({ ok: true, adopted: true, p: DIR_PROTOCOL, record: REC, dirDoId: "other", state: "open" }));
+      expect(await replaced.import({ ...L, b: 3, rows: [rows[0]!, { shard: C, registeredAt: 1 }] }))
+        .toMatchObject({ ok: false, reason: "range-identity" });
+      createCatalogTurn(b, deployment, B);
+      expect(b.stats().shards).toBe(2);
     });
   });
 
