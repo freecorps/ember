@@ -107,7 +107,10 @@ export class PointOwner extends DurableObject<Env> {
   async publishedMap(expected: Parameters<RangePeer["publishedMap"]>[0]) {
     if (!this.rpc || !this.published) throw new Error("Missing fixed directory");
     this.reads++;
-    return this.rpc.publishedMap(expected);
+    const db = this.driver, writes = db.rowsWritten, guard = db.guardRows.rowsWritten;
+    const map = await this.rpc.publishedMap(expected);
+    checkReadOnly(db.rowsWritten - writes, db.guardRows.rowsWritten - guard);
+    return map;
   }
 
   async publishedCall(delivery: RangeDelivery) {

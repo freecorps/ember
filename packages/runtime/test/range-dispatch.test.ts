@@ -6,6 +6,7 @@ import { frozenRangeMarker, rangeRetryKey, fromAuth, makeIdMicros, defineSchema,
 import { groupToken } from "../../server/src/groups.ts";
 import { rootRangeEngine } from "../../server/src/range-storage.ts";
 import { rangeDispatch, type RangeInvocation } from "../src/range-dispatch.ts";
+import { fixedRangeRpc } from "../src/range-rpc.ts";
 import { rangeStaticMutations, type PublishedMutation } from "../src/range-mutation.ts";
 import { rangeMutationPlan } from "../src/range-placement.ts";
 import { rangeRootQuery, type RangeQueryRequest } from "../src/range-query.ts";
@@ -93,6 +94,34 @@ function fixedMap(org: string) {
   return { shard: "org:" + org, generation, version: 1,
     entries: Array.from({ length: 4 }, (_, i) => ({ lo: i * 16384, hi: (i + 1) * 16384, owner: i + 1, epoch: 1 })) };
 }
+
+it("uses the installed generation and repeats admission on a fixed owner", async () => {
+  const map = { ...fixedMap("renewed"), generation: 7 };
+  const add = mutationGeneric({ args: {}, handler: unexpected });
+  const app = { schema, functions: { "notes:add": add } };
+  const install = (admit: () => Promise<boolean>) => fixedRangeRpc(app, map, "v1",
+    { queries: [], mutations: ["notes:add"] }, { verifier: { async verify(subject) { return { subject }; } }, admit }, now);
+  const calls: string[] = [];
+  const owner = install(async () => { calls.push("owner"); return false; });
+  const client = install(async () => { calls.push("worker"); return true; }).worker(name => ({
+    async publishedMap(expected) {
+      expect(expected.publication).toBe(owner.stamp);
+      calls.push("directory");
+      return map;
+    },
+    async publishedCall(call) {
+      expect(call.route.generation).toBe(7);
+      expect(name).toBe(rangeOwnerName(call.route));
+      return inside(name, (db, own) => owner.object(db, own).publishedCall(call));
+    },
+  }));
+  const op = { shard: map.shard, generation: 7, fn: "notes:add", args: "{}", time, seed: 7, mid: "7", clientId: "client" };
+  await expect(client.mutation({ ...op, generation: 1 }, "user")).rejects.toThrow("Wrong fixed range scope");
+  expect(calls).toEqual([]);
+  await expect(client.mutation(op, "user")).rejects.toThrow("Range call denied");
+  await expect(client.mutation(op, "user")).rejects.toThrow("Range call denied");
+  expect(calls).toEqual(["worker", "directory", "owner", "worker", "owner"]);
+});
 
 async function fixture(org: string, staticStamp?: string) {
   const shard = "org:" + org;
