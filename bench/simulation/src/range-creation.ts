@@ -430,6 +430,7 @@ async function checkProvision(world: World, rt: RangeRuntime, shard: string, uui
         calls.push(j.phase);
         const ack = await bucket.claimRange(2, j, proof);
         if (!ack.ok) throw new Error("provision refused");
+        if (dropped && catalog.dirty) throw new Error("claim replay wrote after reply loss");
         catalog.flush();
         return deliver(j, ack);
       },
@@ -439,6 +440,7 @@ async function checkProvision(world: World, rt: RangeRuntime, shard: string, uui
         if (target !== home) throw new Error("wrong first owner");
         calls.push(j.phase);
         const ack = rt.initialOwnerTurn(driver(owner), target, rt.ownerSchema, j, () => uuid(23));
+        if (dropped && j.phase === cut && owner.dirty) throw new Error("owner replay wrote after reply loss");
         owner.flush();
         if (j.phase === "stage") staged = ack;
         return deliver(j, ack);
@@ -450,7 +452,23 @@ async function checkProvision(world: World, rt: RangeRuntime, shard: string, uui
     });
     try { await run(); throw new Error("lost reply ignored"); }
     catch (e) { if (e !== lost) throw e; }
+    // Lose only the reply. Discard volatile writes on both sides and inspect
+    // the committed gap before a retry can hide it by finishing the work.
     dir.lose();
+    catalog.lose();
+    owner.lose();
+    const row = dir.exec("SELECT k, v FROM _ember_rt_meta").one();
+    const saved = JSON.parse(String(row.v));
+    if (row.k !== "range:creation" || saved.phase !== cut || saved.copy !== (cut === "activate" ? uuid(23) : null))
+      throw new Error("directory advanced on lost reply");
+    if (catalog.exec("SELECT shards FROM _ember_dir_stats WHERE kind = 'org'").one().shards !== 1)
+      throw new Error("missing committed claim after reply loss");
+    if (cut !== "claim") {
+      const binding = owner.exec("SELECT v FROM _ember_rt_meta WHERE k = 'range:binding'").one();
+      const stored = JSON.parse(String(binding.v));
+      if (stored.id !== uuid(22) || stored.copy !== uuid(23) || stored.state !== (cut === "activate" ? "serving" : "staging"))
+        throw new Error("wrong committed owner after reply loss");
+    }
     try { await run(); throw new Error("stale reply ignored"); }
     catch (e) { if ((e as Error).message !== "Unexpected range creation reply" || !stale) throw e; }
     dir.lose();

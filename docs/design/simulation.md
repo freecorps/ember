@@ -220,8 +220,11 @@ and check that the original activation cannot open this new copy.
 
 Every sixteenth seed also drives the internal creation loop on separate disks. Rotate the
 lost reply between claim, stage and activation after flushing the corresponding peer.
-Check the outgoing request against the journal and the destination against the expected
-object. Return a delayed stage acknowledgement instead of an activation response. Only
+Discard volatile writes on all three stores before retrying. The journal must still
+name the interrupted step. The catalog must have registered the shard, and a lost stage
+or activation reply must leave the owner staging or serving respectively. Replaying
+the committed step must write nothing. Check each outgoing request against the journal
+and the destination against the expected object. Return a delayed stage acknowledgement instead of an activation response. Only
 an explicit retry may continue. Compare the sequence of calls with the expected steps,
 then check the completed retry for the same map, no peer calls and no writes.
 
