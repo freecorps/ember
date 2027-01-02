@@ -462,6 +462,45 @@ storage layout, admission and routing. It does not isolate any one cost or measu
 This exercises internal direct routing on a hot tenant. Public opt-in, auth, socket forwarding,
 foreign ids, multi-tenant eviction, online movement and the forced runtime suite remain unproven.
 
+#### Point calls with retained patch results
+
+Across three matched rounds, every range run served **19,998 of 20,000** initial operations
+with one owner call and no directory read (99.99%). The first get filled the cache. Before
+patch 5,001 the fixture advanced the target epoch in place. The old route produced one
+write-free refusal, one refresh and one successful retry. Each of the 10,000 subsequent
+patch replays used one owner call and returned the original bytes without executing the
+mutation or writing any rows, including guard rows. That totals 30,001 owner and two
+directory calls per range run. The ordinary control used 30,000 owner calls.
+
+| Path | Get/patch, ms | Paired time vs control | Replay, ms | Paired time vs control |
+|---|---:|---:|---:|---:|
+| Ordinary compact engine + direct SQL | 1,555 (1,568) | 1.00× | 361 (366) | 1.00× |
+| 1 fixed owner | 1,755 (1,785) | 1.13× (1.15×) | 473 (494) | 1.31× (1.35×) |
+| 4 fixed owners | 1,810 (1,826) | 1.16× (1.17×) | 480 (505) | 1.34× (1.40×) |
+| 64 fixed owners | 2,045 (2,051) | 1.30× (1.32×) | 507 (526) | 1.39× (1.46×) |
+
+Medians with maxima in parentheses. Each ratio divides times for the same seed before
+aggregation. [Raw runs](../bench/megatenant/evidence/points-retained.json) on 2027-01-02 at
+`ba666594a` (packages at `531b24958`), Apple M3, Node 24.22.1, Miniflare 5.20261103.0-beta,
+workerd 1.20261103.1. Run `cd bench/megatenant && bun run bench:points --retained` under
+the heavy lock. Same seeds, path order and fresh stores as above. Host time includes
+serial calls in batches of 250, per-call validation and the two epoch control calls on
+the range paths. Setup and final audits are separate.
+
+Each get precedes an increment, cycling over 1,024 roots. Replays repeat those patch
+requests in order after the entire first pass, so 8,976 answers per run predate later
+edits to their document. The fixture checks each route and response, reconciles sends
+with per-owner execution, refusal and replay counts, and audits every final value.
+The control uses the two ordinary SQL tables below. The range path uses the internal
+dispatcher, owner admission and guarded result storage. Both use one user and client
+and a fixed retention clock. There is no rotation, socket ring or actual network loss.
+
+This shorter trace met the local call target. The 100,000-operation runs above omit
+result retention. Elapsed time exceeded the control in both retained phases. The
+mixed phase combines reads and writes and cannot isolate patch cost. Keep cost parity
+open before public activation. This adds no coverage of live movement, multi-tenant
+cache pressure or the public transport.
+
 ### Direct mutation results on a static owner (#225, local)
 
 The [internal adapter](design/ranges.md#direct-outcome-retention-experiment) missed parity
