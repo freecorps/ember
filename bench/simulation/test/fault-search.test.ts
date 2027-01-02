@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { faultSearch } from "../src/fault-search.ts";
+import { confirmWitness, faultSearch, workerSlot } from "../src/fault-search.ts";
 
 test("spends the first chunks on distinct faults, even when a later one finishes first", () => {
   const { next, took, searches } = faultSearch(["one", "two", "three"], 19, 10000, 50);
@@ -42,4 +42,52 @@ test.each([1, 49, 50, 51, 173, 10000])("exhausts each requested %i-seed window e
   }
   for (const window of seen) expect(window).toEqual(Array.from({ length: seeds }, (_, i) => from + i));
   expect(searches.map(s => s.first)).toEqual([null, null, null]);
+});
+
+test("confirm the exact seed against both a clean control and a fresh faulty run", async () => {
+  const calls: [number, string | undefined][] = [];
+  const witness = { seed: 42, violation: "wrong result A" };
+  await confirmWitness("bug", witness, /wrong result/, async (seed, fault) => {
+    calls.push([seed, fault]);
+    return fault ? witness.violation : null;
+  });
+  expect(calls).toEqual([[42, undefined], [42, "bug"]]);
+});
+
+test.each([
+  ["bad control", "wrong result A", /wrong result/],
+  [null, null, /wrong result/],
+  [null, "wrong result B", /wrong result/],
+  [null, "wrong result A", /missing update/],
+] as const)("reject an unconfirmed witness (control %s, replay %s, symptom %s)", async (control, replay, symptom) => {
+  await expect(confirmWitness("bug", { seed: 7, violation: "wrong result A" }, symptom,
+    async (_, name) => name ? replay : control)).rejects.toThrow("unconfirmed bug at seed 7");
+});
+
+test("retire after eight fault tasks without losing the next one or rotating ordinary workers", async () => {
+  for (const fault of ["bug", undefined]) {
+    const tasks = Array.from({ length: 19 }, (_, i) => ({ fault, i }));
+    const batches: number[][] = [];
+    let running = false;
+    await workerSlot(() => tasks.shift() ?? null, async (first, more) => {
+      expect(running).toBe(false);
+      running = true;
+      const batch = [first.i];
+      for (let t = more(); t; t = more()) batch.push(t.i);
+      batches.push(batch);
+      await Promise.resolve();
+      running = false;
+    });
+    expect(batches.map(b => b.length)).toEqual(fault ? [8, 8, 3] : [19]);
+    expect(batches.flat()).toEqual(Array.from({ length: 19 }, (_, i) => i));
+  }
+});
+
+test("a worker failure at the rotation boundary stops its slot", async () => {
+  let assigned = 0;
+  await expect(workerSlot(() => assigned < 9 ? { fault: "bug", i: ++assigned } : null, async (_, more) => {
+    while (more()) { /* finish the current batch */ }
+    throw new Error("worker failed on exit");
+  })).rejects.toThrow("worker failed on exit");
+  expect(assigned).toBe(8);
 });

@@ -117,8 +117,19 @@ This avoids starting every worker on one fault that the first seed already expos
 Each search advances from the requested starting seed in contiguous batches. A hit stops
 new assignments for that search. Wait for all outstanding batches because an earlier
 seed may still be running. Report the lowest failing seed for each request in input order.
-The parent rebuilds both the clean control and the faulty replay for every witness.
-A missing witness, worker failure or unconfirmed result fails the run.
+
+Once all searches finish, a separate pool rebuilds both the clean control and
+the faulty replay for each witness. The control must pass. The replay must
+reproduce the exact violation and match the fault's expected symptom. The
+parent reports results in request order only after confirmation.
+
+Compiled variants can outlive their last use. Keeping all replays in one process
+[exhausted the parent heap](https://github.com/freecorps/ember/actions/runs/53312960070/job/165105315362).
+The parent now holds the search results without compiling any variants.
+A fault worker handles at most eight search batches or eight confirmations.
+It must exit successfully before its replacement starts. Ordinary seed runs
+reuse one bundle per worker throughout. A missing witness, worker failure
+or unconfirmed result fails the run.
 [Local comparison](../PERFORMANCE.md#simulation-fault-search-234-local).
 
 | Fault | What is broken |

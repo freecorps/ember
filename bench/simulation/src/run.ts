@@ -6,7 +6,7 @@ import { availableParallelism } from "node:os";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { buildCode } from "./build.ts";
-import { faultSearch } from "./fault-search.ts";
+import { confirmWitness, faultSearch, workerSlot } from "./fault-search.ts";
 import { FAULTS } from "./faults.ts";
 import { programsOf, simulate, unhandled, type Programs } from "./scenario.ts";
 
@@ -14,6 +14,7 @@ interface Task {
   from: number;
   to: number;
   fault?: string | undefined;
+  confirm?: string;
 }
 interface Done {
   seeds: number;
@@ -39,7 +40,15 @@ const programs = async (fault?: string): Promise<Programs> => {
 async function child(): Promise<void> {
   // Keep only the current bundle when a worker switches faults.
   let built: { key: string; programs: Programs } | undefined;
-  async function run({ from, to, fault }: Task) {
+  async function run({ from, to, fault, confirm }: Task) {
+    if (confirm !== undefined) {
+      if (!fault || to !== from + 1) throw new Error("Expected one fault witness");
+      process.send!(from);
+      await confirmWitness(fault, { seed: from, violation: confirm }, FAULTS[fault]!.symptom,
+        async (seed, name) => (await simulate(seed, await programs(name))).violation);
+      process.send!("confirmed");
+      return;
+    }
     const key = fault ?? "";
     if (built?.key !== key) built = { key, programs: await programs(fault) };
     const p = built.programs;
@@ -70,43 +79,36 @@ async function child(): Promise<void> {
 
 /** Gives `next()` to the children until it has none, and `took` what each gave. A child that dies fails the run. */
 async function spread<T extends Task>(jobs: number, next: () => T | null, took: (t: T, d: Done) => void): Promise<void> {
-  await Promise.all(
-    Array.from(
-      { length: jobs },
-      () =>
-        new Promise<void>((resolve, reject) => {
-          const p = fork(fileURLToPath(import.meta.url), ["--child"], { stdio: ["ignore", "inherit", "inherit", "ipc"] });
-          let task: T | null = null;
-          let at = -1;
-          let ready = false;
-          let watch: NodeJS.Timeout | undefined;
-          const give = () => {
-            at = -1;
-            task = next();
-            if (task) p.send(task);
-            else p.disconnect();
-          };
-          p.on("message", (m: Done | "ready" | number) => {
-            clearTimeout(watch);
-            if (typeof m === "number") {
-              at = m;
-              watch = setTimeout(() => p.kill("SIGKILL"), STUCK_MS);
-              return;
-            }
-            if (m === "ready") ready = true;
-            else took(task!, m);
-            give();
-          });
-          p.on("error", reject);
-          p.on("exit", (code, signal) => {
-            clearTimeout(watch);
-            if (ready && code === 0 && !task) return resolve();
-            const where = at < 0 ? "before starting a seed" : `at seed ${at}`;
-            reject(new Error(`simulation worker died (${signal ?? code}) ${where}${task?.fault ? " for " + task.fault : ""}`));
-          });
-        }),
-    ),
-  );
+  const slot = () => workerSlot(next, (first, more) => new Promise<void>((resolve, reject) => {
+    const p = fork(fileURLToPath(import.meta.url), ["--child"], { stdio: ["ignore", "inherit", "inherit", "ipc"] });
+    let at = -1;
+    let task: T | null = first;
+    let watch: NodeJS.Timeout | undefined;
+    p.on("message", (m: Done | "ready" | "confirmed" | number) => {
+      clearTimeout(watch);
+      if (typeof m === "number") {
+        at = m;
+        watch = setTimeout(() => p.kill("SIGKILL"), STUCK_MS);
+        return;
+      }
+      if (m === "ready") return p.send(task!);
+      if (!task || (m === "confirmed") !== (task.confirm !== undefined))
+        throw new Error("Unexpected simulation worker reply");
+      if (m !== "confirmed") took(task, m);
+      at = -1;
+      task = more();
+      if (task) p.send(task);
+      else p.disconnect();
+    });
+    p.on("error", reject);
+    p.on("exit", (code, signal) => {
+      clearTimeout(watch);
+      if (!task && code === 0) return resolve();
+      const where = at < 0 ? "before starting a seed" : `at seed ${at}`;
+      reject(new Error(`simulation worker died (${signal ?? code}) ${where}${task?.fault ? " for " + task.fault : ""}`));
+    });
+  }));
+  await Promise.all(Array.from({ length: jobs }, slot));
 }
 
 async function main(): Promise<void> {
@@ -140,16 +142,15 @@ async function main(): Promise<void> {
   if (o.faults) {
     const search = faultSearch(o.faults.split(","), from, seeds, CHUNK);
     await spread(jobs, search.next, search.took);
+    // Use a separate pool. The parent retains only witness data and never
+    // compiles the entire catalogue of faulty bundles into its own heap.
+    const checks = search.searches.flatMap(({ fault, first }) => first
+      ? [{ fault, from: first.seed, to: first.seed + 1, confirm: first.violation }] : []);
+    let index = 0;
+    await spread(jobs, () => checks[index++] ?? null, () => { throw new Error("Expected a confirmation"); });
     for (const { fault, first: f } of search.searches) {
       console.log(f ? `${fault}: found at seed ${f.seed}\n    ${f.violation.split("\n").slice(0, 4).join("\n    ").slice(0, 700)}` : `${fault}: NOT FOUND in ${seeds} seeds`);
       if (!f) process.exitCode = 1;
-      else {
-        // A simulator error, a failing baseline or an unrelated anomaly cannot count as a kill.
-        const control = await simulate(f.seed, await programs());
-        const replay = await simulate(f.seed, await programs(fault));
-        if (control.violation || replay.violation !== f.violation || !FAULTS[fault]!.symptom.test(f.violation))
-          throw new Error(`unconfirmed ${fault} at seed ${f.seed}: control=${control.violation}, replay=${replay.violation}`);
-      }
     }
     console.log(took());
     return;
@@ -179,6 +180,6 @@ async function main(): Promise<void> {
   if (all.bad.length || all.seeds !== seeds) process.exitCode = 1;
 }
 
-// Both a child and the parent replaying its witness must attribute rejections to the active seed.
+// Attribute rejections to the active seed in every process, including single-seed traces.
 process.on("unhandledRejection", unhandled);
 await (process.argv.includes("--child") ? child() : main());
