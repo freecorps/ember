@@ -35,6 +35,6 @@ const ownerApp = { schema: publishedSchema, functions: {
 const changedApp = { schema: publishedSchema, functions: { ...ownerApp.functions, "items:edit": editItem(true) } };
 const writer = (pin: CreationJournal, changed = false) =>
   rangeRootMutation(rangeMutationPlan(changed ? changedApp : ownerApp), "roots:bump", pin);
-const rpc = (pin: CreationJournal, auth: Parameters<typeof rangeRpc>[4], now: () => number) =>
+const rpc = (pin: CreationJournal | readonly CreationJournal[], auth: Parameters<typeof rangeRpc>[4], now: () => number) =>
   rangeRpc(ownerApp, pin, "sim-v1", { queries: ["roots:get", "items:get"], mutations: ["roots:bump", "items:edit"] }, auth, now);
 export const ranges = { rpc, readPublishedRange, writer, reader, queryWorker: reader(), queryOwner: reader(), txnActivation, verifyRangeRestart, confirmSealedRange, sealRangeTurn, readSealedRange, patchRoot, patchActivation, patchDispatch: patchActivation("fresh"), resumeCatalogIssue, readCatalogPreparation, advanceCatalogIssue, catalogIssueTarget, provisionRange, DirBucket, prepareCatalog, enableCatalog, catalogPermit, catalogIdentity, readCatalogRecords, ordinaryCatalogWrite, catalogClaim, probeLegacyShard, ownerApp, changedApp, initialOwnerTurn, beginCreation, acknowledgeCreation, checkPoint, writeGroup, writeRoot, locate, signals, checkRangeSql, rangeIds, directRangeMutation, stageRangeOutcomes, RangeRouter, rangeDirectoryName, rangeOwnerName, readRangeMap, runOnRange, DoSqlDriver };

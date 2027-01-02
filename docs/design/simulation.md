@@ -148,6 +148,9 @@ A missing witness, worker failure or unconfirmed result fails the run.
 | `range-rejection-home` | Omit the encoded mid when locating a rejection (seed 0) |
 | `range-forward-foreign` | Forward a miss from another activation (seed 0) |
 | `range-accept-foreign` | Trust that miss at the owner (seed 0) |
+| `range-worker-fill` | Start another directory read during a cold fill (seed 0) |
+| `range-worker-duplicate` | Accept a duplicate name in the Worker installation (seed 0) |
+| `range-worker-tenant` | Use the first tenant's publication for every directory (seed 0) |
 | `range-placement-stage` | Acknowledge a staged owner under changed placement rules (seed 0) |
 | `range-placement-peer` | Replay across different Worker and owner definitions (seed 0) |
 | `range-placement-disk` | Replay with matching peers that disagree with storage (seed 0) |
@@ -337,6 +340,15 @@ refusal must take one delivery. Advance only the owner's clock to exact
 expiry, first before verification and then during admission. Both replays
 must fail. Check the directory separately with a different creation id.
 The host checks that neither disk was dirtied.
+
+Install both this tenant and a new empty tenant on one Worker. Give the
+second tenant separate SQLite disks and a synthetic catalog acknowledgement.
+Alternate the installation order. Query the same id concurrently in both
+tenants, twice in the first under different subjects, then repeat the second
+query. Check the caller in each reply. Require exactly
+two directory reads with the corresponding publication, four owner calls,
+three as the count on the populated tenant and absence on the empty one.
+Reject a duplicate name even when both publications are identical.
 
 Use another cold router for a child whose locator differs from the
 parent token by one bit. Start with a miss, commit two edits across

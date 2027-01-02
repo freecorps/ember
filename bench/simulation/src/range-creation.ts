@@ -645,6 +645,7 @@ async function checkProvision(world: World, rt: RangeRuntime, shard: string, uui
     if (owner.dirty || dir.dirty) throw new Error("publication mismatch wrote data");
     const { retry, op, original } = await checkPublishedMutation(world, rt, router, owner, home, result.publication, again.publication, id);
     await checkRpc(world, rt, result.publication, driver(dir), driver(owner), name, home, op, original);
+    await checkSharedRpc(world, rt, result.publication, driver(dir), driver(owner), op, uuid);
     await checkChild(world, rt, result.publication, dir, owner, name, home, id);
     const after = await query();
     if (!after.ok || after.value !== JSON.stringify({ n: 3, time: world.now, subject }) || owner.dirty || dir.dirty)
@@ -846,6 +847,72 @@ async function checkRpc(world: World, rt: RangeRuntime, pin: CreationJournal, di
   await denied("replay after slow admission", 1);
   if (loads !== 1 || sends !== 7) throw new Error("wrong RPC trace");
   world.count("range private RPC");
+}
+
+// Reuse the populated tenant and create an empty peer with a synthetic
+// catalog acknowledgement. An identical point has different answers.
+async function checkSharedRpc(world: World, rt: RangeRuntime, first: CreationJournal, dir: SqlDriver, owner: SqlDriver,
+  op: Omit<Invocation, "identity">, uuid: (i: number) => string) {
+  const directory = new Disk(), data = new Disk();
+  const driver = (d: Disk) => new rt.DoSqlDriver({ sql: d, transactionSync: d.transactionSync.bind(d) });
+  const shard = "org:empty", name = rt.rangeDirectoryName(shard);
+  const home = (shard: string) => rt.rangeOwnerName({ shard, generation: 1, owner: 1 });
+  const now = () => world.now;
+  const auth = { verifier: { async verify(subject: string) { return { subject, exp: Math.floor(world.now / 1000) + 10 }; } }, async admit() { return true; } };
+  try {
+    const d = driver(directory), o = driver(data);
+    const claim = rt.beginCreation(d, name, shard, first.schema, () => uuid(31));
+    let second = rt.acknowledgeCreation(d, name, { ...claim, ok: true, kind: "claimed" });
+    directory.flush();
+    for (const phase of ["stage", "activate"]) {
+      if (second.phase !== phase) throw new Error("unexpected second tenant phase");
+      const ack = rt.initialOwnerTurn(o, home(shard), rt.ownerApp, second, () => uuid(32));
+      data.flush();
+      second = rt.acknowledgeCreation(d, name, ack);
+      directory.flush();
+    }
+    const pins = world.seed % 32 ? [second, first] : [first, second];
+    try {
+      rt.rpc([...pins, first], auth, now);
+      throw new Error("accepted duplicate publication");
+    } catch (e) {
+      if ((e as Error).message !== "Duplicate range publication") throw e;
+    }
+    const a = rt.rpc(first, auth, now), b = rt.rpc(second, auth, now);
+    const maps = new Map([
+      [rt.rangeDirectoryName(first.shard), { pin: first, peer: a.object(dir, rt.rangeDirectoryName(first.shard)) }],
+      [name, { pin: second, peer: b.object(d, name) }],
+    ]);
+    const owners = new Map([[home(first.shard), a.object(owner, home(first.shard))], [home(shard), b.object(o, home(shard))]]);
+    let loads = 0, calls = 0;
+    const client = rt.rpc(pins, auth, now).worker(target => ({
+      publishedMap(version) {
+        const entry = maps.get(target);
+        if (!entry || version.publication !== JSON.stringify(entry.pin)) throw new Error("crossed directory publications");
+        loads++;
+        return entry.peer.publishedMap(version);
+      },
+      publishedCall(call) {
+        const peer = owners.get(target);
+        if (!peer || target !== home(call.route.shard)) throw new Error("wrong shared owner");
+        calls++;
+        return peer.publishedCall(call);
+      },
+    }));
+    const ask = async (pin: CreationJournal, subject: string) => {
+      const reply = await client.query({ shard: pin.shard, generation: 1, time: op.time, args: op.args, fn: "roots:get" }, subject);
+      const n = pin === first ? 3 : null;
+      if (!reply.ok || reply.value !== JSON.stringify({ n, time: op.time, subject }))
+        throw new Error("wrong shared point");
+    };
+    await Promise.all([ask(first, "ann"), ask(second, "ann"), ask(first, "bob")]);
+    await ask(second, "bob");
+    if (loads !== 2 || calls !== 4 || data.dirty || directory.dirty) throw new Error("wrong shared cache trace");
+    world.count("range shared Worker");
+  } finally {
+    directory.close();
+    data.close();
+  }
 }
 
 // Keep the child locator distinct from the parent's stored token. A fresh owner

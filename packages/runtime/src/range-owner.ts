@@ -5,7 +5,7 @@ import { advanceOwner, creationJournal, EmberError, prepareRootStorage, pristine
 import { rangeMutationPlan } from "./range-placement.ts";
 import { inspectRangeOutcomes, stageRangeOutcomes } from "./range-outcomes.ts";
 import { rangeMetaDdl } from "./range-journal.ts";
-import { rangeOwnerName } from "./ranges.ts";
+import { rangeLogicalName, rangeOwnerName } from "./ranges.ts";
 import type { DoSqlDriver } from "./sql-driver.ts";
 
 function binding({ plan, id, schema, shard, state, copy }: InitialOwner, placement: string):
@@ -25,22 +25,53 @@ function existing(db: DoSqlDriver) {
   return record;
 }
 
-/** Snapshot the same single-v1 publication independently on each peer. */
-export function bindPublication(publication: CreationJournal, schema: string) {
-  const pin = creationJournal(publication);
+/** A fixed installation. Only a Worker may serve several logical names.
+ * Keep trusted publications separate from the evictable directory maps. */
+export class RangePublications {
+  readonly #bindings = new Map<string, ReturnType<typeof bindPublication>>();
+
+  constructor(readonly schema: string, input: CreationJournal | readonly CreationJournal[]) {
+    const records: readonly CreationJournal[] = Array.isArray(input) ? input : [input as CreationJournal];
+    for (const publication of records) {
+      const binding = bindPublication(publication, schema);
+      const shard = rangeLogicalName(binding.pin.shard);
+      if (this.#bindings.has(shard)) throw new Error("Duplicate range publication");
+      this.#bindings.set(shard, binding);
+    }
+    if (!this.#bindings.size) throw new Error("Empty range installation");
+    Object.freeze(this);
+  }
+
+  get(shard: string, generation: number) {
+    const binding = this.#bindings.get(shard);
+    if (!binding || generation !== 1) throw new Error("Wrong published range scope");
+    return binding;
+  }
+
+  single() {
+    if (this.#bindings.size !== 1) throw new Error("Expected one range publication per object");
+    return this.#bindings.values().next().value!;
+  }
+}
+
+export function publicationsFor(input: CreationJournal | RangePublications, schema: string) {
+  if (!(input instanceof RangePublications)) return new RangePublications(schema, input);
+  if (input.schema !== schema) throw new Error("Expected a published range for this schema");
+  return input;
+}
+
+function bindPublication(publication: CreationJournal, schema: string) {
+  const pin = Object.freeze(creationJournal(publication));
   if (pin.phase !== "published" || pin.schema !== schema)
     throw new Error("Expected a published range for this schema");
-  return {
+  return Object.freeze({
     pin, stamp: JSON.stringify(pin),
-    scope(request: { shard: string; generation: number }) {
-      if (request.shard !== pin.shard || request.generation !== 1) throw new Error("Wrong published range scope");
-    },
     route(route: RangeRoute) {
       if (route.shard !== pin.shard || route.generation !== 1 || route.version !== 1 ||
           route.owner !== 1 || route.epoch !== 1 || route.lo !== 0 || route.hi !== 65536)
         throw new Error("Expected the initial range route");
     },
-  };
+  });
 }
 
 /** Inside the admitted turn. An object name and epoch alone would also

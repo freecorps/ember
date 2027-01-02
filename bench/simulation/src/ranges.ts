@@ -37,7 +37,7 @@ interface Peer {
 
 // Only the bundle sees Worker types (entry-runtime.ts).
 export interface RangeRuntime extends JournalRuntime {
-  rpc(pin: CreationJournal, auth: {
+  rpc(pin: CreationJournal | readonly CreationJournal[], auth: {
     verifier: { verify(credential: string, opts?: { sensitive?: boolean }): Promise<{ subject: string; exp: number } | null> };
     admit(): Promise<boolean>;
   }, now: () => number): {
