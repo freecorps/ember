@@ -328,8 +328,11 @@ and send a distinct `QueryError` reply. The Worker reconstructs the app
 error for the direct caller. Over HTTP use 400 like the ordinary query
 endpoint. Keep `kind: "app"`, the code, message, optional status and tagged
 data in the error body. An app code of `WrongRange` never triggers a
-refresh. Neither a credential check nor a policy hook can return app data
-through this path. Other exceptions keep the generic failure response.
+refresh. On the first owner, both a direct `.within` child query and a
+parent's synchronous `ctx.runQuery` of that child execute inside the same
+error boundary. The child can raise an app error after reattachment.
+Inconsistent placement stops the read as a storage failure. Neither a
+credential check nor a policy hook can return app data through this path. Other exceptions keep the generic failure response.
 Check these distinctions across [workerd RPC](../../packages/runtime/test/range-provision.test.ts).
 
 This entry is internal. It has no public mount, origin or CORS integration,
