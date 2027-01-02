@@ -113,6 +113,7 @@ test.each([[64, 0], [32, 1], [16, 2], [0, 3]])("seed %i loses creation step %i b
   expect(outcome.counts["range held claim"]).toBe(1);
   expect(outcome.counts[seed < 32 ? "range ordinary fence" : "range ordinary import"]).toBe(1);
   expect(outcome.counts["range catalog identity"]).toBe(1);
+  expect(outcome.counts["range enrollment lost " + ["prepared", "pinned", "enabled", "confirmed"][(seed / 16) % 4]]).toBe(1);
   expect(outcome.counts["range issuer replay"]).toBe(1);
   expect(outcome.counts["range enrollment replay"]).toBe(1);
   expect(outcome.counts["range catalog replay"]).toBe(1);
@@ -125,6 +126,7 @@ test("a delayed ordinary registration wins a different name", async () => {
   const o = await simulate(112, programs);
   expect(o.violation).toBeNull();
   expect(o.counts["range ordinary register"]).toBe(1);
+  expect(o.counts["range enrollment lost confirmed"]).toBe(1);
 });
 
 test.each([[0, "range cold pair"], [128, "range cold gap"]] as const)("seed %i checks %s", async (seed, observation) => {
@@ -134,6 +136,7 @@ test.each([[0, "range cold pair"], [128, "range cold gap"]] as const)("seed %i c
 });
 
 test.each([
+  ["issuer-skip-pin", 0], ["issuer-repeat-preparation", 16],
   ["issuer-first-send", 0], ["issuer-old-writers", 0], ["issuer-other-kind", 0],
   ["wrong-first-owner", 0], ["late-stage-reply", 0],
   ["reopen-root", 0], ["ordinary-report", 0], ["ordinary-batch", 0], ["ordinary-marker", 0],

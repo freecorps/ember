@@ -1,6 +1,6 @@
 // Real directory, enrollment, catalog admission and owner turns. Read the durable records from
 // outside the bundle. No unflushed response can authorize the next step.
-import { bucketOf, DIR_PROTOCOL, type CatalogIssue, type CatalogScope, type CreationAck, type CreationJournal, type LegacyProbe, type RangeMap, type SqlDriver } from "@freecorps/ember-server";
+import { bucketOf, DIR_PROTOCOL, type CatalogDecision, type CatalogReply, type CatalogIssue, type CatalogScope, type CreationAck, type CreationJournal, type LegacyProbe, type RangeMap, type SqlDriver } from "@freecorps/ember-server";
 import type { RangeRuntime } from "./ranges.ts";
 import { Disk } from "./storage.ts";
 import type { World } from "./world.ts";
@@ -18,6 +18,8 @@ type Bucket = { db: { sql: Pick<Disk, "exec">; transaction<T>(run: () => T): T }
     report: { dbSize: number; lastWrite: number; schemaVersion: string } }): Answer & { applied?: boolean };
 };
 export interface JournalRuntime {
+  resumeCatalogIssue: typeof import("@freecorps/ember-server").resumeCatalogIssue;
+  readCatalogPreparation(bucket: Bucket, deployment: Deployment): CatalogScope | null;
   advanceCatalogIssue: typeof import("@freecorps/ember-server").advanceCatalogIssue;
   catalogIssueTarget: typeof import("@freecorps/ember-server").catalogIssueTarget;
   provisionRange(db: SqlDriver, name: string, shard: string, pin: CatalogScope, io: {
@@ -69,7 +71,7 @@ function adopted(rt: RangeRuntime, disk: Disk, deployment: Deployment): Bucket {
   return object;
 }
 
-function enroll(rt: RangeRuntime, disk: Disk, local: CatalogScope) {
+async function enroll(rt: RangeRuntime, disk: Disk, local: CatalogScope, world?: World) {
   const { storage, ...deployment } = local;
   const bucket = adopted(rt, disk, deployment);
   const read = () => bucket.db.transaction(() => rt.catalogPermit(bucket, deployment));
@@ -94,6 +96,57 @@ function enroll(rt: RangeRuntime, disk: Disk, local: CatalogScope) {
       if (!next) throw new Error("issuer refused valid reply");
       if (next !== before) issuer.exec("UPDATE issue SET record = ?", JSON.stringify(next));
     });
+    // The provision trace exercises delivery. The separate claim trace below
+    // cuts each storage transaction before flush and checks the low-level rules.
+    if (world) {
+      const cut = ["prepared", "pinned", "enabled", "confirmed"][(world.seed / 16) % 4]!;
+      const lost = new Error("lost " + cut);
+      let dropped = false;
+      function deliver(step: string) {
+        if (!dropped && step === cut) {
+          dropped = true;
+          throw lost;
+        }
+      }
+      async function decide(reply?: CatalogReply): Promise<CatalogDecision | null> {
+        if (reply) {
+          update(reply);
+          issuer.flush();
+          deliver(load().phase);
+        }
+        const slot = load();
+        if (slot.phase !== "pinned") return { phase: slot.phase };
+        const target = rt.catalogIssueTarget(slot, proof);
+        return target && { phase: "pinned", target };
+      }
+      const run = () => rt.resumeCatalogIssue(decide, {
+        async prepared() {
+          if (load().phase !== "open") throw new Error("requested preparation after pin");
+          const scope = rt.readCatalogPreparation(bucket, deployment);
+          if (!scope || disk.dirty) throw new Error("missing or rewritten preparation");
+          deliver("prepared");
+          return { kind: "prepared", scope };
+        },
+        async enable(target) {
+          if (issuer.dirty || load().phase !== "pinned") throw new Error("delivery before committed pin");
+          const replay = read() !== null;
+          if (!rt.enableCatalog(bucket, deployment, target) || disk.dirty === replay)
+            throw new Error("wrong activation write count");
+          disk.flush();
+          const scope = read();
+          if (!scope) throw new Error("missing durable activation");
+          deliver("enabled");
+          return { kind: "enabled", scope };
+        },
+      });
+      try { await run(); } catch (error) { if (error !== lost) throw error; }
+      if (!dropped || !await run() || load().phase !== "confirmed" || !await run() || issuer.dirty || disk.dirty)
+        throw new Error("failed enrollment recovery");
+      const pin = load().target;
+      if (!pin || pin.storage !== storage || read()?.storage !== storage) throw new Error("wrong enrollment target");
+      world.count("range enrollment lost " + cut);
+      return { bucket, deployment, pin };
+    }
     const blocked = { ...proof, writersExcluded: false };
     if (rt.advanceCatalogIssue(null, proof, offer) || rt.advanceCatalogIssue(open, blocked, offer))
       throw new Error("issuer pinned without authority");
@@ -192,7 +245,7 @@ export async function checkCreation(world: World, rt: RangeRuntime) {
       const db = new rt.DoSqlDriver({ sql: old, transactionSync: old.transactionSync.bind(old) });
       const probe = rt.probeLegacyShard(db, key.shard, local, request);
       if (old.dirty || !probe) throw new Error("invalid pristine probe");
-      const { deployment, pin } = enroll(rt, catalog, local);
+      const { deployment, pin } = await enroll(rt, catalog, local);
       let calls = 0;
       const reopen = (occupy: () => string) => {
         const current = openBucket(rt, catalog, deployment, true, () => { calls++; return occupy(); });
@@ -439,8 +492,8 @@ async function checkProvision(world: World, rt: RangeRuntime, shard: string, uui
   const cut = phases[(world.seed / 16) % 3]!;
   const lost = new Error("lost " + cut);
   try {
-    const { deployment, pin } = enroll(rt, catalog, { layout: "buckets", n: 32, incarnation: "one",
-      environment: "sim", bucket: bucketOf(shard, 32), storage: uuid(21), kind: "org", schema: rt.ownerSchema.manifest.version });
+    const { deployment, pin } = await enroll(rt, catalog, { layout: "buckets", n: 32, incarnation: "one",
+      environment: "sim", bucket: bucketOf(shard, 32), storage: uuid(21), kind: "org", schema: rt.ownerSchema.manifest.version }, world);
     const bucket = openBucket(rt, catalog, deployment, true, () => originalRoot);
     catalog.flush();
     let dropped = false, stale = false, sent = false, started = false;

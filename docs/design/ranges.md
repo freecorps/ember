@@ -323,6 +323,22 @@ cannot authorize a send. An ambiguous transport failure escapes to the caller. R
 by reading the original record with the same evidence. No CLI command uses the adapter.
 Table creation and slot initialization remain exclusive to the local test.
 
+**Resuming delivery.** `resumeRangeEnrollment` takes a fixed copy of the rollout and
+independent proof for one attempt. Its injected transport must address the intended
+bucket and authenticate both replies. The [shared driver](../../packages/server/src/range-creation.ts)
+first reads the registry. For an open decision, ask only for the bucket's existing
+preparation. [Reading it](../../packages/runtime/src/range-enrollment.ts) cannot draw
+a UUID, create tables or complete a partial record. Only a committed pin allows an
+enable call. Require an enabled reply for that target before recording confirmation.
+A late preparation cannot serve as the receipt.
+
+On loss of a reply, resume explicitly with the original independent evidence under
+a valid lock. A pinned decision skips the preparation read and repeats activation
+idempotently. A confirmed decision skips both calls. It proves a historical outcome
+only. The local test couples the fake registry to one SQLite bucket in workerd with
+a simulated root. It discards both bucket replies and both committed update replies
+in turn. This transport exists only in the test.
+
 **Limits.** The fixture trusts the registry and its writers. The shared database is
 already bound to Workers. It cannot serve as independent evidence of fleet exclusion
 or protect a decision from another writer with unrestricted registry access. The

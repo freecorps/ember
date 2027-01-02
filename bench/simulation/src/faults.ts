@@ -15,6 +15,18 @@ const client = "client/src/client.ts";
 const shard = "runtime/src/shard.ts";
 
 export const FAULTS: Record<string, Fault> = {
+  "issuer-skip-pin": {
+    symptom: /routing: delivery before committed pin/,
+    what: "deliver directly from the preparation reply without a committed pin",
+    planted: [{ file: "server/src/range-creation.ts", was: "decision = await decide(offer);",
+      is: 'decision = { phase: "pinned", target: offer.scope };' }],
+  },
+  "issuer-repeat-preparation": {
+    symptom: /routing: requested preparation after pin/,
+    what: "ask the bucket for another preparation after the decision is durable",
+    planted: [{ file: "server/src/range-creation.ts", was: 'if (decision?.phase === "open")',
+      is: 'if (decision?.phase === "open" || decision?.phase === "pinned")' }],
+  },
   "issuer-first-send": {
     symptom: /routing: sent before durable pin/,
     what: "send to a verified bucket before committing the external decision",

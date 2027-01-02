@@ -132,6 +132,33 @@ export type CatalogIssue = Readonly<{ deployment: Omit<CatalogScope, "storage"> 
 )>;
 export type CatalogProof = Readonly<{ inventory: CatalogScope | null; writersExcluded: boolean }>;
 
+export type CatalogReply = Readonly<{ kind: "prepared" | "enabled"; scope: CatalogScope }>;
+export type CatalogDecision = { phase: "open" | "confirmed" } | { phase: "pinned"; target: CatalogScope };
+export interface CatalogTransport {
+  prepared(): Promise<CatalogReply | null>;
+  enable(target: CatalogScope): Promise<CatalogReply | null>;
+}
+
+/** One attempt. The adapter returns committed decisions only. The transport
+ * reads existing preparation and delivers to an independently selected bucket.
+ * A confirmed receipt says nothing about current bucket health. */
+export async function resumeCatalogIssue(
+  decide: (reply?: CatalogReply) => Promise<CatalogDecision | null>, io: CatalogTransport,
+): Promise<boolean> {
+  let decision = await decide();
+  if (decision?.phase === "open") {
+    const offer = await io.prepared();
+    if (offer?.kind !== "prepared") return false;
+    decision = await decide(offer);
+  }
+  if (decision?.phase === "pinned") {
+    const receipt = await io.enable({ ...decision.target });
+    if (receipt?.kind !== "enabled" || !sameScope(decision.target, receipt.scope)) return false;
+    decision = await decide(receipt);
+  }
+  return decision?.phase === "confirmed";
+}
+
 function verifiedInventory(slot: CatalogIssue, proof: CatalogProof): CatalogScope | null {
   const { inventory } = proof;
   if (proof.writersExcluded !== true || !inventory || !validCatalogScope(inventory) ||
@@ -143,7 +170,7 @@ function verifiedInventory(slot: CatalogIssue, proof: CatalogProof): CatalogScop
 /** Decide inside the external record's atomic update. A new object needs a
  * commit, the same object means replay, null refuses. Never send from here. */
 export function advanceCatalogIssue(slot: CatalogIssue | null, proof: CatalogProof,
-  reply: { kind: "prepared" | "enabled"; scope: CatalogScope }): CatalogIssue | null {
+  reply: CatalogReply): CatalogIssue | null {
   if (!slot) return null;
   const inventory = verifiedInventory(slot, proof);
   if (!inventory) return null;

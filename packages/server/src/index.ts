@@ -37,6 +37,7 @@ export { RangeCache } from "./range-cache.ts";
 export { RangePointReader, type RangePoint, type PointSource, type PointProof } from "./range-point.ts";
 export { pristineRangeStorage, prepareRootStorage } from "./range-storage.ts";
 export { catalogIdentity, readCatalogRecords, ordinaryCatalogWrite } from "./range-creation.ts";
+export { resumeCatalogIssue, type CatalogReply, type CatalogDecision, type CatalogTransport } from "./range-creation.ts";
 export { advanceCatalogIssue, catalogIssueTarget, type CatalogIssue, type CatalogProof } from "./range-creation.ts";
 export { validCatalogScope, canEnableCatalog, catalogClaim, type CatalogScope, type LegacyProbe, type CatalogRecord, type ClaimEvidence } from "./range-creation.ts";
 export { advanceOwner, type InitialOwner, advanceCreation, creationJournal, type CreationKey, type CreationJournal, type CreationAck } from "./range-creation.ts";
