@@ -569,6 +569,26 @@ export const FAULTS: Record<string, Fault> = {
     what: "the point guard lets an out-of-interval id through",
     planted: [{ file: "server/src/range-access.ts", was: "token < this.interval.lo || token >= this.interval.hi", is: "false" }],
   },
+  "range-child-miss": {
+    symptom: /routing: remote child locator answered locally/,
+    what: "an out-of-interval locator can return a local miss",
+    planted: [{ file: "server/src/range-access.ts", was: "this.token(locator);", is: "" }],
+  },
+  "range-child-caught": {
+    symptom: /routing: wrong static group or partial effect/,
+    what: "a caught group refusal allows an earlier reattachment to commit",
+    planted: [{ file: "server/src/range-access.ts", was: "if (this.failure) this.refuse(this.failure);", is: "if (this.failure && !this.grouped) this.refuse(this.failure);" }],
+  },
+  "range-child-proof": {
+    symptom: /routing: accepted contradictory child placement/,
+    what: "a fixed interval accepts a child despite contradictory evidence",
+    planted: [{ file: "server/src/range-access.ts", was: 'if (proof.kind === "unknown") this.refuse("child placement");', is: "" }],
+  },
+  "range-child-remote": {
+    symptom: /routing: accepted remote child assignment/,
+    what: "a local locator authorizes a remote assignment",
+    planted: [{ file: "server/src/range-access.ts", was: 'if (proof.kind === "forward") this.token(proof.token);', is: "" }],
+  },
   "leave-descendant": {
     symptom: /routing: wrong stored group or forward/,
     what: "a reattached parent leaves its descendants at the old token",

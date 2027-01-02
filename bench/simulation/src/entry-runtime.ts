@@ -10,7 +10,7 @@ import { rangeMutationPlan } from "../../../packages/runtime/src/range-placement
 import { rangeRootMutation, rangeStaticMutations } from "../../../packages/runtime/src/range-mutation.ts";
 import { rangeRootQuery } from "../../../packages/runtime/src/range-query.ts";
 import { rangeDispatch } from "../../../packages/runtime/src/range-dispatch.ts";
-import { schema as ownerSchema, publishedSchema, readItem, editItem, checkPoint, writeGroup, writeRoot, getRoot, bump, increment, patchRoot } from "./range-storage.ts";
+import { schema as ownerSchema, publishedSchema, readItem, editItem, checkPoint, probeGroup, writeGroup, writeRoot, getRoot, bump, increment, patchRoot } from "./range-storage.ts";
 import { locate } from "./range-arguments.ts";
 import { checkRangeSql } from "./range-sql.ts";
 import { functions, schema } from "./app.ts";
@@ -47,4 +47,4 @@ const fixedRpc = (map: Parameters<typeof fixedRangeRpc>[1], now: () => number) =
   fixedRangeRpc({ schema: ownerSchema, functions: { "roots:get": getRoot, "roots:increment": increment } },
     map, "fixed-sim", { queries: ["roots:get"], mutations: ["roots:increment"] },
     { verifier: { async verify(subject) { return { subject }; } }, async admit() { return true; } }, now);
-export const ranges = { rangeBoot, fixedRpc, fixed, rpc, readPublishedRange, writer, reader, queryWorker: reader(), queryOwner: reader(), txnActivation, verifyRangeRestart, confirmSealedRange, sealRangeTurn, readSealedRange, patchRoot, patchActivation, patchDispatch: patchActivation("fresh"), resumeCatalogIssue, readCatalogPreparation, advanceCatalogIssue, catalogIssueTarget, provisionRange, DirBucket, prepareCatalog, enableCatalog, catalogPermit, catalogIdentity, readCatalogRecords, ordinaryCatalogWrite, catalogClaim, probeLegacyShard, ownerApp, changedApp, initialOwnerTurn, beginCreation, acknowledgeCreation, checkPoint, writeGroup, writeRoot, locate, signals, checkRangeSql, rangeIds, directRangeMutation, stageRangeOutcomes, RangeRouter, rangeDirectoryName, rangeOwnerName, readRangeMap, runOnRange, DoSqlDriver };
+export const ranges = { rangeBoot, fixedRpc, fixed, rpc, readPublishedRange, writer, reader, queryWorker: reader(), queryOwner: reader(), txnActivation, verifyRangeRestart, confirmSealedRange, sealRangeTurn, readSealedRange, patchRoot, patchActivation, patchDispatch: patchActivation("fresh"), resumeCatalogIssue, readCatalogPreparation, advanceCatalogIssue, catalogIssueTarget, provisionRange, DirBucket, prepareCatalog, enableCatalog, catalogPermit, catalogIdentity, readCatalogRecords, ordinaryCatalogWrite, catalogClaim, probeLegacyShard, ownerApp, changedApp, initialOwnerTurn, beginCreation, acknowledgeCreation, checkPoint, probeGroup, writeGroup, writeRoot, locate, signals, checkRangeSql, rangeIds, directRangeMutation, stageRangeOutcomes, RangeRouter, rangeDirectoryName, rangeOwnerName, readRangeMap, runOnRange, DoSqlDriver };

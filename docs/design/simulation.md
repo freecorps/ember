@@ -232,6 +232,10 @@ A missing witness, worker failure or unconfirmed result fails the run.
 | `deferred-sql` | A getter catches a refusal during answer encoding after the last check (seed 48) |
 | `replay-sql` | A batch retries a refused item with a fresh random stream and skips SQL (seed 96) |
 | `nonlocal-point` | Let a mutation insert a root outside its interval and commit its earlier patch (seed 0) |
+| `range-child-miss` | Answer a remote child lookup with a local miss (seed 0) |
+| `range-child-caught` | Commit a local reattachment after catching a remote child refusal (seed 0) |
+| `range-child-proof` | Serve a child whose assignment lacks its required forward (seed 0) |
+| `range-child-remote` | Follow a local locator to an assignment outside the interval (seed 0) |
 | `leave-descendant` | Skip descendant reassignment when an orphan changes parent (seed 0) |
 | `lost-delete` | Leave a forward live after deleting its assigned row (seed 0) |
 | `stored-token` | Flip the low bit of a root token on insert. The independent index scan detects it (seed 0) |
@@ -440,6 +444,21 @@ reattachment, then repeat it and flush. Delete the child while retaining the gra
 The host checks the child and grandchild tokens and the stored forward and deletion bit after
 each step. The single-owner probes do not move records between different owners.
 
+On those same seeds, repeat the group setup on a private disk bound to the widest
+of the four static intervals. Pick two local roots with different tokens and a supplied
+child whose locator is local even though its id hashes outside the interval. A generated
+grandchild must carry the first root's token. Read the child, then require refusal
+for a missing child with a remote locator whose id hashes locally.
+
+After a local reattachment, catch a get, supplied insert or patch at that remote
+locator. Separately delete a root and catch an attempt to reattach the orphan to a
+remote parent. Each turn must fail and leave the original rows and forward intact
+after flush. Remove the forward, then separately change both the child and its
+forward to agree on a remote assignment. Neither lookup may answer. Roll back
+the damage, reattach locally and verify both forwards and the unchanged grandchild
+locator before counting one `range static group`. This probe uses the internal
+engine without publication or transport.
+
 Every sixteenth seed also checks a [frozen lookup](ranges.md#reading-the-pinned-source)
 on a separate simulated disk. The host computes the expected marker and answers
 independently. Reject a guard missing its deferred constraint and one with
@@ -587,7 +606,8 @@ coverage, run link and failing seeds in one monthly comment on #254 (`scripts/si
 or a rerun cannot replace a failed night. Every part must report one cold call, five warm calls and one stale
 call per seed in aggregate and exercise both changes. Per 100,000 seeds, each part must also
 report exactly 6,250 of each of the following checks — frozen history, registered patches,
-fixed RPC, concurrent refreshes and local deployment checks. Application operations and events must each
+fixed RPC, concurrent refreshes and local deployment checks. Each part must also report
+exactly 3,125 static group checks. Application operations and events must each
 total at least the number of seeds in each part. Incomplete or repeated parts cannot qualify. Thirty
 consecutive green nights are required for range splitting to leave preview.
 
