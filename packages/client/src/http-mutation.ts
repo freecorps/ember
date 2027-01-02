@@ -1,9 +1,9 @@
 // A mutation over HTTP. A function and not a client method, so apps that do not use it do not bundle it.
 import { isPlainObject } from "@freecorps/ember-values";
 import type { EmberClient, MutationReference, ShardOptions } from "./client.ts";
-import { EmberError, errorFromWire, type Outcome, type WireErrorLike } from "./errors.ts";
+import { EmberError, type Outcome, type WireErrorLike } from "./errors.ts";
 import { getFunctionName, type ArgsAndOptions } from "./functions.ts";
-import { copyArgs, stringify } from "./wire.ts";
+import { copyArgs } from "./wire.ts";
 
 /** Who called a write over HTTP: the source (`authGen`) and its token then (undefined: not known yet, null: signed out). */
 export interface Asker {
@@ -16,9 +16,10 @@ interface Host {
   readonly closed: boolean;
   readonly px: { mutationArgs?: unknown } | undefined;
   asker(): Asker;
+  toArgs(args: unknown): Record<string, unknown>;
   checkArgs(fn: string, args: Record<string, unknown>): void;
   shardOrWait(opts: ShardOptions | undefined, ref: MutationReference, args: unknown): string | Promise<string>;
-  post(kind: "mutation", payload: string, path: "mutation", by: Asker): Promise<{ status: number; body: unknown }>;
+  http(kind: "mutation", fn: string, args: Record<string, unknown>, shard: string, by: Asker, outcome: typeof httpOutcome): Promise<unknown>;
   out(kind: "mutation", fn: string, shard: string, value: unknown): unknown;
 }
 
@@ -48,17 +49,16 @@ export const NOTHING_WRITTEN: Readonly<Record<number, string>> = {
 
 /** An application error (`defineErrors`) is the function's own, whatever its code: only Ember says `kind: "app"`. */
 export function httpOutcome(status: number, body: { ok?: unknown; error?: WireErrorLike | undefined } | null): Outcome {
-  const error = body?.error;
-  const code = error?.code;
+  const { code, kind, message, data } = body?.error ?? {};
   if (typeof code !== "string") return "unknown";
-  if (status === 400 && error?.kind === "app") return "rejected";
-  // The private range owner reports these operations only after rollback.
-  // Check the wire message before errorFromWire supplies a fallback for missing text.
-  if (status === 400 && code === "RangeCoordinatorRequired" && error?.kind === undefined) {
-    if (body?.ok !== false || typeof error?.message !== "string" || !isPlainObject(error.data)) return "unknown";
-    if (!Object.hasOwn(error.data, "operation")) return "unknown";
-    const { operation } = error.data;
-    if (operation === "nonlocal id" || operation === "scan" || operation === "aggregate") return "rejected";
+  if (status === 400) {
+    if (kind === "app") return "rejected";
+    // Only the complete wire refusal proves rollback. A gateway may omit fields after a commit.
+    if (code === "RangeCoordinatorRequired" && kind === undefined && body?.ok === false && typeof message === "string" &&
+        isPlainObject(data) && Object.hasOwn(data, "operation")) {
+      const operations: readonly unknown[] = ["nonlocal id", "scan", "aggregate"];
+      if (operations.includes(data.operation)) return "rejected";
+    }
   }
   return NOTHING_WRITTEN[status]?.split(" ").includes(code) ? "rejected" : "unknown";
 }
@@ -85,19 +85,17 @@ export async function mutateOverHttp<M extends MutationReference>(client: EmberC
   const [given, opts] = rest as unknown as [Record<string, unknown> | undefined, ShardOptions | undefined];
   if (c.closed) throw new EmberError("closed", "client closed", undefined, { outcome: "rejected" });
   if (c.px?.mutationArgs) throw new EmberError("bad_args", "mutateOverHttp: this client has a plugin that transforms mutations; use client.mutation");
-  if (given !== undefined && (typeof given !== "object" || given === null || Array.isArray(given))) throw new EmberError("bad_args", "args must be an object");
+  const input = c.toArgs(given);
   const fn = getFunctionName(ref);
   // As they are now: the call may wait for a token, and the object is the caller's.
-  const args = copyArgs(given ?? {});
+  const args = copyArgs(input);
   c.checkArgs(fn, args);
   const shard = await c.shardOrWait(opts, ref, args);
   // (Its shard may be the one of a token that was not known at the call: it goes with that identity.)
   if (by.token === undefined) by.token = c.asker().token;
-  const { status, body } = await c.post("mutation", stringify({ fn, args, shard }), "mutation", by);
-  const b = body as { ok?: boolean; value?: unknown; error?: WireErrorLike } | null;
-  if (b?.ok !== true) throw errorFromWire({ message: `HTTP ${status}`, ...b?.error }, `http_${status}`, httpOutcome(status, b));
+  const value = await c.http("mutation", fn, args, shard, by, httpOutcome);
   try {
-    return (await c.out("mutation", fn, shard, b.value)) as M["_returnType"];
+    return (await c.out("mutation", fn, shard, value)) as M["_returnType"];
   } catch (e) {
     // It ran, and a plugin could not read what it returned: never "rejected".
     if (e instanceof Error && !(e as { outcome?: unknown }).outcome && Object.isExtensible(e)) Object.assign(e, { outcome: "unknown" satisfies Outcome });
