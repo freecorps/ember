@@ -1,14 +1,34 @@
 import { expect, it } from "vitest";
-import { frozenRangeMarker, frozenRangePrior, verifyRangeHistory } from "../src/range-history.ts";
+import { frozenRangeMarker, frozenRangePrior, verifyRangeHistory, verifyRangeRestart } from "../src/range-history.ts";
 import { rangeRetryKey } from "../src/range-retry.ts";
 
 const pin = { shard: "org:a", generation: 2, activation: "00000000-0000-4000-8000-000000000001",
+  sealer: "00000000-0000-4000-8000-000000000003",
   epoch: "00000000-0000-4000-8000-000000000002", schema: "a".repeat(64), version: 9, dedup: 2, previous: true, ringRows: 1 };
 const marker = frozenRangeMarker(pin);
 const route = { ...pin, token: 123 };
 const request = { identity: "a", clientId: "b", mid: '"1"' };
 const key = rangeRetryKey(route, request);
 const hit = '{"ok":true,"value":{"$int64":"42"},"version":9}';
+
+it("accepts repeated restart evidence only for the paused activation and a different instance", () => {
+  const observer = "00000000-0000-4000-8000-000000000004";
+  const later = "00000000-0000-4000-8000-000000000005";
+  expect(verifyRangeRestart(pin, null)).toBe(false);
+  for (const id of [observer, observer, later]) {
+    const receipt = { marker, observer: id };
+    expect(verifyRangeRestart(pin, receipt)).toBe(true);
+    for (const change of [{ activation: pin.epoch }, { sealer: later }, { version: 10 }])
+      expect(verifyRangeRestart({ ...pin, ...change }, receipt)).toBe(false);
+    for (const other of ["", marker.replace("freeze-v2", "freeze-v1"), marker + " "])
+      expect(verifyRangeRestart(pin, { ...receipt, marker: other })).toBe(false);
+  }
+  let reads = 0;
+  const changing = { ...pin, get sealer() { return ++reads === 1 ? pin.sealer : later; } };
+  expect(verifyRangeRestart(changing, { marker, observer: pin.sealer })).toBe(false);
+  for (const id of [pin.sealer, "", "unknown", observer + " "])
+    expect(verifyRangeRestart(pin, { marker, observer: id })).toBe(false);
+});
 
 it("requires the expected activation before returning an outcome for the exact request", () => {
   for (const result of [hit, '{"ok":false,"error":{"code":"Error","message":"failed"}}', null])
@@ -22,7 +42,7 @@ it("requires the expected activation before returning an outcome for the exact r
 });
 
 it("refuses missing or invalid evidence, malformed answers and even identical duplicate hits", () => {
-  for (const change of [{ epoch: "" }, { activation: "invalid" }, { schema: "" }, { dedup: 0 }, { previous: false },
+  for (const change of [{ sealer: "" }, { epoch: "" }, { activation: "invalid" }, { schema: "" }, { dedup: 0 }, { previous: false },
     { version: -1 }, { ringRows: 10 }, { generation: 1.5 }])
     expect(() => frozenRangeMarker({ ...pin, ...change })).toThrow("inventory");
   for (const stored of [null, "", marker + " "])

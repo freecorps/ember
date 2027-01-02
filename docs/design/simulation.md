@@ -30,7 +30,7 @@ events on the same commit, so a failure in CI is run again on a laptop with its 
 | `checker.ts` | §4 |
 | `ranges.ts` | Linear token lookup and per-object receipts for a cold call, five warm calls and a stale route (§6) |
 | `range-creation.ts` | First directory, bucket enrollment and owner turns, old-name probe and claim decision with synthetic records, loss before flush and verification from SQLite (§6) |
-| `range-history.ts` | Guarded seal, resident results, ring and generation tables, lost marker and changed source (§6) |
+| `range-history.ts` | Guarded seal, restart receipts, resident results, ring and generation tables, lost marker and changed source (§6) |
 | `range-storage.ts` | Root and group writes on separate disks, including loss, reattachment and reopen (§6) |
 | `range-arguments.ts` | The declared id arguments used by the four-range routing probe (§6) |
 | `range-sql.ts` | SQL refusal in a mutation, a result getter or a batch with a conditional branch (§6) |
@@ -122,6 +122,9 @@ time (a text that must be there exactly once, so a fault that no longer fits fai
 | `ordinary-marker` | Omit the ordinary identity markers (seed 0) |
 | `range-drop-resident` | Omit a resident answer from the seal (seed 0) |
 | `range-skip-previous` | Seal a duplicate from the older generation (seed 0) |
+| `range-replace-sealer` | Seal with an inventory from another boot (seed 0) |
+| `range-self-confirm` | Allow the sealing UUID to serve a stopped read (seed 0) |
+| `range-trust-restart` | Accept another activation's receipt (seed 0) |
 | `range-warm-source` | Serve before the boot refusal (seed 0) |
 | `range-no-freeze` | Accept a lookup after losing the marker (seed 0) |
 | `range-foreign-source` | Accept a reply from another physical object (seed 0) |
@@ -317,8 +320,11 @@ on a separate simulated disk. The host computes the expected marker and answers
 independently. Reject a guard missing its deferred constraint and one with
 a matching parent row. Force a conflict with the previous generation after two inserts.
 Lose a valid seal before flush and check that neither case leaves any additions.
-Seal again with two supplied answers, flush and compare the markers and both
-answers. The host simulates the boot refusal on a new driver. A warm driver,
+Seal with a new activation and instance, flush and compare the markers and both
+answers. The host simulates the boot refusal on a new driver. Lose a confirmation,
+then retry with the same observer UUID and a later one. Check the stored writer,
+observer and exact activation against independent values. Refuse the writer as
+observer, an absent UUID and the earlier marker format. A warm driver,
 a missing marker or suffix and a different object name must all fail. Check two generation hits, two ring successes, a flagged
 ring failure, one miss, the exact key and token, and zero writes. Damage the guard, ring, epoch and
 previous table separately. Check generation one with and without its legacy

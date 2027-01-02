@@ -35,6 +35,21 @@ export const FAULTS: Record<string, Fault> = {
     what: "allow the same result to be present in both generations after sealing",
     planted: [{ file: "runtime/src/range-history.ts", was: "of source.tables)", is: "of source.tables.slice(0, 1))" }],
   },
+  "range-replace-sealer": {
+    symptom: /routing: accepted replacement sealer/,
+    what: "seal on a replacement instance with the previous boot's inventory",
+    planted: [{ file: "runtime/src/range-history.ts", was: "instance !== pin.sealer", is: "false" }],
+  },
+  "range-self-confirm": {
+    symptom: /routing: accepted frozen same instance/,
+    what: "accept the sealing instance after a schema refusal",
+    planted: [{ file: "server/src/range-history.ts", was: "observer !== pin.sealer", is: "true" }],
+  },
+  "range-trust-restart": {
+    symptom: /routing: accepted foreign restart/,
+    what: "accept another activation's restart receipt",
+    planted: [{ file: "server/src/range-history.ts", was: "marker === frozenRangeMarker(pin)", is: "true" }],
+  },
   "range-warm-source": {
     symptom: /routing: accepted frozen warm source/,
     what: "allow a warm object to answer before the boot refusal",

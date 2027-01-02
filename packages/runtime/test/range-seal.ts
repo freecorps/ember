@@ -1,10 +1,23 @@
 // #225. Refine "freeze" after admission and drain. One resident effect-free
 // answer, one durable effect, two activation ids. The upgrade pause is external.
 // Model the storage sync boundary explicitly. A failed sync discards the instance.
+import { frozenRangeMarker, verifyRangeRestart } from "@freecorps/ember-server";
 import { catalogMarker, runtimeSchemaAhead } from "../src/shard.ts";
 import { sealedSchema } from "../src/range-history.ts";
 
-type Fault = "warm-receipt" | "before-sync" | "skip-copy" | "lose-commit" | "no-stop" | "foreign" | "once";
+const pin = { shard: "org:upgrade", generation: 1, activation: "00000000-0000-4000-8000-000000000001",
+  epoch: "00000000-0000-4000-8000-000000000002", sealer: "00000000-0000-4000-8000-000000000003",
+  schema: "a".repeat(64), version: 1, dedup: 1, previous: false, ringRows: 0 };
+const observer = "00000000-0000-4000-8000-000000000004";
+const marker = frozenRangeMarker(pin);
+const receipts = {
+  current: { marker, observer },
+  foreign: { marker: frozenRangeMarker({ ...pin, activation: pin.epoch }), observer },
+  reused: { marker, observer: pin.sealer },
+  replaced: { marker: frozenRangeMarker({ ...pin, sealer: pin.epoch }), observer },
+};
+
+type Fault = "reused" | "replaced" | "warm-receipt" | "before-sync" | "skip-copy" | "lose-commit" | "no-stop" | "foreign" | "once";
 type State = {
   resident: boolean;
   staging: boolean;
@@ -13,7 +26,7 @@ type State = {
   copy: boolean;
   committed: boolean;
   stopped: boolean;
-  receipt: "current" | "foreign" | null;
+  receipt: keyof typeof receipts | null;
   published: boolean;
   // Oracle only. An eviction BEFORE durable commit can lose a no-effect answer.
   owed: boolean;
@@ -45,7 +58,9 @@ function* steps(s: State, fault?: Fault): Generator<Step> {
   if (s.pin && s.stopped && s.schema === sealedSchema && fault !== "once")
     yield ["confirm after boot", { ...s, receipt: "current" }];
   yield ["delayed other activation", { ...s, receipt: "foreign" }, true];
-  if (!s.published && (s.receipt === "current" || (fault === "foreign" && s.receipt === "foreign")))
+  yield ["same instance", { ...s, receipt: "reused" }, true];
+  yield ["other sealing instance", { ...s, receipt: "replaced" }, true];
+  if (!s.published && s.receipt && (verifyRangeRestart(pin, receipts[s.receipt]) || fault === s.receipt))
     yield ["publish", { ...s, published: true }];
 }
 
@@ -79,6 +94,8 @@ export function exploreSeal(fault?: Fault) {
       // current receipt. Check the publication edge before merging paths:
       // a foreign receipt or a crash after publication cannot prove rollback.
       const trace = [...path, { event, before: state, after: next }];
+      if (!state.published && next.published && state.receipt !== "current" && !witnesses.has("invalid receipt"))
+        witnesses.set("invalid receipt", trace);
       if (!state.published && next.published && state.receipt === "current" && !state.pin && !state.staging &&
           !witnesses.has("published after rollback"))
         witnesses.set("published after rollback", trace);

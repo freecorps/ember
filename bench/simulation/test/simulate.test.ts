@@ -111,6 +111,7 @@ test.each([[64, 0], [32, 1], [16, 2], [0, 3]])("seed %i loses creation step %i b
   expect(outcome.violation).toBeNull();
   expect(outcome.counts["range mutation replay"]).toBe(1);
   expect(outcome.counts["range outcome rollover"]).toBe(1);
+  expect(outcome.counts["range restart"]).toBe(1);
   expect(outcome.counts["range seal"]).toBe(1);
   expect(outcome.counts["range frozen history"]).toBe(1);
   expect(outcome.counts["range activated replay"]).toBe(1);
@@ -142,6 +143,7 @@ test.each([[0, "range cold pair"], [128, "range cold gap"]] as const)("seed %i c
 });
 
 test.each([
+  ["range-replace-sealer", 0], ["range-self-confirm", 0], ["range-trust-restart", 0],
   ["range-drop-resident", 0], ["range-skip-previous", 0], ["range-warm-source", 0],
   ["range-no-freeze", 0], ["range-foreign-source", 0], ["range-skip-ring", 0], ["range-skip-flagged", 0],
   ["range-forward-foreign", 0], ["range-accept-foreign", 0],

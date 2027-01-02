@@ -5,7 +5,7 @@ import { wellFormed } from "./directory.ts";
 import { rangeRetryKey } from "./range-retry.ts";
 
 export type FrozenRange = Readonly<{
-  shard: string; generation: number; activation: string;
+  shard: string; generation: number; activation: string; sealer: string;
   schema: string; epoch: string; version: number;
   dedup: number; previous: boolean; ringRows: number;
 }>;
@@ -15,12 +15,28 @@ const uuid = (s: string) => typeof s === "string" &&
 const count = (n: number) => Number.isSafeInteger(n) && n >= 0;
 
 export function frozenRangeMarker(pin: FrozenRange): string {
-  const { shard, generation, activation, schema, epoch, version, dedup, previous, ringRows } = pin;
+  const { shard, generation, activation, sealer, schema, epoch, version, dedup, previous, ringRows } = pin;
   if (typeof shard !== "string" || !shard || wellFormed(shard) !== shard || !count(generation) || !generation ||
-      !uuid(activation) || !uuid(epoch) || typeof schema !== "string" || !/^[0-9a-f]{64}$/.test(schema) ||
+      !uuid(activation) || !uuid(sealer) || !uuid(epoch) || typeof schema !== "string" || !/^[0-9a-f]{64}$/.test(schema) ||
       !count(version) || !count(dedup) || !dedup || typeof previous !== "boolean" || (dedup > 1 && !previous) ||
       !count(ringRows) || ringRows > version) throw new Error("Invalid frozen range inventory");
-  return JSON.stringify(["freeze-v1", shard, generation, activation, schema, epoch, version, dedup, previous, ringRows]);
+  return JSON.stringify(["freeze-v2", shard, generation, activation, sealer, schema, epoch, version, dedup, previous, ringRows]);
+}
+
+export type RangeRestart = Readonly<{ marker: string; observer: string }>;
+
+export function rangeObserver(pin: FrozenRange, observer: string): boolean {
+  return uuid(observer) && observer !== pin.sealer;
+}
+
+/** Both instance ids come from the trusted shard, never the deployment request.
+ * The pause must still hold. A receipt alone does not exclude writers. */
+export function verifyRangeRestart(inventory: FrozenRange, receipt: RangeRestart | null): boolean {
+  if (!receipt) return false;
+  // Use the same sealing UUID for the marker and observer comparisons.
+  const pin = { ...inventory };
+  const { marker, observer } = receipt;
+  return marker === frozenRangeMarker(pin) && rangeObserver(pin, observer);
 }
 
 /** The caller checks the physical source and reads all stores in the same turn.
