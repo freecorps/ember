@@ -83,11 +83,11 @@ export function patchRoot(driver: SqlDriver, time: number, args: unknown, lo: nu
   return JSON.stringify(engine.runMutation(increment, args).value);
 }
 
-export function writeRoot(driver: SqlDriver, time: number, key: string, n: number, interval?: { lo: number; hi: number; draws: number }) {
-  const engine = rootRangeEngine({ schema, driver, now: () => time }, "org:a", n === 1 ? "create" : "open", interval);
+export function writeRoot(driver: SqlDriver, time: number, key: string, n: number, interval?: { lo: number; hi: number; draws: number }, org = "a") {
+  const engine = rootRangeEngine({ schema, driver, now: () => time }, "org:" + org, n === 1 ? "create" : "open", interval);
   const id = key as GenericId<"roots">;
   engine.runMutation(mutationGeneric({ handler: ctx => {
-    if (n === 1) ctx.db.insert("roots", { org: "a", n }, { id });
+    if (n === 1) ctx.db.insert("roots", { org, n }, { id });
     else ctx.db.patch(id, { n });
   } }), {});
 }

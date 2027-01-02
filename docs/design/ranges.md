@@ -443,6 +443,23 @@ limit. The installed publication list itself takes space proportional to
 the configured tenants and is outside the map budget. Distribution of trusted
 publications at scale and the fleet cache hit rate remain open.
 
+The [fixed-map transport](../../packages/runtime/src/range-rpc.ts) can
+also serve a list of tenants. Use one placement plan and one point mode
+(roots or groups) across the list. Each tenant has its own generation,
+cuts, owners and stamp. Reject duplicate logical names even across
+generations. An object, inspection or stamp lookup requires exactly one
+tenant. The full installed maps are trusted configuration outside the
+cache budget. This fixture cannot load a fleet inventory on demand.
+
+For a new HTTP call, derive or check the logical name against the caller
+before looking up its installed generation. A direct RPC always supplies
+its original generation, even with an HTTP admission context. Reject
+a mismatch before delivery. The [workerd case](../../packages/runtime/test/range-dispatch.test.ts)
+uses two four-owner maps at generations 1 and 7 with reversed owner numbers.
+The same document, actor, client and mutation id yield independent results.
+A claim mismatch gives the same refusal for an absent tenant as for an
+installed one.
+
 #### Counting private Worker calls
 
 Read `worker.metrics()` on the installed private Worker. Each snapshot

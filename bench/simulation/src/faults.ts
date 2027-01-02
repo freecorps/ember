@@ -133,6 +133,12 @@ export const FAULTS: Record<string, Fault> = {
     what: "route a registered patch to an owner outside the fixed installation",
     planted: [{ file: "runtime/src/range-fixed.ts", was: "route.owner !== expected.owner ||", is: "" }],
   },
+  "range-fixed-generation": {
+    symptom: /routing: wrong fixed tenant read/,
+    what: "use generation one for fresh HTTP calls to every tenant",
+    planted: [{ file: "runtime/src/range-rpc.ts", was: "generation === fresh ? generationOf(shard) : generation",
+      is: "generation === fresh ? 1 : generation" }],
+  },
   "range-fixed-cuts": {
     symptom: /routing: replayed under changed fixed installation/,
     what: "bind the retry history to the cuts but omit the physical owners",

@@ -345,9 +345,8 @@ it("uses the installed generation and repeats admission on a fixed owner", async
   expect(calls.slice(2)).toEqual(["worker", "app:" + map.shard, "directory", "owner", "worker", "app:" + map.shard, "owner"]);
 });
 
-async function fixture(org: string, staticStamp?: string, groups?: SchemaDefinition) {
-  const shard = "org:" + org;
-  const { entries } = fixedMap(org);
+async function fixture(org: string, staticStamp?: string, groups?: SchemaDefinition, map = fixedMap(org)) {
+  const { shard, generation, entries } = map;
   const names = entries.map(e => rangeOwnerName({ shard, generation, owner: e.owner }));
   const ids: GenericId<"notes">[] = [];
   const bind = (db: DoSqlDriver, i: number) => db.exec("INSERT OR REPLACE INTO _ember_rt_meta VALUES ('range:binding', ?)",
@@ -366,6 +365,80 @@ async function fixture(org: string, staticStamp?: string, groups?: SchemaDefinit
   }
   return { shard, entries, names, ids, bind };
 }
+
+it("pins fresh HTTP calls and direct replays to independent four-owner installations", async () => {
+  const first = fixedMap("east"), second = { ...fixedMap("west"), generation: 7 };
+  second.entries.forEach(e => { e.owner = 5 - e.owner; });
+  const get = queryGeneric({ args: { id: v.id("notes") }, shard: { org: fromAuth("org") },
+    handler: ({ db }, { id }) => db.get(id)!.n });
+  const install = (maps: Parameters<typeof fixedRangeRpc>[1]) =>
+    fixedRangeRpc({ schema, functions: { notes: { patch, get } } }, maps, "v1",
+      { queries: ["notes:get"], mutations: [fn] }, {
+        verifier: { async verify(org) { return { subject: "user", claims: { org } }; } },
+        async admit() { return true; },
+      }, now);
+  expect(() => install([])).toThrow("Empty fixed");
+  expect(() => install([first, { ...first, generation: 9 }])).toThrow("Duplicate fixed");
+  const inventory = [first, second];
+  const installed = install(inventory);
+  expect(() => installed.stamp).toThrow("one fixed tenant");
+  expect(() => [...installed.targets()]).toThrow("one fixed tenant");
+  inventory.pop();
+  const east = install(first), west = install(second);
+  const a = await fixture("east", east.stamp, undefined, first);
+  const b = await fixture("west", west.stamp, undefined, second);
+  expect(a.ids).toEqual(b.ids);
+  const loads: string[] = [], calls: string[] = [];
+  const client = installed.worker((name, target) => {
+    const shard = typeof target === "string" ? target : target.shard;
+    const [map, peer] = shard === first.shard ? [first, east] : [second, west];
+    return {
+      async publishedMap(expected) {
+        expect(name).toBe(rangeDirectoryName(shard));
+        expect(expected.publication).toBe(peer.stamp);
+        loads.push(name);
+        return map;
+      },
+      async publishedCall(call) {
+        calls.push(name);
+        return inside(name, (db, own) => peer.object(db, own).publishedCall(call));
+      },
+    };
+  });
+  const post = async (org: string, kind: string, body: object) => client.fetch(new Request("https://app.test/api/" + kind,
+    { method: "POST", headers: { authorization: "Bearer " + org }, body: stringify(body) }),
+    { SHARD: env.SHARD }, createExecutionContext());
+  const id = a.ids[0]!;
+  const read = { fn: "notes:get", args: { id } };
+  const op = { fn, clientId: "tab", mid: "same", seed: 3, time, args: stringify({ id, delta: 1n }) };
+  const direct = { ...op, shard: second.shard, generation: 7 };
+  const context = { request: new Request("https://app.test/api/mutation"), env: { SHARD: env.SHARD }, ctx: createExecutionContext() };
+  await expect(client.mutation({ ...direct, generation: 1 }, "west", context)).rejects.toThrow("Wrong fixed range scope");
+  for (const shard of [second.shard, "org:missing"]) {
+    const wrong = await post("east", "query", { ...read, shard });
+    expect(wrong.status).toBe(400);
+    expect(await wrong.json()).toMatchObject({ error: { code: "WrongShard" } });
+  }
+  const unknown = await post("missing", "query", read);
+  expect(unknown.status).toBe(400);
+  expect(await unknown.json()).toMatchObject({ error: { code: "bad_shard" } });
+  expect(loads).toEqual([]);
+  expect(calls).toEqual([]);
+
+  // Same caller, document and replay key. Different durable outcomes.
+  const edit = await post("west", "mutation", { fn, shard: second.shard, args: { id, delta: 4n } });
+  expect(parse(await edit.text())).toEqual({ ok: true, value: { id, n: 4n } });
+  const write = () => Promise.all([client.mutation({ ...op, shard: first.shard, generation: 1 }, "east"),
+    client.mutation(direct, "west")]);
+  const expected = [1n, 5n].map(n => ({ ok: true, value: stringify({ id, n }) }));
+  expect(await write()).toEqual(expected);
+  expect(await write()).toEqual(expected);
+  for (const [org, n] of [["east", 1n], ["west", 5n]] as const)
+    expect(parse(await (await post(org, "query", read)).text())).toEqual({ ok: true, value: n });
+  expect(loads).toEqual([rangeDirectoryName(second.shard), rangeDirectoryName(first.shard)]);
+  expect(calls.sort()).toEqual([...Array(3).fill(a.names[0]), ...Array(4).fill(b.names[0])].sort());
+  expect(client.metrics()).toMatchObject({ query: { hits: 2, ownerCalls: 2 }, mutation: { loads: 2, hits: 3, ownerCalls: 5 } });
+});
 
 it("refuses a second header or binding hidden behind a matching first row", async () => {
   const org = "duplicate-meta", map = fixedMap(org);

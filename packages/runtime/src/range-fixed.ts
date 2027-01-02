@@ -8,6 +8,41 @@ import type { RangeTarget } from "./stubs.ts";
 import { rangeLogicalName, readRangeMap, runOnRange } from "./ranges.ts";
 import type { DoSqlDriver } from "./sql-driver.ts";
 
+// One immutable placement plan and point mode per Worker. Map eviction
+// never drops the trusted assignment or admits a new generation.
+export class FixedInstallations {
+  readonly #bindings = new Map<string, FixedRanges>();
+
+  constructor(readonly plan: ReturnType<typeof rangeMutationPlan>, input: RangeMap | readonly RangeMap[],
+    readonly clock: () => number, readonly mode: FixedRanges["mode"] = "roots") {
+    const maps: readonly RangeMap[] = Array.isArray(input) ? input : [input as RangeMap];
+    for (const map of maps) {
+      const binding = new FixedRanges(plan, map, clock, mode);
+      if (this.#bindings.has(binding.shard)) throw new Error("Duplicate fixed range tenant");
+      this.#bindings.set(binding.shard, binding);
+    }
+    if (!this.#bindings.size) throw new Error("Empty fixed range installation");
+    Object.freeze(this);
+  }
+
+  get points() { return this.mode === "groups" ? "fixed-groups" as const : "native-roots" as const; }
+
+  current(shard: string) {
+    const binding = this.#bindings.get(shard);
+    if (!binding) throw new EmberError("bad_shard", "Wrong fixed range scope");
+    return binding;
+  }
+
+  get(shard: string, generation: number) {
+    return this.current(shard).get(shard, generation);
+  }
+
+  single() {
+    if (this.#bindings.size !== 1) throw new Error("Expected one fixed tenant per object");
+    return this.#bindings.values().next().value!;
+  }
+}
+
 export class FixedRanges {
   readonly pin = null;
   readonly stamp: string;
@@ -30,7 +65,6 @@ export class FixedRanges {
     Object.freeze(this);
   }
 
-  get points() { return this.mode === "groups" ? "fixed-groups" as const : "native-roots" as const; }
   get generation() { return this.table.map.generation; }
 
   get(shard: string, generation: number) {
@@ -38,7 +72,7 @@ export class FixedRanges {
     return this;
   }
 
-  single() { return this; }
+  get shard() { return this.table.map.shard; }
 
   // The serving stamp deliberately survives renewals. Deployment checks cannot.
   snapshot() {

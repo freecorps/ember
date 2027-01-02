@@ -2,7 +2,7 @@
 // independently authorized inputs. The string on the request grants no access.
 import { AppError, EmberError, errorInfo, rangeRefusal, type RangeRefusal, sendableError, type WireError, checkAnswer, checkInitialPoint, flattenFunctions, queryRootStorage, rangeQueryPoint,
   type CreateEngineOptions, type CreationJournal, type Identity, type RangeRoute } from "@freecorps/ember-server";
-import { FixedRanges, checkFixedOwner } from "./range-fixed.ts";
+import { FixedInstallations, FixedRanges, checkFixedOwner } from "./range-fixed.ts";
 import { rangeIdentityId } from "./identity.ts";
 import { publicationsFor, checkPublishedOwner, type RangePublications } from "./range-owner.ts";
 import { runOnRange, type RangeAnswer, type RangeCaller } from "./ranges.ts";
@@ -53,9 +53,9 @@ export class RangeAppError extends AppError {
 }
 
 export function rangeRootQuery(config: Pick<CreateEngineOptions, "schema" | "functions" | "limits">, fn: string,
-  publication?: CreationJournal | RangePublications | FixedRanges) {
-  if (publication instanceof FixedRanges && publication.plan.config !== config) throw new Error("Wrong fixed range plan");
-  const publications = publication === undefined || publication instanceof FixedRanges
+  publication?: CreationJournal | RangePublications | FixedInstallations) {
+  if (publication instanceof FixedInstallations && publication.plan.config !== config) throw new Error("Wrong fixed range plan");
+  const publications = publication === undefined || publication instanceof FixedInstallations
     ? publication : publicationsFor(publication, config.schema.manifest.version);
   const registry = flattenFunctions(config.functions);
   const query = registry.get(fn);
@@ -63,7 +63,7 @@ export function rangeRootQuery(config: Pick<CreateEngineOptions, "schema" | "fun
     throw new Error("Expected a public root query");
   const app = { schema: config.schema, functions: Object.fromEntries(registry),
     ...(config.limits && { limits: config.limits }) };
-  const mode = publications instanceof FixedRanges ? publications.points : publications ? "single-v1" : "native-roots";
+  const mode = publications instanceof FixedInstallations ? publications.points : publications ? "single-v1" : "native-roots";
   const locate = rangeQueryPoint(app.schema, fn, query.args, mode);
   function decode(request: Input) {
     const binding = publications?.get(request.shard, request.generation);
