@@ -107,6 +107,21 @@ export const FAULTS: Record<string, Fault> = {
     what: "forget an effect-free socket failure still stored in the ring",
     planted: [{ file: "runtime/src/range-history.ts", was: "if (entry[0] === identity", is: "if (entry.length === 4 && entry[0] === identity" }],
   },
+  "range-rpc-version": {
+    symptom: /routing: replay across code versions/,
+    what: "let a worker on different code replay a retained answer",
+    planted: [{ file: "runtime/src/range-rpc.ts", was: "call.codeVersion !== codeVersion", is: "false" }],
+  },
+  "range-rpc-expiry": {
+    symptom: /routing: replay at credential expiry/,
+    what: "allow replay at the exact expiry instant on the owner",
+    planted: [{ file: "runtime/src/range-rpc.ts", was: "identity.exp * 1000 <= now()", is: "identity.exp * 1000 < now()" }],
+  },
+  "range-rpc-map": {
+    symptom: /routing: accepted foreign directory deployment/,
+    what: "allow a directory fill for a different publication",
+    planted: [{ file: "runtime/src/range-rpc.ts", was: " || version.publication !== expected.publication", is: "" }],
+  },
   "range-empty-issuer": {
     symptom: /routing: merged empty issuer/,
     what: "give an explicitly empty issuer the result of an omitted issuer",

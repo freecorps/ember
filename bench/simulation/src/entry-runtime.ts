@@ -4,6 +4,7 @@ import { readCatalogPreparation, prepareCatalog, enableCatalog, catalogPermit } 
 import { verifyRangeRestart, type CreationJournal, type FrozenRange, resumeCatalogIssue, advanceCatalogIssue, catalogIssueTarget, catalogClaim, catalogIdentity, readCatalogRecords, ordinaryCatalogWrite } from "@freecorps/ember-server";
 import { createEmberWorker } from "@freecorps/ember-runtime";
 import { confirmSealedRange, sealRangeTurn, readSealedRange } from "../../../packages/runtime/src/range-history.ts";
+import { rangeRpc } from "../../../packages/runtime/src/range-rpc.ts";
 import { rangeRootMutation } from "../../../packages/runtime/src/range-mutation.ts";
 import { rangeRootQuery } from "../../../packages/runtime/src/range-query.ts";
 import { rangeDispatch } from "../../../packages/runtime/src/range-dispatch.ts";
@@ -28,4 +29,7 @@ const patchActivation = (activation: FrozenRange | "fresh") => rangeDispatch(act
 const txnActivation = (pin: FrozenRange) => rangeDispatch(pin, schema, "app:txn", functions.app.txn.args);
 const reader = (pin?: CreationJournal) => rangeRootQuery({ schema: ownerSchema, functions: { "roots:get": getRoot } }, "roots:get", pin);
 const writer = (pin: CreationJournal) => rangeRootMutation({ schema: ownerSchema, functions: { "roots:bump": bump } }, "roots:bump", pin);
-export const ranges = { readPublishedRange, writer, reader, queryWorker: reader(), queryOwner: reader(), txnActivation, verifyRangeRestart, confirmSealedRange, sealRangeTurn, readSealedRange, patchRoot, patchActivation, patchDispatch: patchActivation("fresh"), resumeCatalogIssue, readCatalogPreparation, advanceCatalogIssue, catalogIssueTarget, provisionRange, DirBucket, prepareCatalog, enableCatalog, catalogPermit, catalogIdentity, readCatalogRecords, ordinaryCatalogWrite, catalogClaim, probeLegacyShard, ownerSchema, initialOwnerTurn, beginCreation, acknowledgeCreation, checkPoint, writeGroup, writeRoot, locate, signals, checkRangeSql, rangeIds, directRangeMutation, stageRangeOutcomes, RangeRouter, rangeDirectoryName, rangeOwnerName, readRangeMap, runOnRange, DoSqlDriver };
+const rpc = (pin: CreationJournal, admit: Parameters<typeof rangeRpc>[4], now: () => number) =>
+  rangeRpc({ schema: ownerSchema, functions: { "roots:get": getRoot, "roots:bump": bump } }, pin, "sim-v1",
+    { queries: ["roots:get"], mutations: ["roots:bump"] }, admit, now);
+export const ranges = { rpc, readPublishedRange, writer, reader, queryWorker: reader(), queryOwner: reader(), txnActivation, verifyRangeRestart, confirmSealedRange, sealRangeTurn, readSealedRange, patchRoot, patchActivation, patchDispatch: patchActivation("fresh"), resumeCatalogIssue, readCatalogPreparation, advanceCatalogIssue, catalogIssueTarget, provisionRange, DirBucket, prepareCatalog, enableCatalog, catalogPermit, catalogIdentity, readCatalogRecords, ordinaryCatalogWrite, catalogClaim, probeLegacyShard, ownerSchema, initialOwnerTurn, beginCreation, acknowledgeCreation, checkPoint, writeGroup, writeRoot, locate, signals, checkRangeSql, rangeIds, directRangeMutation, stageRangeOutcomes, RangeRouter, rangeDirectoryName, rangeOwnerName, readRangeMap, runOnRange, DoSqlDriver };

@@ -148,6 +148,9 @@ A missing witness, worker failure or unconfirmed result fails the run.
 | `range-rejection-home` | Omit the encoded mid when locating a rejection (seed 0) |
 | `range-forward-foreign` | Forward a miss from another activation (seed 0) |
 | `range-accept-foreign` | Trust that miss at the owner (seed 0) |
+| `range-rpc-version` | Replay on an owner running different code (seed 0) |
+| `range-rpc-expiry` | Accept a retry at the instant its credential expires on the owner (seed 0) |
+| `range-rpc-map` | Load the directory for a different publication (seed 0) |
 | `range-empty-issuer` | Give an empty issuer the result for an absent issuer (seed 0) |
 | `range-issuer-boundary` | Treat a pipe in a bare subject as the issuer boundary (seed 16) |
 | `range-mutation-copy` | Replay the first result on a replacement owner (seed 0) |
@@ -308,6 +311,13 @@ a separate issuer. Keep the client, mid, id, time and seed identical. Verify
 the first key is unchanged and the second call increments the row. Flush and
 restart, refresh both identities and require their separate original answers
 without a write. The query must see all three committed increments.
+
+Open a new Worker against those two disks through the private RPC adapter.
+Load the map once and check that a query returns the current count of three
+while the first retry returns one. Change just the caller's code version,
+then advance only the owner's clock to the exact expiry time. Both replays
+must fail. Check the directory separately with a different creation id.
+The host checks that neither disk was dirtied.
 
 Enrollment also uses a separate simulated issuer disk. The host supplies an open record
 and independent inventory. Check that missing records and old writers block the pin.

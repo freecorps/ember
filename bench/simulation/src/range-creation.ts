@@ -2,7 +2,7 @@
 // outside the bundle. No unflushed response can authorize the next step.
 import { bucketOf, DIR_PROTOCOL, type CatalogDecision, type CatalogReply, type CatalogIssue, type CatalogScope, type CreationAck, type CreationJournal, type LegacyProbe, type RangeMap, type SqlDriver } from "@freecorps/ember-server";
 import { makeIdMicros } from "../../../packages/server/src/ids.ts";
-import type { RangeRuntime } from "./ranges.ts";
+import type { Invocation, RangeRuntime } from "./ranges.ts";
 import { Disk } from "./storage.ts";
 import type { World } from "./world.ts";
 
@@ -635,7 +635,8 @@ async function checkProvision(world: World, rt: RangeRuntime, shard: string, uui
       if ((e as Error).message !== "Mismatched range query") throw e;
     }
     if (owner.dirty || dir.dirty) throw new Error("publication mismatch wrote data");
-    const retry = await checkPublishedMutation(world, rt, router, owner, home, result.publication, again.publication, id);
+    const { retry, op, original } = await checkPublishedMutation(world, rt, router, owner, home, result.publication, again.publication, id);
+    await checkRpc(world, rt, result.publication, driver(dir), driver(owner), name, home, op, original);
     const after = await query();
     if (!after.ok || after.value !== JSON.stringify({ n: 3, time: world.now, subject }) || owner.dirty || dir.dirty)
       throw new Error("wrong published root after replay");
@@ -737,5 +738,61 @@ async function checkPublishedMutation(world: World, rt: RangeRuntime, router: In
   if (!a.ok || a.value !== answer(1) || !b.ok || b.value !== expected || count() !== 3 || owner.dirty || sends !== 3)
     throw new Error("changed principal replay");
   world.count(split ? "range principal separator" : "range principal empty issuer");
-  return retry;
+  return { retry, op, original };
+}
+
+// Replay the retained first increment through a new Worker. Distinguish the
+// current row from the original answer. Expire only the receiving peer's clock.
+async function checkRpc(world: World, rt: RangeRuntime, pin: CreationJournal, dir: SqlDriver, owner: SqlDriver,
+  directory: string, home: string, op: Omit<Invocation, "identity">,
+  original: { subject: string; issuer?: string }) {
+  const exp = Math.floor(world.now / 1000) + 10;
+  let clock = world.now, loads = 0, sends = 0;
+  const admit = async (credential: string) => credential === "live" ? { ...original, exp } : null;
+  const remote = rt.rpc({ ...pin }, admit, () => clock);
+  const maps = remote.object(dir, directory), data = remote.object(owner, home);
+  let skew = false;
+  const client = rt.rpc(pin, admit, () => world.now).worker(target => ({
+    publishedMap(expected) {
+      if (target !== directory) throw new Error("wrong RPC directory");
+      loads++;
+      return maps.publishedMap(expected);
+    },
+    publishedCall(call) {
+      if (target !== home) throw new Error("wrong RPC owner");
+      sends++;
+      return data.publishedCall(skew ? { ...call, codeVersion: "older" } : call);
+    },
+  }));
+  try {
+    await maps.publishedMap({ codeVersion: "sim-v1", publication: JSON.stringify({ ...pin, id: "00000000-0000-4000-8000-000000000099" }) });
+    throw new Error("accepted foreign directory deployment");
+  } catch (e) {
+    if ((e as Error).message !== "Wrong range directory deployment") throw e;
+  }
+  const { shard, generation, time, args } = op;
+  const current = await client.query({ shard, generation, time, args, fn: "roots:get" }, "live");
+  if (!current.ok || current.value !== JSON.stringify({ n: 3, time, subject: original.subject }))
+    throw new Error("wrong RPC query");
+  const retry = () => client.mutation(op, "live");
+  skew = true;
+  try {
+    await retry();
+    throw new Error("replay across code versions");
+  } catch (e) {
+    if ((e as Error).message !== "Wrong range owner deployment") throw e;
+  }
+  skew = false;
+  const reply = await retry();
+  if (!reply.ok || reply.value !== JSON.stringify({ n: 1, subject: original.subject }))
+    throw new Error("wrong RPC replay");
+  clock = exp * 1000;
+  try {
+    await retry();
+    throw new Error("replay at credential expiry");
+  } catch (e) {
+    if ((e as Error).message !== "Range call denied") throw e;
+  }
+  if (loads !== 1 || sends !== 4) throw new Error("wrong RPC trace");
+  world.count("range private RPC");
 }

@@ -195,6 +195,34 @@ This is a test transport. It does not handle sockets, application-level error
 replay, upgrades, operator access, grouped placement, encrypted arguments,
 public admission or delivery of the publication.
 
+### Private first-owner RPC
+
+The [internal adapter](../../packages/runtime/src/range-rpc.ts) pairs a
+Worker with a directory and a single full-space owner. Install the same
+trusted publication and code version independently on each peer. A new
+installation creates a new router. A cold lookup sends only the expected
+version and publication to the directory. A mismatch fails before the
+map is read. Queries and mutations share that map.
+
+Only explicitly selected registered functions can use this transport.
+Snapshot the call before awaiting admission. Both the Worker and the
+owner must verify the credential and authorize that logical call through
+their own hook. Require a signed-in, unexpired, non-operator identity.
+Send the caller's version on each owner call, even on a warm route.
+A different version, rejected credential or changed identity ends this
+attempt before a retained result can be served. A transport failure
+escapes to the caller. An explicit retry keeps its original client and
+mutation id and goes through admission again.
+
+The [local fixture](../../packages/runtime/test/range-provision.test.ts)
+installs the peers after provisioning and uses real workerd stubs with
+synthetic credentials. One directory lookup serves five owner calls
+including a lost reply, a later edit and a replay after claims refresh.
+Only the test Worker binds the object class. Publication distribution,
+production auth and admission hooks, revocation, deployment retries and
+public routing remain open. This trace gives no fleet cache hit rate or
+cost for a verifier that needs another object.
+
 ### When the catalog can admit a first creation
 
 The [catalog model](../../packages/runtime/test/range-catalog.test.ts) refines step 2 above.
