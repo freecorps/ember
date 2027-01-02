@@ -148,6 +148,9 @@ A missing witness, worker failure or unconfirmed result fails the run.
 | `range-rejection-home` | Omit the encoded mid when locating a rejection (seed 0) |
 | `range-forward-foreign` | Forward a miss from another activation (seed 0) |
 | `range-accept-foreign` | Trust that miss at the owner (seed 0) |
+| `range-directory-copy` | Load the first map for a different copy (seed 0) |
+| `range-query-publication` | Receive a query for a different publication (seed 0) |
+| `range-owner-copy` | Read a replacement at the same name and epoch (seed 0) |
 | `range-query-late` | Read a changed query time after waiting for the map (seed 0) |
 | `range-query-token` | Accept the wrong query token on the same owner (seed 0) |
 | `range-query-identity` | Execute under a different verified identity (seed 0) |
@@ -280,6 +283,13 @@ reply. Check each outgoing request against the journal and the expected destinat
 Substitute a delayed stage acknowledgement for an activation response. Only an explicit
 retry may continue. Compare the calls with the expected sequence, then retry after
 publication and check for the same map, no peer calls and no directory writes.
+
+Compare both returned publications with the creation and copy selected by the host.
+Reject a different copy on directory lookup. Use one cold and one warm query on
+the published owner to read a missing native root. Check time, caller and application
+answer. Substitute a different publication at the sender, then change only the copy
+on disk and retry the original request. Both must stop with one send each, no further
+directory reads and no writes.
 
 Enrollment also uses a separate simulated issuer disk. The host supplies an open record
 and independent inventory. Check that missing records and old writers block the pin.

@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "vitest";
 import { createEngine, defineSchema, defineShard, defineTable, makeIdMicros, mutationGeneric, queryGeneric, v,
   type Engine, type GenericId, type MutationCtx } from "../src/index.ts";
 import { groupToken } from "../src/groups.ts";
-import { rootRangeEngine, rootTokenIndex } from "../src/range-storage.ts";
+import { queryRootStorage, rootRangeEngine, rootTokenIndex } from "../src/range-storage.ts";
 import { createNodeSqliteDriver } from "../src/testing.ts";
 
 const shards = { org: defineShard({ key: v.string() }) };
@@ -24,6 +24,22 @@ function fixture() {
 const tx = (e: Engine, run: (db: MutationCtx["db"]) => unknown) =>
   e.runMutation(mutationGeneric({ handler: ctx => run(ctx.db) as never }), {}).value;
 const all = (e: Engine) => e.runQuery(queryGeneric({ handler: ctx => ctx.db.query("notes").collect() }), {}).value;
+
+test("an initial query keeps the single-owner marker distinct from a full-width interval", () => {
+  const { options, create } = fixture();
+  const id = tx(create(), db => db.insert("notes", { org: "a", n: 7 })) as GenericId<"notes">;
+  const interval = { shard, lo: 0, hi: 65536 };
+  const functions = { read: queryGeneric({ handler: ctx => ctx.db.get(id)?.n }) };
+  const query = (hi: number, plan?: "single-v1") =>
+    queryRootStorage({ ...options, functions }, { ...interval, hi }, now(), "read", {}, null, plan);
+  expect(query(65536, "single-v1")).toBe(7);
+  expect(() => query(65535, "single-v1")).toThrow("cover all tokens");
+  expect(() => query(65536)).toThrow("Range storage does not match");
+  const fixed = fixture();
+  rootRangeEngine(fixed.options, shard, "create", { lo: 0, hi: 65536, draws: 1 });
+  expect(() => queryRootStorage({ ...fixed.options, functions }, interval, now(), "read", {}, null, "single-v1"))
+    .toThrow("Range storage does not match");
+});
 
 test("root tokens survive same-time inserts, patch, replace and reopen without leaking into documents", () => {
   const { open, create, rows } = fixture();

@@ -21,6 +21,15 @@ function existing(db: DoSqlDriver): InitialOwner {
   return record;
 }
 
+/** Inside the admitted read turn. An object name and epoch alone would also
+ * match a different creation or a replacement at the same physical name. */
+export function checkPublishedOwner(db: DoSqlDriver, pin: CreationJournal) {
+  const local = existing(db);
+  if (pin.phase !== "published" || local.state !== "serving" || local.plan !== pin.plan ||
+      local.shard !== pin.shard || local.schema !== pin.schema || local.id !== pin.id || local.copy !== pin.copy)
+    throw new Error("Wrong published range owner");
+}
+
 /** Repeated stage returns the original copy even after activation. Only a matching
  * activation changes admission. A lost owner cannot be activated by an old reply. */
 export function initialOwnerTurn(db: DoSqlDriver, name: string | undefined, schema: CreateEngineOptions["schema"],

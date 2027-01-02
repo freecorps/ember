@@ -2,7 +2,7 @@ import { env, runInDurableObject } from "cloudflare:test";
 import { bucketOf, catalogClaim } from "@freecorps/ember-server";
 import { GUARD_DDL, NEVER_DDL } from "@freecorps/ember-server/turn-guard";
 import { expect, it } from "vitest";
-import { acknowledgeCreation, beginCreation, probeLegacyShard } from "../src/range-journal.ts";
+import { acknowledgeCreation, beginCreation, probeLegacyShard, readPublishedRange } from "../src/range-journal.ts";
 import { rangeDirectoryName, readRangeMap } from "../src/ranges.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
 
@@ -50,6 +50,9 @@ it("joins across turns, checks the selected copy and publishes exactly once", as
     for (const ack of [claim, stage]) expect(acknowledgeCreation(db, name, ack).phase).toBe("activate");
     expect(db.rowsWritten).toBe(writes);
     expect(() => readRangeMap(db, name, shard)).toThrow(/Missing/);
+    const ahead = { ...a, phase: "published", copy } as const;
+    expect(() => readPublishedRange(db, name, ahead)).toThrow("Unexpected range publication");
+    expect(db.rowsWritten).toBe(writes);
     expect(acknowledgeCreation(db, name, active).phase).toBe("published");
   });
   await turn((db, name) => {
@@ -61,6 +64,9 @@ it("joins across turns, checks the selected copy and publishes exactly once", as
       entries: [{ lo: 0, hi: 65536, owner: 1, epoch: 1 }] });
     expect(db.rowsWritten).toBe(writes);
     db.transaction(() => db.exec("DELETE FROM _ember_rt_meta WHERE k = 'range:head'"));
+    const after = db.rowsWritten;
+    expect(() => readPublishedRange(db, name, done)).toThrow(/Inconsistent/);
+    expect(db.rowsWritten).toBe(after);
     expect(() => acknowledgeCreation(db, name, active)).toThrow(/Inconsistent/);
     expect(() => readRangeMap(db, name, shard)).toThrow(/Missing/);
   });

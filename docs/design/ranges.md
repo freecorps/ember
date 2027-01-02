@@ -128,6 +128,27 @@ in simulation comes from a bucket with synthetic adoption and occupancy. No publ
 lookup invokes these turns. Writer exclusion, authenticated transport and boot checks must
 be in place before exposing them.
 
+### Reading the published first owner
+
+A successful [provisioning turn](../../packages/runtime/src/range-provision.ts) now returns
+the published journal alongside the map. The internal caller supplies that record to the
+directory reader and independently configures each end of the one-shot query. A cold
+lookup checks the stored journal, header and entry against the selected creation, schema
+and copy in one read transaction. It cannot start creation or repair missing state.
+
+The initial route alone cannot distinguish two copies with the same name and epoch.
+The sender snapshots its publication at configuration time. The receiver compares
+the request with its own snapshot, checks the fixed single-v1 route and verifies the
+durable serving copy inside the same guarded turn as the query, including on a warm
+cache hit. A mismatched copy stops the call. Never adopt the replacement on retry.
+
+This path opens the original full-space root marker with point restrictions and
+a SELECT-only driver. A fixed-interval marker remains distinct even at full width.
+Neither path tries the other layout after a failure. The [workerd test](../../packages/runtime/test/range-provision.test.ts)
+starts with lost creation replies and ends by replacing the copy under a warm route.
+The fixture supplies trusted publication delivery. Distribution, cache invalidation on
+deployment changes, grouped schemas and public transport remain open.
+
 ### When the catalog can admit a first creation
 
 The [catalog model](../../packages/runtime/test/range-catalog.test.ts) refines step 2 above.
