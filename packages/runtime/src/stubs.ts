@@ -4,6 +4,8 @@ import type { SchemaManifest } from "./engine-types.ts";
 import type { Shard } from "./shard.ts";
 import { countedStub } from "./singletons.ts";
 import { DIR_ROOT, dirName, dirRoleName, type DirRole } from "./directory.ts";
+import { rangeDirectoryName, rangeOwnerName } from "./ranges.ts";
+import type { RangePeer } from "./range-rpc.ts";
 import type { System } from "./system.ts";
 
 /**
@@ -60,6 +62,35 @@ export function nativeShardStub(env: EmberEnv, manifest: Pick<SchemaManifest, "s
 export function shardStub(env: EmberEnv, manifest: Pick<SchemaManifest, "shards">, shard: string): DurableObjectStub<Shard> {
   const stub = nativeShardStub(env, manifest, shard);
   return shard === REPLICATED_SOURCE ? countedStub(stub, "global") : stub;
+}
+
+// Internal #225 transport. The caller supplies a private namespace and an admitted
+// logical target. Never pass a physical name to the application's location rule.
+export type RangeTarget = string | Parameters<typeof rangeOwnerName>[0];
+export interface RangeNamespace {
+  idFromName(name: string): DurableObjectId;
+  get(id: DurableObjectId, options?: DurableObjectNamespaceGetDurableObjectOptions): RangePeer;
+}
+
+function rangeAddress(namespace: Pick<RangeNamespace, "idFromName">, target: RangeTarget) {
+  const name = typeof target === "string" ? rangeDirectoryName(target) : rangeOwnerName(target);
+  return { name, id: namespace.idFromName(name) };
+}
+
+export function rangeStub(env: EmberEnv, manifest: Pick<SchemaManifest, "shards">,
+  namespace: RangeNamespace, target: RangeTarget, expected: string) {
+  const { name, id } = rangeAddress(namespace, target);
+  if (name !== expected) throw new Error("Wrong range stub destination");
+  const hint = locationHintFor(manifest, env, typeof target === "string" ? target : target.shard);
+  return hint ? namespace.get(id, { locationHint: hint as DurableObjectLocationHint }) : namespace.get(id);
+}
+
+/** On a cold boot the id may have no name. Its namespace and physical id still have to match. */
+export function checkedRangeName(namespace: Pick<RangeNamespace, "idFromName">, actual: DurableObjectId, target: RangeTarget) {
+  const { name, id } = rangeAddress(namespace, target);
+  if (!id.equals(actual) || (actual.name !== undefined && actual.name !== name))
+    throw new Error("Wrong range object identity");
+  return name;
 }
 
 /** The Auth DO's binding and instance name (`@freecorps/ember-auth`'s `binding` / `instance`; defaults AUTH, "auth"). */

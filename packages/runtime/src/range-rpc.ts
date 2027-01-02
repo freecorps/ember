@@ -4,7 +4,7 @@ import { checkShard, type CreationJournal, type Identity, type RangeMap, type Ra
 import { withDefaults } from "@freecorps/ember-values";
 import { FixedRanges } from "./range-fixed.ts";
 import { parse } from "./wire.ts";
-import { CREDENTIAL_CONTROL, type EmberAuthHook, type EmberAuthVerifyOptions } from "./config.ts";
+import { CREDENTIAL_CONTROL, type EmberEnv, type EmberAuthHook, type EmberAuthVerifyOptions } from "./config.ts";
 import type { RangeInvocation } from "./range-dispatch.ts";
 import { readPublishedRange } from "./range-journal.ts";
 import { rangeRootMutation, type PublishedMutation } from "./range-mutation.ts";
@@ -12,7 +12,9 @@ import { rangeMutationPlan } from "./range-placement.ts";
 import { RangePublications } from "./range-owner.ts";
 import { rangeRootQuery, type RangeQueryRequest } from "./range-query.ts";
 import { RangeRouter, type RangeAnswer } from "./ranges.ts";
-import type { DoSqlDriver } from "./sql-driver.ts";
+import { checkedRangeName, rangeStub, type RangeNamespace, type RangeTarget } from "./stubs.ts";
+import { guardAtBoot } from "./turn-guard.ts";
+import { DoSqlDriver } from "./sql-driver.ts";
 
 type Read = Omit<RangeQueryRequest, "identity" | "publication">;
 type Write = Omit<RangeInvocation, "identity">;
@@ -50,8 +52,9 @@ export function fixedRangeRpc(app: App, map: RangeMap, codeVersion: string | nul
 }
 
 function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: RangePublications | FixedRanges,
-  codeVersion: string | null, allowed: Allowed, auth: Admission, now: () => number) {
-  if (typeof codeVersion !== "string" || !codeVersion) throw new Error("Missing range code version");
+  version: string | null, allowed: Allowed, auth: Admission, now: () => number) {
+  if (typeof version !== "string" || !version) throw new Error("Missing range code version");
+  const codeVersion = version;
   const generation = publications instanceof FixedRanges ? publications.generation : 1;
   const queries = new Map(allowed.queries.map(fn => [fn, rangeRootQuery(plan.config, fn, publications)]));
   const mutations = new Map(allowed.mutations.map(fn => [fn, rangeRootMutation(plan, fn, publications)]));
@@ -87,65 +90,89 @@ function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: Ran
     return run(identity);
   }
 
+  // A new deployment or publication gets a new cache. Credentials and
+  // results live only for the duration of a call.
+  function worker(peer: (name: string, target: RangeTarget) => RangePeer) {
+    const router = new RangeRouter((name, shard) => {
+      const { stamp } = publications.get(shard, generation);
+      return peer(name, shard).publishedMap({ codeVersion, publication: stamp });
+    }, now);
+    const reads = router.measured(), writes = router.measured();
+    let queryOwners = 0, mutationOwners = 0;
+    return {
+      metrics: () => ({
+        query: { ...reads.snapshot(), ownerCalls: queryOwners },
+        mutation: { ...writes.snapshot(), ownerCalls: mutationOwners },
+      }),
+      async query(input: Read, credential: string, context: Context = {}) {
+        const call = { ...input };
+        return authorize(credential, "query", call, context, who =>
+          queries.get(call.fn)!.dispatch(reads, call, who, async (name, route, request) => {
+            const owner = peer(name, route);
+            queryOwners++;
+            const reply = await owner.publishedCall({ codeVersion, credential, route, kind: "query", request });
+            if (!reply.ok) return reply;
+            if (typeof reply.value !== "string") throw new Error("Missing range query result");
+            return { ok: true as const, value: reply.value };
+          }));
+      },
+      async mutation(input: Write, credential: string, context: Context = {}) {
+        const call = { ...input };
+        return authorize(credential, "mutation", call, context, who =>
+          mutations.get(call.fn)!.dispatch(writes, call, who, (name, route, request) => {
+            const owner = peer(name, route);
+            mutationOwners++;
+            return owner.publishedCall({ codeVersion, credential, route, kind: "mutation", request });
+          }));
+      },
+    };
+  }
+
+  // The receiving object supplies its actual name and boot-checked driver.
+  function object(db: DoSqlDriver, name: string | undefined, waitUntil?: Context["waitUntil"]): RangePeer {
+    const binding = publications.single();
+    const context = waitUntil ? { waitUntil } : {};
+    return {
+      async publishedMap(version) {
+        if (version.codeVersion !== codeVersion || version.publication !== binding.stamp)
+          throw new Error("Wrong range directory deployment");
+        return binding instanceof FixedRanges ? binding.read(db, name) : readPublishedRange(db, name, binding.pin);
+      },
+      async publishedCall(delivery) {
+        const call = structuredClone(delivery);
+        if (call.codeVersion !== codeVersion) throw new Error("Wrong range owner deployment");
+        if (call.kind === "query")
+          return authorize(call.credential, call.kind, call.request, context, who =>
+            queries.get(call.request.fn)!.receive(db, name, call.route, call.request, who));
+        if (call.kind !== "mutation") throw new Error("Unsupported range call");
+        return authorize(call.credential, call.kind, call.request.op, context, who =>
+          mutations.get(call.request.op.fn)!.receive(db, name, call.route, call.request, who));
+      },
+    };
+  }
+
   return {
-    // A new deployment or publication gets a new cache. Credentials and
-    // results live only for the duration of a call.
-    worker(peer: (name: string) => RangePeer) {
-      const router = new RangeRouter((name, shard) => {
-        const { stamp } = publications.get(shard, generation);
-        return peer(name).publishedMap({ codeVersion, publication: stamp });
-      }, now);
-      const reads = router.measured(), writes = router.measured();
-      let queryOwners = 0, mutationOwners = 0;
-      return {
-        metrics: () => ({
-          query: { ...reads.snapshot(), ownerCalls: queryOwners },
-          mutation: { ...writes.snapshot(), ownerCalls: mutationOwners },
-        }),
-        async query(input: Read, credential: string, context: Context = {}) {
-          const call = { ...input };
-          return authorize(credential, "query", call, context, who =>
-            queries.get(call.fn)!.dispatch(reads, call, who, async (name, route, request) => {
-              const owner = peer(name);
-              queryOwners++;
-              const reply = await owner.publishedCall({ codeVersion, credential, route, kind: "query", request });
-              if (!reply.ok) return reply;
-              if (typeof reply.value !== "string") throw new Error("Missing range query result");
-              return { ok: true as const, value: reply.value };
-            }));
-        },
-        async mutation(input: Write, credential: string, context: Context = {}) {
-          const call = { ...input };
-          return authorize(credential, "mutation", call, context, who =>
-            mutations.get(call.fn)!.dispatch(writes, call, who, (name, route, request) => {
-              const owner = peer(name);
-              mutationOwners++;
-              return owner.publishedCall({ codeVersion, credential, route, kind: "mutation", request });
-            }));
-        },
-      };
+    worker, object,
+    boundWorker(env: EmberEnv, namespace: RangeNamespace) {
+      return worker((name, target) => rangeStub(env, plan.config.schema.manifest, namespace, target, name));
     },
 
-    // The receiving object supplies its actual name and boot-checked driver.
-    object(db: DoSqlDriver, name: string | undefined, waitUntil?: Context["waitUntil"]): RangePeer {
-      const binding = publications.single();
-      const context = waitUntil ? { waitUntil } : {};
+    // The deployment chooses this object's role, never a caller. Check
+    // for a partial write before the first transaction can hide it.
+    boot(state: DurableObjectState, namespace: Pick<RangeNamespace, "idFromName">, target: RangeTarget): RangePeer {
+      const directory = typeof target === "string";
+      const binding = publications.get(directory ? target : target.shard, directory ? generation : target.generation);
+      if (!directory && !(binding instanceof FixedRanges ? binding.hasOwner(target.owner) : target.owner === 1))
+        throw new Error("Unknown range owner");
+      const name = checkedRangeName(namespace, state.id, target);
+      const guard = guardAtBoot(state.storage.sql, state.id.toString());
+      if (guard.stop) throw guard.stop;
+      const db = new DoSqlDriver(state.storage);
+      db.guard.known(guard.exists);
+      const peer = object(db, name, p => state.waitUntil(p));
       return {
-        async publishedMap(version) {
-          if (version.codeVersion !== codeVersion || version.publication !== binding.stamp)
-            throw new Error("Wrong range directory deployment");
-          return binding instanceof FixedRanges ? binding.read(db, name) : readPublishedRange(db, name, binding.pin);
-        },
-        async publishedCall(delivery) {
-          const call = structuredClone(delivery);
-          if (call.codeVersion !== codeVersion) throw new Error("Wrong range owner deployment");
-          if (call.kind === "query")
-            return authorize(call.credential, call.kind, call.request, context, who =>
-              queries.get(call.request.fn)!.receive(db, name, call.route, call.request, who));
-          if (call.kind !== "mutation") throw new Error("Unsupported range call");
-          return authorize(call.credential, call.kind, call.request.op, context, who =>
-            mutations.get(call.request.op.fn)!.receive(db, name, call.route, call.request, who));
-        },
+        publishedMap: directory ? peer.publishedMap : async () => { throw new Error("Expected range directory"); },
+        publishedCall: directory ? async () => { throw new Error("Expected range owner"); } : peer.publishedCall,
       };
     },
   };
