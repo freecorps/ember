@@ -804,8 +804,11 @@ It requires a schema with children and uses a distinct `range-groups-v1` storage
 marker, even at full width. Existing fixed RPC installations still require root tables.
 
 For a child, check the embedded locator before a lookup, including a cache hit or
-an absent id. Read the row token and forwarding entry in the same transaction,
-charging both reads. Require a consistent [local proof](../../packages/server/src/range-placement.ts)
+an absent id. Read the row token and forwarding entry through the engine's
+[`tx.exec`](../../packages/server/src/engine.ts) in the same transaction.
+Both statements count the driver's reported SQLite rows toward `rowsRead`,
+including on a document cache hit. Neither lookup delivers an application
+document or increments `documentsRead`. Require a consistent [local proof](../../packages/server/src/range-placement.ts)
 and check the assignment of every forward, even a tombstone, against the same
 interval. Never turn a remote or contradictory answer into a local miss.
 Use the same checks for a supplied id, parent lookup, cascade, restrict and

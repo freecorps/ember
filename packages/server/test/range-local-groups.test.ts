@@ -79,6 +79,26 @@ test.each([0, width, 2 * width, 3 * width])("children use their locator on the i
     .toEqual({ kind: "forward", token: assigned });
 });
 
+test("placement spends the SQLite row budget even on a document cache hit", () => {
+  const { run, parent, options, bounds } = fixture(0);
+  const id = supplied(groupToken(parent) === 0 ? 1 : 0);
+  run(db => db.insert("items", { ...data, parent }, { id }));
+  const engine = rootRangeEngine(options, "org:a", "open", bounds);
+  // The Node driver counts returned rows. The token, forward and document each return one.
+  const query = engine.runQuery(queryGeneric({ handler: ({ db }) => db.get(id) }), {});
+  expect(query.usage).toMatchObject({ rowsRead: 3, documentsRead: 1 });
+  const twice = (rowsRead: number) => engine.runMutation(mutationGeneric({
+    limits: { rowsRead, documentsRead: 2 },
+    handler: ({ db }) => {
+      db.get(id);
+      return db.get(id);
+    },
+  }), {});
+  // The second get reuses the document, but checks both placement rows again.
+  expect(twice(5).usage).toMatchObject({ rowsRead: 5, documentsRead: 2 });
+  expect(() => twice(4)).toThrow(/Too many rows read/);
+});
+
 test("a remote locator refuses even a miss or supplied id whose root hash is local", () => {
   const { run, get, parent, driver } = fixture(0);
   const remote = Array.from({ length: 64 }, (_, i) => supplied(width, i)).find(id => groupToken(id) < width)!;
