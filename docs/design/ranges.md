@@ -150,7 +150,11 @@ warning nor a successful ordinary registration proves that a logical name is fre
    the verified inventory. An ordinary registration reserves its name against first creation.
    Keep the default path for unenrolled kinds. [Local storage prototypes](../PERFORMANCE.md#catalog-reservations-for-split-tenants-225-local)
    measured 214 bytes per name for compact pairs and 440 for text, at the median. Dictionary
-   integrity, mixed buckets and rollout eligibility remain open before adopting a layout.
+   integrity and rollout eligibility remain open. [Mixed bucket experiments](../PERFORMANCE.md#mixed-catalog-buckets-225-local)
+   also compare two self-contained copies. At 10% split names, separate tables preserve
+   the registration format for 1.97 extra bytes per logical name over a nullable column.
+   A separate claim row still needs its matching registration and reservation. Stop on
+   any missing part. Neither experiment covers enrolling a kind with existing names.
 4. After occupancy and any other waits, check the permission and read both records inside
    the guarded registration transaction. When both are absent, insert the registration and
    its reservation for the exact creation key together. Replay only a matching pair. Refuse
