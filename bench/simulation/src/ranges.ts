@@ -696,14 +696,12 @@ function checkSparseCut(world: World, { observeRange, rangeProposals }: RangeRun
   const balanced = (cut: number) => Number.isInteger(cut) && lo < cut && cut < hi &&
     weights.reduce((sum, [t, w]) => sum + (t < cut ? w : 0), 0) === a + b;
   if (!balanced(p.cut)) throw new Error("sparse cut changed weighted sides");
-  // Balanced cuts form an interval. The smaller width rises to the centre then
-  // falls, so any suboptimal cut has a better neighbour (prefer the greater cut on ties).
-  const width = (cut: number) => Math.min(cut - lo, hi - cut);
-  for (const next of [p.cut - 1, p.cut + 1]) {
-    if (!balanced(next)) continue;
-    if (width(next) > width(p.cut)) throw new Error("sparse cut missed a better boundary");
-    if (width(next) === width(p.cut) && next > p.cut) throw new Error("sparse cut chose the smaller tied boundary");
-  }
+  // The heavy edge must stand apart from the interior token. Its side can span
+  // at most their distance. The narrower side also cannot exceed half the owner.
+  const best = Math.min(Math.abs(heavy - token), Math.floor((hi - lo) / 2));
+  if (Math.min(p.cut - lo, hi - p.cut) !== best) throw new Error("sparse cut missed a better boundary");
+  // Only lo + best and hi - best attain that width. Prefer the latter if legal.
+  if (p.cut < hi - best && balanced(hi - best)) throw new Error("sparse cut chose the smaller tied boundary");
   world.count("range sparse cut");
 }
 

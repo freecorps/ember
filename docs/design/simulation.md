@@ -328,12 +328,14 @@ alternating between a complete day and one missing observation.
 A separate stream on every seed supplies [sparse subscriber weights](ranges.md#split-signals)
 on the widest interval. One edge token has two contributions that together weigh exactly as much
 as the other edge and an interior token combined. Require an integer cut strictly inside the
-owner with equal weight on both sides before comparing widths. Among such cuts the smaller width
-increases to the centre and then decreases, so testing the two neighbouring cuts suffices to
-check optimal width and the preference for the greater cut on a tie. On seed 0 the interior token
-must stay on the left even though it lies in the right third. On seed 2 the interval [14075, 37154)
-admits both middle cuts, so require 25615 over 25614. Count one `range sparse cut` only after
-both checks pass. These probes cover decisions only.
+owner with equal weight on both sides before comparing widths. The heavy edge must be separated
+from the interior token, so that edge's side can span at most the distance between them. The
+other edge has no such constraint. Giving the heavy edge that distance or half the owner rounded
+down, whichever is smaller, attains the maximum narrower width `w`. Only `lo + w` and `hi - w`
+attain it, so require `hi - w` whenever balanced. On seed 0 the interior token must stay on the
+left even though it lies in the right third. On seed 2 the interval `[14075, 37154)` admits both
+middle cuts, so require 25615 over 25614. Count one `range sparse cut` only after both checks
+pass. These probes cover decisions only.
 They neither sample a live owner nor publish a map change.
 
 Every sixteenth seed, starting with zero, writes a root with a host-supplied id through the internal
