@@ -6,6 +6,8 @@ import { frozenRangeMarker, rangeRetryKey, fromAuth, makeIdMicros, defineSchema,
 import { groupToken } from "../../server/src/groups.ts";
 import { rootRangeEngine } from "../../server/src/range-storage.ts";
 import { rangeDispatch, type RangeInvocation } from "../src/range-dispatch.ts";
+import { rangeStaticMutations, type PublishedMutation } from "../src/range-mutation.ts";
+import { rangeMutationPlan } from "../src/range-placement.ts";
 import { rangeRootQuery, type RangeQueryRequest } from "../src/range-query.ts";
 import { stageRangeOutcomes } from "../src/range-outcomes.ts";
 import { rangeOwnerName, RangeRouter } from "../src/ranges.ts";
@@ -87,13 +89,18 @@ it("keeps a private activation and refuses lost or substituted history before ro
   })).toEqual(no);
 });
 
-async function fixture(org: string) {
+function fixedMap(org: string) {
+  return { shard: "org:" + org, generation, version: 1,
+    entries: Array.from({ length: 4 }, (_, i) => ({ lo: i * 16384, hi: (i + 1) * 16384, owner: i + 1, epoch: 1 })) };
+}
+
+async function fixture(org: string, staticStamp?: string) {
   const shard = "org:" + org;
-  const entries = Array.from({ length: 4 }, (_, i) => ({ lo: i * 16384, hi: (i + 1) * 16384, owner: i + 1, epoch: 1 }));
+  const { entries } = fixedMap(org);
   const names = entries.map(e => rangeOwnerName({ shard, generation, owner: e.owner }));
   const ids: GenericId<"notes">[] = [];
   const bind = (db: DoSqlDriver, i: number) => db.exec("INSERT OR REPLACE INTO _ember_rt_meta VALUES ('range:binding', ?)",
-    JSON.stringify({ shard, generation, ...entries[i], state: "serving" }));
+    JSON.stringify({ shard, generation, ...entries[i], state: "serving", staticStamp }));
   for (const [i, name] of names.entries()) {
     ids.push(await inside(name, db => {
       const engine = rootRangeEngine({ driver: db, schema, now, random: seededRandom(i + 1) }, shard, "create", { ...entries[i]!, draws: 256 });
@@ -181,6 +188,78 @@ it("preserves the original patch across an epoch refusal, lost reply and later e
     expect(() => call(route, { ...request, args: "{}" })).toThrow("Invalid range mutation arguments");
     expect(call({ ...route, token: route.token ^ 1 }, request)).toEqual(no);
   });
+});
+
+it("runs registered mutations on four fixed owners and admits retries before returning stored answers", async () => {
+  const org = "fixed", map = fixedMap(org);
+  const actor = { subject: "user", claims: { org } };
+  const add = mutationGeneric({ args: {}, shard: { org: fromAuth("org") },
+    handler: ctx => ctx.db.insert("notes", { org, n: 7n }) });
+  const config = { schema, functions: { notes: { patch, add } } };
+  const sender = rangeStaticMutations(rangeMutationPlan(config), map, now);
+  const { entries, names, ids, bind, shard } = await fixture(org, sender.stamp);
+  const owner = rangeStaticMutations(rangeMutationPlan(config), { ...map, entries }, now);
+  expect(() => sender.bind("notes:missing")).toThrow("public root mutation");
+  const writes = sender.bind(fn), receive = owner.bind(fn);
+  const path: string[] = [];
+  let version = 1;
+  const router = new RangeRouter(async () => {
+    path.push("map");
+    return { shard, generation, version, entries };
+  }, now);
+  const send = (name: string, route: RangeRoute, request: PublishedMutation) =>
+    inside(name, (db, own) => {
+      path.push(name);
+      return receive.receive(db, own, route, request, actor);
+    });
+  const op = (id: string, mid: string, other?: string) => ({ shard, generation, fn, time, seed: 42, mid, clientId: "tab",
+    args: stringify({ id, delta: 2n, ...(other && { other }) }) });
+
+  for (const [i, id] of ids.entries()) {
+    const name = names[i]!, input = op(id, String(i));
+    const first = { ok: true, value: stringify({ id, n: 2n }) };
+    await expect(writes.dispatch(router, input, actor, async (...args) => {
+      expect(await send(...args)).toEqual(first);
+      throw new Error("Lost committed answer");
+    })).rejects.toThrow("Lost committed answer");
+    expect(path.splice(0)).toEqual(i === 0 ? ["map", name] : [name]);
+    expect(await writes.dispatch(router, op(id, "next" + i), actor, send)).toEqual({ ok: true, value: stringify({ id, n: 4n }) });
+    entries[i]!.epoch++;
+    version++;
+    await inside(name, db => db.transaction(() => { bind(db, i); }));
+    expect(await writes.dispatch(router, input, actor, send)).toEqual(first);
+    expect(path.splice(0)).toEqual([name, name, "map", name]);
+  }
+  const id = ids[0]!;
+  await expect(writes.dispatch(router, op(id, "cross", ids[1]), actor, send)).rejects.toThrow("nonlocal id");
+  expect(await writes.dispatch(router, op(id, "after"), actor, send)).toEqual({ ok: true, value: stringify({ id, n: 6n }) });
+
+  // Both peers agree after a change elsewhere in the map. The selected
+  // owner and token still match, so only the durable stamp can stop replay.
+  const swapped = fixedMap(org);
+  swapped.entries[1]!.owner = 3;
+  swapped.entries[2]!.owner = 2;
+  const drift = rangeStaticMutations(rangeMutationPlan(config), swapped, now).bind(fn);
+  await expect(drift.dispatch(router, op(id, "0"), actor, (name, route, request) =>
+    inside(name, (db, own) => drift.receive(db, own, route, request, actor)))).rejects.toThrow("Wrong fixed range installation");
+  await expect(drift.dispatch(router, op(ids[1]!, "1"), actor, unexpected)).rejects.toThrow("Changed fixed range route");
+
+  const insert = sender.bind("notes:add"), create = owner.bind("notes:add");
+  const input = { ...op(id, "add"), fn: "notes:add", args: "{}" };
+  const run = () => insert.dispatch(router, input, actor, (name, route, request) =>
+    inside(name, (db, own) => {
+      const answer = create.receive(db, own, route, request, actor);
+      if (!answer.ok || !answer.value) throw new Error("Expected a created id");
+      const token = groupToken(JSON.parse(answer.value));
+      expect(token >= route.lo && token < route.hi).toBe(true);
+      return answer;
+    }));
+  const made = await run();
+  expect(await run()).toEqual(made);
+  const revoked = { ...actor, claims: { org: "another" } };
+  await expect(insert.dispatch(router, input, revoked, (name, route, request) =>
+    inside(name, (db, own) => create.receive(db, own, route, request, revoked)))).rejects.toThrow("runs in the shard");
+  await expect(insert.dispatch(router, { ...input, generation: 2 }, actor, unexpected)).rejects.toThrow("Wrong fixed range scope");
 });
 
 it("runs the original query on each admitted interval, including a missing document", async () => {

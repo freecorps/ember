@@ -148,6 +148,9 @@ A missing witness, worker failure or unconfirmed result fails the run.
 | `range-rejection-home` | Omit the encoded mid when locating a rejection (seed 0) |
 | `range-forward-foreign` | Forward a miss from another activation (seed 0) |
 | `range-accept-foreign` | Trust that miss at the owner (seed 0) |
+| `range-fixed-disk` | Skip the stored installation check before replay (seed 0) |
+| `range-fixed-owner` | Dispatch despite a different installed owner (seed 0) |
+| `range-fixed-cuts` | Omit owner numbers from the fixed map stamp (seed 0) |
 | `range-metrics-join` | Count a pending caller as a resident hit (seed 0) |
 | `range-metrics-refresh` | Credit a stale route as a hit (seed 0) |
 | `range-metrics-owner` | Omit attempted mutation RPCs from the Worker snapshot (seed 0) |
@@ -474,11 +477,18 @@ miss or wrong marker, token or key must stop at either end. Replay an old
 validation error through one stale epoch with a single history lookup and two
 owner sends. Neither placement nor execution may run, and the disk stays clean.
 
-Finally, query the patched root through the stale map and then the warm cache.
+Query the patched root through the stale map and then the warm cache.
 Change the caller's time after dispatch. Check the committed value, time and
 subject in both replies, a read-only first refusal, two map loads and three
 router sends in total. Separately substitute an identity and, where the interval
 has room, another token at the receiver. Neither may reach the handler.
+
+Use the same root for a [registered mutation](ranges.md#registered-mutations-on-fixed-intervals)
+on that interval. Check the stale refusal, lose the first unflushed edit,
+commit the retry and replay after flush. Read the count directly from SQLite.
+Swap two unrelated owners at both peers. Even with an unchanged destination
+the stored stamp must stop replay. Change the selected owner separately and
+require refusal before transport.
 
 Every 32nd seed runs a separate socket history after the ordinary checks. Its
 events contribute to the replay digest and trace. The main event and operation
@@ -536,7 +546,7 @@ Each run prints how often each kind of frame and fault was met. The first schedu
 coverage, run link and failing seeds in one monthly comment on #254 (`scripts/simulation-night.mjs`). A manual run
 or a rerun cannot replace a failed night. Every part must report one cold call, five warm calls and one stale
 call per seed in aggregate and exercise both changes. Each part must also report exactly
-6,250 frozen history checks per 100,000 seeds. Application operations and events must each
+6,250 frozen history checks and 6,250 registered patch traces per 100,000 seeds. Application operations and events must each
 total at least the number of seeds in each part. Incomplete or repeated parts cannot qualify. Thirty
 consecutive green nights are required for range splitting to leave preview.
 

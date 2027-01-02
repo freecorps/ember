@@ -811,6 +811,37 @@ The local four-owner test uses workerd storage and callbacks for transport. It a
 reads and 100 patches, changing one epoch before a patch. It checks every callback and the final
 values. The full suite, production RPC counts and cache measurements below remain open.
 
+### Registered mutations on fixed intervals
+
+For a fresh, static root-only fixture, install the same complete map and
+[placement plan](#first-owner-placement-across-deployments) independently
+on both sides. The [adapter](../../packages/runtime/src/range-mutation.ts)
+hashes the format tag, logical name, generation, placement digest and
+ordered triples of lower bound, upper bound and physical owner. Store this
+stamp in each fixture binding during setup. A map version or epoch change
+does not change the stamp. An owner reassignment anywhere in the map does.
+No fixture may replace the stamp on retry or reconstruct it from an incoming
+request.
+
+After logical authorization, check the selected owner and bounds against the
+installed map at both ends. A different cut or owner stops the call.
+The guarded turn validates the durable binding including the epoch, then
+checks the stored stamp and the caller's registered shard constraint before
+reading a retained result. A stale epoch can cause one directory refresh.
+Only a new local effect reopens the exact fixed interval to run the registered
+handler. Use the invocation time and seed, the owner clock for retention,
+and the existing 32,768-draw ceiling for all generated roots in the turn.
+An id-less mutation still retries at its original request home.
+
+The [workerd fixture](../../packages/runtime/test/range-dispatch.test.ts)
+loses a committed reply, edits the document again and retries after an
+epoch change on each of four owners. It checks generated ids, rollback on
+nonlocal access and replay refusal under a changed installation. The guard
+sweep cuts a generated insert and its answer at every write. Only test
+fixtures install static bindings. This assumes immutable requests, intact
+storage and a single fresh installation per generation. No restore, live
+move, public dispatch or multi-owner child placement is implied.
+
 ### One-shot native root queries
 
 After logical admission, the internal [query dispatcher](../../packages/runtime/src/range-query.ts)

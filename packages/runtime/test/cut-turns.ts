@@ -12,7 +12,7 @@ import { enableCatalog, prepareCatalog } from "../src/range-enrollment.ts";
 import { sealRangeTurn } from "../src/range-history.ts";
 import { rangeMutationPlan } from "../src/range-placement.ts";
 import { initialOwnerTurn } from "../src/range-owner.ts";
-import { rangeRootMutation } from "../src/range-mutation.ts";
+import { rangeRootMutation, rangeStaticMutations } from "../src/range-mutation.ts";
 import { RangeRouter, rangeDirectoryName, rangeMutationTurn, rangeOwnerName } from "../src/ranges.ts";
 import { stageRangeOutcomes as stageResults } from "../src/range-outcomes.ts";
 import { direct, effect, fixture as retentionFixture, route as retentionRoute } from "./range-retention.ts";
@@ -516,6 +516,37 @@ export function publishedTurn(setup: boolean, child = false) {
         writer.receive(new DoSqlDriver(state.storage), name, route, request, null));
       expect(answer.ok && typeof answer.value === "string").toBe(true);
     } finally { Date.now = now; }
+  };
+}
+
+// Force an id-less registered insert onto the half containing its stable
+// home. The same draw stream runs on every cut and control.
+export function fixedMutationTurn(setup: boolean) {
+  const shard = "org:a", fn = "notes:add";
+  const schema = defineSchema({ shards: { org: defineShard({ key: v.string() }) },
+    tables: { notes: defineTable({ org: v.string() }).shard("org", "org") } });
+  const add = mutationGeneric({ args: {}, handler: ctx => ctx.db.insert("notes", { org: "a" }) });
+  const map = { shard, generation: 1, version: 1, entries: [
+    { lo: 0, hi: 32768, owner: 1, epoch: 1 }, { lo: 32768, hi: 65536, owner: 2, epoch: 1 },
+  ] };
+  const installed = rangeStaticMutations(rangeMutationPlan({ schema, functions: { [fn]: add } }), map, () => week);
+  const writer = installed.bind(fn);
+  return async (_i: unknown, state: DurableObjectState) => {
+    const db = new DoSqlDriver(state.storage);
+    const router = new RangeRouter(async () => map, () => week);
+    const op = { shard, fn, args: "{}", seed: 17, time: 1800000000000, generation: 1, clientId: "tab", mid: "1" };
+    const answer = await writer.dispatch(router, op, null, async (name, route, request) => {
+      if (!setup) return writer.receive(db, name, route, request, null);
+      rootRangeEngine({ schema, driver: db }, shard, "create", { ...route, draws: 256 });
+      db.transaction(() => {
+        db.exec("CREATE TABLE _ember_rt_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT");
+        db.exec("INSERT INTO _ember_rt_meta VALUES ('range:binding', ?)",
+          JSON.stringify({ ...route, state: "serving", staticStamp: installed.stamp }));
+        stageResults(db, week);
+      });
+      return { ok: true, value: "ready" };
+    });
+    expect(answer.ok && typeof answer.value === "string").toBe(true);
   };
 }
 

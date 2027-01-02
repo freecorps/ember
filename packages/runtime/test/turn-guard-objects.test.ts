@@ -14,7 +14,7 @@ import { Shard } from "../src/shard.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
 import { drainReplication, enqueueReplica, ensureReplicationTables, requestSnapshot } from "../src/index.ts";
 import { catalogPermit, enableCatalog, prepareCatalog, readCatalogPreparation } from "../src/range-enrollment.ts";
-import { publishedTurn, sealTurn, stageOutcomeTurn, rotateOutcomeTurn, retryTurn, ordinaryCatalogTurn, createCatalogTurn, createEnrollmentTurns, createOwnerTurns, createDirectoryTurns, createRootTurn, groupTurn } from "./cut-turns.ts";
+import { fixedMutationTurn, publishedTurn, sealTurn, stageOutcomeTurn, rotateOutcomeTurn, retryTurn, ordinaryCatalogTurn, createCatalogTurn, createEnrollmentTurns, createOwnerTurns, createDirectoryTurns, createRootTurn, groupTurn } from "./cut-turns.ts";
 import { freshOf, rowsWrittenBy, sweepObject, type OwnTurn } from "./cut-objects.ts";
 import { config, outbox, type OutboxBoxInstance, type SyncAuthBoxInstance } from "./worker.ts";
 
@@ -149,6 +149,9 @@ const turns: Record<string, OwnTurn> = {
   "a published owner commits a child, its forward and the answer with its parent": {
     units: ["_ember_range_forwards _ember_range_results_2 notes replies"], stub: box,
     setup: publishedTurn(true, true), run: publishedTurn(false, true),
+  },
+  "a fixed interval commits a generated root and its retained answer together": {
+    units: ["_ember_range_results_2 notes"], stub: box, setup: fixedMutationTurn(true), run: fixedMutationTurn(false),
   },
   "a static owner stages both outcome generations": {
     units: ["schema"], stub: box, run: stageOutcomeTurn,
