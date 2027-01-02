@@ -1,6 +1,6 @@
 // One-shot native points on fixed intervals or the first owner (#225). Both ends require
 // independently authorized inputs. The string on the request grants no access.
-import { AppError, EmberError, errorInfo, sendableError, type WireError, checkAnswer, checkInitialPoint, flattenFunctions, queryRootStorage, rangeQueryPoint,
+import { AppError, EmberError, errorInfo, rangeRefusal, type RangeRefusal, sendableError, type WireError, checkAnswer, checkInitialPoint, flattenFunctions, queryRootStorage, rangeQueryPoint,
   type CreateEngineOptions, type CreationJournal, type Identity, type RangeRoute } from "@freecorps/ember-server";
 import { FixedRanges, checkFixedOwner } from "./range-fixed.ts";
 import { rangeIdentityId } from "./identity.ts";
@@ -13,16 +13,32 @@ type Input = Readonly<{ shard: string; generation: number; fn: string; args: str
 export type RangeQueryRequest = Input & Readonly<{ identity: string; publication?: string }>;
 type Send = (name: string, route: RangeRoute, request: RangeQueryRequest) => Promise<RangeAnswer<string>>;
 
-export type QueryFailure = { ok: false; code: "QueryError"; error: WireError };
+export type OperationFailure = { ok: false } & (
+  | { code: "RangeRefused"; refusal: RangeRefusal }
+  | { code: "QueryError"; error: WireError }
+);
 
-// Called only after peer admission. Let the guarded read unwind before
-// copying data. A thrown hook, storage error or arbitrary object stays out.
-export function queryReply(read: () => RangeAnswer<string>, fn: string): RangeAnswer<string> | QueryFailure {
+// Only after peer admission. Let the guarded turn unwind before copying
+// data. A refused mutation must roll back the effect and the outcome.
+export function rangeReply<T>(run: () => RangeAnswer<T>, query?: string): RangeAnswer<T> | OperationFailure {
   try {
-    return read();
+    return run();
   } catch (e) {
-    if (!(e instanceof AppError)) throw e;
-    return { ok: false, code: "QueryError", error: sendableError(errorInfo(e), fn) };
+    const refusal = rangeRefusal(e);
+    if (refusal) return { ok: false, code: "RangeRefused", refusal };
+    if (query === undefined || !(e instanceof AppError)) throw e;
+    return { ok: false, code: "QueryError", error: sendableError(errorInfo(e), query) };
+  }
+}
+
+export class RangeOperationError extends EmberError<RangeRefusal["code"]> {
+  constructor({ code, operation }: RangeRefusal) {
+    const valid = code === "SplitSql"
+      ? operation === "ctx.db.sql" || operation === "ctx.sql.exec" || operation === "ctx.sql.transaction"
+      : code === "RangeCoordinatorRequired" && (operation === "scan" || operation === "aggregate" || operation === "nonlocal id");
+    if (!valid) throw new Error("Invalid range operation refusal");
+    super(code, code === "SplitSql" ? `${operation} is unavailable on a split shard`
+      : "Static range refused " + operation, { operation });
   }
 }
 

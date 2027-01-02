@@ -1,6 +1,8 @@
 import { expect, test } from "vitest";
 import { stableHash } from "../src/hash.ts";
 import { makeIdMicros } from "../src/ids.ts";
+import { rangeRefusal } from "../src/range-refusal.ts";
+import { RangeSql } from "../src/range-sql.ts";
 import { PointAccess, pointInterval } from "../src/range-access.ts";
 
 test("the point boundary rejects the first remote id across every short history, even after catches", () => {
@@ -49,4 +51,24 @@ test("a failed search spends the remaining draws even if a handler catches and r
   expect(used).toBeGreaterThan(0);
   expect(attempt).toThrow(/draw budget/);
   expect(calls).toBe(used);
+});
+
+test("only the final guard error identifies an operation refused over RPC", () => {
+  const thrown = (run: () => void) => {
+    try { run(); } catch (e) { return e; }
+    throw new Error("Expected a refusal");
+  };
+  for (const operation of ["nonlocal id", "scan", "aggregate", "child placement", "service", "late access", "operator", "draw budget"] as const) {
+    const access = new PointAccess({ lo: 0, hi: 65536, draws: 1 });
+    const guard = new RangeSql(access);
+    const caught = thrown(() => access.refuse(operation));
+    expect(rangeRefusal(caught)).toBeUndefined();
+    const expected = ["nonlocal id", "scan", "aggregate"].includes(operation)
+      ? { code: "RangeCoordinatorRequired", operation } : undefined;
+    expect(rangeRefusal(thrown(() => guard.check()))).toEqual(expected);
+  }
+  const guard = new RangeSql();
+  const caught = thrown(() => guard.privateSql.transaction(() => {}));
+  expect(rangeRefusal(caught)).toBeUndefined();
+  expect(rangeRefusal(thrown(() => guard.check()))).toEqual({ code: "SplitSql", operation: "ctx.sql.transaction" });
 });

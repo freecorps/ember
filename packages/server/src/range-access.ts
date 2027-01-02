@@ -1,5 +1,6 @@
 // #225. Static points or the complete initial owner. Keep the original refusal and the draw
 // budget outside nested savepoints. Neither may reset when application code catches.
+import { refuseRange } from "./range-refusal.ts";
 import { groupToken } from "./groups.ts";
 import { drawRangeId, initialLocator } from "./range-ids.ts";
 import { storedPlacement, type PlacementReader } from "./range-groups.ts";
@@ -22,13 +23,17 @@ export class PointAccess {
     this.remaining = interval.draws;
   }
 
-  refuse(reason: Reason): never {
+  refuse(reason: Reason, boundary = false): never {
     this.failure ??= reason;
-    throw new Error("Static range refused " + this.failure);
+    const operation = this.failure;
+    const error = new Error("Static range refused " + operation);
+    if (boundary && (operation === "nonlocal id" || operation === "scan" || operation === "aggregate"))
+      refuseRange(error, { code: "RangeCoordinatorRequired", operation });
+    throw error;
   }
 
   check(): void {
-    if (this.failure) this.refuse(this.failure);
+    if (this.failure) this.refuse(this.failure, true);
   }
 
   point(id: string): void {
@@ -57,12 +62,15 @@ export class PointAccess {
   /** A root's assignment is fixed. A child parent's proof was checked before lookup. */
   parent(table: string, id: string, token: number) {
     if (!this.grouped) return;
-    this.token(token);
+    // A wrong stored root token is inconsistent even when it points outside the interval.
     if (!this.grouped.has(table) && token !== groupToken(id)) this.refuse("child placement");
+    this.token(token);
   }
 
   allocate(prefix: string, micros: number, random: () => number, child = false): string {
-    this.check();
+    // The handler can keep and rethrow this error in a later call. Only the
+    // final check may mark a new error for the owner RPC.
+    if (this.failure) this.refuse(this.failure);
     const draw = drawRangeId(prefix, micros, random, this.interval, this.remaining,
       child && this.grouped ? "child" : "root");
     if (!draw) {

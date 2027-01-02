@@ -38,6 +38,7 @@ export { frozenRangeMarker, frozenRangePrior, verifyRangeHistory, rangeObserver,
 export { mutationHome } from "./range-ids.ts";
 export { checkInitialPoint } from "./range-groups.ts";
 export { rangeArguments, rangeQueryPoint, rangeRootArguments } from "./range-arguments.ts";
+export { rangeRefusal, type RangeRefusal } from "./range-refusal.ts";
 export { RangeCache } from "./range-cache.ts";
 export { RangePointReader, type RangePoint, type PointSource, type PointProof } from "./range-point.ts";
 export { pristineRangeStorage, prepareRootStorage, queryRootStorage, mutateRootStorage } from "./range-storage.ts";

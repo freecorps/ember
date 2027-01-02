@@ -3,6 +3,7 @@ import { defineSchema, defineShard, defineTable, mutationGeneric, queryGeneric, 
 import { groupToken } from "../src/groups.ts";
 import { childPlacement } from "../src/range-groups.ts";
 import { initialLocator, makeRangeChild } from "../src/range-ids.ts";
+import { rangeRefusal } from "../src/range-refusal.ts";
 import { rootRangeEngine } from "../src/range-storage.ts";
 import { createNodeSqliteDriver } from "../src/testing.ts";
 
@@ -77,6 +78,27 @@ test.each([0, width, 2 * width, 3 * width])("children use their locator on the i
   }
   expect(childPlacement(driver, "items", optimistic, locator, "locator"))
     .toEqual({ kind: "forward", token: assigned });
+});
+
+test("a generated insert after a caught scan cannot lend its error to another call", () => {
+  const { run, driver, parent } = fixture(0);
+  const failure = (attempt: () => void) => {
+    try { attempt(); } catch (e) { return e; }
+    throw new Error("Expected a refusal");
+  };
+  let saved: unknown;
+  const final = failure(() => run(db => {
+    failure(() => db.query("parents").first());
+    saved = failure(() => db.insert("parents", data));
+  }));
+  expect(saved).toBeInstanceOf(Error);
+  expect((saved as Error).message).toBe("Static range refused scan");
+  expect(final).not.toBe(saved);
+  expect(rangeRefusal(final)).toEqual({ code: "RangeCoordinatorRequired", operation: "scan" });
+  const later = failure(() => run(() => { throw saved; }));
+  expect(later).toBe(saved);
+  expect(rangeRefusal(later)).toBeUndefined();
+  expect(driver.exec("SELECT _id FROM parents").rows).toEqual([{ _id: parent }]);
 });
 
 test("placement spends the SQLite row budget even on a document cache hit", () => {
@@ -185,8 +207,11 @@ test("the stored parent and all descendants must agree with local placement befo
     return { item, next: db.insert("parents", data) };
   });
   const attach = () => run(db => db.patch(item, { parent: next }));
-  driver.exec("UPDATE parents SET _token = ?", (groupToken(next) + 1) % width);
-  expect(attach).toThrow(/refused child placement/);
+  for (const wrong of [(groupToken(next) + 1) % width, width]) {
+    driver.exec("UPDATE parents SET _token = ?", wrong);
+    expect(attach).toThrow(/refused child placement/);
+    expect(get(item)).toMatchObject({ parent });
+  }
   driver.exec("UPDATE parents SET _token = ?", groupToken(next));
   driver.exec("UPDATE parts SET _token = ?", width);
   expect(attach).toThrow(/refused child placement/);

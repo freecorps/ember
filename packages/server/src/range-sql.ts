@@ -3,6 +3,7 @@ import { decodeJson, encodeJson, encodeOrSay } from "@freecorps/ember-values";
 import { notEncodable } from "./answer.ts";
 import { EmberError, errorInfo } from "./errors.ts";
 import type { PrivateSqlCtx } from "./functions.ts";
+import { refuseRange } from "./range-refusal.ts";
 import type { PointAccess } from "./range-access.ts";
 import type { SqlReader } from "./sqlQuery.ts";
 
@@ -16,13 +17,16 @@ export class RangeSql {
   private failed?: Operation;
   constructor(readonly access?: PointAccess) {}
 
-  private refuse(op: Operation): never {
+  private refuse(op: Operation, boundary = false): never {
     this.failed ??= op;
-    throw new EmberError("SplitSql", `${this.failed} is unavailable on a split shard`, { operation: this.failed });
+    const operation = this.failed;
+    const error = new EmberError("SplitSql", `${operation} is unavailable on a split shard`, { operation });
+    if (boundary) refuseRange(error, { code: "SplitSql", operation });
+    throw error;
   }
 
   check(): void {
-    if (this.failed) this.refuse(this.failed);
+    if (this.failed) this.refuse(this.failed, true);
     this.access?.check();
   }
 

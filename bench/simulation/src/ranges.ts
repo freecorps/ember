@@ -612,7 +612,15 @@ async function checkStaticGroupRpc(world: World, rt: RangeRuntime, entries: Rang
         throw new Error("wrong fixed child read");
     }
     expected = locator;
-    await refuse(attach("remote", parent), "Static range refused nonlocal id", "attached to remote parent");
+    try {
+      await attach("remote", parent);
+      throw new Error("attached to remote parent");
+    } catch (e) {
+      const error = e as { code?: string; message?: string; data?: { operation?: string } };
+      if (error.message !== "Static range refused nonlocal id") throw e;
+      if (error.code !== "RangeCoordinatorRequired" || error.data?.operation !== "nonlocal id")
+        throw new Error("missing nonlocal mutation refusal");
+    }
     disk.flush();
     const lost = await attach("local", b);
     disk.flush();
