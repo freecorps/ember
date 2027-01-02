@@ -3,7 +3,7 @@ import { nightPart, summarizeNight } from "./simulation-night.mjs";
 
 const parts = Array.from({ length: 25 }, (_, i) => ({
   from: 9000000 + i * 40000, seeds: 40000, ops: 800000, events: 3600000, bad: [] as { seed: number }[], counts: {
-    "range frozen history": 2500, "range registered patch": 2500, "range fixed RPC": 2500, "range refresh race": 2500, "range preflight": 2500, "range derived query": 2500, "range HTTP query": 2500, "range app admission": 2500, "range narrow root": 2500,
+    "range frozen history": 2500, "range registered patch": 2500, "range fixed RPC": 2500, "range refresh race": 2500, "range preflight": 2500, "range derived query": 2500, "range HTTP query": 2500, "range HTTP mutation": 2500, "range app admission": 2500, "range narrow root": 2500,
     "range static group": 1250, "range static group RPC": 1250, "range fixed preflight": 1250, "range deployment inspection": 1250, crash: 4, "range sparse cut": 40000, "range cold": 40000, "range warm": 200000, "range stale": 40000, "range boundary change": 30000, "range epoch change": 10000,
   },
 }));
@@ -26,7 +26,7 @@ test("the workflow covers exactly one new million, in order, without extra concu
 });
 
 test("only a complete night of distinct successful seed ranges is green", () => {
-  expect(summarizeNight(9, [...parts].reverse(), "success")).toMatchObject({ green: true, seeds: 1000000, ops: 20000000, crashes: 100, stale: 1000000, sparseCuts: 1000000, frozen: 62500, registered: 62500, fixedRpc: 62500, races: 62500, preflights: 62500, narrowRoots: 62500, groups: 31250, groupRpc: 31250, fixedPreflights: 31250, inspections: 31250, httpQueries: 62500, derivedQueries: 62500, appAdmissions: 62500 });
+  expect(summarizeNight(9, [...parts].reverse(), "success")).toMatchObject({ green: true, seeds: 1000000, ops: 20000000, crashes: 100, stale: 1000000, sparseCuts: 1000000, frozen: 62500, registered: 62500, fixedRpc: 62500, races: 62500, preflights: 62500, narrowRoots: 62500, groups: 31250, groupRpc: 31250, fixedPreflights: 31250, inspections: 31250, httpQueries: 62500, httpMutations: 62500, derivedQueries: 62500, appAdmissions: 62500 });
   expect(summarizeNight(9, parts.slice(1), "success").green).toBe(false);
   expect(summarizeNight(9, [...parts.slice(1), parts[1]!], "success").green).toBe(false);
   expect(summarizeNight(9, parts, "failure").green).toBe(false);

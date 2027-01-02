@@ -1,6 +1,6 @@
 import { createExecutionContext, env, runInDurableObject } from "cloudflare:test";
 import { expect, it } from "vitest";
-import { bucketOf, defineErrors, defineSchema, defineShard, defineTable, DIR_PROTOCOL, EmberError, fromAuth, makeIdMicros, mutationGeneric, mutationHome, queryGeneric, seededRandom, unsafeRef, v,
+import { bucketOf, defineErrors, defineSchema, defineShard, defineTable, DIR_PROTOCOL, EmberError, fromAuth, makeConvexId, makeIdMicros, mutationGeneric, mutationHome, queryGeneric, seededRandom, unsafeRef, v,
   type AdmitShard, type CatalogScope, type CreationJournal, type GenericId, type Identity, type RangeRoute } from "@freecorps/ember-server";
 import { groupToken } from "../../server/src/groups.ts";
 import { initialLocator } from "../../server/src/range-ids.ts";
@@ -439,11 +439,13 @@ function installed(ran: () => void = unused, reverse = false) {
       args: { id: v.id("notes"), tenant: v.string() },
       handler: (ctx, { id }) => ctx.db.get(id)?.n ?? null }),
     "notes:plain": mutationGeneric({ shard: { org: "tenant" }, args: { id: v.id("notes"), tenant: v.string() }, handler: () => 4n }),
-    "notes:write": mutationGeneric({ sensitive: true, shard: spec, args: { id: v.id("notes"), sql: v.optional(v.boolean()) }, handler: (ctx, { id, sql }) => {
+    "notes:write": mutationGeneric({ sensitive: true, shard: spec, errors: [queryErrors.WrongRange],
+      args: { id: v.id("notes"), sql: v.optional(v.boolean()), fail: v.optional(v.boolean()) }, handler: (ctx, { id, sql, fail }) => {
       const row = ctx.db.get(id);
       const n = row ? (row.n as bigint) + 1n : 1n;
       if (row) ctx.db.patch(id, { n });
       else ctx.db.insert("notes", { org: "first", n }, { id });
+      if (fail) throw queryErrors.WrongRange({ n });
       if (sql) {
         try { ctx.sql.exec("SELECT 1"); } catch { return 42n; }
       }
@@ -494,6 +496,8 @@ async function rpcCalls(pin: CreationJournal) {
   for (const name of [directory, home]) await install(name);
 
   let loads = 0, calls = 0, drop = true, stale = false;
+  let staleOnce = false, uncertain = false;
+  const attemptsOnWire: PublishedMutation[] = [];
   let change = (call: RangeDelivery) => call;
   const connect = (name: string): RangePeer => ({
     publishedMap(expected) {
@@ -504,11 +508,17 @@ async function rpcCalls(pin: CreationJournal) {
     async publishedCall(call) {
       expect(name).toBe(home);
       calls++;
-      if (stale) return { ok: false, code: "WrongRange" };
+      if (call.kind === "mutation") attemptsOnWire.push(structuredClone(call.request));
+      if (uncertain) return { ok: true, value: null };
+      if (stale || staleOnce) {
+        staleOnce = false;
+        return { ok: false, code: "WrongRange" };
+      }
       const answer = await box(name).publishedCall(change(call));
       if (call.kind === "mutation" && drop) {
         drop = false;
-        throw new Error("Lost RPC reply");
+        // Even an exception with a credential code is ambiguous after delivery.
+        throw new EmberError("unauthenticated", "Lost RPC reply");
       }
       return answer;
     },
@@ -875,6 +885,64 @@ async function rpcCalls(pin: CreationJournal) {
   }
   expect(reports).toEqual(["auth_unavailable", "unavailable", "internal", "internal", "internal"]);
   expect(guarded.metrics().query).toMatchObject({ hits: 3, refreshLoads: 1, refreshes: 1, ownerCalls: 18 });
+  refuse = "";
+
+  const write = { fn: edit.fn, args: argsById, shard };
+  const postWrite = (body: object, token = current, ip = allowedIp) =>
+    guarded.fetchMutation(new Request("https://app.test/api/mutation", { method: "POST",
+      headers: { "cf-connecting-ip": ip, authorization: "Bearer " + token },
+      body: JSON.stringify(body) }), { SHARD: env.SHARD, region: "west" }, createExecutionContext());
+  const beforePost = [loads, calls];
+  await rejected(postWrite({ fn: write.fn, args: write.args }), 400, "bad_shard");
+  for (const key of ["clientId", "mid", "time", "seed", "identity", "generation"])
+    await rejected(postWrite({ ...write, [key]: "injected" }), 400, "bad_request");
+  await rejected(postWrite({ ...write, fn: read.fn }), 400, "bad_request");
+  await rejected(postWrite({ ...write, args: {} }), 400, "bad_request");
+  await rejected(postWrite({ ...write, args: { id: makeConvexId(7, seededRandom(33)) } }), 400, "bad_request");
+  await rejected(postWrite({ ...write, fn: "notes:plain", args: { ...argsById, tenant: [] } }), 400, "bad_shard");
+  await rejected(postWrite({ ...write, shard: "org:other" }), 400, "WrongShard");
+  await rejected(postWrite(write, "denied"), 401, "unauthenticated");
+  await rejected(postWrite(write, current, "192.0.2.3"), 403, "shard_refused");
+  expect([loads, calls]).toEqual(beforePost);
+  refuse = "object";
+  await rejected(postWrite(write), 403, "shard_refused");
+  refuse = "";
+  await rejected(postWrite({ ...write, args: { ...argsById, sql: true } }), 400, "SplitSql");
+  const aborted = await postWrite({ ...write, args: { ...argsById, fail: true } });
+  expect(aborted.status).toBe(400);
+  expect(await aborted.json()).toEqual({ ok: false, error: {
+    code: "WrongRange", kind: "app", message: "Note locked", status: 409, data: { n: { $int64: "2" } },
+  } });
+  expect(await retained()).toEqual(beforeSql);
+  expect(await guarded.query(implicit, current, http(allowedIp))).toEqual(answer(1));
+  expect(guarded.metrics().mutation).toMatchObject({ calls: 5, ownerCalls: 5, refreshes: 0 });
+
+  verified.length = attemptsOnWire.length = 0;
+  const admissions = seen.length;
+  staleOnce = true;
+  const committed = await postWrite(write);
+  expect(committed.status).toBe(200);
+  expect(await committed.json()).toEqual({ ok: true, value: { $int64: "2" } });
+  expect(seen.length).toBe(admissions + 1);
+  expect(verified).toEqual([["worker", true, allowedIp, true, undefined], ["object", true, undefined, true, undefined]]);
+  expect(attemptsOnWire).toHaveLength(2);
+  expect(attemptsOnWire[0]).toEqual(attemptsOnWire[1]);
+  expect(attemptsOnWire[0]!.op.clientId).toBe("");
+  drop = true;
+  const lost = await postWrite(write);
+  expect(await lost.clone().text()).toContain("mutation may have run");
+  await rejected(lost, 503, "unavailable");
+  expect(attemptsOnWire).toHaveLength(3);
+  expect(attemptsOnWire[2]!.op.mid).not.toBe(attemptsOnWire[0]!.op.mid);
+  expect(guarded.metrics().mutation).toMatchObject({ calls: 7, ownerCalls: 8, refreshes: 1, refreshLoads: 1 });
+  uncertain = true;
+  await rejected(postWrite(write), 500, "internal");
+  uncertain = false;
+  stale = true;
+  await rejected(postWrite(write), 503, "unavailable");
+  stale = false;
+  expect(guarded.metrics().mutation).toMatchObject({ calls: 9, ownerCalls: 11, refreshes: 2, refreshLoads: 2 });
+  expect(await guarded.query(implicit, current, http(allowedIp))).toEqual(answer(3));
 }
 
 // Only the catalog acknowledgement is synthetic. Install each real directory

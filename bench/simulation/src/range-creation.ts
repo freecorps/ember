@@ -956,6 +956,8 @@ async function checkSharedRpc(world: World, rt: RangeRuntime, first: CreationJou
     ]);
     const owners = new Map([[home(first.shard), a.object(owner, home(first.shard))], [home(shard), b.object(o, home(shard))]]);
     let loads = 0, calls = 0;
+    const writes: Invocation[] = [];
+    let flushed = 0;
     const client = rt.rpc(pins, auth, now).worker(target => ({
       publishedMap(version) {
         const entry = maps.get(target);
@@ -963,11 +965,19 @@ async function checkSharedRpc(world: World, rt: RangeRuntime, first: CreationJou
         loads++;
         return entry.peer.publishedMap(version);
       },
-      publishedCall(call) {
+      async publishedCall(call) {
         const peer = owners.get(target);
         if (!peer || target !== home(call.route.shard)) throw new Error("wrong shared owner");
         calls++;
-        return peer.publishedCall(call);
+        if (call.kind === "query") return peer.publishedCall(call);
+        writes.push(structuredClone(call.request.op));
+        if (writes.length === 1) return { ok: false, code: "WrongRange" };
+        const reply = await peer.publishedCall(call);
+        if (reply.ok && reply.value !== null && data.dirty) {
+          data.flush();
+          if (++flushed === 3) throw new Error("lost committed HTTP mutation reply");
+        }
+        return reply;
       },
     }));
     const ask = async (pin: CreationJournal, subject: string) => {
@@ -1062,6 +1072,30 @@ async function checkSharedRpc(world: World, rt: RangeRuntime, first: CreationJou
         loads !== after.loads || Number(calls) !== after.ownerCalls || data.dirty || directory.dirty)
       throw new Error("wrong HTTP point traffic");
     world.count("range HTTP query");
+
+    // The empty tenant has the same point id. A stale refusal precedes
+    // execution. The last answer disappears after the owner's flush.
+    const write = () => client.fetchMutation(new Request("https://app.test/api/mutation", {
+      method: "POST", headers: { authorization: "Bearer new" },
+      body: JSON.stringify({ fn: "roots:post", args: request.args, shard }),
+    }), {}, { waitUntil() { throw new Error("unexpected HTTP background work"); } });
+    const firstWrite = await write();
+    if (firstWrite.status !== 200 || (await firstWrite.json()).value !== 1 ||
+        writes.length !== 2 || JSON.stringify(writes[0]) !== JSON.stringify(writes[1]))
+      throw new Error("HTTP changed the invocation during refresh");
+    const nextWrite = await write();
+    if (nextWrite.status !== 200 || (await nextWrite.json()).value !== 2 || writes[2]?.mid === writes[0]!.mid)
+      throw new Error("HTTP reused a previous POST");
+    const lost = await write();
+    const counted = client.metrics().mutation;
+    if (flushed !== 3 || lost.status !== 503 || (await lost.json()).error?.code !== "unavailable" ||
+        counted.calls !== 3 || counted.ownerCalls !== 4 || counted.refreshes !== 1 || counted.refreshLoads !== 1 ||
+        counted.hits !== 1 || counted.loads !== 0 || Number(loads) !== 3 || Number(calls) !== 17 ||
+        Number(writes.length) !== 4 || data.dirty || directory.dirty)
+      throw new Error("HTTP mishandled a lost mutation reply");
+    const saved = await client.query(byClaim, "new");
+    if (!saved.ok || saved.value !== "3") throw new Error("wrong HTTP mutation count after lost reply");
+    world.count("range HTTP mutation");
   } finally {
     directory.close();
     data.close();

@@ -1,6 +1,6 @@
 // Internal static dispatch after logical authorization. The deployment supplies
 // the frozen placement rule on each side. Never use an id hint for a mutation.
-import { frozenRangeMarker, mutationHome, rangeArguments, verifyRangeHistory, type FrozenRange, type FrozenReply, type RangeRoute } from "@freecorps/ember-server";
+import { EmberError, frozenRangeMarker, mutationHome, rangeArguments, verifyRangeHistory, type FrozenRange, type FrozenReply, type RangeRoute } from "@freecorps/ember-server";
 import { directRangeMutation } from "./range-outcomes.ts";
 import type { RangeAnswer, RangeCaller } from "./ranges.ts";
 import type { DoSqlDriver } from "./sql-driver.ts";
@@ -37,7 +37,7 @@ export function rangeDispatch(activation: "fresh" | FrozenRange, ...definition: 
       return { args, point: placement.point, token: placement.token, mode: "normal" } as const;
     // A socket can have a stored rejection for a well-formed frame whose
     // arguments failed validation. Never select an id from a partial match.
-    if (source === "fresh" || !isPlainObject(args)) throw new Error("Invalid range mutation arguments");
+    if (source === "fresh" || !isPlainObject(args)) throw new EmberError("bad_request", "Invalid range mutation arguments");
     const token = mutationHome(request.shard, request.identity, request.clientId, request.mid);
     return { args, point: null, token, mode: "replayOnly" } as const;
   };
