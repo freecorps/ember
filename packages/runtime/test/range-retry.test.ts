@@ -107,7 +107,9 @@ it("drains before freezing and preserves the first effect after publication and 
   expect([...result.witnesses]).toEqual([]);
   expect(result.recovered).toEqual(new Set(["old", "new"]));
   expect(result.states).toBe(28);
+  expect(result.refusals).toBe(6);
   expect(result.recoverable).toBe(result.states);
+  expect(result.stranded).toEqual([]);
 });
 
 it.each(["skip-drain", "early-publish", "forget-fence", "late-ack", "unknown-miss", "lose-history"] as const)(
@@ -119,6 +121,15 @@ it.each(["skip-drain", "early-publish", "forget-fence", "late-ack", "unknown-mis
 it.each(["one-receipt", "stuck-probe"] as const)("detects stranded retries without further faults (%s)", fault => {
   const result = exploreFreeze(fault);
   expect([...result.witnesses]).toEqual([]);
+  // Refusal on an unknown lookup is safe. Check progress independently:
+  // losing the receipt blocks publication, a stuck probe blocks a later read.
+  expect(result.refusals).toBe(6);
+  expect(result.stranded).toHaveLength(fault === "one-receipt" ? 2 : 6);
+  for (const state of result.stranded) {
+    if (fault === "one-receipt")
+      expect(state).toMatchObject({ source: "frozen", published: false, receipt: false });
+    else expect(state).toMatchObject({ published: true, probe: "unknown" });
+  }
   expect(result.recoverable).toBeGreaterThan(0);
   expect(result.recoverable).toBeLessThan(result.states);
 });

@@ -69,7 +69,8 @@ function* steps(s: State, fault?: Fault): Generator<Step> {
 
 export function exploreFreeze(fault?: Fault) {
   const queue = [{ state: initial, trace: [] as string[] }];
-  const seen = new Set<string>();
+  const seen = new Map<string, State>();
+  let refusals = 0;
   const witnesses = new Map<string, string[]>();
   const recovered = new Set<string>();
   const predecessors = new Map<string, Set<string>>();
@@ -77,7 +78,7 @@ export function exploreFreeze(fault?: Fault) {
   for (const { state, trace } of queue) {
     const id = JSON.stringify(state);
     if (seen.has(id)) continue;
-    seen.add(id);
+    seen.set(id, state);
     for (const [event, next, reply, failure] of steps(state, fault)) {
       const record = (why: string) => {
         if (!witnesses.has(why)) witnesses.set(why, [...trace, event]);
@@ -86,7 +87,10 @@ export function exploreFreeze(fault?: Fault) {
       if (next.effects > 1) record("duplicate effect");
       if (reply && reply !== next.first) record("changed answer");
       if (state.probe === "unknown" && (event === "commit new" || event === "replay")) record("served without lookup");
-      if (event === "refuse" && state.probe !== "unknown") record("lost retry");
+      if (event === "refuse") {
+        refusals++;
+        if (state.probe !== "unknown") record("lost retry");
+      }
       if (event === "replay" && reply) recovered.add(reply);
       if (next.effects > 1) continue;
       if (event === "replay" && reply === state.first) canFinish.add(id);
@@ -102,5 +106,6 @@ export function exploreFreeze(fault?: Fault) {
   // This checks possibility of recovery, not progress under endless loss.
   for (const id of canFinish)
     for (const prior of predecessors.get(id) ?? []) canFinish.add(prior);
-  return { states: seen.size, recoverable: canFinish.size, recovered, witnesses };
+  const stranded = [...seen].filter(([id]) => !canFinish.has(id)).map(([, state]) => state);
+  return { states: seen.size, recoverable: canFinish.size, recovered, witnesses, stranded, refusals };
 }
