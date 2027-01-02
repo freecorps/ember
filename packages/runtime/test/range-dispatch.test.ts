@@ -338,6 +338,10 @@ it("routes fixed groups by the child's original locator and checks placement onl
       db.delete(note);
       return id;
     } }),
+    "replies:pair": queryGeneric({ args: { ...child, note: v.id("notes") }, handler: ({ db }, { id, note }) => {
+      const row = db.get(id);
+      try { return db.get(note); } catch { return row; }
+    } }),
     "replies:read": queryGeneric({ args: child, handler: ({ db }, { id }) => db.get(id)?.note ?? null }),
     "replies:attach": mutationGeneric({ args: { ...child, note: v.optional(v.id("notes")) },
       handler: ({ db }, { id, note }) => {
@@ -349,7 +353,7 @@ it("routes fixed groups by the child's original locator and checks placement onl
     "replies:probe": queryGeneric({ args: child, handler: unexpected }),
     "replies:touch": mutationGeneric({ args: child, handler: unexpected }),
   } };
-  const allowed = { queries: ["replies:read", "replies:probe"], mutations: ["replies:add", "replies:attach", "replies:touch"] };
+  const allowed = { queries: ["replies:read", "replies:probe", "replies:pair"], mutations: ["replies:add", "replies:attach", "replies:touch"] };
   const auth = { verifier: { async verify(subject: string) { return { subject }; } }, async admit() { return true; } };
   const install = () => fixedRangeRpc(app, fixedMap(org), "v1", allowed, auth, now, "groups");
   expect(() => fixedRangeRpc(app, fixedMap(org), "v1", allowed, auth, now)).toThrow("Expected fixed root tables");
@@ -393,7 +397,12 @@ it("routes fixed groups by the child's original locator and checks placement onl
   };
   for (const i of entries.keys()) await inspect(i);
   const id = children[0]!, name = names[0]!;
-  await expect(write("replies:attach", "remote", { id, note: ids[1] })).rejects.toThrow("nonlocal id");
+  await expect(client.query({ ...base, fn: "replies:pair", args: stringify({ id, note: ids[1] }) }, actor))
+    .rejects.toMatchObject({ code: "RangeCoordinatorRequired", data: { operation: "nonlocal id" } });
+  expect(path.splice(0)).toEqual([name]);
+  await expect(write("replies:attach", "remote", { id, note: ids[1] })).rejects.toMatchObject({
+    message: expect.stringContaining("nonlocal id"), code: "RangeCoordinatorRequired", data: { operation: "nonlocal id" },
+  });
   expect(await read(id)).toEqual({ ok: true, value: stringify(ids[0]) });
   expect(path.splice(0)).toEqual([name, name]);
   const attach = () => write("replies:attach", "local", { id });

@@ -38,6 +38,15 @@ export const bounded = queryGeneric({ shard: { org: fromAuth("org") }, args: { i
     return n;
   } });
 
+export const refused = queryGeneric({ shard: { org: fromAuth("org") }, args: { id: v.id("roots"), sql: v.boolean() },
+  handler: ({ db }, { sql }) => {
+    try {
+      if (sql) db.sql`SELECT 1`;
+      else db.query("roots").first();
+    } catch { return "partial"; }
+    return "escaped";
+  } });
+
 export const byClaim = queryGeneric({ shard: { org: fromAuth("org") }, args: { id: v.id("roots") },
   handler: (ctx, { id }) => ctx.db.get(id)?.n ?? null });
 export const byArgument = queryGeneric({ shard: { org: "tenant" }, args: { id: v.id("roots"), tenant: v.string() },

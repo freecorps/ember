@@ -202,6 +202,17 @@ export const FAULTS: Record<string, Fault> = {
     what: "omit attempted mutation deliveries from the Worker snapshot",
     planted: [{ file: "runtime/src/range-rpc.ts", was: "mutationOwners++;", is: "" }],
   },
+  "range-http-refusal": {
+    symptom: /routing: HTTP lost range refusal/,
+    what: "hide a typed range refusal behind a generic HTTP failure",
+    planted: [{ file: "runtime/src/range-http.ts", was: " || e instanceof RangeOperationError", is: "" }],
+  },
+  "range-rpc-refusal": {
+    symptom: /routing: missing nonlocal mutation refusal/,
+    what: "discard the coordinator code when reconstructing a nonlocal mutation failure",
+    planted: [{ file: "runtime/src/range-rpc.ts", was: "throw new RangeOperationError(reply.refusal);",
+      is: 'throw delivery.kind === "mutation" ? new Error(new RangeOperationError(reply.refusal).message) : new RangeOperationError(reply.refusal);' }],
+  },
   "range-http-retry": {
     symptom: /routing: HTTP lost application error/,
     what: "refresh on an application error named WrongRange",
@@ -645,7 +656,7 @@ export const FAULTS: Record<string, Fault> = {
   "caught-sql": {
     symptom: /routing: caught SQL committed rows/,
     what: "a caught SQL refusal no longer aborts the range mutation",
-    planted: [{ file: "server/src/range-sql.ts", was: "if (this.failed) this.refuse(this.failed);", is: "" }],
+    planted: [{ file: "server/src/range-sql.ts", was: "if (this.failed) this.refuse(this.failed, true);", is: "" }],
   },
   "deferred-sql": {
     symptom: /routing: caught SQL committed rows in getter/,
@@ -696,7 +707,7 @@ export const FAULTS: Record<string, Fault> = {
   "range-child-caught": {
     symptom: /routing: wrong static group or partial effect/,
     what: "a caught group refusal allows an earlier reattachment to commit",
-    planted: [{ file: "server/src/range-access.ts", was: "if (this.failure) this.refuse(this.failure);", is: "if (this.failure && !this.grouped) this.refuse(this.failure);" }],
+    planted: [{ file: "server/src/range-access.ts", was: "if (this.failure) this.refuse(this.failure, true);", is: "if (this.failure && !this.grouped) this.refuse(this.failure, true);" }],
   },
   "range-child-proof": {
     symptom: /routing: accepted contradictory child placement/,

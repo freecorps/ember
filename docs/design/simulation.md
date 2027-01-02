@@ -177,6 +177,8 @@ or unconfirmed result fails the run.
 | `range-metrics-join` | Count a pending caller as a resident hit (seed 0) |
 | `range-metrics-refresh` | Credit a stale route as a hit (seed 0) |
 | `range-metrics-owner` | Omit attempted mutation RPCs from the Worker snapshot (seed 0) |
+| `range-http-refusal` | Hide the guard's typed refusal on HTTP (seed 0) |
+| `range-rpc-refusal` | Keep only the message of a nonlocal mutation refusal (seed 0) |
 | `range-http-retry` | Refresh on an application error named WrongRange (seed 0) |
 | `range-http-payload` | Lose the tagged int64 payload of the query error (seed 0) |
 | `range-http-owner` | Change an owner policy refusal into a credential refusal (seed 0) |
@@ -457,9 +459,11 @@ Require 403 when only the owner refuses. Read the populated tenant by
 claim and the empty tenant by argument. Read the populated row again
 with a handler that throws an application error named `WrongRange`.
 Require HTTP 400 with the app code, message, status and tagged int64 data.
+Catch SQL and scan failures in the handler and try to return a partial
+answer. Require the corresponding system code and operation with HTTP 400.
 Count one `range HTTP query` only after checking both successful answers,
-two more cache hits, four owner deliveries including the policy refusal
-and app error, no refresh or extra directory load and clean disks.
+two more cache hits, six owner deliveries including the policy refusal,
+app error and both guard refusals, no refresh or extra directory load and clean disks.
 
 Use another cold router for a child whose locator differs from the
 parent token by one bit. Start with a miss, commit two edits across
@@ -541,7 +545,7 @@ engine without publication or transport.
 On the same seeds, start with the orphan again behind [fixed RPC](ranges.md#private-rpc-on-fixed-intervals).
 Give each owner its own disk and reopen it for each delivery. Query a child on each
 of the four intervals, checking the exact locator and owner, the local forward and the
-three misses. Refuse a remote parent, reattach locally and check the new parent,
+three misses. Require the coordinator code and nonlocal operation for a remote parent, reattach locally and check the new parent,
 both tokens and both forwards.
 
 With the result still on disk, run the candidate's local preflight on the directory

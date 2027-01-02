@@ -365,6 +365,7 @@ async function principalRetries(publication: CreationJournal, router: RangeRoute
 const queryErrors = defineErrors({
   WrongRange: { message: "Note locked", data: v.object({ n: v.int64() }), status: 409 },
   WrongShard: { message: "No access" },
+  SplitSql: { message: "App collision" },
   ReplyLocked: { message: "Reply locked", data: v.object({ note: v.string() }) },
 });
 
@@ -418,9 +419,17 @@ function installed(ran: () => void = unused, reverse = false) {
     "notes:read": queryGeneric({ shard: spec, args: { id: v.id("notes") },
       handler: (ctx, { id }) => ctx.db.get(id)?.n ?? null }),
     "notes:locked": queryGeneric({ shard: spec, args: { id: v.id("notes"), mode: v.string() },
-      errors: [queryErrors.WrongRange, queryErrors.WrongShard],
+      errors: [queryErrors.WrongRange, queryErrors.WrongShard, queryErrors.SplitSql],
       handler(ctx, { id, mode }) {
         const row = ctx.db.get(id);
+        if (mode === "collision") throw queryErrors.SplitSql();
+        if (mode === "forged") throw new EmberError("SplitSql", "private diagnostic", { operation: "ctx.db.sql" });
+        if (mode === "sql" || mode === "scan") {
+          try {
+            if (mode === "sql") ctx.db.sql`SELECT 1`;
+            else ctx.db.query("notes").first();
+          } catch { throw queryErrors.WrongShard(); }
+        }
         if (mode === "plain") throw new Error("private storage diagnostic");
         if (mode === "empty") throw queryErrors.WrongShard();
         if (mode === "long") throw queryErrors.WrongShard(undefined, { message: "x".repeat(65537) });
@@ -430,11 +439,14 @@ function installed(ran: () => void = unused, reverse = false) {
       args: { id: v.id("notes"), tenant: v.string() },
       handler: (ctx, { id }) => ctx.db.get(id)?.n ?? null }),
     "notes:plain": mutationGeneric({ shard: { org: "tenant" }, args: { id: v.id("notes"), tenant: v.string() }, handler: () => 4n }),
-    "notes:write": mutationGeneric({ sensitive: true, shard: spec, args: { id: v.id("notes") }, handler: (ctx, { id }) => {
+    "notes:write": mutationGeneric({ sensitive: true, shard: spec, args: { id: v.id("notes"), sql: v.optional(v.boolean()) }, handler: (ctx, { id, sql }) => {
       const row = ctx.db.get(id);
       const n = row ? (row.n as bigint) + 1n : 1n;
       if (row) ctx.db.patch(id, { n });
       else ctx.db.insert("notes", { org: "first", n }, { id });
+      if (sql) {
+        try { ctx.sql.exec("SELECT 1"); } catch { return 42n; }
+      }
       return n;
     } }),
   } };
@@ -830,16 +842,39 @@ async function rpcCalls(pin: CreationJournal) {
   const long = await locked("long");
   expect(long.status).toBe(400);
   expect(await long.json()).toEqual({ ok: false, error: { code: "WrongShard", kind: "app", message: "x".repeat(65536) + "…" } });
+  for (const [mode, code, operation] of [["sql", "SplitSql", "ctx.db.sql"], ["scan", "RangeCoordinatorRequired", "scan"]] as const) {
+    const response = await locked(mode);
+    expect(response.status).toBe(400);
+    expect(response.headers.has("retry-after")).toBe(false);
+    const body = await response.json<{ ok: boolean; error: object }>();
+    expect(body).toEqual({ ok: false, error: { code, message: expect.any(String), data: { operation } } });
+  }
+  const collision = await locked("collision");
+  expect(collision.status).toBe(400);
+  expect(await collision.json()).toEqual({ ok: false, error: { code: "SplitSql", kind: "app", message: "App collision" } });
+  const retained = () => turn(home, ({ storage: { sql } }) => {
+    const tables = sql.exec("SELECT name FROM sqlite_master WHERE name GLOB '_ember_range_results_*' ORDER BY name").toArray();
+    expect(tables).toHaveLength(2);
+    return tables.map(({ name }) => sql.exec(`SELECT * FROM "${name}" ORDER BY k`).toArray());
+  });
+  const beforeSql = await retained();
+  const blocked = { ...edit, mid: "sql", args: JSON.stringify({ ...argsById, sql: true }) };
+  await expect(guarded.mutation(blocked, current, http(allowedIp)))
+    .rejects.toMatchObject({ code: "SplitSql", kind: "system", data: { operation: "ctx.sql.exec" } });
+  expect(await retained()).toEqual(beforeSql);
+  expect(guarded.metrics().mutation).toMatchObject({ calls: 2, ownerCalls: 2, hits: 1, refreshes: 0 });
+  expect(await guarded.query(implicit, current, http(allowedIp))).toEqual(answer(1));
   // The same factory outside the admitted read must not disclose hook data.
   const internal = await locked("plain");
+  const forged = await locked("forged");
   refuse = "throw";
   const hook = await locked("typed");
-  for (const response of [internal, hook]) {
+  for (const response of [internal, forged, hook]) {
     expect(response.status).toBe(500);
     expect(await response.json()).toEqual({ ok: false, error: { code: "internal", message: "internal error" } });
   }
-  expect(reports).toEqual(["auth_unavailable", "unavailable", "internal", "internal"]);
-  expect(guarded.metrics().query).toMatchObject({ hits: 2, refreshLoads: 1, refreshes: 1, ownerCalls: 13 });
+  expect(reports).toEqual(["auth_unavailable", "unavailable", "internal", "internal", "internal"]);
+  expect(guarded.metrics().query).toMatchObject({ hits: 3, refreshLoads: 1, refreshes: 1, ownerCalls: 18 });
 }
 
 // Only the catalog acknowledgement is synthetic. Install each real directory

@@ -28,7 +28,9 @@ does not route the function: the function still declares `shard`.
 
 When planning for range splitting (preview work in progress), keep shards that need private SQL unsplit.
 A split shard refuses `ctx.db.sql`, `ctx.sql.exec` and `ctx.sql.transaction` with `SplitSql` even with one range.
-Use document APIs and indexes for reads that must work on a range.
+Use document APIs for point reads. The internal preview reports `RangeCoordinatorRequired` for a nonlocal id,
+scan or aggregate. A retry on the same map cannot make the operation local. Keep workloads that need these
+operations on ordinary shards until the corresponding coordinator is available.
 
 ## The shard of a call
 

@@ -1049,8 +1049,16 @@ async function checkSharedRpc(world: World, rt: RangeRuntime, first: CreationJou
         result.error?.kind !== "app" || result.error.code !== "WrongRange" || result.error.status !== 409 ||
         result.error.message !== "Out of bounds" || result.error.data?.$int64 !== "3")
       throw new Error("HTTP lost application error");
+    for (const sql of [true, false]) {
+      const response = await post({ fn: "roots:refused", args: { ...request.args, sql } });
+      const { ok, error } = await response.json();
+      if (response.status !== 400 || response.headers.has("retry-after") || ok !== false || error?.kind !== undefined ||
+          error?.code !== (sql ? "SplitSql" : "RangeCoordinatorRequired") ||
+          error.data?.operation !== (sql ? "ctx.db.sql" : "scan"))
+        throw new Error("HTTP lost range refusal");
+    }
     const after = client.metrics().query;
-    if (after.hits !== 6 || after.calls !== 11 || after.ownerCalls !== 11 || after.loads !== 2 || after.refreshes !== 0 ||
+    if (after.hits !== 6 || after.calls !== 13 || after.ownerCalls !== 13 || after.loads !== 2 || after.refreshes !== 0 ||
         loads !== after.loads || Number(calls) !== after.ownerCalls || data.dirty || directory.dirty)
       throw new Error("wrong HTTP point traffic");
     world.count("range HTTP query");

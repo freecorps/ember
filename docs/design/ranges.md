@@ -335,6 +335,18 @@ Inconsistent placement stops the read as a storage failure. Neither a
 credential check nor a policy hook can return app data through this path. Other exceptions keep the generic failure response.
 Check these distinctions across [workerd RPC](../../packages/runtime/test/range-provision.test.ts).
 
+The private owner sends `RangeRefused` only after a guarded read or
+mutation unwinds. The [engine](../../packages/server/src/range-refusal.ts)
+identifies the final exception by object identity. A handler may catch the
+first error, edit it or throw an app error with the same code. None of those
+objects can supply the operation sent to the Worker. Raw SQL carries
+`SplitSql` with the SQL entry point. A nonlocal id, scan or aggregate carries
+the private code `RangeCoordinatorRequired` with the operation. Until #227,
+#229 and #230 provide those paths, stop the call. A refused mutation leaves
+neither its writes nor a retained result. A private HTTP read returns 400.
+These refusals earn no cache hit and trigger no map refresh. Inconsistent
+placement, draw exhaustion and other internal failures stay private.
+
 This entry is internal. It has no public mount, origin or CORS integration,
 batch, GET, mutation or resumption support. The [four-owner fixture](../../packages/runtime/test/range-dispatch.test.ts)
 checks eight POSTs with one directory load and eight owner calls. This is

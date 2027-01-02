@@ -1,5 +1,6 @@
 // #225. Static points or the complete initial owner. Keep the original refusal and the draw
 // budget outside nested savepoints. Neither may reset when application code catches.
+import { refuseRange } from "./range-refusal.ts";
 import { groupToken } from "./groups.ts";
 import { drawRangeId, initialLocator } from "./range-ids.ts";
 import { storedPlacement, type PlacementReader } from "./range-groups.ts";
@@ -22,13 +23,17 @@ export class PointAccess {
     this.remaining = interval.draws;
   }
 
-  refuse(reason: Reason): never {
+  refuse(reason: Reason, boundary = false): never {
     this.failure ??= reason;
-    throw new Error("Static range refused " + this.failure);
+    const operation = this.failure;
+    const error = new Error("Static range refused " + operation);
+    if (boundary && (operation === "nonlocal id" || operation === "scan" || operation === "aggregate"))
+      refuseRange(error, { code: "RangeCoordinatorRequired", operation });
+    throw error;
   }
 
   check(): void {
-    if (this.failure) this.refuse(this.failure);
+    if (this.failure) this.refuse(this.failure, true);
   }
 
   point(id: string): void {
