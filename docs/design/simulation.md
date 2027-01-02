@@ -119,6 +119,9 @@ time (a text that must be there exactly once, so a fault that no longer fits fai
 | `ordinary-report` | Let a newer ordinary report update a split name (seed 0) |
 | `ordinary-batch` | Inspect only the first name in an import (seed 0) |
 | `ordinary-marker` | Omit the ordinary identity markers (seed 0) |
+| `range-late-copy` | Read a caller's changed mid after waiting for a map (seed 0) |
+| `range-trust-token` | Accept the wrong token inside the right owner (seed 0) |
+| `range-other-generation` | Accept a patch from a different logical generation (seed 0) |
 | `range-early-expiry` | Ignore the live previous week's result (seed 0) |
 | `range-stale-outcome` | Replay an expired result before removing its table (seed 0) |
 | `range-incomplete-pair` | Leave only one table after an idle gap (seed 0) |
@@ -311,6 +314,15 @@ last millisecond, then a new effect at expiry. Lose an unflushed rotation, retry
 flush and lose the reply, both at the next boundary and after a seeded idle gap.
 Check the exact pair of tables, ordered effects and replay after each recovery.
 These calls do not move data between owners.
+
+On the same cadence, a separate disk holds one native root inside one of four
+seeded intervals. The host computes the token independently. It submits a stale
+generation and, where the interval has room, a wrong token in the same interval.
+Neither may write. For a valid patch, change the caller's mid immediately after
+dispatch, discard the first turn before flush and lose the reply after the next
+flush. Reopen the driver on each call. A retry with placement unavailable must
+return the committed bytes without a new effect. Check the row outside the
+runtime bundle and require one directory load and three owner sends in total.
 
 Every sixteenth seed also runs a mutation on a separate range engine and simulated disk
 (`range-sql.ts`). Seeds 0, 16 and 32 try `ctx.db.sql`, `ctx.sql.exec` and `ctx.sql.transaction`
