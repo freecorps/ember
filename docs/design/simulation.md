@@ -30,7 +30,7 @@ events on the same commit, so a failure in CI is run again on a laptop with its 
 | `checker.ts` | §4 |
 | `ranges.ts` | Linear token lookup and per-object receipts for a cold call, five warm calls and a stale route (§6) |
 | `range-creation.ts` | First directory, bucket enrollment and owner turns, old-name probe and claim decision with synthetic records, loss before flush and verification from SQLite (§6) |
-| `range-history.ts` | Independent frozen socket results in the ring and generation tables, lost marker and changed source (§6) |
+| `range-history.ts` | Guarded seal, resident results, ring and generation tables, lost marker and changed source (§6) |
 | `range-storage.ts` | Root and group writes on separate disks, including loss, reattachment and reopen (§6) |
 | `range-arguments.ts` | The declared id arguments used by the four-range routing probe (§6) |
 | `range-sql.ts` | SQL refusal in a mutation, a result getter or a batch with a conditional branch (§6) |
@@ -120,7 +120,10 @@ time (a text that must be there exactly once, so a fault that no longer fits fai
 | `ordinary-report` | Let a newer ordinary report update a split name (seed 0) |
 | `ordinary-batch` | Inspect only the first name in an import (seed 0) |
 | `ordinary-marker` | Omit the ordinary identity markers (seed 0) |
-| `range-no-freeze` | Accept a lookup after losing the marker before flush (seed 0) |
+| `range-drop-resident` | Omit a resident answer from the seal (seed 0) |
+| `range-skip-previous` | Seal a duplicate from the older generation (seed 0) |
+| `range-warm-source` | Serve before the boot refusal (seed 0) |
+| `range-no-freeze` | Accept a lookup after losing the marker (seed 0) |
 | `range-foreign-source` | Accept a reply from another physical object (seed 0) |
 | `range-skip-ring` | Miss an unspilled socket result (seed 0) |
 | `range-skip-flagged` | Skip a flagged socket failure still in the ring (seed 0) |
@@ -310,9 +313,13 @@ The host checks the child and grandchild tokens and the stored forward and delet
 each step. The single-owner probes do not move records between different owners.
 
 Every sixteenth seed also checks a [frozen lookup](ranges.md#reading-the-pinned-source)
-on a separate simulated disk. The host supplies the marker and answers independently.
-Lose the marker before flush, then persist it and change the requested object name.
-Neither attempt may prove absence. Check two generation hits, two ring successes, a flagged
+on a separate simulated disk. The host computes the expected marker and answers
+independently. Reject a guard missing its deferred constraint and one with
+a matching parent row. Force a conflict with the previous generation after two inserts.
+Lose a valid seal before flush and check that neither case leaves any additions.
+Seal again with two supplied answers, flush and compare the markers and both
+answers. The host simulates the boot refusal on a new driver. A warm driver,
+a missing marker or suffix and a different object name must all fail. Check two generation hits, two ring successes, a flagged
 ring failure, one miss, the exact key and token, and zero writes. Damage the guard, ring, epoch and
 previous table separately. Check generation one with and without its legacy
 predecessor. The fixture supplies writer exclusion. There is no live upgrade.

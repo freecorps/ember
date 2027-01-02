@@ -1154,15 +1154,15 @@ const MAX_ATTACHED_ACKS = 128;
  */
 type OutcomeEntry = [string, string, string, string] | [string, string, string, string, 1];
 /** Effect-free outcomes kept in memory (`Shard.volatile`) until acknowledged or carried by a ring row. */
-const MAX_VOLATILE = 4096;
+export const MAX_VOLATILE = 4096;
 /**
  * Their total size, as the ring row writes them: the length of each entry's JSON (escapes included, a control
  * character's `\u0001` too). They all ride in one ring row's `dedup` value, which DO SQLite caps at 2 MB; a JSON unit
  * is at most 3 bytes of UTF-8 (non-ASCII is not escaped), so 256 Ki units stay under 768 KB, next to the commit's own.
  */
-const MAX_VOLATILE_UNITS = 256 * 1024;
+export const MAX_VOLATILE_UNITS = 256 * 1024;
 /** An effect-free outcome larger than this is not kept in memory: it goes to the dedup generations, as before. */
-const MAX_VOLATILE_ENTRY_UNITS = 16 * 1024;
+export const MAX_VOLATILE_ENTRY_UNITS = 16 * 1024;
 /** What the subscribers of a query get when the runtime itself failed (the log has the cause). */
 const BROKE: WireError = { code: "internal", message: "internal error" };
 /** What the query `fn` answered, encoded; `ResultNotEncodable` when it cannot be. */
@@ -1175,7 +1175,7 @@ function encodedAnswer(fn: string, value: unknown): EncodedValue {
   }
 }
 /** An entry's size in the ring row: its JSON, flagged (the longer form), plus the separating comma. */
-const entryUnits = (e: OutcomeEntry): number => stringify([e[0], e[1], e[2], e[3], 1]).length + 1;
+export const entryUnits = (e: OutcomeEntry): number => stringify([e[0], e[1], e[2], e[3], 1]).length + 1;
 /**
  * The most a ring row's `dedup` may hold for the effect-free outcomes in memory to ride along (same units: 512 Ki stay
  * under 1.5 MB). A commit whose own outcomes leave no room for them writes its row without them: they wait in memory

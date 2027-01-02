@@ -7,6 +7,7 @@ import { rootRangeEngine } from "../../server/src/range-storage.ts";
 import { acknowledgeCreation, beginCreation } from "../src/range-journal.ts";
 import type { DirBucket } from "../src/directory.ts";
 import { enableCatalog, prepareCatalog } from "../src/range-enrollment.ts";
+import { sealRangeTurn } from "../src/range-history.ts";
 import { initialOwnerTurn } from "../src/range-owner.ts";
 import { rangeDirectoryName, rangeMutationTurn, rangeOwnerName } from "../src/ranges.ts";
 import { stageRangeOutcomes as stageResults } from "../src/range-outcomes.ts";
@@ -490,6 +491,24 @@ export function rotateOutcomeTurn(step: "setup" | "next" | "idle") {
     const now = step === "setup" ? 0 : step === "next" ? week : 2 * week;
     expect(direct(db, rangeOwnerName(retentionRoute), retentionRoute, step, now, () => effect(db)))
       .toEqual({ ok: true, value: JSON.stringify({ version: step === "setup" ? 1 : 2 }) });
+  };
+}
+
+// A seal must never leave a subset of the resident results or either marker alone.
+export function sealTurn(setup: boolean) {
+  return (_i: unknown, state: DurableObjectState) => {
+    const db = new DoSqlDriver(state.storage);
+    const pin = { shard: "org:a", generation: 1, activation: "00000000-0000-4000-8000-000000000001",
+      schema: "a".repeat(64), epoch: "00000000-0000-4000-8000-000000000002", version: 1, dedup: 1, previous: false, ringRows: 0 };
+    if (setup) return db.transaction(() => {
+      db.exec("CREATE TABLE _ember_rt_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT");
+      for (const [k, v] of Object.entries({ shard: pin.shard, epoch: pin.epoch, schema_version: pin.schema,
+        rt_schema: "5", version: "1", dedup_gen: "1" })) db.exec("INSERT INTO _ember_rt_meta VALUES (?, ?)", k, v);
+      db.exec("CREATE TABLE _ember_changes (slot INTEGER PRIMARY KEY, version INTEGER, open INTEGER, dedup TEXT)");
+      db.exec("CREATE TABLE _ember_dedup_1 (identity TEXT, client_id TEXT, mid TEXT, at INTEGER, result TEXT)");
+    });
+    const result = JSON.stringify({ ok: true, version: 1, value: null });
+    sealRangeTurn(db, pin.shard, pin, [["a", "client", "1", result], ["a", "client", "2", result]], 1);
   };
 }
 

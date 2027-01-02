@@ -2,8 +2,8 @@
 // answer, one durable effect, two activation ids. The upgrade pause is external.
 // Model the storage sync boundary explicitly. A failed sync discards the instance.
 import { catalogMarker, runtimeSchemaAhead } from "../src/shard.ts";
+import { sealedSchema } from "../src/range-history.ts";
 
-export const sealedSchema = "5+range-frozen";
 type Fault = "warm-receipt" | "before-sync" | "skip-copy" | "lose-commit" | "no-stop" | "foreign" | "once";
 type State = {
   resident: boolean;
