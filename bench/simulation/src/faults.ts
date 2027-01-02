@@ -15,6 +15,21 @@ const client = "client/src/client.ts";
 const shard = "runtime/src/shard.ts";
 
 export const FAULTS: Record<string, Fault> = {
+  "ignore-legacy": {
+    symptom: /routing: ignored legacy storage/,
+    what: "a legacy object with uncatalogued data is treated as pristine",
+    planted: [{ file: "runtime/src/range-journal.ts", was: 'if (db.exec("SELECT 1 FROM sqlite_master LIMIT 1").rows.length) return null;', is: "" }],
+  },
+  "stale-bucket": {
+    symptom: /routing: grant after bucket reset/,
+    what: "an enrollment survives replacement of the bucket storage",
+    planted: [{ file: "server/src/range-creation.ts", was: "local.storage === other.storage &&", is: "" }],
+  },
+  "missing-reservation": {
+    symptom: /routing: repaired a missing catalog half/,
+    what: "a missing registration is treated as a free name",
+    planted: [{ file: "server/src/range-creation.ts", was: "registration === null && reservation === null", is: "registration === null" }],
+  },
   "serve-stage": {
     symptom: /routing: unexpected initial owner admission/,
     what: "an owner begins serving before activation",

@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
-import { advanceOwner, advanceCreation, creationJournal, type CreationAck, type CreationJournal } from "../src/range-creation.ts";
+import { bucketOf } from "../src/directory.ts";
+import { catalogClaim, type ClaimEvidence, advanceOwner, advanceCreation, creationJournal, type CreationAck, type CreationJournal } from "../src/range-creation.ts";
 
 const key = { plan: "single-v1", shard: "org:a", schema: "a".repeat(64), id: "00000000-0000-4000-8000-000000000001" } as const;
 const copy = "00000000-0000-4000-8000-000000000002";
@@ -49,4 +50,43 @@ it("only stage draws a storage identity and only that copy can activate", () => 
   expect(advanceOwner(serving, stage, noDraw)).toBe(serving);
   expect(advanceOwner(serving, activate, noDraw)).toBe(serving);
   expect(advanceOwner(serving, advanceCreation(activate, activated)!, noDraw)).toBeNull();
+});
+
+const local = { layout: "buckets", n: 32, incarnation: "test", environment: "test", bucket: bucketOf(key.shard, 32),
+  storage: copy, kind: "org", schema: key.schema } as const;
+const probe = { ...key, scope: local, pristine: true } as const;
+const evidence = { local, permit: local, probe, registration: null, reservation: null } as const;
+
+it("inserts only on two explicit absences and replays only a matching pair", () => {
+  const records = [null, key, "ordinary", { ...key, id: copy }, { ...key, schema: "b".repeat(64) },
+    { ...key, shard: "org:b" }, { ...key, plan: "other" }, undefined] as const;
+  for (const registration of records) for (const reservation of records) {
+    const decision = catalogClaim(claim, { ...evidence, registration, reservation } as ClaimEvidence);
+    expect(decision).toBe(registration === null && reservation === null ? "insert"
+      : registration === key && reservation === key ? "replay" : null);
+  }
+  expect(catalogClaim({ ...claim, phase: "stage", copy: null }, evidence)).toBeNull();
+});
+
+it("binds the permit and probe to the receiving bucket lifetime and exact attempt", () => {
+  for (const record of [null, key]) {
+    const state = { ...evidence, registration: record, reservation: record };
+    for (const patch of [{ environment: "other" }, { storage: key.id }, { kind: "other" }, { schema: "b".repeat(64) },
+        { layout: "global" }, { n: 64 }, { incarnation: "new" }, { bucket: (local.bucket + 1) % 32 }]) {
+      const scope = { ...local, ...patch };
+      for (const changed of [{ permit: scope }, { probe: { ...probe, scope } }, { local: scope }])
+        expect(catalogClaim(claim, { ...state, ...changed } as ClaimEvidence)).toBeNull();
+    }
+    for (const changed of [{ permit: null }, { probe: null }, { probe: { ...probe, pristine: false } },
+        { probe: { ...probe, id: copy } }, { probe: { ...probe, shard: "org:b" } }])
+      expect(catalogClaim(claim, { ...state, ...changed } as ClaimEvidence)).toBeNull();
+  }
+});
+
+it("even matching evidence cannot authorize a malformed scope or misrouted claim", () => {
+  for (const patch of [{ layout: "global" }, { storage: "bad" }, { n: 1 }, { incarnation: "" }, { environment: "" },
+      { bucket: (local.bucket + 1) % 32 }, { kind: "o" }, { schema: "b".repeat(64) }]) {
+    const scope = { ...local, ...patch };
+    expect(catalogClaim(claim, { ...evidence, local: scope, permit: scope, probe: { ...probe, scope } } as ClaimEvidence)).toBeNull();
+  }
 });

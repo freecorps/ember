@@ -1,7 +1,8 @@
 import { env, runInDurableObject } from "cloudflare:test";
+import { bucketOf, catalogClaim } from "@freecorps/ember-server";
 import { GUARD_DDL, NEVER_DDL } from "@freecorps/ember-server/turn-guard";
 import { expect, it } from "vitest";
-import { acknowledgeCreation, beginCreation } from "../src/range-journal.ts";
+import { acknowledgeCreation, beginCreation, probeLegacyShard } from "../src/range-journal.ts";
 import { rangeDirectoryName, readRangeMap } from "../src/ranges.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
 
@@ -103,3 +104,31 @@ it.each([
     expect(() => beginCreation(db, name, shard, schema, noDraw)).toThrow(/Unexpected range directory storage/);
   });
 });
+
+it.each(["CREATE TABLE private_state (n INTEGER)", NEVER_DDL, GUARD_DDL])(
+  "the legacy probe makes no writes and refuses even empty old tables (%s)", async ddl => {
+    const shard = "org:legacy:" + ddl.length;
+    const request = { plan: "single-v1", id: copy, schema, shard, phase: "claim", copy: null } as const;
+    const local = { environment: "test", layout: "buckets", n: 32, incarnation: "one", bucket: bucketOf(shard, 32),
+      storage: wrong, kind: "org", schema } as const;
+    const stub = env.NO_SYNC_BOX.get(env.NO_SYNC_BOX.idFromName(shard));
+    await runInDurableObject(stub, (_i, state) => {
+      const db = new DoSqlDriver(state.storage);
+      const read = () => probeLegacyShard(db, state.id.name, local, request);
+      expect(probeLegacyShard(db, rangeDirectoryName(shard), local, request)).toBeNull();
+      expect(probeLegacyShard(db, undefined, local, request)).toBeNull();
+      expect(probeLegacyShard(db, shard, { ...local, kind: "org:legacy" }, request)).toBeNull();
+      expect(probeLegacyShard(db, shard, { ...local, schema: "b".repeat(64) }, request)).toBeNull();
+      db.readOnly = { code: "Stopped", message: "stopped" };
+      expect(read()).toBeNull();
+      db.readOnly = null;
+      expect(catalogClaim(request, { local, permit: local, probe: read(), registration: null, reservation: null })).toBe("insert");
+      expect(db.rowsWritten).toBe(0);
+      db.exec(ddl);
+    });
+    await runInDurableObject(stub, (_i, state) => {
+      const db = new DoSqlDriver(state.storage);
+      expect(probeLegacyShard(db, state.id.name, local, request)).toBeNull();
+      expect(db.rowsWritten).toBe(0);
+    });
+  });

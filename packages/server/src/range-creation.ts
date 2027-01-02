@@ -1,5 +1,7 @@
-// Directory and owner rules for first creation (#225). The plan name fixes generation, version,
+// Directory, catalog and owner rules for first creation (#225). The plan name fixes generation, version,
 // owner and epoch at 1 and the interval at [0, 65536). Never use this to restore.
+import { bucketOf, isDirBuckets, isDirIncarnation, sameDirLayout, wellFormed, type DirLayoutRecord } from "./directory.ts";
+
 export type CreationKey = Readonly<{ plan: "single-v1"; shard: string; schema: string; id: string }>;
 export type CreationJournal = CreationKey & Readonly<
   { phase: "claim" | "stage"; copy: null } | { phase: "activate" | "published"; copy: string }
@@ -31,6 +33,48 @@ export function advanceCreation(j: CreationJournal, ack: CreationAck): CreationJ
   if (ack.kind === "staged") return j;
   if (ack.kind !== "activated") return null;
   return j.phase === "activate" ? { ...j, phase: "published" } : j;
+}
+
+/** Fixed for an enrollment. The receiver obtains its own identity locally and
+ * reads the permit in the registration turn, never from an incoming RPC. */
+export type CatalogScope = Readonly<DirLayoutRecord & {
+  environment: string; bucket: number; storage: string; kind: string; schema: string;
+}>;
+export type LegacyProbe = CreationKey & Readonly<{ scope: CatalogScope; pristine: true }>;
+export type CatalogRecord = CreationKey | "ordinary" | null;
+export type ClaimEvidence = Readonly<{
+  local: CatalogScope;
+  permit: CatalogScope | null;
+  probe: LegacyProbe | null;
+  registration: CatalogRecord;
+  reservation: CatalogRecord;
+}>;
+
+function sameScope(local: CatalogScope, other: CatalogScope | null) {
+  return !!other && sameDirLayout(local, other) && local.environment === other.environment &&
+    local.storage === other.storage && local.bucket === other.bucket &&
+    local.kind === other.kind && local.schema === other.schema;
+}
+
+function matches(key: CreationKey, row: CatalogRecord) {
+  return !!row && row !== "ordinary" && row.shard === key.shard && row.id === key.id &&
+    row.plan === key.plan && row.schema === key.schema;
+}
+
+/** Decide after all awaits, in the same guarded turn as both inserts. Only an
+ * explicit pair of absences permits insertion. This decision is never an ack. */
+export function catalogClaim(request: CreationJournal, evidence: ClaimEvidence): "insert" | "replay" | null {
+  const j = creationJournal(request);
+  const { local, permit, probe, registration, reservation } = evidence;
+  const separator = j.shard.indexOf(":");
+  if (j.phase !== "claim" || local.layout !== "buckets" || !isDirBuckets(local.n) || !isDirIncarnation(local.incarnation) ||
+      typeof local.environment !== "string" || !local.environment || !uuid(local.storage) || local.schema !== j.schema ||
+      separator < 1 || separator === j.shard.length - 1 || j.shard.slice(0, separator) !== local.kind ||
+      local.kind === "global" || local.kind === "auth" || wellFormed(j.shard) !== j.shard ||
+      bucketOf(j.shard, local.n) !== local.bucket || !sameScope(local, permit) ||
+      probe?.pristine !== true || !sameScope(local, probe.scope) || !matches(j, probe)) return null;
+  if (registration === null && reservation === null) return "insert";
+  return matches(j, registration) && matches(j, reservation) ? "replay" : null;
 }
 
 /** The initial binding on one physical copy. A later fence, generation or plan
