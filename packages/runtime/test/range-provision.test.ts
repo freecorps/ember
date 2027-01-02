@@ -1,6 +1,6 @@
 import { createExecutionContext, env, runInDurableObject } from "cloudflare:test";
 import { expect, it } from "vitest";
-import { bucketOf, defineSchema, defineShard, defineTable, DIR_PROTOCOL, EmberError, fromAuth, makeIdMicros, mutationGeneric, mutationHome, queryGeneric, seededRandom, v,
+import { bucketOf, defineErrors, defineSchema, defineShard, defineTable, DIR_PROTOCOL, EmberError, fromAuth, makeIdMicros, mutationGeneric, mutationHome, queryGeneric, seededRandom, v,
   type AdmitShard, type CatalogScope, type CreationJournal, type GenericId, type Identity, type RangeRoute } from "@freecorps/ember-server";
 import { groupToken } from "../../server/src/groups.ts";
 import { initialLocator } from "../../server/src/range-ids.ts";
@@ -361,6 +361,12 @@ async function principalRetries(publication: CreationJournal, router: RangeRoute
     await expect(worker.dispatch(router, op, invalid as Identity, unused)).rejects.toThrow("Invalid range mutation principal");
 }
 
+// A matching code alone must never turn a handler error into a route refresh.
+const queryErrors = defineErrors({
+  WrongRange: { message: "Note locked", data: v.object({ n: v.int64() }), status: 409 },
+  WrongShard: { message: "No access" },
+});
+
 function installed(ran: () => void = unused, reverse = false) {
   const ids = reverse ? { note: v.id("notes"), id: v.id("replies") } : { id: v.id("replies"), note: v.id("notes") };
   const spec = { org: fromAuth("org") };
@@ -399,6 +405,15 @@ function installed(ran: () => void = unused, reverse = false) {
       handler: ({ db }, { id }) => { db.delete(id); return null; } }),
     "notes:read": queryGeneric({ shard: spec, args: { id: v.id("notes") },
       handler: (ctx, { id }) => ctx.db.get(id)?.n ?? null }),
+    "notes:locked": queryGeneric({ shard: spec, args: { id: v.id("notes"), mode: v.string() },
+      errors: [queryErrors.WrongRange, queryErrors.WrongShard],
+      handler(ctx, { id, mode }) {
+        const row = ctx.db.get(id);
+        if (mode === "plain") throw new Error("private storage diagnostic");
+        if (mode === "empty") throw queryErrors.WrongShard();
+        if (mode === "long") throw queryErrors.WrongShard(undefined, { message: "x".repeat(65537) });
+        throw queryErrors.WrongRange({ n: row?.n as bigint });
+      } }),
     "notes:byTenant": queryGeneric({ shard: { org: "tenant" },
       args: { id: v.id("notes"), tenant: v.string() },
       handler: (ctx, { id }) => ctx.db.get(id)?.n ?? null }),
@@ -420,7 +435,7 @@ async function rpcCalls(pin: CreationJournal) {
   const { shard } = pin;
   const version = codeVersionOf(env);
   const directory = rangeDirectoryName(shard), home = rangeOwnerName({ shard, generation: 1, owner: 1 });
-  const allowed = { queries: ["notes:read", "replies:read", "notes:byTenant"],
+  const allowed = { queries: ["notes:read", "replies:read", "notes:byTenant", "notes:locked"],
     mutations: ["notes:write", "notes:plain", "replies:add", "replies:attach", "replies:delete"] };
   let app = installed();
   const checks: string[] = [];
@@ -441,6 +456,7 @@ async function rpcCalls(pin: CreationJournal) {
     },
     async admit(identity, access) {
       checks.push(side + ":" + access.fn);
+      if (side === "object" && refuse === "throw") throw queryErrors.WrongShard();
       // A policy's local edits cannot change the claims used by the handler.
       if (identity.claims) identity.claims.org = "other";
       return side !== refuse && access.shard === shard;
@@ -768,6 +784,34 @@ async function rpcCalls(pin: CreationJournal) {
   await rejected(requestQuery(envelope), 503, "unavailable");
   expect(seen.length).toBe(attempts + 1);
   expect(guarded.metrics().query).toMatchObject({ hits: 2, refreshLoads: 1, refreshes: 1, ownerCalls: 7 });
+  stale = false;
+  const locked = (mode: string) => requestQuery({ fn: "notes:locked", args: { ...argsById, mode } });
+  const denied = await locked("typed");
+  expect(denied.status).toBe(400);
+  expect(denied.headers.has("retry-after")).toBe(false);
+  expect(await denied.json()).toEqual({ ok: false, error: {
+    code: "WrongRange", kind: "app", message: "Note locked", status: 409, data: { n: { $int64: "1" } },
+  } });
+  const empty = await locked("empty");
+  expect(empty.status).toBe(400);
+  expect(await empty.json()).toEqual({ ok: false, error: { code: "WrongShard", kind: "app", message: "No access" } });
+  await expect(guarded.query({ ...implicit, fn: "notes:locked", args: JSON.stringify({ ...argsById, mode: "typed" }) }, current, http(allowedIp)))
+    .rejects.toMatchObject({ code: "WrongRange", kind: "app", message: "Note locked", status: 409, data: { n: 1n } });
+  expect(guarded.metrics().query).toMatchObject({ hits: 2, refreshLoads: 1, refreshes: 1, ownerCalls: 10 });
+  expect(reports).toEqual(["auth_unavailable", "unavailable"]);
+  const long = await locked("long");
+  expect(long.status).toBe(400);
+  expect(await long.json()).toEqual({ ok: false, error: { code: "WrongShard", kind: "app", message: "x".repeat(65536) + "…" } });
+  // The same factory outside the admitted read must not disclose hook data.
+  const internal = await locked("plain");
+  refuse = "throw";
+  const hook = await locked("typed");
+  for (const response of [internal, hook]) {
+    expect(response.status).toBe(500);
+    expect(await response.json()).toEqual({ ok: false, error: { code: "internal", message: "internal error" } });
+  }
+  expect(reports).toEqual(["auth_unavailable", "unavailable", "internal", "internal"]);
+  expect(guarded.metrics().query).toMatchObject({ hits: 2, refreshLoads: 1, refreshes: 1, ownerCalls: 13 });
 }
 
 // Only the catalog acknowledgement is synthetic. Install each real directory
