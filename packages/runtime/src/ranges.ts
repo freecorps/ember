@@ -34,12 +34,13 @@ function metadata(db: DoSqlDriver, key: "range:head" | "range:binding") {
 
 // Existing runtime metadata, read only. A directory stores its header separately from the entries
 // so even a 65,536-entry map never has to fit in one SQLite value. Missing state never creates data.
-export function readRangeMap(db: DoSqlDriver, name: string | undefined, shard: string): RangeMap {
+export function readRangeMap(db: DoSqlDriver, name: string | undefined, shard: string, stamp?: string): RangeMap {
   if (name !== rangeDirectoryName(shard)) throw new Error("Wrong range directory");
   return db.transaction(() => {
     const head = metadata(db, "range:head");
     if (typeof head !== "string") throw new Error("Missing range directory");
-    const { shard: stored, generation, version } = JSON.parse(head) as RangeMap;
+    const { shard: stored, generation, version, staticStamp } = JSON.parse(head) as RangeMap & { staticStamp?: string };
+    if (stamp !== undefined && staticStamp !== stamp) throw new Error("Wrong fixed directory installation");
     // The guard conservatively treats a semicolon in SQL text as a possible second statement.
     const rows = db.exec("SELECT k, v FROM _ember_rt_meta WHERE k >= ? AND k < ? ORDER BY k LIMIT 65537", "range:entry:", "range:entry;").rows;
     const entries = rows.map(({ k, v }, i) => {

@@ -1,7 +1,8 @@
-// Private, signed-in single-v1 transport. Each peer gets its own installed
+// Private, signed-in first-owner or fixed interval transport. Each peer gets its own installed
 // publication set and admission hook. Never accept either from an RPC argument.
 import { checkShard, type CreationJournal, type Identity, type RangeMap, type RangeRoute } from "@freecorps/ember-server";
 import { withDefaults } from "@freecorps/ember-values";
+import { FixedRanges } from "./range-fixed.ts";
 import { parse } from "./wire.ts";
 import { CREDENTIAL_CONTROL, type EmberAuthHook, type EmberAuthVerifyOptions } from "./config.ts";
 import type { RangeInvocation } from "./range-dispatch.ts";
@@ -32,11 +33,26 @@ export interface RangePeer {
   publishedCall(delivery: RangeDelivery): Promise<RangeAnswer<string | null>>;
 }
 
-export function rangeRpc(app: Parameters<typeof rangeMutationPlan>[0], publication: CreationJournal | readonly CreationJournal[],
-  codeVersion: string | null, allowed: { queries: readonly string[]; mutations: readonly string[] }, auth: Admission, now = Date.now) {
-  if (typeof codeVersion !== "string" || !codeVersion) throw new Error("Missing range code version");
+type App = Parameters<typeof rangeMutationPlan>[0];
+type Allowed = { queries: readonly string[]; mutations: readonly string[] };
+
+export function rangeRpc(app: App, publication: CreationJournal | readonly CreationJournal[],
+  codeVersion: string | null, allowed: Allowed, auth: Admission, now = Date.now) {
   const publications = new RangePublications(app.schema.manifest.version, publication);
+  return transport(rangeMutationPlan(app), publications, codeVersion, allowed, auth, now);
+}
+
+export function fixedRangeRpc(app: App, map: RangeMap, codeVersion: string | null,
+  allowed: Allowed, auth: Admission, now = Date.now) {
   const plan = rangeMutationPlan(app);
+  const installed = new FixedRanges(plan, map, now);
+  return { stamp: installed.stamp, ...transport(plan, installed, codeVersion, allowed, auth, now) };
+}
+
+function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: RangePublications | FixedRanges,
+  codeVersion: string | null, allowed: Allowed, auth: Admission, now: () => number) {
+  if (typeof codeVersion !== "string" || !codeVersion) throw new Error("Missing range code version");
+  const generation = publications instanceof FixedRanges ? publications.generation : 1;
   const queries = new Map(allowed.queries.map(fn => [fn, rangeRootQuery(plan.config, fn, publications)]));
   const mutations = new Map(allowed.mutations.map(fn => [fn, rangeRootMutation(plan, fn, publications)]));
 
@@ -76,7 +92,7 @@ export function rangeRpc(app: Parameters<typeof rangeMutationPlan>[0], publicati
     // results live only for the duration of a call.
     worker(peer: (name: string) => RangePeer) {
       const router = new RangeRouter((name, shard) => {
-        const { stamp } = publications.get(shard, 1);
+        const { stamp } = publications.get(shard, generation);
         return peer(name).publishedMap({ codeVersion, publication: stamp });
       }, now);
       const reads = router.measured(), writes = router.measured();
@@ -118,7 +134,7 @@ export function rangeRpc(app: Parameters<typeof rangeMutationPlan>[0], publicati
         async publishedMap(version) {
           if (version.codeVersion !== codeVersion || version.publication !== binding.stamp)
             throw new Error("Wrong range directory deployment");
-          return readPublishedRange(db, name, binding.pin);
+          return binding instanceof FixedRanges ? binding.read(db, name) : readPublishedRange(db, name, binding.pin);
         },
         async publishedCall(delivery) {
           const call = structuredClone(delivery);

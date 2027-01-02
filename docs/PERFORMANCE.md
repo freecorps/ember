@@ -522,6 +522,36 @@ replay, and all 1,024 final rows. Run `cd bench/megatenant && bunx vitest run te
 The fixture supplies one verified user. Public transport, real authentication, competing tenants,
 live moves and performance parity remain open.
 
+#### Private RPC on fixed roots
+
+On 2027-01-02 the [point test](../bench/megatenant/test/points.test.ts) repeated the
+[#1265 trace](#registered-query-and-retained-patch-on-the-same-cache) through
+[private RPC](design/ranges.md#private-rpc-on-fixed-intervals) for both registered
+functions. One fresh local Miniflare instance per size on Apple M3, Darwin 27.2.0
+arm64, Node 24.22.1, Miniflare 5.20261103.0-beta, workerd 1.20261103.1.
+Run `cd bench/megatenant && bunx vitest run test/points.test.ts --bail 1`.
+
+| Fixed owners | Direct gets / 2,048 | Direct patches / 2,048 | Direct replays / 2,048 | Owner calls | Directory calls |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 2,046 | 2,047 | 2,048 | 6,146 | 3 |
+| 4 | 2,046 | 2,047 | 2,048 | 6,146 | 3 |
+| 64 | 2,046 | 2,047 | 2,048 | 6,146 | 3 |
+
+Each run used seed 225000 and matched the earlier four-owner result of
+4,093/4,096 direct calls (99.93%) before replay. Include the cold read and
+both stale calls in that denominator. A stale get and then a stale patch each
+needed one directory refresh and one retry. The two Worker snapshots agreed
+with the observed sends and the objects' counters. The Worker verified and
+authorized 6,144 logical requests and the owners did so for every delivery,
+including the two refusals. All 1,024 final values and replay answers matched.
+Queries, refusals and replays wrote zero rows including guard writes.
+
+Setup and audit each added one call per owner and one to the directory.
+Four control calls advanced the epochs and map versions. These counts cover
+serial traffic with one synthetic credential and a fixed clock. They do not
+measure throughput, latency, production authentication, fleet cache behavior
+or online movement.
+
 ### Direct mutation results on a static owner (#225, local)
 
 The [internal adapter](design/ranges.md#direct-outcome-retention-experiment) missed parity

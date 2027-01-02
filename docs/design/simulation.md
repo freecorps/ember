@@ -150,6 +150,9 @@ A missing witness, worker failure or unconfirmed result fails the run.
 | `range-accept-foreign` | Trust that miss at the owner (seed 0) |
 | `range-fixed-disk` | Skip the stored installation check before replay (seed 0) |
 | `range-fixed-owner` | Dispatch despite a different installed owner (seed 0) |
+| `range-fixed-header` | Read through an unrelated directory stamp (seed 0) |
+| `range-fixed-directory` | Accept a different owner on an unrelated interval (seed 0) |
+| `range-fixed-read` | Skip the durable installation check on a warm query (seed 0) |
 | `range-fixed-cuts` | Omit owner numbers from the fixed map stamp (seed 0) |
 | `range-metrics-join` | Count a pending caller as a resident hit (seed 0) |
 | `range-metrics-refresh` | Credit a stale route as a hit (seed 0) |
@@ -490,6 +493,14 @@ Swap two unrelated owners at both peers. Even with an unchanged destination
 the stored stamp must stop replay. Change the selected owner separately and
 require refusal before transport.
 
+Then exercise [fixed RPC](ranges.md#private-rpc-on-fixed-intervals)
+with a separate directory disk. Reject a changed header stamp and a
+different assignment outside the target interval before any owner call.
+Expose a renewed epoch after the first refusal. Check the registered
+query, patch and replay against the stored value and count the loads,
+deliveries and direct hits. Change only the owner stamp and require a
+warm query to fail.
+
 Every 32nd seed runs a separate socket history after the ordinary checks. Its
 events contribute to the replay digest and trace. The main event and operation
 counts exclude them. The unmodified client submits an append and read over a
@@ -546,7 +557,7 @@ Each run prints how often each kind of frame and fault was met. The first schedu
 coverage, run link and failing seeds in one monthly comment on #254 (`scripts/simulation-night.mjs`). A manual run
 or a rerun cannot replace a failed night. Every part must report one cold call, five warm calls and one stale
 call per seed in aggregate and exercise both changes. Each part must also report exactly
-6,250 frozen history checks and 6,250 registered patch traces per 100,000 seeds. Application operations and events must each
+6,250 frozen history checks, 6,250 registered patch traces and 6,250 fixed RPC traces per 100,000 seeds. Application operations and events must each
 total at least the number of seeds in each part. Incomplete or repeated parts cannot qualify. Thirty
 consecutive green nights are required for range splitting to leave preview.
 

@@ -107,20 +107,35 @@ export const FAULTS: Record<string, Fault> = {
     what: "forget an effect-free socket failure still stored in the ring",
     planted: [{ file: "runtime/src/range-history.ts", was: "if (entry[0] === identity", is: "if (entry.length === 4 && entry[0] === identity" }],
   },
+  "range-fixed-header": {
+    symptom: /routing: read under wrong directory stamp/,
+    what: "ignore the stored directory installation stamp",
+    planted: [{ file: "runtime/src/ranges.ts", was: "stamp !== undefined && staticStamp !== stamp", is: "false" }],
+  },
+  "range-fixed-directory": {
+    symptom: /routing: cached other fixed owner/,
+    what: "admit a map that changes another interval's owner",
+    planted: [{ file: "runtime/src/range-fixed.ts", was: " || entry.owner !== original.owner", is: "" }],
+  },
+  "range-fixed-read": {
+    symptom: /routing: queried under wrong fixed owner stamp/,
+    what: "read a fixed root under an unrelated owner installation",
+    planted: [{ file: "runtime/src/range-query.ts", was: "if (binding instanceof FixedRanges) checkFixedOwner(db, binding);", is: "" }],
+  },
   "range-fixed-disk": {
     symptom: /routing: replayed under changed fixed installation/,
     what: "skip the durable fixed map check on a retained patch",
-    planted: [{ file: "runtime/src/range-mutation.ts", was: " || JSON.parse(raw)?.staticStamp !== binding.stamp", is: "" }],
+    planted: [{ file: "runtime/src/range-fixed.ts", was: " || JSON.parse(raw)?.staticStamp !== binding.stamp", is: "" }],
   },
   "range-fixed-owner": {
     symptom: /routing: sent to changed fixed owner/,
     what: "route a registered patch to an owner outside the fixed installation",
-    planted: [{ file: "runtime/src/range-mutation.ts", was: "route.owner !== expected.owner ||", is: "" }],
+    planted: [{ file: "runtime/src/range-fixed.ts", was: "route.owner !== expected.owner ||", is: "" }],
   },
   "range-fixed-cuts": {
     symptom: /routing: replayed under changed fixed installation/,
     what: "bind the retry history to the cuts but omit the physical owners",
-    planted: [{ file: "runtime/src/range-mutation.ts", was: "=> [lo, hi, owner]", is: "=> [lo, hi]" }],
+    planted: [{ file: "runtime/src/range-fixed.ts", was: "=> [lo, hi, owner]", is: "=> [lo, hi]" }],
   },
   "range-metrics-join": {
     symptom: /routing: wrong shared cache counters/,
