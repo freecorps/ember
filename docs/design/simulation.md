@@ -148,6 +148,8 @@ A missing witness, worker failure or unconfirmed result fails the run.
 | `range-rejection-home` | Omit the encoded mid when locating a rejection (seed 0) |
 | `range-forward-foreign` | Forward a miss from another activation (seed 0) |
 | `range-accept-foreign` | Trust that miss at the owner (seed 0) |
+| `range-empty-issuer` | Give an empty issuer the result for an absent issuer (seed 0) |
+| `range-issuer-boundary` | Treat a pipe in a bare subject as the issuer boundary (seed 16) |
 | `range-mutation-copy` | Replay the first result on a replacement owner (seed 0) |
 | `range-mutation-claims` | Accept different claims for one delivery under the same subject (seed 0) |
 | `range-mutation-publication` | Replay the first result for a different creation (seed 0) |
@@ -299,6 +301,13 @@ Lose the committed reply, abort a patch after its write and commit another edit.
 Compare the row on disk with a subsequent query. Require the first answer on retry
 after refreshing the claims. Mismatched claims within one delivery, a different
 creation and replay on the replacement must all stop before serving a result.
+
+Call the same mutation under a second identity with the same old spelling.
+Alternate an empty versus absent issuer with a pipe inside the subject versus
+a separate issuer. Keep the client, mid, id, time and seed identical. Verify
+the first key is unchanged and the second call increments the row. Flush and
+restart, refresh both identities and require their separate original answers
+without a write. The query must see all three committed increments.
 
 Enrollment also uses a separate simulated issuer disk. The host supplies an open record
 and independent inventory. Check that missing records and old writers block the pin.
