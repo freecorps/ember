@@ -59,7 +59,7 @@ stale data. The range's own durable check lets a warm point call go straight to 
 
 ### First tenant creation model
 
-This is a prerequisite for implementation. A normal #218 registration upserts an existing row.
+A normal #218 registration upserts an existing row.
 Its success cannot authorize a new empty tenant. A missing directory may mean data loss.
 The [model](../../packages/runtime/test/range-creation.test.ts) assumes a healthy bucket with
 authoritative absence, a fleet that excludes old writers, one initial interval and a fixed schema.
@@ -96,7 +96,27 @@ catalog loss, define how to detect pre-existing uncatalogued data, and bind each
 logical name, schema, generation and initial plan. The model abstracts those checks and assumes
 fresh unique values. It excludes catalog loss during creation, restore and online movement.
 Run `bunx vitest run test/range-creation.test.ts test/ranges.test.ts` in `packages/runtime`
-under the heavy lock. Only the lookup tests exercise the runtime against missing state.
+under the heavy lock. The first test runs the directory rule with symbolic peers. The lookup tests exercise missing state in workerd.
+
+**Internal directory journal.** The directory now stores `range:creation` in its own
+`_ember_rt_meta`. Only an explicit begin on a pristine object draws a creation UUID. A second
+begin for the same logical tenant and schema returns the stored attempt. The plan `single-v1`
+fixes generation, map version, owner and epoch at 1 and covers all 65,536 tokens. Every reply
+must name that plan, creation UUID, tenant and schema digest. The journal advances from `claim`
+to `stage` on catalog admission and to `activate` on the owner's first valid storage UUID.
+Only the activation acknowledgement for that copy advances to `published`. It writes the journal,
+header and sole entry in the same guarded turn. Matching late replies write nothing. A conflict,
+missing journal or inconsistent first map stops the turn. Never use this path to repair a map,
+change its schema or reset an owner.
+
+A kill can commit the empty guard tables before the first guarded write. The cut sweep omits
+those tables from its snapshots. Separate restart tests cover both prefixes of the guard DDL.
+Only the exact empty tables, with no other schema objects, count as pristine after this cut.
+The caller must still perform the normal guard check at boot.
+
+The workerd tests and [simulation](simulation.md) supply the acknowledgements. No public route
+or lookup invokes these turns. The catalog and owner still need their own durable decisions
+and authenticated transport before any caller can use this path.
 
 ## Ids, groups and storage
 
