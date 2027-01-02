@@ -1,6 +1,6 @@
 // #225: exercise the real router and guarded admission between two static snapshots. No move
 // algorithm here. The transport is synchronous apart from the router's own awaits.
-import { RangeTable, type RangePrior, type RangeOutcome, type PointProof, type PointSource, type RangePoint, type RangeEntry, type RangeMap, type RangeRoute, type SqlDriver } from "@freecorps/ember-server";
+import { RangeTable, type RangePrior, type PointProof, type PointSource, type RangePoint, type RangeEntry, type RangeMap, type RangeRoute, type SqlDriver } from "@freecorps/ember-server";
 import { stableHash } from "../../../packages/server/src/hash.ts";
 import { makeIdMicros } from "../../../packages/server/src/ids.ts";
 import type { RangeHistory } from "../../../packages/server/src/range-signals.ts";
@@ -30,9 +30,10 @@ export interface RangeRuntime extends JournalRuntime {
   rangeDirectoryName(shard: string): string;
   rangeOwnerName(entry: { shard: string; generation: number; owner: number }): string;
   readRangeMap(db: SqlDriver, name: string, shard: string): RangeMap;
-  rangeMutationTurn(db: SqlDriver, name: string, route: RangeRoute,
+  stageRangeOutcomes(db: SqlDriver, now: number): void;
+  directRangeMutation(db: SqlDriver, name: string, route: RangeRoute,
     request: { identity: string; clientId: string; mid: string; token: number }, prior: RangePrior,
-    turn: { load(key: string): RangeOutcome | null; local(): boolean; apply(): string; insert(outcome: RangeOutcome): boolean },
+    turn: { local(): boolean; apply(): string }, clock: () => number,
   ): Reply<string | null>;
   runOnRange<T>(db: SqlDriver, name: string, route: RangeRoute, run: () => T): Reply<T>;
 }
@@ -408,11 +409,13 @@ function checkSignals(world: World, { observeRange, rangeProposals }: RangeRunti
   world.count(gap === -1 ? "range cold pair" : "range cold gap");
 }
 
-// The host owns the test tables and the expected lookup key. Reopen the
+// The host owns the effect counter and the expected lookup key. Reopen the
 // driver on every delivery. A returned value cannot get out before flush.
 function checkRetry(world: World, rt: RangeRuntime, disk: Disk, name: string, route: RangeRoute, id: string) {
   disk.exec("CREATE TABLE effects (answer TEXT NOT NULL) STRICT");
-  disk.exec("CREATE TABLE outcomes (k TEXT PRIMARY KEY, token INTEGER NOT NULL, result TEXT NOT NULL) STRICT");
+  const driver = () => new rt.DoSqlDriver({ sql: disk, transactionSync: disk.transactionSync.bind(disk) });
+  const week = 7 * 86_400_000;
+  rt.stageRangeOutcomes(driver(), 0);
   disk.flush();
   const request = { shard, identity: "a", clientId: "tab", mid: JSON.stringify(world.seed), token: route.token };
   const key = JSON.stringify([shard, 1, "a", "tab", request.mid]);
@@ -421,25 +424,17 @@ function checkRetry(world: World, rt: RangeRuntime, disk: Disk, name: string, ro
   const prior = world.seed % 32 ? "fresh" : miss;
   let checks = 0, runs = 0;
   const deliver = (history: RangePrior, local: boolean, who = request) => {
-    const db = new rt.DoSqlDriver({ sql: disk, transactionSync: disk.transactionSync.bind(disk) });
+    const db = driver();
     const placement = rt.locate({ target: id }, who);
     if (!placement.ok || placement.token !== route.token) throw new Error("rerouted range retry");
-    const reply = rt.rangeMutationTurn(db, name, route, who, history, {
-      load(k) {
-        const row = db.exec("SELECT token, result FROM outcomes WHERE k = ?", k).rows[0];
-        return row ? { key: k, token: Number(row.token), result: String(row.result) } : null;
-      },
+    const reply = rt.directRangeMutation(db, name, route, who, history, {
       local() { checks++; return local; },
       apply() {
         if (++runs > 2) throw new Error("duplicate range effect");
         db.exec("INSERT INTO effects VALUES (?)", answer);
         return answer;
       },
-      insert(row) {
-        db.exec("INSERT INTO outcomes VALUES (?, ?, ?)", row.key, row.token, row.result);
-        return true;
-      },
-    });
+    }, () => week - 1);
     if (!reply.ok) throw new Error("refused admitted range");
     return reply.value;
   };
@@ -451,12 +446,12 @@ function checkRetry(world: World, rt: RangeRuntime, disk: Disk, name: string, ro
   if (deliver(prior, false) !== null || disk.dirty) throw new Error("nonlocal mutation executed");
   deliver(prior, true);
   disk.lose();
-  if (disk.exec("SELECT * FROM effects").toArray().length || disk.exec("SELECT * FROM outcomes").toArray().length)
+  if (disk.exec("SELECT * FROM effects").toArray().length || disk.exec("SELECT * FROM _ember_range_results_1").toArray().length)
     throw new Error("unflushed decision survived");
   const lost = deliver(prior, true);
   disk.flush(); // Only the oracle sees this reply. The client retries.
   if (lost !== answer) throw new Error("wrong first range answer");
-  const row = disk.exec("SELECT * FROM outcomes").toArray();
+  const row = disk.exec("SELECT * FROM _ember_range_results_1").toArray();
   if (row.length !== 1 || row[0]?.k !== key || row[0].token !== route.token || row[0].result !== answer)
     throw new Error("missing durable range outcome");
   const before = checks;
@@ -467,4 +462,53 @@ function checkRetry(world: World, rt: RangeRuntime, disk: Disk, name: string, ro
   }
   if (runs !== 2 || disk.exec("SELECT answer FROM effects").one().answer !== answer) throw new Error("wrong durable range effect");
   world.count("range mutation replay");
+
+  // Use an independent clock and count committed effects on the host, including
+  // a lost turn and a lost reply at each kind of table rotation.
+  const attempt = (now: number, mid: string, next: string | null) => {
+    const db = driver();
+    const history = prior === "fresh" ? prior : { ...miss, key: JSON.stringify([shard, 1, "a", "tab", mid]) };
+    const reply = rt.directRangeMutation(db, name, route, { ...request, mid }, history, {
+      local: () => next !== null,
+      apply() {
+        if (next === null) throw new Error("reapplied retained mutation");
+        db.exec("INSERT INTO effects VALUES (?)", next);
+        return next;
+      },
+    }, () => now);
+    if (!reply.ok) throw new Error("refused rollover route");
+    return reply.value;
+  };
+  const durable = (first: number, answers: string[]) => {
+    const tables = disk.exec("SELECT name FROM sqlite_master WHERE name GLOB '_ember_range_results_*'").toArray();
+    const names = tables.map(row => row.name);
+    if (names.length !== 2 || ![first, first + 1].every(n => names.includes("_ember_range_results_" + n)))
+      throw new Error("incomplete range outcome pair");
+    const effects = disk.exec("SELECT answer FROM effects ORDER BY rowid").toArray().map(row => row.answer);
+    if (JSON.stringify(effects) !== JSON.stringify(answers)) throw new Error("wrong rollover effects");
+  };
+  const second = JSON.stringify("second");
+  if (attempt(week, request.mid, null) !== answer || disk.dirty) throw new Error("premature range expiry");
+  if (attempt(week, second, "2") !== "2") throw new Error("wrong second answer");
+  disk.lose();
+  durable(0, [answer]);
+  if (attempt(week, second, "2") !== "2") throw new Error("wrong second retry");
+  disk.flush();
+  durable(1, [answer, "2"]);
+  if (attempt(week, second, null) !== "2" || attempt(2 * week - 1, request.mid, null) !== answer || disk.dirty)
+    throw new Error("lost retained answer");
+  if (attempt(2 * week, request.mid, "3") !== "3") throw new Error("stale range outcome");
+  disk.flush();
+  durable(2, [answer, "2", "3"]);
+  if (attempt(2 * week, second, null) !== "2" || disk.dirty) throw new Error("lost predecessor");
+  const idle = 5 + world.random("range retention").int(24);
+  world.note(`range retention idle until week ${idle}`);
+  if (attempt(idle * week, second, "4") !== "4") throw new Error("stale idle answer");
+  disk.lose();
+  durable(2, [answer, "2", "3"]);
+  if (attempt(idle * week, second, "4") !== "4") throw new Error("wrong idle retry");
+  disk.flush();
+  durable(idle, [answer, "2", "3", "4"]);
+  if (attempt(idle * week, second, null) !== "4" || disk.dirty) throw new Error("lost idle answer");
+  world.count("range outcome rollover");
 }

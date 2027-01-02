@@ -95,13 +95,15 @@ export class RangeRouter {
   }
 }
 
+export type RangeMutationRequest = Readonly<{ identity: string; clientId: string; mid: string; token: number }>;
+
 /** Internal static interval only. The caller authorizes the logical request,
  * recomputes the initial token from the original arguments and supplies the
  * activation's prior lookup. All callbacks are synchronous on this driver.
  * The storage adapter must throw on uncertainty and insert without replacing.
  * A null value refuses the mutation, never an automatic WrongRange retry. */
 export function rangeMutationTurn(db: DoSqlDriver, name: string | undefined, route: RangeRoute,
-  request: { identity: string; clientId: string; mid: string; token: number }, prior: RangePrior,
+  request: RangeMutationRequest, prior: RangePrior,
   turn: {
     load(key: string): RangeOutcome | null;
     local(): boolean;

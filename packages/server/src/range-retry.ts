@@ -39,3 +39,24 @@ export function rangeRetry(request: RangeRetryKey, stored: RangeOutcome | null, 
   if (old !== null) return typeof old === "string" && old ? { kind: "replay", result: old } : refused;
   return local() === true ? { kind: "execute" } : refused;
 }
+
+/** Direct results have one full period of retention, then expire at the
+ * next boundary. Generation zero is an empty predecessor at time zero. */
+export function rangeOutcomeGeneration(now: number, period: number) {
+  const generation = 1 + Math.floor(now / period);
+  if (!Number.isSafeInteger(now) || now < 0 || !Number.isSafeInteger(period) || period < 1 ||
+      !Number.isSafeInteger(generation)) throw new Error("Invalid outcome clock");
+  return generation;
+}
+
+/** Validate the stored pair before deciding whether any result is live.
+ * Apply the rotation only with a new effect, never on lookup or replay. */
+export function rangeOutcomePlan(pair: readonly number[], now: number, period: number) {
+  const current = rangeOutcomeGeneration(now, period);
+  const [a, b] = pair;
+  if (pair.length !== 2 || a === undefined || !Number.isSafeInteger(a) || a < 0 || b !== a + 1 || b > current)
+    throw new Error("Invalid outcome generations");
+  const live = [current - 1, current];
+  return { current, read: pair.filter(n => live.includes(n)),
+    drop: pair.filter(n => !live.includes(n)), create: live.filter(n => !pair.includes(n)) };
+}

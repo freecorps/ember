@@ -667,22 +667,23 @@ execution. A refusal here is final for this attempt. Only a stale binding before
 dispatch can cause the automatic route retry. Insert the outcome and apply the
 effect on the same guarded driver. An unsuccessful insert must abort both.
 
-The workerd and simulation adapters supply test tables, synchronous callbacks and
-synthetic frozen history. The workerd test uses a real engine patch. The result
-version is supplied by the fixture. Production persistence, activation evidence,
-legacy reads, retention and acknowledgements, admission of original arguments
-across transports and #226 transfer remain open. This assumes an immutable request.
+The workerd and simulation fixtures supply synchronous callbacks and synthetic
+frozen history. The [owner test](../../packages/runtime/test/range-owner.test.ts)
+uses a real engine patch and a fixture version. Activation evidence, legacy reads,
+acknowledgements, admission of original arguments across transports and #226
+transfer remain open. This assumes an immutable request.
 It cannot detect reuse of the same mid with changed arguments sent to a different
 owner. No public dispatch uses this path.
 
 ### Direct outcome retention experiment
 
 Keep the ordinary [mutation window](contracts.md) of seven to fourteen days for
-directly persisted results. This [workerd prototype](../../packages/runtime/test/range-retention.ts)
-tests one static owner and a fresh tenant. It does not replace the socket ring,
+directly persisted results. The [internal adapter](../../packages/runtime/src/range-outcomes.ts)
+stores them on static owners. It does not replace the socket ring,
 process acks or change the ordinary shard. Writing every socket answer separately
 would give up the savings from the ring. A row-by-row expiry sweep would need
-deletes and an index. Test two generation tables instead.
+deletes and an index. The [server rule](../../packages/server/src/range-retry.ts)
+selects two generation tables.
 
 Use the owner's trusted time at the synchronous turn, never client time or the
 original request timestamp. Let `W` be seven days in milliseconds and number
@@ -695,9 +696,13 @@ keeps it for fourteen days. Replaying an answer never restarts its clock.
 1. Stage exactly two consecutive `_ember_range_results_<n>` tables on a new owner.
    Each is a strict table without a rowid, keyed by the serialized retry key with
    the initial token and encoded answer as values. The names identify the two
-   windows. Never stage on lookup or to restore missing state.
+   windows. The first owner stages them in the same turn as its initial binding.
+   Stage retries and activation verify both tables. Never stage on lookup or
+   to restore missing state.
 2. After guarded owner admission validate the pair and the exact table definitions,
-   even after a long idle period. Stop on damaged storage or a clock window behind
+   even after a long idle period. Check objects attached to the tables too. An
+   unexpected trigger can suppress an insert without changing the table definition.
+   Stop on damaged storage or a clock window behind
    the newest stored window. Read only the intersection of the stored pair and
    the two live windows. Reject two live records for one mid. Check the stored
    token as in the static decision above. A hit needs no writes.
@@ -723,9 +728,11 @@ The same cuts without the guard must expose a partial transaction.
 The table names cannot detect a complete rollback, selective row loss or a clock
 jump forward. No assumption of synchronized clocks across owners is justified by
 this test. Before shipping, measure schema checks, rollover time and bytes against
-ordinary direct outcomes, specify recovery and reclamation, and extend #234 when
-the runtime adapter lands. The socket spill policy, restore and transfer across
-owners need separate proofs. No production schema or migration changes here.
+ordinary direct outcomes and specify recovery and reclamation. The [seeded
+checker](simulation.md) covers both kinds of rotation with lost turns and replies.
+The socket spill policy, restore and transfer across owners need separate proofs.
+Existing ordinary shards do not use these tables. No migration or public opt-in
+ships with this adapter.
 
 ## Split signals
 
