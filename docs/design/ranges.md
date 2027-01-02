@@ -307,6 +307,22 @@ cannot record a receipt. A recreated Worker cannot adopt the old row even if its
 and deployment are reproduced. Destroy leaves an inert record in this experiment.
 Do not automatically delete or reuse a record when the instance changes.
 
+**Internal CLI adapter.** [`rangeDecision`](../../packages/cli/src/range-registry.ts)
+uses the same guarded statements. Supply the expected deployment, active lock holder,
+independent inventory, writer exclusion and optionally one authenticated reply. Capture
+those values before the first await. Require the expected version in the slot and in
+the live registry row. Derive the three permitted records in a fixed field order and
+compare their serialized bytes. Never repair a missing, mismatched or malformed record.
+
+A load without a reply resumes the current phase. An open record still needs a verified
+preparation. Only a pinned record returns a target. A confirmed receipt ends the attempt.
+After any conditional update, including one reporting success, read again under the same
+conditions. The reply must now be an exact replay. A matching concurrent winner can
+therefore finish the step. A different winner, lost lock or unchanged open record
+cannot authorize a send. An ambiguous transport failure escapes to the caller. Resume
+by reading the original record with the same evidence. No CLI command uses the adapter.
+Table creation and slot initialization remain exclusive to the local test.
+
 **Limits.** The fixture trusts the registry and its writers. The shared database is
 already bound to Workers. It cannot serve as independent evidence of fleet exclusion
 or protect a decision from another writer with unrestricted registry access. The
