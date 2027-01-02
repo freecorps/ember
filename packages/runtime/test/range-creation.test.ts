@@ -64,6 +64,10 @@ function deliver(s: State, [step, id, nonce]: Message, fault?: Fault) {
       send(s, ["choose", id, s.owner!.nonce]);
       break;
     case "choose":
+      // Mistake an exact replay of the stage reply for an activation acknowledgement.
+      if (fault === "duplicate-stage" && nonce && d?.id === id && d.chosen === nonce &&
+          !d.published && o?.serving && o.id === id && o.nonce === nonce)
+        s.directory = { ...d, published: true };
       if (nonce && d?.id === id && d.admitted && (!d.chosen || fault === "change-choice"))
         s.directory = { ...d, chosen: nonce };
       break;
@@ -90,10 +94,6 @@ function* successors(state: State, fault?: Fault): Generator<[string | Message, 
     const next = { ...state };
     deliver(next, msg, fault);
     if (fault === "early-map" && next.directory?.chosen) next.directory = { ...next.directory, published: true };
-    // Force the faulty response to a repeated stage acknowledgement specifically
-    // after activation, when looking at the owner's state alone would pass.
-    if (fault === "duplicate-stage" && msg[0] === "choose" && state.owner?.serving && next.directory?.chosen)
-      next.directory = { ...next.directory, published: true };
     yield [msg, next];
   }
   if (!state.lost) {
@@ -179,8 +179,16 @@ it.each([
   ["change-choice", "fresh", "changed selected owner"],
   ["ignore-nonce", "fresh", "activated a different owner"],
   ["early-map", "fresh", "map before activation"],
-  ["duplicate-stage", "fresh", "map without a matching acknowledgement"],
 ] as const)("finds the %s fault", (fault, start, error) => {
   const result = explore(start, fault);
   expect(result, result.trace?.join(" → ")).toMatchObject({ error });
+});
+
+it("catches a replay of the same stage reply after activation", () => {
+  const result = explore("fresh", "duplicate-stage");
+  expect(result).toMatchObject({ error: "map without a matching acknowledgement" });
+  const [choice, activation, replay] = result.trace!.slice(-3);
+  expect(choice).toMatch(/^choose [12] [12]$/);
+  expect(activation).toBe(choice!.replace("choose", "activate"));
+  expect(replay).toBe(choice);
 });
