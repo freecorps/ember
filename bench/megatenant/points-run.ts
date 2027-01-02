@@ -14,7 +14,9 @@ function cleanCommit() {
     throw new Error("Commit changes to the benchmark and its dependencies before recording point RPCs");
   return head;
 }
+const bound = process.argv.includes("--bound");
 const retained = process.argv.includes("--retained");
+if (bound && retained) throw new Error("Choose either --bound or --retained");
 const commit = cleanCommit();
 const require = createRequire(import.meta.url);
 const evidence = {
@@ -28,10 +30,15 @@ const script = await pointBundle();
 for (const seed of [225000, 225001, 225002]) {
   const paths = [0, 1, 4, 64] as const;
   for (const ranges of seed % 2 ? [...paths].reverse() : paths) {
-    const run = await measurePoints(script, { ranges, operations: retained ? 20_000 : 100_000, seed, ...(retained && { retained }) });
+    const run = await measurePoints(script, {
+      ranges, operations: retained ? 20_000 : 100_000, seed,
+      ...((retained || bound) && { retained: true }),
+      ...(bound && ranges !== 0 && { dispatchQueries: true, fixedRpc: true }),
+    });
     if (cleanCommit() !== commit) throw new Error("Benchmark checkout changed during measurement");
     evidence.runs.push(run);
     console.log(seed, ranges, run.direct, run.ownerRPCs, run.directoryRPCs, run.elapsedMs);
   }
 }
-writeFileSync(new URL(retained ? "evidence/points-retained.json" : "evidence/points.json", import.meta.url), JSON.stringify(evidence, null, 2) + "\n");
+const file = bound ? "points-bound" : retained ? "points-retained" : "points";
+writeFileSync(new URL(`evidence/${file}.json`, import.meta.url), JSON.stringify(evidence, null, 2) + "\n");

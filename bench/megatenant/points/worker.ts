@@ -12,7 +12,7 @@ import { rangeRootQuery, type RangeQueryRequest } from "../../../packages/runtim
 import { stageRangeOutcomes } from "../../../packages/runtime/src/range-outcomes.ts";
 import { parse, stringify } from "../../../packages/runtime/src/wire.ts";
 import { OrdinaryOutcomes } from "../outcomes/ordinary.ts";
-import { checkOutcome, checkPath, checkReadOnly, counts, reconcile, type Config } from "./check.ts";
+import { checkMetrics, checkOutcome, checkPath, checkReadOnly, counts, reconcile, type Config } from "./check.ts";
 
 type Env = { POINTS: DurableObjectNamespace<PointOwner> };
 type Id = GenericId<"notes">;
@@ -265,31 +265,45 @@ function workload(env: Env, { seed, operations, ranges, retained = false, dispat
   }
 
   const auth = admission();
-  const rpc = fixedRpc ? install(entries, auth).worker(name => ({
-    publishedMap(expected) {
-      path.push(name);
-      reads++;
-      return stub(name).publishedMap(expected);
+  // Observe calls on the actual namespace selected by the bound Worker.
+  // Any access to the ordinary shard namespace invalidates the run.
+  function observe(name: string, peer: RangePeer): RangePeer {
+    return {
+      publishedMap(expected) {
+        path.push(name);
+        reads++;
+        return peer.publishedMap(expected);
+      },
+      async publishedCall(call) {
+        const replay = completed === operations;
+        const index = replay ? 2 * replayed + 1 : completed;
+        const id = ids[Math.floor(index / 2) % ids.length]!;
+        const sent = owners[bucket(id)]!.sent;
+        const op = call.kind === "query" ? call.request : call.request.op;
+        if (call.route.token !== groupToken(id) || op.args !== stringify({ id }) ||
+            call.kind !== (index % 2 ? "mutation" : "query") ||
+            (call.kind === "mutation" && call.request.op.mid !== String(index))) throw new Error("Changed fixed call");
+        path.push(name);
+        const answer = await peer.publishedCall(call);
+        if (!replay) checkRefresh(index, call.route, answer.ok);
+        if (!answer.ok) sent.refused++;
+        else if (replay) sent.replays++;
+        else if (call.kind === "query") sent.gets++;
+        else sent.patches++;
+        return answer;
+      },
+    };
+  }
+  const rpc = fixedRpc ? install(entries, auth).boundWorker({
+    get SHARD(): never { throw new Error("Unexpected ordinary shard access"); },
+    EMBER_LOCATION_HINT: "wnam",
+  }, {
+    idFromName: name => env.POINTS.idFromName(name),
+    get(id, options) {
+      if (!id.name || options?.locationHint !== "wnam") throw new Error("Missing bound Worker destination or hint");
+      return observe(id.name, env.POINTS.get(id, options));
     },
-    async publishedCall(call) {
-      const replay = completed === operations;
-      const index = replay ? 2 * replayed + 1 : completed;
-      const id = ids[Math.floor(index / 2) % ids.length]!;
-      const sent = owners[bucket(id)]!.sent;
-      const op = call.kind === "query" ? call.request : call.request.op;
-      if (call.route.token !== groupToken(id) || op.args !== stringify({ id }) ||
-          call.kind !== (index % 2 ? "mutation" : "query") ||
-          (call.kind === "mutation" && call.request.op.mid !== String(index))) throw new Error("Changed fixed call");
-      path.push(name);
-      const answer = await stub(name).publishedCall(call);
-      if (!replay) checkRefresh(index, call.route, answer.ok);
-      if (!answer.ok) sent.refused++;
-      else if (replay) sent.replays++;
-      else if (call.kind === "query") sent.gets++;
-      else sent.patches++;
-      return answer;
-    },
-  })) : undefined;
+  }) : undefined;
   let initialMetrics: ReturnType<NonNullable<typeof rpc>["metrics"]> | undefined;
 
   async function dispatchedGet(index: number, id: Id, n: number) {
@@ -412,9 +426,15 @@ function workload(env: Env, { seed, operations, ranges, retained = false, dispat
           controlRPCs !== 2 * changes || received.refused !== changes || directoryRPCs !== reads || reads !== (ranges ? changes + 1 : 0) ||
           replayed !== (retained ? operations / 2 : 0) || received.replays !== replayed ||
           direct !== operations - reads || direct < operations * 0.99) throw new Error("Invalid point RPC counts");
+      const metrics = rpc?.metrics();
+      if (fixedRpc) {
+        if (!initialMetrics || !metrics) throw new Error("Missing Worker snapshots");
+        checkMetrics(initialMetrics, ranges, completed, 0);
+        checkMetrics(metrics, ranges, completed, replayed);
+      }
       const { replays, ...first } = received;
       return { completed, ...first, ...(retained && { replays }), ...(dispatchQueries && { dispatchedGets }),
-        ...(rpc && { initialMetrics, metrics: rpc.metrics() }),
+        ...(rpc && { initialMetrics, metrics }),
         ownerRPCs: received.gets + received.patches + received.refused + replays, directoryRPCs, direct,
         verified: expected.size, setupRPCs: owners.length + Number(!!ranges), controlRPCs,
         verificationRPCs: owners.length + Number(!!ranges) };

@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { checkOutcome, checkPath, checkReadOnly, counts, reconcile } from "../points/check.ts";
+import { checkMetrics, checkOutcome, checkPath, checkReadOnly, counts, reconcile } from "../points/check.ts";
 import { measurePoints, pointBundle } from "../points.ts";
 
 it("rejects an extra call, a missing retry and an unexpected owner", () => {
@@ -19,6 +19,19 @@ it("rejects a later result and writes during replay, including guard writes", ()
   expect(() => checkOutcome('{"_id":"a","n":2}', "a", 1)).toThrow(/retained response/);
   expect(() => checkReadOnly(1, 0)).toThrow(/wrote/);
   expect(() => checkReadOnly(0, 1)).toThrow(/wrote/);
+});
+
+it("refuses missing calls, false hits and replay charged to the wrong operation", () => {
+  const query = { calls: 500, ownerCalls: 501, hits: 498, loads: 1, joins: 0, refreshes: 1, refreshLoads: 1, lastRanges: 4 };
+  const mutation = { ...query, calls: 1000, ownerCalls: 1001, hits: 999, loads: 0 };
+  checkMetrics({ query, mutation }, 4, 1000, 500);
+  for (const kind of ["query", "mutation"] as const) {
+    const snapshot = { query, mutation };
+    for (const field of Object.keys(query) as (keyof typeof query)[]) {
+      const changed = { ...snapshot[kind], [field]: snapshot[kind][field] + 1 };
+      expect(() => checkMetrics({ ...snapshot, [kind]: changed }, 4, 1000, 500)).toThrow(kind + " Worker counters");
+    }
+  }
 });
 
 const script = pointBundle();
