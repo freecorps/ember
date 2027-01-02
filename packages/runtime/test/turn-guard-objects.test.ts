@@ -14,7 +14,7 @@ import { Shard } from "../src/shard.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
 import { drainReplication, enqueueReplica, ensureReplicationTables, requestSnapshot } from "../src/index.ts";
 import { catalogPermit, enableCatalog, prepareCatalog, readCatalogPreparation } from "../src/range-enrollment.ts";
-import { sealTurn, stageOutcomeTurn, rotateOutcomeTurn, retryTurn, ordinaryCatalogTurn, createCatalogTurn, createEnrollmentTurns, createOwnerTurns, createDirectoryTurns, createRootTurn, groupTurn } from "./cut-turns.ts";
+import { publishedTurn, sealTurn, stageOutcomeTurn, rotateOutcomeTurn, retryTurn, ordinaryCatalogTurn, createCatalogTurn, createEnrollmentTurns, createOwnerTurns, createDirectoryTurns, createRootTurn, groupTurn } from "./cut-turns.ts";
 import { freshOf, rowsWrittenBy, sweepObject, type OwnTurn } from "./cut-objects.ts";
 import { config, outbox, type OutboxBoxInstance, type SyncAuthBoxInstance } from "./worker.ts";
 
@@ -142,6 +142,9 @@ const turns: Record<string, OwnTurn> = {
   },
   "a range directory journals first creation and publishes its whole map": {
     units: ["_ember_rt_meta schema", "_ember_rt_meta", "_ember_rt_meta", "_ember_rt_meta"], stub: box, run: createDirectoryTurns,
+  },
+  "a published owner commits its root insert and encoded answer together": {
+    units: ["_ember_range_results_2 notes"], stub: box, setup: publishedTurn(true), run: publishedTurn(false),
   },
   "a static owner stages both outcome generations": {
     units: ["schema"], stub: box, run: stageOutcomeTurn,

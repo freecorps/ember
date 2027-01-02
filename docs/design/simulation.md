@@ -148,6 +148,9 @@ A missing witness, worker failure or unconfirmed result fails the run.
 | `range-rejection-home` | Omit the encoded mid when locating a rejection (seed 0) |
 | `range-forward-foreign` | Forward a miss from another activation (seed 0) |
 | `range-accept-foreign` | Trust that miss at the owner (seed 0) |
+| `range-mutation-copy` | Replay the first result on a replacement owner (seed 0) |
+| `range-mutation-claims` | Accept different claims for one delivery under the same subject (seed 0) |
+| `range-mutation-publication` | Replay the first result for a different creation (seed 0) |
 | `range-directory-copy` | Load the first map for a different copy (seed 0) |
 | `range-query-publication` | Receive a query for a different publication (seed 0) |
 | `range-owner-copy` | Read a replacement at the same name and epoch (seed 0) |
@@ -290,6 +293,12 @@ the published owner to read a missing native root. Check time, caller and applic
 answer. Substitute a different publication at the sender, then change only the copy
 on disk and retry the original request. Both must stop with one send each, no further
 directory reads and no writes.
+
+Before replacing the owner, use that same warm map for a registered mutation.
+Lose the committed reply, abort a patch after its write and commit another edit.
+Compare the row on disk with a subsequent query. Require the first answer on retry
+after refreshing the claims. Mismatched claims within one delivery, a different
+creation and replay on the replacement must all stop before serving a result.
 
 Enrollment also uses a separate simulated issuer disk. The host supplies an open record
 and independent inventory. Check that missing records and old writers block the pin.

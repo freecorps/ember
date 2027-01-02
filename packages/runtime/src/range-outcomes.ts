@@ -39,10 +39,12 @@ export function inspectRangeOutcomes(db: DoSqlDriver, now: number) {
  * The transport supplies validated history and a synchronous local operation. */
 export function directRangeMutation(db: DoSqlDriver, name: string | undefined, route: RangeRoute,
   request: RangeMutationRequest, prior: RangePrior,
-  turn: { local(): boolean; apply(): string }, clock: () => number = Date.now) {
+  turn: { admit?(): void; local(): boolean; apply(): string }, clock: () => number = Date.now) {
   let rotation: ReturnType<typeof rangeOutcomePlan>;
   return rangeMutationTurn(db, name, route, request, prior, {
     load(key) {
+      // A retained answer must pass the same admission as a new effect.
+      turn.admit?.();
       rotation = inspectRangeOutcomes(db, clock());
       const [a, b] = rotation.read;
       if (a === undefined) return null;

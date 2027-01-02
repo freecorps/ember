@@ -50,7 +50,7 @@ type Request = { shard: string; identity: string; clientId: string; mid: string 
 
 /** Internal Worker lookup after logical admission. Supply the effective wire shape for
  * the function. The receiving shard must still validate the arguments and prove placement. */
-export function rangeArguments(schema: Parameters<typeof scopesOf>[0], name: string, shape: ObjectShape) {
+export function rangeArguments(schema: Parameters<typeof scopesOf>[0], name: string, shape: ObjectShape, mode?: "native-roots") {
   const scopes = scopesOf(schema);
   const scope = scopes.scopeOfFunction(name);
   if (!scope) throw new Error("Unknown range function scope");
@@ -71,23 +71,26 @@ export function rangeArguments(schema: Parameters<typeof scopesOf>[0], name: str
     }
     const table = scope.tables.get(found.table);
     if (!table) throw new Error("Unknown range argument table");
+    if (mode && mutation && !nativeRoot(schema, table, found.id, mutation.shard))
+      throw new Error("Expected a native root point");
     const token = initialLocator(found.id, schema.manifest.tables[table]!.within ? "child" : "root");
     return { ok: true, token, point: { table, id: found.id } } as const;
   };
+}
+
+function nativeRoot(schema: Parameters<typeof scopesOf>[0], table: string, id: string, shard: string) {
+  const root = schema.manifest.tables[table];
+  return !!root?.shard && !root.within && shard.startsWith(root.shard.name + ":") && parseId(id)?.prefix === root.idPrefix;
 }
 
 /** Internal static root queries. A child or foreign id needs its own placement
  * proof. Never skip the first point to route on a later, more convenient id. */
 export function rangeRootArguments(...definition: Parameters<typeof rangeArguments>) {
   const locate = rangeArguments(...definition);
-  const { tables } = definition[0].manifest;
   return (args: unknown, shard: string): number | null => {
     const result = locate(args);
     if (!result.ok || !result.point) return null;
     const { table, id } = result.point;
-    const root = tables[table];
-    if (!root?.shard || root.within || !shard.startsWith(root.shard.name + ":") ||
-        parseId(id)?.prefix !== root.idPrefix) return null;
-    return result.token;
+    return nativeRoot(definition[0], table, id, shard) ? result.token : null;
   };
 }

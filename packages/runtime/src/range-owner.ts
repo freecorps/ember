@@ -1,7 +1,7 @@
 // Initial single-v1 owner only. The caller checks the guard at boot and accepts
 // requests only from the admitted directory. No public RPC or implicit creation.
 import { advanceOwner, creationJournal, EmberError, prepareRootStorage, pristineRangeStorage,
-  type CreationAck, type CreationJournal, type CreateEngineOptions, type InitialOwner, type RangeBinding } from "@freecorps/ember-server";
+  type CreationAck, type CreationJournal, type CreateEngineOptions, type InitialOwner, type RangeBinding, type RangeRoute } from "@freecorps/ember-server";
 import { inspectRangeOutcomes, stageRangeOutcomes } from "./range-outcomes.ts";
 import { rangeMetaDdl } from "./range-journal.ts";
 import { rangeOwnerName } from "./ranges.ts";
@@ -21,7 +21,25 @@ function existing(db: DoSqlDriver): InitialOwner {
   return record;
 }
 
-/** Inside the admitted read turn. An object name and epoch alone would also
+/** Snapshot the same single-v1 publication independently on each peer. */
+export function bindPublication(publication: CreationJournal, schema: string) {
+  const pin = creationJournal(publication);
+  if (pin.phase !== "published" || pin.schema !== schema)
+    throw new Error("Expected a published range for this schema");
+  return {
+    pin, stamp: JSON.stringify(pin),
+    scope(request: { shard: string; generation: number }) {
+      if (request.shard !== pin.shard || request.generation !== 1) throw new Error("Wrong published range scope");
+    },
+    route(route: RangeRoute) {
+      if (route.shard !== pin.shard || route.generation !== 1 || route.version !== 1 ||
+          route.owner !== 1 || route.epoch !== 1 || route.lo !== 0 || route.hi !== 65536)
+        throw new Error("Expected the initial range route");
+    },
+  };
+}
+
+/** Inside the admitted turn. An object name and epoch alone would also
  * match a different creation or a replacement at the same physical name. */
 export function checkPublishedOwner(db: DoSqlDriver, pin: CreationJournal) {
   const local = existing(db);

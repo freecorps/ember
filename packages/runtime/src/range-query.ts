@@ -1,9 +1,9 @@
 // One-shot native root queries on fixed intervals (#225). Both ends require
 // independently authorized inputs. The string on the request grants no access.
-import { checkAnswer, creationJournal, flattenFunctions, queryRootStorage, rangeRootArguments,
+import { checkAnswer, flattenFunctions, queryRootStorage, rangeRootArguments,
   type CreateEngineOptions, type CreationJournal, type Identity, type RangeRoute } from "@freecorps/ember-server";
 import { rangeIdentityId } from "./identity.ts";
-import { checkPublishedOwner } from "./range-owner.ts";
+import { bindPublication, checkPublishedOwner } from "./range-owner.ts";
 import { runOnRange, type RangeAnswer, type RangeRouter } from "./ranges.ts";
 import type { DoSqlDriver } from "./sql-driver.ts";
 import { parse, stringify } from "./wire.ts";
@@ -14,15 +14,8 @@ type Send = (name: string, route: RangeRoute, request: RangeQueryRequest) => Pro
 
 export function rangeRootQuery(config: Pick<CreateEngineOptions, "schema" | "functions" | "limits">, fn: string,
   publication?: CreationJournal) {
-  const pin = publication === undefined ? undefined : creationJournal(publication);
-  if (pin && (pin.phase !== "published" || pin.schema !== config.schema.manifest.version))
-    throw new Error("Expected a published range for this schema");
-  const stamp = pin && JSON.stringify(pin);
-  function checkRoute(route: RangeRoute) {
-    if (pin && (route.shard !== pin.shard || route.generation !== 1 || route.version !== 1 ||
-        route.owner !== 1 || route.epoch !== 1 || route.lo !== 0 || route.hi !== 65536))
-      throw new Error("Expected the initial range route");
-  }
+  const binding = publication === undefined ? undefined : bindPublication(publication, config.schema.manifest.version);
+  const { pin, stamp } = binding ?? {};
   const registry = flattenFunctions(config.functions);
   const query = registry.get(fn);
   if (query?.type !== "query" || query.visibility !== "public" || fn.startsWith("@"))
@@ -31,8 +24,7 @@ export function rangeRootQuery(config: Pick<CreateEngineOptions, "schema" | "fun
     ...(config.limits && { limits: config.limits }) };
   const locate = rangeRootArguments(app.schema, fn, query.args);
   function decode(request: Input) {
-    if (pin && (request.shard !== pin.shard || request.generation !== 1))
-      throw new Error("Wrong published range scope");
+    binding?.scope(request);
     if (request.fn !== fn || typeof request.args !== "string" || !Number.isSafeInteger(request.time) ||
         !Number.isSafeInteger(request.generation) || request.generation < 1)
       throw new Error("Invalid range query");
@@ -51,7 +43,7 @@ export function rangeRootQuery(config: Pick<CreateEngineOptions, "schema" | "fun
       return router.call(request.shard, token, request.args, (name, route, bytes) => {
         if (route.shard !== request.shard || route.generation !== request.generation || bytes !== request.args)
           throw new Error("Range query changed during routing");
-        checkRoute(route);
+        binding?.route(route);
         return send(name, route, request);
       });
     },
@@ -60,7 +52,7 @@ export function rangeRootQuery(config: Pick<CreateEngineOptions, "schema" | "fun
       input: RangeQueryRequest, verified: Identity | null): RangeAnswer<string> {
       const route = { ...target }, request = { ...input }, identity = structuredClone(verified);
       const { token, args } = decode(request);
-      checkRoute(route);
+      binding?.route(route);
       if (request.publication !== stamp || route.shard !== request.shard || route.generation !== request.generation ||
           route.token !== token || request.identity !== rangeIdentityId(identity))
         throw new Error("Mismatched range query");

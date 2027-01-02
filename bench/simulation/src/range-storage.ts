@@ -9,6 +9,17 @@ export const getRoot = queryGeneric({ args: { id: v.id("roots") }, handler: (ctx
   n: ctx.db.get(id)?.n ?? null, time: ctx.now, subject: ctx.auth.getUserIdentity()?.subject ?? null,
 }) });
 
+export const bump = mutationGeneric({ args: { id: v.id("roots"), fail: v.optional(v.boolean()) },
+  handler: ({ db, auth }, { id, fail }) => {
+    const row = db.get(id);
+    const n = row ? Number(row.n) + 1 : 1;
+    if (row) db.patch(id, { n });
+    else db.insert("roots", { org: "new", n }, { id });
+    if (fail) throw new Error("abort published patch");
+    return { n, subject: auth.getUserIdentity()?.subject };
+  },
+});
+
 export const increment = mutationGeneric({ args: { id: v.id("roots") }, handler: ({ db }, { id }) => {
   const n = Number(db.get(id)!.n) + 1;
   db.patch(id, { n });
