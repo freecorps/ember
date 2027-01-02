@@ -567,6 +567,11 @@ export const FAULTS: Record<string, Fault> = {
     what: "cut at the first right token even when it leaves an avoidable sliver",
     planted: [{ ...sparseCut, is: "const cut = firstRight;" }],
   },
+  "range-sparse-tie": {
+    symptom: /routing: sparse cut chose the smaller tied boundary/,
+    what: "round a half-integer midpoint down when both middle cuts are legal",
+    planted: [{ file: "server/src/range-signals.ts", was: "Math.ceil((entry.lo + entry.hi) / 2)", is: "Math.floor((entry.lo + entry.hi) / 2)" }],
+  },
   "range-sparse-side": {
     symptom: /routing: sparse cut changed weighted sides/,
     what: "use the midpoint whenever there is a gap, even across a weighted token",

@@ -230,7 +230,7 @@ test.each([
   ["serve-stage", 0], ["reuse-owner", 0],
   ["skip-claim", 0], ["wrong-copy", 0],
   ["early-split", 0], ["early-merge", 0],
-  ["range-sparse-sliver", 0], ["range-sparse-side", 0],
+  ["range-sparse-sliver", 0], ["range-sparse-side", 0], ["range-sparse-tie", 2],
   ["caught-sql", 0], ["deferred-sql", 48], ["replay-sql", 96],
   ["range-group-replay", 0], ["range-group-bounds", 0],
   ["range-group-query", 0], ["range-group-write", 0], ["range-group-forward", 0],

@@ -243,6 +243,7 @@ or unconfirmed result fails the run.
 | `early-merge` | A cold pair can merge after 1,439 minutes (seed 0) |
 | `range-sparse-sliver` | Cut at the first right token and leave a preventable one-token range (seed 0) |
 | `range-sparse-side` | Cut at the midpoint across a weighted token when there is a gap (seed 0) |
+| `range-sparse-tie` | Choose the smaller of two equally wide legal cuts on an odd-width interval (seed 2) |
 | `caught-sql` | A caught SQL refusal lets a range commit both writes (seed 0) |
 | `deferred-sql` | A getter catches a refusal during answer encoding after the last check (seed 48) |
 | `replay-sql` | A batch retries a refused item with a fresh random stream and skips SQL (seed 96) |
@@ -326,11 +327,13 @@ alternating between a complete day and one missing observation.
 
 A separate stream on every seed supplies [sparse subscriber weights](ranges.md#split-signals)
 on the widest interval. One edge token has two contributions that together weigh exactly as much
-as the other edge and an interior token combined. Require equal weight on both sides. Among such
-cuts the smaller width increases to the centre and then decreases, so testing the two neighbouring
-cuts suffices to check optimal width and the preference for the greater cut on a tie. On seed 0
-the interior token must stay on the left even though it lies in the right third. Count one
-`range sparse cut` only after both checks pass. These probes cover decisions only.
+as the other edge and an interior token combined. Require an integer cut strictly inside the
+owner with equal weight on both sides before comparing widths. Among such cuts the smaller width
+increases to the centre and then decreases, so testing the two neighbouring cuts suffices to
+check optimal width and the preference for the greater cut on a tie. On seed 0 the interior token
+must stay on the left even though it lies in the right third. On seed 2 the interval [14075, 37154)
+admits both middle cuts, so require 25615 over 25614. Count one `range sparse cut` only after
+both checks pass. These probes cover decisions only.
 They neither sample a live owner nor publish a map change.
 
 Every sixteenth seed, starting with zero, writes a root with a host-supplied id through the internal

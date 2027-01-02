@@ -693,14 +693,17 @@ function checkSparseCut(world: World, { observeRange, rangeProposals }: RangeRun
   const p = plans[0];
   if (plans.length !== 1 || p?.kind !== "split" || p.signal !== "subscribers" || p.entry.owner !== owner)
     throw new Error("missing sparse split");
-  const balanced = (cut: number) => weights.reduce((sum, [t, w]) => sum + (t < cut ? w : 0), 0) === a + b;
-  if (!Number.isInteger(p.cut) || !balanced(p.cut)) throw new Error("sparse cut changed weighted sides");
+  const balanced = (cut: number) => Number.isInteger(cut) && lo < cut && cut < hi &&
+    weights.reduce((sum, [t, w]) => sum + (t < cut ? w : 0), 0) === a + b;
+  if (!balanced(p.cut)) throw new Error("sparse cut changed weighted sides");
   // Balanced cuts form an interval. The smaller width rises to the centre then
   // falls, so any suboptimal cut has a better neighbour (prefer the greater cut on ties).
   const width = (cut: number) => Math.min(cut - lo, hi - cut);
-  if ((balanced(p.cut - 1) && width(p.cut - 1) > width(p.cut)) ||
-      (balanced(p.cut + 1) && width(p.cut + 1) >= width(p.cut)))
-    throw new Error("sparse cut missed a better boundary");
+  for (const next of [p.cut - 1, p.cut + 1]) {
+    if (!balanced(next)) continue;
+    if (width(next) > width(p.cut)) throw new Error("sparse cut missed a better boundary");
+    if (width(next) === width(p.cut) && next > p.cut) throw new Error("sparse cut chose the smaller tied boundary");
+  }
   world.count("range sparse cut");
 }
 
