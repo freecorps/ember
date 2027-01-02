@@ -241,6 +241,8 @@ or unconfirmed result fails the run.
 | `reuse-owner` | Accept an old activation on replacement storage (seed 0) |
 | `early-split` | Four hot minutes trigger a proposal (seed 0) |
 | `early-merge` | A cold pair can merge after 1,439 minutes (seed 0) |
+| `range-sparse-sliver` | Cut at the first right token and leave a preventable one-token range (seed 0) |
+| `range-sparse-side` | Cut at the midpoint across a weighted token when there is a gap (seed 0) |
 | `caught-sql` | A caught SQL refusal lets a range commit both writes (seed 0) |
 | `deferred-sql` | A getter catches a refusal during answer encoding after the last check (seed 48) |
 | `replay-sql` | A batch retries a refused item with a fresh random stream and skips SQL (seed 96) |
@@ -318,9 +320,17 @@ These synthetic observations test fallback and positive hint caching independent
 writes and the asynchronous index.
 
 On each seed the checker also feeds eight synthetic minutes into the advisory range planner.
-It compares each recommendation with the last five raw observations and an expected cut between
-two assigned tokens. Every 128th seed checks a pair of neighbours at minutes 1,439 and 1,440,
-alternating between a complete day and one missing observation. These probes cover decisions only.
+It compares each recommendation with the last five raw observations. Two adjacent assigned tokens
+pin the expected cut. Every 128th seed checks a pair of neighbours at minutes 1,439 and 1,440,
+alternating between a complete day and one missing observation.
+
+A separate stream on every seed supplies [sparse subscriber weights](ranges.md#split-signals)
+on the widest interval. One edge token has two contributions that together weigh exactly as much
+as the other edge and an interior token combined. Require equal weight on both sides. Among such
+cuts the smaller width increases to the centre and then decreases, so testing the two neighbouring
+cuts suffices to check optimal width and the preference for the greater cut on a tie. On seed 0
+the interior token must stay on the left even though it lies in the right third. Count one
+`range sparse cut` only after both checks pass. These probes cover decisions only.
 They neither sample a live owner nor publish a map change.
 
 Every sixteenth seed, starting with zero, writes a root with a host-supplied id through the internal
@@ -653,8 +663,8 @@ worker still fails the part. A manual dispatch with `simulation_only` runs just 
 25 parts. It does not count as a green night.
 Each run prints how often each kind of frame and fault was met. The first scheduled attempt records its date, commit,
 coverage, run link and failing seeds in one monthly comment on #254 (`scripts/simulation-night.mjs`). A manual run
-or a rerun cannot replace a failed night. Every part must report one cold call, five warm calls and one stale
-call per seed in aggregate and exercise both changes. Per 40,000 seeds, each part must also
+or a rerun cannot replace a failed night. Every part must report one cold call, five warm calls, one stale
+call and one sparse cut check per seed in aggregate and exercise both changes. Per 40,000 seeds, each part must also
 report exactly 2,500 of each of the following checks — narrow root draws, frozen history, registered patches,
 fixed RPC, concurrent refreshes and local deployment checks. Each part must also report
 exactly 1,250 static group checks, 1,250 static group RPC checks and 1,250 fixed deployment checks. Application operations and events must each
