@@ -67,13 +67,19 @@ export function exploreSeal(fault?: Fault) {
     if (state.owed && !state.copy) record("lost resident answer");
     if (state.published) {
       if (!state.pin) record("missing pin");
-      if (!state.pin && !state.staging && !state.resident) record("published after rollback");
       if (!state.stopped) record("legacy writer");
       copies.add(state.copy);
       complete.add(id);
     }
     for (const [event, next, failure] of steps(state, fault)) {
-      queue.push({ state: next, path: [...path, event] });
+      // Only a crash can end staging without a pin while preserving the
+      // current receipt. Check the publication edge before merging paths:
+      // a foreign receipt or a crash after publication cannot prove rollback.
+      const trace = [...path, event];
+      if (!state.published && next.published && state.receipt === "current" && !state.pin && !state.staging &&
+          !witnesses.has("published after rollback"))
+        witnesses.set("published after rollback", trace);
+      queue.push({ state: next, path: trace });
       if (failure) continue;
       const target = JSON.stringify(next);
       if (!predecessors.has(target)) predecessors.set(target, new Set());

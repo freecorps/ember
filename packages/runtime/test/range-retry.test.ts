@@ -144,10 +144,21 @@ it("can finish the upgrade after every interrupted seal, with or without a resid
 });
 
 it.each([
-  ["warm-receipt", "legacy writer"], ["before-sync", "published after rollback"], ["foreign", "missing pin"],
+  ["warm-receipt", "legacy writer"], ["foreign", "missing pin"],
   ["skip-copy", "lost resident answer"], ["lose-commit", "lost durable answer"],
 ] as const)("detects a broken upgrade seal with %s", (fault, symptom) => {
   expect(exploreSeal(fault).witnesses.get(symptom)).toBeDefined();
+});
+
+it("distinguishes publication after a rolled-back seal from a foreign receipt", () => {
+  const early = exploreSeal("before-sync").witnesses;
+  expect(early.has("missing pin")).toBe(true);
+  const trace = early.get("published after rollback") ?? [];
+  const reply = trace.lastIndexOf("reply before sync");
+  expect(reply).toBeGreaterThanOrEqual(0);
+  expect(trace.lastIndexOf("crash source")).toBeGreaterThan(reply);
+  expect(trace.at(-1)).toBe("publish");
+  expect(exploreSeal("foreign").witnesses.has("published after rollback")).toBe(false);
 });
 
 it.each(["no-stop", "once"] as const)("cannot always finish the seal with %s", fault => {
