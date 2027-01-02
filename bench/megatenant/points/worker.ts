@@ -7,6 +7,7 @@ import { rootRangeEngine } from "../../../packages/server/src/range-storage.ts";
 import { RangeRouter, rangeDirectoryName, rangeOwnerName, readRangeMap, runOnRange } from "../../../packages/runtime/src/ranges.ts";
 import { DoSqlDriver } from "../../../packages/runtime/src/sql-driver.ts";
 import { rangeDispatch, type RangeInvocation } from "../../../packages/runtime/src/range-dispatch.ts";
+import { fixedRangeRpc, type RangeDelivery, type RangePeer } from "../../../packages/runtime/src/range-rpc.ts";
 import { rangeRootQuery, type RangeQueryRequest } from "../../../packages/runtime/src/range-query.ts";
 import { stageRangeOutcomes } from "../../../packages/runtime/src/range-outcomes.ts";
 import { parse, stringify } from "../../../packages/runtime/src/wire.ts";
@@ -21,17 +22,24 @@ const schema = defineSchema({ shards: { org: defineShard({ key: v.string() }) },
   notes: defineTable({ org: v.string(), n: v.number() }, { idPrefix: "note" }).shard("org", "org"),
 } });
 const get = queryGeneric({ args: { id: v.id("notes") }, handler: ({ db }, { id }) => db.get(id)! });
-const patch = mutationGeneric({ args: { id: v.id("notes") }, handler: ({ db }, { id }) => {
-  const n = Number(db.get(id)!.n) + 1;
-  db.patch(id, { n });
-  return { _id: id, n };
-} });
+function patchDefinition(onRun?: () => void) {
+  return mutationGeneric({
+    ...(onRun && { shard: { org: fromAuth("org") } }), args: { id: v.id("notes") },
+    handler: ({ db }, { id }) => {
+      onRun?.();
+      const n = Number(db.get(id)!.n) + 1;
+      db.patch(id, { n });
+      return { _id: id, n };
+    },
+  });
+}
+const patch = patchDefinition();
 
 // The fixture supplies the verified user separately on each side of the RPC.
 const reader = () => ({ subject: "user", claims: { org: "a" } });
 const readName = "notes:read";
-function queryDispatcher(onRun: () => void) {
-  const read = queryGeneric({
+function readDefinition(onRun: () => void) {
+  return queryGeneric({
     shard: { org: fromAuth("org") }, args: { id: v.id("notes") },
     handler: (ctx, { id }) => {
       onRun();
@@ -39,13 +47,37 @@ function queryDispatcher(onRun: () => void) {
       return { id: row._id, n: row.n, at: ctx.now, user: ctx.auth.getUserIdentity()?.subject };
     },
   });
-  return rangeRootQuery({ schema, functions: { notes: { read } } }, readName);
+}
+
+function queryDispatcher(onRun: () => void) {
+  return rangeRootQuery({ schema, functions: { notes: { read: readDefinition(onRun) } } }, readName);
 }
 const querySender = queryDispatcher(() => { throw new Error("Ran query on Worker"); });
 
 const fn = "notes:patch";
 const sender = rangeDispatch("fresh", schema, fn, patch.args);
 const receiver = rangeDispatch("fresh", schema, fn, patch.args);
+
+const credential = "point-fixture";
+function unexpected() { throw new Error("Ran handler outside an owner"); }
+function admission() {
+  let verified = 0, admitted = 0;
+  return {
+    verifier: { async verify(token: string) { verified++; return token === credential ? reader() : null; } },
+    async admit(user: { subject: string }, access: { shard: string }) {
+      admitted++;
+      return user.subject === "user" && access.shard === shard;
+    },
+    check(expected: number) {
+      if (verified !== expected || admitted !== expected) throw new Error("Unexpected RPC authorization count");
+    },
+  };
+}
+function install(entries: RangeEntry[], auth: ReturnType<typeof admission>, onRead: () => void = unexpected, onPatch: () => void = unexpected) {
+  const notes = { read: readDefinition(onRead), patch: patchDefinition(onPatch) };
+  return fixedRangeRpc({ schema, functions: { notes } }, { shard, generation, entries, version: 1 },
+    "points-v1", { queries: [readName], mutations: [fn] }, auth, now);
+}
 
 export class PointOwner extends DurableObject<Env> {
   private driver = new DoSqlDriver(this.ctx.storage);
@@ -59,10 +91,45 @@ export class PointOwner extends DurableObject<Env> {
   });
   private reads = 0;
   private published = false;
+  private auth = admission();
+  private rpc?: RangePeer;
+  private staticStamp?: string;
+
+  private installRpc(entries: RangeEntry[], directory: boolean) {
+    const installed = directory ? install(entries, this.auth) : install(entries, this.auth, () => {
+      this.received.gets++;
+      this.dispatchedGets++;
+    }, () => this.received.patches++);
+    this.staticStamp = installed.stamp;
+    this.rpc = installed.object(this.driver, this.ctx.id.name);
+  }
+
+  async publishedMap(expected: Parameters<RangePeer["publishedMap"]>[0]) {
+    if (!this.rpc || !this.published) throw new Error("Missing fixed directory");
+    this.reads++;
+    return this.rpc.publishedMap(expected);
+  }
+
+  async publishedCall(delivery: RangeDelivery) {
+    if (!this.rpc || !this.engine) throw new Error("Missing fixed owner");
+    const db = this.driver, writes = db.rowsWritten, guard = db.guardRows.rowsWritten;
+    const { gets, patches } = this.received;
+    const answer = await this.rpc.publishedCall(delivery);
+    const { refused, replays } = this.received;
+    this.auth.check(gets + patches + refused + replays + 1);
+    const query = delivery.kind === "query", applied = this.received.patches - patches;
+    if (this.received.gets - gets !== Number(query && answer.ok) || applied > Number(!query && answer.ok))
+      throw new Error("Unexpected handler execution");
+    if (!answer.ok) this.received.refused++;
+    else if (!query && !applied) this.received.replays++;
+    if (!applied) checkReadOnly(db.rowsWritten - writes, db.guardRows.rowsWritten - guard);
+    return answer;
+  }
 
   // Control RPCs are separate from directory reads and application calls.
-  publish(entries: RangeEntry[], version: number) {
+  publish(entries: RangeEntry[], version: number, fixed = false) {
     if ((version === 1) === this.published) throw new Error("Unexpected directory initialization");
+    if (fixed && version === 1) this.installRpc(entries, true);
     this.metadata({ shard, generation, version }, entries);
     this.published = true;
   }
@@ -75,11 +142,12 @@ export class PointOwner extends DurableObject<Env> {
     db.transaction(() => {
       db.exec("CREATE TABLE IF NOT EXISTS _ember_rt_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT");
       db.exec("DELETE FROM _ember_rt_meta");
-      db.exec("INSERT INTO _ember_rt_meta VALUES (?, ?)", entries.length ? "range:head" : "range:binding", JSON.stringify(head));
+      db.exec("INSERT INTO _ember_rt_meta VALUES (?, ?)", entries.length ? "range:head" : "range:binding", JSON.stringify({ ...head, staticStamp: this.staticStamp }));
       entries.forEach((e, i) => db.exec("INSERT INTO _ember_rt_meta VALUES (?, ?)", "range:entry:" + String(i).padStart(5, "0"), JSON.stringify(e)));
     });
   }
-  setup(ids: Id[], entry: RangeEntry | null, retained: boolean) {
+  setup(ids: Id[], entry: RangeEntry | null, retained: boolean, fixed?: RangeEntry[]) {
+    if (fixed) this.installRpc(fixed, false);
     const options = { schema, driver: this.driver, now, shardName: () => shard, bornAs: shard };
     const engine = this.engine = entry ? rootRangeEngine(options, shard, "create", { ...entry, draws: 256 }) : createEngine(options);
     if (entry) this.bind(entry);
@@ -156,7 +224,8 @@ export class PointOwner extends DurableObject<Env> {
   }
 }
 
-function workload(env: Env, { seed, operations, ranges, retained = false, dispatchQueries = false }: Config) {
+function workload(env: Env, { seed, operations, ranges, retained = false, dispatchQueries = false, fixedRpc = false }: Config) {
+  if (fixedRpc && !dispatchQueries) throw new Error("Fixed RPC requires registered queries");
   if (dispatchQueries && (!ranges || !retained)) throw new Error("Dispatched queries require retained range patches");
   const changes = !ranges ? 0 : dispatchQueries ? 2 : 1;
   let version = 1, controlRPCs = 0;
@@ -192,10 +261,38 @@ function workload(env: Env, { seed, operations, ranges, retained = false, dispat
       throw new Error(`Unexpected map or epoch at ${index}, expected ${expected}`);
   }
 
+  const auth = admission();
+  const rpc = fixedRpc ? install(entries, auth).worker(name => ({
+    publishedMap(expected) {
+      path.push(name);
+      reads++;
+      return stub(name).publishedMap(expected);
+    },
+    async publishedCall(call) {
+      const replay = completed === operations;
+      const index = replay ? 2 * replayed + 1 : completed;
+      const id = ids[Math.floor(index / 2) % ids.length]!;
+      const sent = owners[bucket(id)]!.sent;
+      const op = call.kind === "query" ? call.request : call.request.op;
+      if (call.route.token !== groupToken(id) || op.args !== stringify({ id }) ||
+          call.kind !== (index % 2 ? "mutation" : "query") ||
+          (call.kind === "mutation" && call.request.op.mid !== String(index))) throw new Error("Changed fixed call");
+      path.push(name);
+      const answer = await stub(name).publishedCall(call);
+      if (!replay) checkRefresh(index, call.route, answer.ok);
+      if (!answer.ok) sent.refused++;
+      else if (replay) sent.replays++;
+      else if (call.kind === "query") sent.gets++;
+      else sent.patches++;
+      return answer;
+    },
+  })) : undefined;
+  let initialMetrics: ReturnType<NonNullable<typeof rpc>["metrics"]> | undefined;
+
   async function dispatchedGet(index: number, id: Id, n: number) {
     const owner = owners[bucket(id)]!;
     const request = { shard, generation, fn: readName, args: stringify({ id }), time: now() + index };
-    const result = await querySender.dispatch(router, request, reader(), async (name, route, input) => {
+    const result = rpc ? await rpc.query(request, credential) : await querySender.dispatch(router, request, reader(), async (name, route, input) => {
       if (route.token !== groupToken(id) || input.args !== request.args) throw new Error("Changed query");
       path.push(name);
       const answer = await stub(name).query(route, input);
@@ -210,8 +307,8 @@ function workload(env: Env, { seed, operations, ranges, retained = false, dispat
 
   async function retainedPatch(index: number, id: Id, n: number, replay: boolean) {
     const owner = owners[bucket(id)]!;
-    const request = { shard, generation, fn, args: stringify({ id }), identity: "user", clientId: "tab",
-      mid: String(index), time: now(), seed };
+    const input = { shard, generation, fn, args: stringify({ id }), clientId: "tab", mid: String(index), time: now(), seed };
+    const request = { ...input, identity: "user" };
     const send = async (name: string, route: RangeRoute | null, input: RangeInvocation) => {
       if (route && route.token !== groupToken(id) || JSON.stringify(input) !== JSON.stringify(request))
         throw new Error("Changed patch");
@@ -223,7 +320,7 @@ function workload(env: Env, { seed, operations, ranges, retained = false, dispat
       else owner.sent.patches++;
       return answer;
     };
-    const answer = ranges ? await sender.dispatch(router, request, send) : await send(shard, null, request);
+    const answer = rpc ? await rpc.mutation(input, credential) : ranges ? await sender.dispatch(router, request, send) : await send(shard, null, request);
     checkOutcome(answer.ok && answer.value, id, n);
   }
 
@@ -232,9 +329,9 @@ function workload(env: Env, { seed, operations, ranges, retained = false, dispat
       if (expected.size !== ids.length || operations % 4 || operations < 200) throw new Error("Invalid workload");
       for (const [i, owner] of owners.entries()) {
         if (!owner.ids.length) throw new Error("Empty owner");
-        await stub(owner.name).setup(owner.ids, ranges ? entries[i]! : null, retained);
+        await stub(owner.name).setup(owner.ids, ranges ? entries[i]! : null, retained, fixedRpc ? entries : undefined);
       }
-      if (ranges) await stub(directory).publish(entries, 1);
+      if (ranges) await stub(directory).publish(entries, 1, fixedRpc);
     },
     async batch(start: number, end: number) {
       if (completed !== start || end > operations) throw new Error("Incomplete traffic");
@@ -275,6 +372,7 @@ function workload(env: Env, { seed, operations, ranges, retained = false, dispat
             });
           if (!result.ok || result.value?.id !== id || result.value.n !== n) throw new Error(`Wrong response at ${completed}`);
         }
+        if (rpc) auth.check(completed + 1);
         checkPath(completed, path, owner.name, directory, stale);
         if (path.length === 1) direct++;
         expected.set(id, n);
@@ -283,11 +381,13 @@ function workload(env: Env, { seed, operations, ranges, retained = false, dispat
     async replay(start: number, end: number) {
       if (!retained || completed !== operations || replayed !== start || end > operations / 2)
         throw new Error("Incomplete replay");
+      if (!start) initialMetrics = rpc?.metrics();
       for (; replayed < end; replayed++) {
         const index = 2 * replayed + 1, id = ids[replayed % ids.length]!;
         path.length = 0;
         // Expect the original increment even when newer patches changed the row.
         await retainedPatch(index, id, 1 + Math.floor(replayed / ids.length), true);
+        if (rpc) auth.check(completed + replayed + 1);
         checkPath(index, path, owners[bucket(id)]!.name, directory, false);
       }
     },
@@ -311,6 +411,7 @@ function workload(env: Env, { seed, operations, ranges, retained = false, dispat
           direct !== operations - reads || direct < operations * 0.99) throw new Error("Invalid point RPC counts");
       const { replays, ...first } = received;
       return { completed, ...first, ...(retained && { replays }), ...(dispatchQueries && { dispatchedGets }),
+        ...(rpc && { initialMetrics, metrics: rpc.metrics() }),
         ownerRPCs: received.gets + received.patches + received.refused + replays, directoryRPCs, direct,
         verified: expected.size, setupRPCs: owners.length + Number(!!ranges), controlRPCs,
         verificationRPCs: owners.length + Number(!!ranges) };

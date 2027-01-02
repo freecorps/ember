@@ -47,3 +47,19 @@ it("routes registered queries and retained patches through one cache across succ
   expect(result).toMatchObject({ verified: 1024, gets: 2048, patches: 2048, replays: 2048,
     dispatchedGets: 2048, refused: 2, direct: 4093, ownerRPCs: 6146, directoryRPCs: 3, controlRPCs: 4 });
 });
+
+it.each([1, 4, 64] as const)("reconciles fixed RPC counters and replay on %i owners", async ranges => {
+  const result = await measurePoints(await script, {
+    ranges, operations: 4096, seed: 225000, retained: true, dispatchQueries: true, fixedRpc: true,
+  });
+  const common = { calls: 2048, joins: 0, refreshes: 1, refreshLoads: 1, lastRanges: ranges, ownerCalls: 2049 };
+  const query = { ...common, loads: 1, hits: 2046 };
+  const mutation = { ...common, loads: 0, hits: 2047 };
+  expect(result).toMatchObject({
+    verified: 1024, gets: 2048, patches: 2048, replays: 2048, dispatchedGets: 2048, refused: 2,
+    direct: 4093, ownerRPCs: 6146, directoryRPCs: 3, controlRPCs: 4,
+    setupRPCs: ranges + 1, verificationRPCs: ranges + 1,
+    initialMetrics: { query, mutation },
+    metrics: { query, mutation: { ...mutation, calls: 4096, ownerCalls: 4097, hits: 4095 } },
+  });
+});
