@@ -49,10 +49,13 @@ function* steps(s: State, fault?: Fault): Generator<Step> {
     yield ["publish", { ...s, published: true }];
 }
 
+// Keep both sides of each edge so the test can check what a crash discarded.
+type Transition = { event: string; before: State; after: State };
+
 export function exploreSeal(fault?: Fault) {
-  const queue = [{ state: initial, path: [] as string[] }];
+  const queue = [{ state: initial, path: [] as Transition[] }];
   const seen = new Set<string>();
-  const witnesses = new Map<string, string[]>();
+  const witnesses = new Map<string, Transition[]>();
   const copies = new Set<boolean>();
   const predecessors = new Map<string, Set<string>>();
   const complete = new Set<string>();
@@ -75,7 +78,7 @@ export function exploreSeal(fault?: Fault) {
       // Only a crash can end staging without a pin while preserving the
       // current receipt. Check the publication edge before merging paths:
       // a foreign receipt or a crash after publication cannot prove rollback.
-      const trace = [...path, event];
+      const trace = [...path, { event, before: state, after: next }];
       if (!state.published && next.published && state.receipt === "current" && !state.pin && !state.staging &&
           !witnesses.has("published after rollback"))
         witnesses.set("published after rollback", trace);

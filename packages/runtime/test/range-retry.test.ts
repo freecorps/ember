@@ -152,12 +152,23 @@ it.each([
 
 it("distinguishes publication after a rolled-back seal from a foreign receipt", () => {
   const early = exploreSeal("before-sync").witnesses;
-  expect(early.has("missing pin")).toBe(true);
+  // An early publication can lack a pin even without a crash.
+  expect(early.get("missing pin")?.at(-1)?.after).toMatchObject({ published: true, pin: false });
+
   const trace = early.get("published after rollback") ?? [];
-  const reply = trace.lastIndexOf("reply before sync");
+  const reply = trace.findLastIndex(step => step.event === "reply before sync");
   expect(reply).toBeGreaterThanOrEqual(0);
-  expect(trace.lastIndexOf("crash source")).toBeGreaterThan(reply);
-  expect(trace.at(-1)).toBe("publish");
+  expect(trace[reply]?.after).toMatchObject({ staging: true, pin: false, receipt: "current", published: false });
+  const crash = trace.slice(reply + 1).find(step => step.event === "crash source");
+  expect(crash).toMatchObject({
+    before: { staging: true, pin: false, receipt: "current", published: false },
+    after: { staging: false, pin: false, receipt: "current", published: false },
+  });
+  expect(trace.at(-1)).toMatchObject({
+    event: "publish",
+    before: { staging: false, pin: false, receipt: "current", published: false },
+    after: { staging: false, pin: false, published: true },
+  });
   expect(exploreSeal("foreign").witnesses.has("published after rollback")).toBe(false);
 });
 
