@@ -498,8 +498,54 @@ reservation. Text stores the UUID, 64-character schema version and plan name. Co
 integer plan. Every report names a different version from the one at creation. Both compact
 copies depend on the same dictionary. The verifier has the original input and detects missing
 or reassigned entries. A deployed reader would need an independent integrity check.
-These experiments cover homogeneous buckets only. Preserving ordinary records in a mixed
-bucket, including the cost of extra nullable columns, needs separate evidence before adoption.
+These experiments cover homogeneous buckets only.
+
+### Mixed catalog buckets (#225, local)
+
+With one in ten names split, keeping both creation records in separate tables cost
+**1.97 more bytes per logical name** at the median than putting one copy on the
+registration. The separate tables left the registration tree the same size as #218
+in every matched run. With no split names they cost just two empty pages (8,192 bytes)
+in this fixture. The nullable column increased the median by 1.84 bytes per name even
+when every value was null.
+
+| Split share | Layout | Measured B/name | Projected MB/bucket, 100M names | Projected GB/bucket, 1B names |
+|---|---|---:|---:|---:|
+| 0% | Ordinary | 128.37 (129.02) | 401 (403) | 4.01 (4.03) |
+| 0% | Inline | 130.21 (130.33) | 407 (407) | 4.07 (4.07) |
+| 0% | Separate | 128.45 (129.11) | 401 (403) | 4.01 (4.03) |
+| 10% | Ordinary | 128.45 (128.94) | 401 (403) | 4.01 (4.03) |
+| 10% | Inline | 145.98 (146.10) | 456 (457) | 4.56 (4.57) |
+| 10% | Separate | 147.95 (148.28) | 462 (463) | 4.62 (4.63) |
+| 100% | Ordinary | 128.37 (129.02) | 401 (403) | 4.01 (4.03) |
+| 100% | Inline | 286.06 (286.23) | 894 (894) | 8.94 (8.94) |
+| 100% | Separate | 320.27 (321.13) | 1,001 (1,004) | 10.01 (10.04) |
+
+Median (maximum) over three rounds. Projections use unrounded bytes per name and an even
+distribution across 32 buckets in decimal units. The worst projection at 100M names stays
+below the [7 GB alert](design/catalog.md#2-bucket-layout). At **1B names, all split**, both
+cross the alert and separate tables exceed 10 GB. Allow for skew, other bucket data and recovery
+space before choosing the bucket count. These are projections for logical names. A tenant
+with 1B documents contributes one name.
+
+[All 27 runs](../bench/megatenant/evidence/catalog-mixed.json) on 2027-01-02 UTC at
+`fb565d47e` (base `bd7e4e432`), Apple M3, Node 24.22.1, SQLite 3.54.1.
+Run `cd bench/megatenant && bun run bench:catalog --mixed` under the heavy lock.
+Each run starts with a fresh in-memory database and the same 100,000 fully reported
+registrations as the earlier test, rotating the three layouts for seeds 225000–225002.
+The share selects the `org` kind. At 10% that is every tenth name before shuffling.
+The remaining `usr` names are of an unenrolled kind. The ordinary control stores both
+kinds as #218 does today. Each prototype stores two independent copies for each `org`
+name, one byte for the plan, 16 for the UUID and 32 for the original schema digest.
+Inline uses a nullable column and a reservation table. Separate uses two tables keyed
+by kind and key. Neither copy depends on the report dictionary.
+
+All 2.7M registrations and 660,000 pairs matched their inputs. The size index matched
+across layouts for each share and seed. Page totals matched `dbstat`. The 100% control
+also reproduced the earlier ordinary page totals. [Small tests](../bench/megatenant/test/catalog.test.ts)
+cover adding storage to populated tables, the old insert, changed reports, dictionary reuse
+and damaged copies. No existing names of a newly enrolled kind were backfilled. This does
+not measure their reservations, guard writes, latency or production migration.
 
 ### Generating a root id in its assigned range (#225, local)
 

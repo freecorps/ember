@@ -1,0 +1,525 @@
+{
+  "commit": "fb565d47efeb6c8b59c8d5f663e67453d8e24a3b",
+  "started": "2027-01-02T02:19:34.292Z",
+  "node": "v24.22.1",
+  "sqlite": "3.54.1",
+  "cpu": "Apple M3",
+  "platform": "darwin",
+  "arch": "arm64",
+  "release": "27.2.0",
+  "runs": [
+    {
+      "share": 0,
+      "layout": "ordinary",
+      "seed": 225000,
+      "rows": 100000,
+      "verified": 100000,
+      "paired": 0,
+      "pageSize": 4096,
+      "trees": {
+        "_ember_dir_schemas": 4096,
+        "_ember_dir_shards": 8368128,
+        "_ember_dir_shards_size": 4521984,
+        "sqlite_autoindex__ember_dir_schemas_1": 4096,
+        "sqlite_schema": 4096
+      },
+      "bytes": 12902400,
+      "bytesPerName": 129.024
+    },
+    {
+      "share": 0,
+      "layout": "inline",
+      "seed": 225000,
+      "rows": 100000,
+      "verified": 100000,
+      "paired": 0,
+      "pageSize": 4096,
+      "trees": {
+        "_ember_dir_schemas": 4096,
+        "_ember_dir_shards": 8482816,
+        "_ember_dir_shards_size": 4521984,
+        "reservations": 4096,
+        "sqlite_autoindex__ember_dir_schemas_1": 4096,
+        "sqlite_schema": 4096
+      },
+      "bytes": 13021184,
+      "bytesPerName": 130.21184
+    },
+    {
+      "share": 0,
+      "layout": "separate",
+      "seed": 225000,
+      "rows": 100000,
+      "verified": 100000,
+      "paired": 0,
+      "pageSize": 4096,
+      "trees": {
+        "_ember_dir_schemas": 4096,
+        "_ember_dir_shards": 8368128,
+        "_ember_dir_shards_size": 4521984,
+        "claims": 4096,
+        "reservations": 4096,
+        "sqlite_autoindex__ember_dir_schemas_1": 4096,
+        "sqlite_schema": 4096
+      },
+      "bytes": 12910592,
+      "bytesPerName": 129.10592
+    },
+    {
+      "share": 0,
+      "layout": "inline",
+      "seed": 225001,
+      "rows": 100000,
+      "verified": 100000,
+      "paired": 0,
+      "pageSize": 4096,
+      "trees": {
+        "_ember_dir_schemas": 4096,
+        "_ember_dir_shards": 8544256,
+        "_ember_dir_shards_size": 4472832,
+        "reservations": 4096,
+        "sqlite_autoindex__ember_dir_schemas_1": 4096,
+        "sqlite_schema": 4096
+      },
+      "bytes": 13033472,
+      "bytesPerName": 130.33472
+    },
+    {
+      "share": 0,
+      "layout": "separate",
+      "seed": 225001,
+      "rows": 100000,
+      "verified": 100000,
+      "paired": 0,
+      "pageSize": 4096,
+      "trees": {
+        "_ember_dir_schemas": 4096,
+        "_ember_dir_shards": 8351744,
+        "_ember_dir_shards_size": 4472832,
+        "claims": 4096,
+        "reservations": 4096,
+        "sqlite_autoindex__ember_dir_schemas_1": 4096,
+        "sqlite_schema": 4096
+      },
+      "bytes": 12845056,
+      "bytesPerName": 128.45056
+    },
+    {
+      "share": 0,
+      "layout": "ordinary",
+      "seed": 225001,
+      "rows": 100000,
+      "verified": 100000,
+      "paired": 0,
+      "pageSize": 4096,
+      "trees": {
+        "_ember_dir_schemas": 4096,
+        "_ember_dir_shards": 8351744,
+        "_ember_dir_shards_size": 4472832,
+        "sqlite_autoindex__ember_dir_schemas_1": 4096,
+        "sqlite_schema": 4096
+      },
+      "bytes": 12836864,
+      "bytesPerName": 128.36864
+    },
+    {
+      "share": 0,
+      "layout": "separate",
+      "seed": 225002,
+      "rows": 100000,
+      "verified": 100000,
+      "paired": 0,
+      "pageSize": 4096,
+      "trees": {
+        "_ember_dir_schemas": 4096,
+        "_ember_dir_shards": 8327168,
+        "_ember_dir_shards_size": 4476928,
+        "claims": 4096,
+        "reservations": 4096,
+        "sqlite_autoindex__ember_dir_schemas_1": 4096,
+        "sqlite_schema": 4096
+      },
+      "bytes": 12824576,
+      "bytesPerName": 128.24576
+    },
+    {
+      "share": 0,
+      "layout": "ordinary",
+      "seed": 225002,
+      "rows": 100000,
+      "verified": 100000,
+      "paired": 0,
+      "pageSize": 4096,
+      "trees": {
+        "_ember_dir_schemas": 4096,
+        "_ember_dir_shards": 8327168,
+        "_ember_dir_shards_size": 4476928,
+        "sqlite_autoindex__ember_dir_schemas_1": 4096,
+        "sqlite_schema": 4096
+      },
+      "bytes": 12816384,
+      "bytesPerName": 128.16384
+    },
+    {
+      "share": 0,
+      "layout": "inline",
+      "seed": 225002,
+      "rows": 100000,
+      "verified": 100000,
+      "paired": 0,
+      "pageSize": 4096,
+      "trees": {
+        "_ember_dir_schemas": 4096,
+        "_ember_dir_shards": 8503296,
+        "_ember_dir_shards_size": 4476928,
+        "reservations": 4096,
+        "sqlite_autoindex__ember_dir_schemas_1": 4096,
+        "sqlite_schema": 4096
+      },
+      "bytes": 12996608,
+      "bytesPerName": 129.96608
+    },
+    {
+      "share": 10,
+      "layout": "ordinary",
+      "seed": 225000,
+      "rows": 100000,
+      "verified": 100000,
+      "paired": 0,
+      "pageSize": 4096,
+      "trees": {
+        "_ember_dir_schemas": 4096,
+        "_ember_dir_shards": 8364032,
+        "_ember_dir_shards_size": 4517888,
+        "sqlite_autoindex__ember_dir_schemas_1": 4096,
+        "sqlite_schema": 4096
+      },
+      "bytes": 12894208,
+      "bytesPerName": 128.94208
+    },
+    {
+      "share": 10,
+      "layout": "inline",
+      "seed": 225000,
+      "rows": 100000,
+      "verified": 100000,
+      "paired": 10000,
+      "pageSize": 4096,
+      "trees": {
+        "_ember_dir_schemas": 4096,
+        "_ember_dir_shards": 9101312,
+        "_ember_dir_shards_size": 4517888,
+        "reservations": 966656,
+        "sqlite_autoindex__ember_dir_schemas_1": 4096,
+        "sqlite_schema": 4096
+      },
+      "bytes": 14598144,
+      "bytesPerName": 145.98144
+    },
+    {
+      "share": 10,
+      "layout": "separate",
+      "seed": 225000,
+      "rows": 100000,
+      "verified": 100000,
+      "paired": 10000,
+      "pageSize": 4096,
+      "trees": {
+        "_ember_dir_schemas": 4096,
+        "_ember_dir_shards": 8364032,
+        "_ember_dir_shards_size": 4517888,
+        "claims": 966656,
+        "reservations": 966656,
+        "sqlite_autoindex__ember_dir_schemas_1": 4096,
+        "sqlite_schema": 4096
+      },
+      "bytes": 14827520,
+      "bytesPerName": 148.2752
+    },
+    {
+      "share": 10,
+      "layout": "inline",
+      "seed": 225001,
+      "rows": 100000,
+      "verified": 100000,
+      "paired": 10000,
+      "pageSize": 4096,
+      "trees": {
+        "_ember_dir_schemas": 4096,
+        "_ember_dir_shards": 9125888,
+        "_ember_dir_shards_size": 4497408,
+        "reservations": 974848,
+        "sqlite_autoindex__ember_dir_schemas_1": 4096,
+        "sqlite_schema": 4096
+      },
+      "bytes": 14610432,
+      "bytesPerName": 146.10432
+    },
+    {
+      "share": 10,
+      "layout": "separate",
+      "seed": 225001,
+      "rows": 100000,
+      "verified": 100000,
+      "paired": 10000,
+      "pageSize": 4096,
+      "trees": {
+        "_ember_dir_schemas": 4096,
+        "_ember_dir_shards": 8335360,
+        "_ember_dir_shards_size": 4497408,
+        "claims": 974848,
+        "reservations": 974848,
+        "sqlite_autoindex__ember_dir_schemas_1": 4096,
+        "sqlite_schema": 4096
+      },
+      "bytes": 14794752,
+      "bytesPerName": 147.94752
+    },
+    {
+      "share": 10,
+      "layout": "ordinary",
+      "seed": 225001,
+      "rows": 100000,
+      "verified": 100000,
+      "paired": 0,
+      "pageSize": 4096,
+      "trees": {
+        "_ember_dir_schemas": 4096,
+        "_ember_dir_shards": 8335360,
+        "_ember_dir_shards_size": 4497408,
+        "sqlite_autoindex__ember_dir_schemas_1": 4096,
+        "sqlite_schema": 4096
+      },
+      "bytes": 12845056,
+      "bytesPerName": 128.45056
+    },
+    {
+      "share": 10,
+      "layout": "separate",
+      "seed": 225002,
+      "rows": 100000,
+      "verified": 100000,
+      "paired": 10000,
+      "pageSize": 4096,
+      "trees": {
+        "_ember_dir_schemas": 4096,
+        "_ember_dir_shards": 8364032,
+        "_ember_dir_shards_size": 4448256,
+        "claims": 950272,
+        "reservations": 950272,
+        "sqlite_autoindex__ember_dir_schemas_1": 4096,
+        "sqlite_schema": 4096
+      },
+      "bytes": 14725120,
+      "bytesPerName": 147.2512
+    },
+    {
+      "share": 10,
+      "layout": "ordinary",
+      "seed": 225002,
+      "rows": 100000,
+      "verified": 100000,
+      "paired": 0,
+      "pageSize": 4096,
+      "trees": {
+        "_ember_dir_schemas": 4096,
+        "_ember_dir_shards": 8364032,
+        "_ember_dir_shards_size": 4448256,
+        "sqlite_autoindex__ember_dir_schemas_1": 4096,
+        "sqlite_schema": 4096
+      },
+      "bytes": 12824576,
+      "bytesPerName": 128.24576
+    },
+    {
+      "share": 10,
+      "layout": "inline",
+      "seed": 225002,
+      "rows": 100000,
+      "verified": 100000,
+      "paired": 10000,
+      "pageSize": 4096,
+      "trees": {
+        "_ember_dir_schemas": 4096,
+        "_ember_dir_shards": 9129984,
+        "_ember_dir_shards_size": 4448256,
+        "reservations": 950272,
+        "sqlite_autoindex__ember_dir_schemas_1": 4096,
+        "sqlite_schema": 4096
+      },
+      "bytes": 14540800,
+      "bytesPerName": 145.408
+    },
+    {
+      "share": 100,
+      "layout": "ordinary",
+      "seed": 225000,
+      "rows": 100000,
+      "verified": 100000,
+      "paired": 0,
+      "pageSize": 4096,
+      "trees": {
+        "_ember_dir_schemas": 4096,
+        "_ember_dir_shards": 8368128,
+        "_ember_dir_shards_size": 4521984,
+        "sqlite_autoindex__ember_dir_schemas_1": 4096,
+        "sqlite_schema": 4096
+      },
+      "bytes": 12902400,
+      "bytesPerName": 129.024
+    },
+    {
+      "share": 100,
+      "layout": "inline",
+      "seed": 225000,
+      "rows": 100000,
+      "verified": 100000,
+      "paired": 100000,
+      "pageSize": 4096,
+      "trees": {
+        "_ember_dir_schemas": 4096,
+        "_ember_dir_shards": 14467072,
+        "_ember_dir_shards_size": 4521984,
+        "reservations": 9605120,
+        "sqlite_autoindex__ember_dir_schemas_1": 4096,
+        "sqlite_schema": 4096
+      },
+      "bytes": 28606464,
+      "bytesPerName": 286.06464
+    },
+    {
+      "share": 100,
+      "layout": "separate",
+      "seed": 225000,
+      "rows": 100000,
+      "verified": 100000,
+      "paired": 100000,
+      "pageSize": 4096,
+      "trees": {
+        "_ember_dir_schemas": 4096,
+        "_ember_dir_shards": 8368128,
+        "_ember_dir_shards_size": 4521984,
+        "claims": 9605120,
+        "reservations": 9605120,
+        "sqlite_autoindex__ember_dir_schemas_1": 4096,
+        "sqlite_schema": 4096
+      },
+      "bytes": 32112640,
+      "bytesPerName": 321.1264
+    },
+    {
+      "share": 100,
+      "layout": "inline",
+      "seed": 225001,
+      "rows": 100000,
+      "verified": 100000,
+      "paired": 100000,
+      "pageSize": 4096,
+      "trees": {
+        "_ember_dir_schemas": 4096,
+        "_ember_dir_shards": 14483456,
+        "_ember_dir_shards_size": 4472832,
+        "reservations": 9580544,
+        "sqlite_autoindex__ember_dir_schemas_1": 4096,
+        "sqlite_schema": 4096
+      },
+      "bytes": 28549120,
+      "bytesPerName": 285.4912
+    },
+    {
+      "share": 100,
+      "layout": "separate",
+      "seed": 225001,
+      "rows": 100000,
+      "verified": 100000,
+      "paired": 100000,
+      "pageSize": 4096,
+      "trees": {
+        "_ember_dir_schemas": 4096,
+        "_ember_dir_shards": 8351744,
+        "_ember_dir_shards_size": 4472832,
+        "claims": 9580544,
+        "reservations": 9580544,
+        "sqlite_autoindex__ember_dir_schemas_1": 4096,
+        "sqlite_schema": 4096
+      },
+      "bytes": 31997952,
+      "bytesPerName": 319.97952
+    },
+    {
+      "share": 100,
+      "layout": "ordinary",
+      "seed": 225001,
+      "rows": 100000,
+      "verified": 100000,
+      "paired": 0,
+      "pageSize": 4096,
+      "trees": {
+        "_ember_dir_schemas": 4096,
+        "_ember_dir_shards": 8351744,
+        "_ember_dir_shards_size": 4472832,
+        "sqlite_autoindex__ember_dir_schemas_1": 4096,
+        "sqlite_schema": 4096
+      },
+      "bytes": 12836864,
+      "bytesPerName": 128.36864
+    },
+    {
+      "share": 100,
+      "layout": "separate",
+      "seed": 225002,
+      "rows": 100000,
+      "verified": 100000,
+      "paired": 100000,
+      "pageSize": 4096,
+      "trees": {
+        "_ember_dir_schemas": 4096,
+        "_ember_dir_shards": 8327168,
+        "_ember_dir_shards_size": 4476928,
+        "claims": 9605120,
+        "reservations": 9605120,
+        "sqlite_autoindex__ember_dir_schemas_1": 4096,
+        "sqlite_schema": 4096
+      },
+      "bytes": 32026624,
+      "bytesPerName": 320.26624
+    },
+    {
+      "share": 100,
+      "layout": "ordinary",
+      "seed": 225002,
+      "rows": 100000,
+      "verified": 100000,
+      "paired": 0,
+      "pageSize": 4096,
+      "trees": {
+        "_ember_dir_schemas": 4096,
+        "_ember_dir_shards": 8327168,
+        "_ember_dir_shards_size": 4476928,
+        "sqlite_autoindex__ember_dir_schemas_1": 4096,
+        "sqlite_schema": 4096
+      },
+      "bytes": 12816384,
+      "bytesPerName": 128.16384
+    },
+    {
+      "share": 100,
+      "layout": "inline",
+      "seed": 225002,
+      "rows": 100000,
+      "verified": 100000,
+      "paired": 100000,
+      "pageSize": 4096,
+      "trees": {
+        "_ember_dir_schemas": 4096,
+        "_ember_dir_shards": 14528512,
+        "_ember_dir_shards_size": 4476928,
+        "reservations": 9605120,
+        "sqlite_autoindex__ember_dir_schemas_1": 4096,
+        "sqlite_schema": 4096
+      },
+      "bytes": 28622848,
+      "bytesPerName": 286.22848
+    }
+  ]
+}
