@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { bucketOf } from "../src/directory.ts";
-import { catalogClaim, type ClaimEvidence, advanceOwner, advanceCreation, creationJournal, type CreationAck, type CreationJournal } from "../src/range-creation.ts";
+import { canEnableCatalog, type CatalogScope, catalogClaim, type ClaimEvidence, advanceOwner, advanceCreation, creationJournal, type CreationAck, type CreationJournal } from "../src/range-creation.ts";
 
 const key = { plan: "single-v1", shard: "org:a", schema: "a".repeat(64), id: "00000000-0000-4000-8000-000000000001" } as const;
 const copy = "00000000-0000-4000-8000-000000000002";
@@ -56,6 +56,22 @@ const local = { layout: "buckets", n: 32, incarnation: "test", environment: "tes
   storage: copy, kind: "org", schema: key.schema } as const;
 const probe = { ...key, scope: local, pristine: true } as const;
 const evidence = { local, permit: local, probe, registration: null, reservation: null } as const;
+
+it("enables only a valid prepared scope with its own pinned target", () => {
+  expect(canEnableCatalog(local, { ...local }, { ...local })).toBe(true);
+  expect(canEnableCatalog(local, null, local)).toBe(false);
+  for (const patch of [{ bucket: -1 }, { bucket: 32 }, { bucket: 1.5 }, { kind: "org:a" }, { kind: "global" },
+    { kind: "auth" }, { kind: "" }, { schema: "bad" }, { storage: "" }, { environment: "" }, { n: 5 }]) {
+    const bad = { ...local, ...patch };
+    expect(canEnableCatalog(bad, bad, bad)).toBe(false);
+  }
+  for (const patch of [{ environment: "new" }, { kind: "other" }, { schema: "b".repeat(64) }, { storage: key.id },
+    { bucket: (local.bucket + 1) % 32 }, { incarnation: "changed" }, { n: 64 }, { layout: "other" }]) {
+    const other = { ...local, ...patch } as CatalogScope;
+    expect(canEnableCatalog(local, other, local)).toBe(false);
+    expect(canEnableCatalog(local, local, other)).toBe(false);
+  }
+});
 
 it("inserts only on two explicit absences and replays only a matching pair", () => {
   const records = [null, key, "ordinary", { ...key, id: copy }, { ...key, schema: "b".repeat(64) },

@@ -150,7 +150,7 @@ warning nor a successful ordinary registration proves that a logical name is fre
    the verified inventory. An ordinary registration reserves its name against first creation.
    Keep the default path for unenrolled kinds. [Local storage prototypes](../PERFORMANCE.md#catalog-reservations-for-split-tenants-225-local)
    measured 214 bytes per name for compact pairs and 440 for text, at the median. Dictionary
-   integrity, mixed buckets and enrollment remain open before adopting a layout.
+   integrity, mixed buckets and rollout eligibility remain open before adopting a layout.
 4. After occupancy and any other waits, check the permission and read both records inside
    the guarded registration transaction. When both are absent, insert the registration and
    its reservation for the exact creation key together. Replay only a matching pair. Refuse
@@ -188,8 +188,27 @@ The decision permits insertion or exact replay. It cannot acknowledge a write.
 trusted scope and keep old writers excluded. This read-only SQLite check refuses even empty
 guard tables on the old object. Only the new directory and owner have a reason to retry
 their own interrupted guard setup. A pristine result proves neither historical absence nor
-fleet exclusion. Enrollment, ordinary boot dispatch, durable claims, recovery and authenticated
-transport remain open. No public caller may submit a probe or permit.
+fleet exclusion. Ordinary boot dispatch, durable claims, recovery and authenticated transport
+remain open. No public caller may submit a probe or permit.
+
+### Bucket enrollment
+
+[Internal turns](../../packages/runtime/src/range-enrollment.ts) require an already adopted,
+open bucket. They check the local role, layout, stored root identity and guard history.
+Preparation writes one storage UUID per bucket lifetime and a pair of records per kind in
+the existing guarded metadata. The immutable preparation and the pending or enabled state
+both name the UUID, kind and schema. A missing half blocks even a replay of preparation.
+A separate turn enables only the exact target pinned by the issuer. An exact retry of
+either turn writes zero rows. After occupancy, read the enabled scope again in the guarded
+claim turn before the first write. Require a closed guard and read its durable history
+even if boot reported no interrupted writes. A deployment change, a different root identity or a closed bucket stops use.
+A bucket reconstructed with the same layout needs a new identity and cannot consume the old pin.
+
+There is no rollout command, RPC, automatic preparation or change to ordinary boot.
+The caller still owes proof of eligibility, writer exclusion, inventory, an external durable
+pin and an authenticated local deployment. Never retry by discovering a new target.
+An uncertain history, including the loss of both records for a kind, requires operator
+reconciliation. These turns do not handle a schema change, a restore or a second rollout.
 
 ## Ids, groups and storage
 

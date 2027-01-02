@@ -15,6 +15,27 @@ const client = "client/src/client.ts";
 const shard = "runtime/src/shard.ts";
 
 export const FAULTS: Record<string, Fault> = {
+  "skip-bucket-history": {
+    symptom: /routing: ignored bucket guard history/,
+    what: "a claim trusts the bucket boot report without rereading durable guard history",
+    planted: [{ file: "runtime/src/range-enrollment.ts", was: " || isSavedHalfway(db.sql)", is: "" }],
+  },
+  "partial-permit": {
+    symptom: /routing: accepted incomplete enrollment/,
+    what: "preparation replay accepts a missing activation record",
+    planted: [{ file: "runtime/src/range-enrollment.ts", was: 'if (prepared !== meta.has(key)) throw new Error("Incomplete range enrollment");',
+      is: 'if (prepared !== meta.has(key)) return { local, prepared, enabled: false, identity: null };' }],
+  },
+  "early-permit": {
+    symptom: /routing: pending permit used/,
+    what: "a prepared bucket admits a kind before activation",
+    planted: [{ file: "runtime/src/range-enrollment.ts", was: "return enabled ? local : null;", is: "return local;" }],
+  },
+  "repin": {
+    symptom: /routing: repinned replacement bucket/,
+    what: "a delayed enable message adopts the local storage UUID",
+    planted: [{ file: "server/src/range-creation.ts", was: "sameScope(local, target)", is: "true" }],
+  },
   "ignore-legacy": {
     symptom: /routing: ignored legacy storage/,
     what: "a legacy object with uncatalogued data is treated as pristine",

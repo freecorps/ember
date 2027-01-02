@@ -56,6 +56,20 @@ function sameScope(local: CatalogScope, other: CatalogScope | null) {
     local.kind === other.kind && local.schema === other.schema;
 }
 
+export function validCatalogScope(s: CatalogScope): boolean {
+  return s.layout === "buckets" && isDirBuckets(s.n) && isDirIncarnation(s.incarnation) &&
+    Number.isInteger(s.bucket) && s.bucket >= 0 && s.bucket < s.n &&
+    typeof s.environment === "string" && !!s.environment && uuid(s.storage) &&
+    typeof s.kind === "string" && !!s.kind && !s.kind.includes(":") && s.kind !== "global" && s.kind !== "auth" &&
+    typeof s.schema === "string" && /^[a-f0-9]{64}$/.test(s.schema);
+}
+
+/** A trusted issuer pins a prepared scope outside the bucket. Neither an
+ * unprepared bucket nor a different lifetime can consume that message. */
+export function canEnableCatalog(local: CatalogScope, prepared: CatalogScope | null, target: CatalogScope): boolean {
+  return validCatalogScope(local) && sameScope(local, prepared) && sameScope(local, target);
+}
+
 function matches(key: CreationKey, row: CatalogRecord) {
   return !!row && row !== "ordinary" && row.shard === key.shard && row.id === key.id &&
     row.plan === key.plan && row.schema === key.schema;
@@ -67,10 +81,9 @@ export function catalogClaim(request: CreationJournal, evidence: ClaimEvidence):
   const j = creationJournal(request);
   const { local, permit, probe, registration, reservation } = evidence;
   const separator = j.shard.indexOf(":");
-  if (j.phase !== "claim" || local.layout !== "buckets" || !isDirBuckets(local.n) || !isDirIncarnation(local.incarnation) ||
-      typeof local.environment !== "string" || !local.environment || !uuid(local.storage) || local.schema !== j.schema ||
+  if (j.phase !== "claim" || !validCatalogScope(local) || local.schema !== j.schema ||
       separator < 1 || separator === j.shard.length - 1 || j.shard.slice(0, separator) !== local.kind ||
-      local.kind === "global" || local.kind === "auth" || wellFormed(j.shard) !== j.shard ||
+      wellFormed(j.shard) !== j.shard ||
       bucketOf(j.shard, local.n) !== local.bucket || !sameScope(local, permit) ||
       probe?.pristine !== true || !sameScope(local, probe.scope) || !matches(j, probe)) return null;
   if (registration === null && reservation === null) return "insert";

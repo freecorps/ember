@@ -29,7 +29,7 @@ events on the same commit, so a failure in CI is run again on a laptop with its 
 | `scenario.ts` | One seed: who does what, what breaks, then calm, then the last read and the check |
 | `checker.ts` | §4 |
 | `ranges.ts` | Linear token lookup and per-object receipts for a cold call, five warm calls and a stale route (§6) |
-| `range-creation.ts` | First directory and owner turns, old-name probe and claim decision with synthetic records, loss before flush and verification from SQLite (§6) |
+| `range-creation.ts` | First directory, bucket enrollment and owner turns, old-name probe and claim decision with synthetic records, loss before flush and verification from SQLite (§6) |
 | `range-storage.ts` | Root and group writes on separate disks, including loss, reattachment and reopen (§6) |
 | `range-arguments.ts` | The declared id arguments used by the four-range routing probe (§6) |
 | `range-sql.ts` | SQL refusal in a mutation, a result getter or a batch with a conditional branch (§6) |
@@ -113,6 +113,10 @@ time (a text that must be there exactly once, so a fault that no longer fits fai
 | Fault | What is broken |
 |---|---|
 | `ignore-legacy` | Ignore existing SQLite state on the old physical shard (seed 0) |
+| `early-permit` | Admit a pending kind before activation (seed 0) |
+| `repin` | Let a delayed activation adopt the replacement storage UUID (seed 0) |
+| `skip-bucket-history` | Trust a boot report that missed a past interrupted write (seed 0) |
+| `partial-permit` | Accept a preparation replay after losing the activation record (seed 0) |
 | `stale-bucket` | Keep allowing grants after the bucket storage UUID changes (seed 0) |
 | `missing-reservation` | Treat a missing registration with a surviving reservation as free (seed 0) |
 | `skip-claim` | Accept an owner stage before catalog admission (seed 0) |
@@ -203,7 +207,11 @@ Before granting the claim, the host probes a third disk at the old logical name.
 an empty database allows the first insertion and that even one table blocks it. Run the
 bucket decision on synthetic records for replay, a competing id, either missing record
 and a changed bucket storage UUID. Only the exact replay yields the acknowledgement sent
-to the directory. Enrollment, bucket persistence and delivery over RPC are outside this probe.
+to the directory. A separate disk starts with synthetic adopted bucket metadata. Run the real
+guarded preparation and activation, discard the durable replies and lose one unflushed activation.
+Check read-only retries and use the resulting permit in the claim transaction. Attempt the old
+activation against fresh storage. On the first disk inject guard history missed at boot,
+then separately remove the activation record. Each case must stop. The issuer, durable per-name records and delivery over RPC are outside this probe.
 
 Another probe every sixteenth seed uses one interval of the seeded four-owner map. The host
 selects one native root id inside that interval and one outside. A mutation patches the local row,
@@ -243,7 +251,9 @@ including partitioned queue stalls, and checks those assumptions in workerd befo
 
 ## 7. In CI
 
-`test (simulation)` runs 10,000 seeds and the planted bugs on every pull request, even with a cached pass or only docs changed.
+On every pull request, even with a cached pass or only docs changed, `test (simulation)` runs the simulator
+tests and 10,000 seeds. In parallel, `test (simulation faults)` must find each planted bug within 10,000
+seeds and confirm its witness against a clean run and a replay. Both rows must pass for `Check`.
 `nightly.yml` runs a million seeds that no night has run before (`run_number` × 1,000,000) and opens an issue when one finds something.
 A manual dispatch with `simulation_only` runs just those ten parts. It does not count as a green night.
 Each run prints how often each kind of frame and fault was met. The first scheduled attempt records its date, commit,
