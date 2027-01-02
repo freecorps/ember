@@ -61,7 +61,7 @@ export function rangeRootQuery(config: Pick<CreateEngineOptions, "schema" | "fun
       // and the handler inside admission even when that answer will be null.
       return runOnRange(db, name, route, () => {
         if (pin) {
-          checkPublishedOwner(db, pin);
+          checkPublishedOwner(db, pin, null);
           checkInitialPoint(db, app.schema.manifest, point, token);
         }
         const value = queryRootStorage({ ...app, driver: db }, route, request.time, fn, args, identity, pin?.plan);

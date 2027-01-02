@@ -148,6 +148,9 @@ A missing witness, worker failure or unconfirmed result fails the run.
 | `range-rejection-home` | Omit the encoded mid when locating a rejection (seed 0) |
 | `range-forward-foreign` | Forward a miss from another activation (seed 0) |
 | `range-accept-foreign` | Trust that miss at the owner (seed 0) |
+| `range-placement-stage` | Acknowledge a staged owner under changed placement rules (seed 0) |
+| `range-placement-peer` | Replay across different Worker and owner definitions (seed 0) |
+| `range-placement-disk` | Replay with matching peers that disagree with storage (seed 0) |
 | `range-child-home` | Hash a child as a root on the first owner (seed 0) |
 | `range-child-query` | Read a child with its forward missing (seed 0) |
 | `range-child-write` | Edit a child with its forward missing (seed 0) |
@@ -317,6 +320,13 @@ a separate issuer. Keep the client, mid, id, time and seed identical. Verify
 the first key is unchanged and the second call increments the row. Flush and
 restart, refresh both identities and require their separate original answers
 without a write. The query must see all three committed increments.
+
+Reverse the two id declarations on the child edit. A repeated owner step
+with those definitions must refuse without a write. After restart replay
+the root increment with the changed Worker, then with both peers changed.
+Its own token is unchanged, so token comparison alone cannot catch either
+case. Require distinct refusals for peer and storage disagreement and check
+that the count remains three and the disk is clean.
 
 Open a new Worker against those two disks through the private RPC adapter.
 Load the map once and check that a query returns the current count of three

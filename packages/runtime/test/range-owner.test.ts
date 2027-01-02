@@ -15,6 +15,7 @@ const schema = defineSchema({ shards: { org: defineShard({ key: v.string() }) },
     .aggregate("total", { by: [], sum: ["n"] }).searchIndex("find", { searchField: "org" }),
 } });
 const version = schema.manifest.version;
+const app = { schema };
 const id = "00000000-0000-4000-8000-000000000001";
 const copy = "00000000-0000-4000-8000-000000000002";
 const stage = (shard: string) => ({ shard, schema: version, id, plan: "single-v1", phase: "stage", copy: null } as const);
@@ -32,7 +33,7 @@ it("opens only after the directory selects the staged copy and preserves data on
     const first = beginCreation(db, own, shard, version);
     return acknowledgeCreation(db, own, { ...first, ok: true, kind: "claimed" });
   });
-  const prepare = () => turn(name, (db, own) => initialOwnerTurn(db, own, schema, request));
+  const prepare = () => turn(name, (db, own) => initialOwnerTurn(db, own, app, request));
   const [a, b] = await Promise.all([prepare(), prepare()]);
   expect(a).toEqual(b);
   expect(a.kind).toBe("staged");
@@ -40,7 +41,7 @@ it("opens only after the directory selects the staged copy and preserves data on
     expect(runOnRange(db, own, route, () => { throw new Error("Served early"); })).toEqual({ ok: false, code: "WrongRange" });
   });
   const activate = await turn(directory, (db, own) => acknowledgeCreation(db, own, a));
-  const reply = await turn(name, (db, own) => initialOwnerTurn(db, own, schema, activate, noDraw));
+  const reply = await turn(name, (db, own) => initialOwnerTurn(db, own, app, activate, noDraw));
   expect(reply).toEqual({ ...a, kind: "activated" });
   await turn(directory, (db, own) => {
     expect(acknowledgeCreation(db, own, reply).phase).toBe("published");
@@ -54,8 +55,8 @@ it("opens only after the directory selects the staged copy and preserves data on
   const note = result.value as GenericId<"notes">;
   await turn(name, (db, own) => {
     const writes = db.rowsWritten;
-    expect(initialOwnerTurn(db, own, schema, request, noDraw)).toEqual(a);
-    expect(initialOwnerTurn(db, own, schema, activate, noDraw)).toEqual(reply);
+    expect(initialOwnerTurn(db, own, app, request, noDraw)).toEqual(a);
+    expect(initialOwnerTurn(db, own, app, activate, noDraw)).toEqual(reply);
     expect(db.rowsWritten).toBe(writes);
     expect(runOnRange(db, own, { ...route, token: groupToken(note) }, () => {
       const engine = rootRangeEngine({ driver: db, schema }, shard, "open");
@@ -67,33 +68,48 @@ it("opens only after the directory selects the staged copy and preserves data on
 it.each([NEVER_DDL, GUARD_DDL])("stages after a cut leaving only %s", async ddl => {
   const shard = "org:guard" + ddl.length;
   await turn(owner(shard), db => { db.exec(ddl); });
-  await turn(owner(shard), (db, own) => expect(initialOwnerTurn(db, own, schema, stage(shard)).kind).toBe("staged"));
+  await turn(owner(shard), (db, own) => expect(initialOwnerTurn(db, own, app, stage(shard)).kind).toBe("staged"));
+});
+
+it("keeps the staged placement through activation, replay and a deployment rollback", async () => {
+  const shard = "org:placement", request = stage(shard);
+  const activate = { ...request, phase: "activate", copy } as const;
+  const changed = { schema, functions: { "notes:add": mutationGeneric({ args: {}, handler: () => null }) } };
+  await turn(owner(shard), (db, own) => initialOwnerTurn(db, own, app, request, () => copy));
+  for (const replay of [false, true]) await turn(owner(shard), (db, own) => {
+    const written = db.rowsWritten;
+    for (const step of [request, activate])
+      expect(() => initialOwnerTurn(db, own, changed, step, noDraw)).toThrow("Conflicting initial owner placement");
+    expect(db.rowsWritten).toBe(written);
+    expect(initialOwnerTurn(db, own, app, activate, noDraw).kind).toBe("activated");
+    if (replay) expect(db.rowsWritten).toBe(written);
+  });
 });
 
 it("rejects activation on missing storage, an old copy and conflicting identities", async () => {
   const shard = "org:lost", request = stage(shard);
   const activate = { ...request, phase: "activate", copy } as const;
   await turn(owner(shard), (db, own) => {
-    const apply = () => initialOwnerTurn(db, own, schema, activate, noDraw);
+    const apply = () => initialOwnerTurn(db, own, app, activate, noDraw);
     expect(apply).toThrow(/Conflicting/);
     expect(db.rowsWritten).toBe(0);
-    expect(() => initialOwnerTurn(db, "org:lost", schema, request)).toThrow(/Wrong/);
-    expect(() => initialOwnerTurn(db, own, schema, { ...request, schema: "b".repeat(64) })).toThrow(/Wrong/);
+    expect(() => initialOwnerTurn(db, "org:lost", app, request)).toThrow(/Wrong/);
+    expect(() => initialOwnerTurn(db, own, app, { ...request, schema: "b".repeat(64) })).toThrow(/Wrong/);
     db.readOnly = { code: "Stopped", message: "stopped" };
-    expect(() => initialOwnerTurn(db, own, schema, request)).toThrow(/stopped/);
+    expect(() => initialOwnerTurn(db, own, app, request)).toThrow(/stopped/);
     db.readOnly = null;
-    initialOwnerTurn(db, own, schema, request, () => "00000000-0000-4000-8000-000000000003");
+    initialOwnerTurn(db, own, app, request, () => "00000000-0000-4000-8000-000000000003");
     const writes = db.rowsWritten;
     expect(apply).toThrow(/Conflicting/);
-    expect(() => initialOwnerTurn(db, own, schema, { ...request, id: copy })).toThrow(/Conflicting/);
+    expect(() => initialOwnerTurn(db, own, app, { ...request, id: copy })).toThrow(/Conflicting/);
     expect(db.rowsWritten).toBe(writes);
   });
 });
 
-it.each(["fenced", "retired", "epoch", "missing", "index", "creation-time", "metadata", "aggregate", "trigger", "outcomes"])("never reactivates or repairs %s storage", async kind => {
+it.each(["fenced", "retired", "epoch", "unpinned", "missing", "index", "creation-time", "metadata", "aggregate", "trigger", "outcomes"])("never reactivates or repairs %s storage", async kind => {
   const shard = "org:" + kind, request = stage(shard);
   await turn(owner(shard), (db, own) => {
-    initialOwnerTurn(db, own, schema, request, () => copy);
+    initialOwnerTurn(db, own, app, request, () => copy);
     db.transaction(() => {
       if (kind === "missing") db.exec("DELETE FROM _ember_rt_meta");
       else if (kind === "outcomes") {
@@ -108,12 +124,13 @@ it.each(["fenced", "retired", "epoch", "missing", "index", "creation-time", "met
       else {
         const row = JSON.parse(String(db.exec("SELECT v FROM _ember_rt_meta WHERE k = 'range:binding'").rows[0]!.v));
         if (kind === "epoch") row.epoch++;
+        else if (kind === "unpinned") delete row.placement;
         else row.state = kind;
         db.exec("UPDATE _ember_rt_meta SET v = ? WHERE k = 'range:binding'", JSON.stringify(row));
       }
     });
     const writes = db.rowsWritten;
-    expect(() => initialOwnerTurn(db, own, schema, { ...request, phase: "activate", copy }, noDraw))
+    expect(() => initialOwnerTurn(db, own, app, { ...request, phase: "activate", copy }, noDraw))
       .toThrow(kind === "outcomes" ? /Invalid outcome generations/ : /Conflicting|Unexpected|Missing|repair/);
     expect(db.rowsWritten).toBe(writes);
   });
@@ -125,8 +142,8 @@ it("retains the exact patch result across owner and activation replay, then refu
   const activate = { ...request, phase: "activate", copy } as const;
   const route = { shard, generation: 1, version: 1, owner: 1, epoch: 1, lo: 0, hi: 65536, token: 0 };
   const id = await turn(name, (db, own) => {
-    initialOwnerTurn(db, own, schema, request, () => copy);
-    initialOwnerTurn(db, own, schema, activate, noDraw);
+    initialOwnerTurn(db, own, app, request, () => copy);
+    initialOwnerTurn(db, own, app, activate, noDraw);
     const e = rootRangeEngine({ driver: db, schema }, shard, "open");
     return e.runMutation(mutationGeneric({ handler: ctx => ctx.db.insert("notes", { org: "patch", n: 0 }) }), {}).value as GenericId<"notes">;
   });
@@ -148,7 +165,7 @@ it("retains the exact patch result across owner and activation replay, then refu
   expect(reply).toEqual({ ok: true, value: '{"value":1,"version":2}' });
   await turn(name, (db, own) => {
     const writes = db.rowsWritten;
-    initialOwnerTurn(db, own, schema, activate, noDraw);
+    initialOwnerTurn(db, own, app, activate, noDraw);
     expect(directRangeMutation(db, own, ask, who, "fresh", again)).toEqual(reply);
     expect(directRangeMutation(db, own, { ...ask, epoch: 2 }, who, "fresh", again, noDraw))
       .toEqual({ ok: false, code: "WrongRange" });
@@ -161,7 +178,7 @@ it("retains the exact patch result across owner and activation replay, then refu
       for (const { name } of tables) db.exec('DROP TABLE "' + name + '"');
     });
     const after = db.rowsWritten;
-    expect(() => initialOwnerTurn(db, own, schema, request, noDraw)).toThrow("Invalid outcome generations");
+    expect(() => initialOwnerTurn(db, own, app, request, noDraw)).toThrow("Invalid outcome generations");
     expect(() => directRangeMutation(db, own, ask, who, "fresh", again)).toThrow("Invalid outcome generations");
     expect(db.rowsWritten).toBe(after);
   });

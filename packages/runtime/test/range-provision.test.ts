@@ -12,6 +12,7 @@ import { rangeRootMutation, type PublishedMutation } from "../src/range-mutation
 import { DirBucket, DirRoot, refuse } from "../src/directory.ts";
 import { enableCatalog, prepareCatalog } from "../src/range-enrollment.ts";
 import { beginCreation, probeLegacyShard, readPublishedRange } from "../src/range-journal.ts";
+import { rangeMutationPlan } from "../src/range-placement.ts";
 import { initialOwnerTurn } from "../src/range-owner.ts";
 import { provisionRange, type CreationTransport } from "../src/range-provision.ts";
 import { rangeRootQuery, type RangeQueryRequest } from "../src/range-query.ts";
@@ -87,7 +88,7 @@ it("restarts after losing each committed reply and publishes only the selected s
     },
     async owner(name, j) {
       expect(name).toBe(rangeOwnerName({ shard, generation: 1, owner: 1 }));
-      const ack = await turn(name, s => initialOwnerTurn(new DoSqlDriver(s.storage), s.id.name, schema, j));
+      const ack = await turn(name, s => initialOwnerTurn(new DoSqlDriver(s.storage), s.id.name, installed(), j));
       if (ack.kind !== "claimed") copies.add(ack.copy);
       drop(j.phase);
       return ack;
@@ -264,19 +265,7 @@ async function firstWrites(publication: CreationJournal, router: RangeRouter, id
     triggers++;
     if (change.newDoc.n === -1n) throw new Error("Rejected by trigger");
   };
-  const config = { schema, triggers: { notes }, functions: { [fn]: mutationGeneric({
-    args: { id: v.id("notes"), invalid: v.optional(v.union(v.literal("trigger"), v.literal("answer"))) },
-    shard: { org: fromAuth("org") },
-    handler: (ctx, { id, invalid }) => {
-      runs++;
-      const row = ctx.db.get(id);
-      const n = invalid === "trigger" ? -1n : row ? (row.n as bigint) + 1n : 1n;
-      if (row) ctx.db.patch(id, { n });
-      else ctx.db.insert("notes", { org: "first", n }, { id: id as GenericId<"notes"> });
-      if (invalid === "answer") return new Date() as never;
-      return { n, at: ctx.now, subject: ctx.auth.getUserIdentity()?.subject };
-    },
-  }) } };
+  const config = rangeMutationPlan({ ...installed(() => runs++), triggers: { notes } });
   const worker = rangeRootMutation(config, fn, publication);
   const receiver = rangeRootMutation(config, fn, { ...publication });
   const op = { shard: publication.shard, generation: 1, fn, time, seed: 17, mid: "1", clientId: "tab", args: JSON.stringify({ id }) };
@@ -337,10 +326,7 @@ async function principalRetries(publication: CreationJournal, router: RangeRoute
   ];
   let runs = 0;
   const fn = "notes:add";
-  const config = { schema, functions: { [fn]: mutationGeneric({ args: {}, handler: ctx => {
-    runs++;
-    return ctx.db.insert("notes", { org: "first", n: 0n });
-  } }) } };
+  const config = rangeMutationPlan(installed(() => runs++));
   const worker = rangeRootMutation(config, fn, publication);
   const receiver = rangeRootMutation(config, fn, publication);
   const op = { shard: publication.shard, generation: 1, fn, time, mid: "5", clientId: "tab", args: "{}", seed: 0 };
@@ -372,17 +358,27 @@ async function principalRetries(publication: CreationJournal, router: RangeRoute
     await expect(worker.dispatch(router, op, invalid as Identity, unused)).rejects.toThrow("Invalid range mutation principal");
 }
 
-// Exercise the private RPC on the actual directory and owner just provisioned.
-// Only installation uses runInDurableObject. All requests cross workerd stubs.
-async function rpcCalls(pin: CreationJournal) {
-  if (pin.phase !== "published") throw new Error("Expected a publication");
-  const { shard } = pin;
-  const version = codeVersionOf(env);
-  const directory = rangeDirectoryName(shard), home = rangeOwnerName({ shard, generation: 1, owner: 1 });
-  const allowed = { queries: ["notes:read", "replies:read"],
-    mutations: ["notes:write", "notes:plain", "replies:add", "replies:attach", "replies:delete"] };
+function installed(ran: () => void = unused, reverse = false) {
+  const ids = reverse ? { note: v.id("notes"), id: v.id("replies") } : { id: v.id("replies"), note: v.id("notes") };
   const spec = { org: fromAuth("org") };
-  const app = { schema, functions: {
+  return { schema, functions: {
+    "notes:increment": mutationGeneric({
+      args: { id: v.id("notes"), invalid: v.optional(v.union(v.literal("trigger"), v.literal("answer"))) },
+      shard: { org: fromAuth("org") },
+      handler: (ctx, { id, invalid }) => {
+        ran();
+        const row = ctx.db.get(id);
+        const n = invalid === "trigger" ? -1n : row ? (row.n as bigint) + 1n : 1n;
+        if (row) ctx.db.patch(id, { n });
+        else ctx.db.insert("notes", { org: "first", n }, { id: id as GenericId<"notes"> });
+        if (invalid === "answer") return new Date() as never;
+        return { n, at: ctx.now, subject: ctx.auth.getUserIdentity()?.subject };
+      },
+    }),
+    "notes:add": mutationGeneric({ args: {}, handler: ctx => {
+      ran();
+      return ctx.db.insert("notes", { org: "first", n: 0n });
+    } }),
     "replies:read": queryGeneric({ shard: spec, args: { id: v.id("replies") },
       handler: (ctx, { id }) => ctx.db.get(id)?.note ?? null }),
     "replies:add": mutationGeneric({ shard: spec, args: { note: v.id("notes") }, handler: ({ db }, { note }) => {
@@ -390,7 +386,7 @@ async function rpcCalls(pin: CreationJournal) {
       db.delete(note);
       return reply;
     } }),
-    "replies:attach": mutationGeneric({ shard: spec, args: { id: v.id("replies"), note: v.id("notes"), fail: v.boolean() },
+    "replies:attach": mutationGeneric({ shard: spec, args: { ...ids, fail: v.boolean() },
       handler: ({ db }, { id, note, fail }) => {
         db.patch(id, { note });
         if (fail) throw new Error("Abort reattachment");
@@ -409,6 +405,18 @@ async function rpcCalls(pin: CreationJournal) {
       return n;
     } }),
   } };
+}
+
+// Exercise the private RPC on the actual directory and owner just provisioned.
+// Only installation uses runInDurableObject. All requests cross workerd stubs.
+async function rpcCalls(pin: CreationJournal) {
+  if (pin.phase !== "published") throw new Error("Expected a publication");
+  const { shard } = pin;
+  const version = codeVersionOf(env);
+  const directory = rangeDirectoryName(shard), home = rangeOwnerName({ shard, generation: 1, owner: 1 });
+  const allowed = { queries: ["notes:read", "replies:read"],
+    mutations: ["notes:write", "notes:plain", "replies:add", "replies:attach", "replies:delete"] };
+  let app = installed();
   const checks: string[] = [];
   const verified: unknown[] = [];
   const current = "org:reader:first", renewed = "org:reader:first:refresh";
@@ -430,15 +438,14 @@ async function rpcCalls(pin: CreationJournal) {
     },
   });
   expect(() => deploy(pin, "worker", null)).toThrow("Missing range code version");
-  for (const name of [directory, home]) {
-    await runInDurableObject(box(name), (instance, state) => {
-      const boot = guardAtBoot(state.storage.sql, state.id.toString());
-      if (boot.stop) throw boot.stop;
-      const db = new DoSqlDriver(state.storage);
-      db.guard.known(boot.exists);
-      instance.peer = deploy({ ...pin }, "object").object(db, state.id.name, p => state.waitUntil(p));
-    });
-  }
+  const install = (name: string) => runInDurableObject(box(name), (instance, state) => {
+    const boot = guardAtBoot(state.storage.sql, state.id.toString());
+    if (boot.stop) throw boot.stop;
+    const db = new DoSqlDriver(state.storage);
+    db.guard.known(boot.exists);
+    instance.peer = deploy({ ...pin }, "object").object(db, state.id.name, p => state.waitUntil(p));
+  });
+  for (const name of [directory, home]) await install(name);
 
   let loads = 0, calls = 0, drop = true;
   let change = (call: RangeDelivery) => call;
@@ -573,4 +580,25 @@ async function rpcCalls(pin: CreationJournal) {
   expect(await cold.mutation(add, current)).toEqual(made);
   expect(await parent()).toEqual(value(null));
   expect([loads, calls]).toEqual([4, 26]);
+
+  // Both deployments know the same schema and code label. Reverse only
+  // the declared ids. A retry now reaches the parent's token.
+  const old = app;
+  app = installed(unused, true);
+  const changed = deploy(pin, "worker").worker(connect);
+  const queued = { ...edit, fn: "replies:attach", mid: "17", args: JSON.stringify({ id: reply, note: next, fail: false }) };
+  change = call => {
+    expect(call.route.token).toBe(groupToken(next));
+    return call;
+  };
+  await expect(changed.mutation(queued, renewed)).rejects.toThrow("Mismatched published mutation");
+  await install(home);
+  await expect(changed.mutation(queued, renewed)).rejects.toThrow("Wrong published mutation placement");
+  change = call => call;
+  await expect(changed.mutation({ ...edit, mid: "19", args: JSON.stringify({ id: next }) }, renewed))
+    .rejects.toThrow("Wrong published mutation placement");
+  app = old;
+  await install(home);
+  expect(await attach(false)).toEqual(value(next));
+  expect(await worker.query({ ...read, args: JSON.stringify({ id: next }) }, current)).toEqual(answer(1));
 }

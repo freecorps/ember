@@ -1,17 +1,18 @@
 // Internal fresh single-v1 point mutations. Both peers have already admitted
 // the logical call and installed its publication from trusted configuration.
-import { checkInitialPoint, checkShard, flattenFunctions, mutateRootStorage, type CreationJournal,
-  type CreateEngineOptions, type Identity, type RangeRoute } from "@freecorps/ember-server";
+import { checkInitialPoint, checkShard, mutateRootStorage, type CreationJournal,
+  type Identity, type RangeRoute } from "@freecorps/ember-server";
 import { withDefaults } from "@freecorps/ember-values";
 import { identityKey } from "./config.ts";
 import { rangeIdentityId } from "./identity.ts";
 import { rangeDispatch, type RangeInvocation } from "./range-dispatch.ts";
+import type { rangeMutationPlan } from "./range-placement.ts";
 import { bindPublication, checkPublishedOwner } from "./range-owner.ts";
 import type { RangeAnswer, RangeRouter } from "./ranges.ts";
 import type { DoSqlDriver } from "./sql-driver.ts";
 
 type Input = Omit<RangeInvocation, "identity">;
-export type PublishedMutation = Readonly<{ op: RangeInvocation; publication: string; actor: string }>;
+export type PublishedMutation = Readonly<{ op: RangeInvocation; publication: string; placement: string; actor: string }>;
 type Send = (name: string, route: RangeRoute, request: PublishedMutation) => Promise<RangeAnswer<string | null>>;
 
 // Fresh single-v1 only. Every previously admitted key has at most one pipe.
@@ -28,14 +29,12 @@ function principal(identity: Identity | null) {
   return key;
 }
 
-export function rangeRootMutation(config: Pick<CreateEngineOptions, "schema" | "functions" | "limits" | "triggers" | "maxIdAgeMs">,
+export function rangeRootMutation({ config, mutation: lookup, placement }: ReturnType<typeof rangeMutationPlan>,
   fn: string, publication: CreationJournal) {
   const binding = bindPublication(publication, config.schema.manifest.version);
-  const registry = flattenFunctions(config.functions);
-  const mutation = registry.get(fn);
-  if (mutation?.type !== "mutation" || mutation.visibility !== "public" || fn.startsWith("@") || mutation.e2ee)
-    throw new Error("Expected a public root mutation");
-  const app = { schema: config.schema, functions: Object.fromEntries(registry),
+  const mutation = lookup(fn);
+  if (!mutation) throw new Error("Expected a public root mutation");
+  const app = { schema: config.schema, functions: config.functions,
     ...(config.triggers && { triggers: config.triggers }),
     ...(config.maxIdAgeMs !== undefined && { maxIdAgeMs: config.maxIdAgeMs }),
     ...(config.limits && { limits: config.limits }) };
@@ -50,7 +49,7 @@ export function rangeRootMutation(config: Pick<CreateEngineOptions, "schema" | "
       const actor = rangeIdentityId(identity);
       return calls.dispatch(router, request, (name, route, op) => {
         binding.route(route);
-        return send(name, route, Object.freeze({ op, actor, publication: binding.stamp }));
+        return send(name, route, Object.freeze({ op, actor, placement, publication: binding.stamp }));
       });
     },
 
@@ -61,11 +60,11 @@ export function rangeRootMutation(config: Pick<CreateEngineOptions, "schema" | "
       binding.route(route);
       // A refreshed token may retry the same mid. Its current claims must
       // agree across this delivery, even when the stable dedup key matches.
-      if (request.publication !== binding.stamp || op.identity !== principal(identity) ||
+      if (request.placement !== placement || request.publication !== binding.stamp || op.identity !== principal(identity) ||
           request.actor !== rangeIdentityId(identity)) throw new Error("Mismatched published mutation");
       return calls.receive(db, name, route, op, "fresh", {
         admit(args) {
-          checkPublishedOwner(db, binding.pin);
+          checkPublishedOwner(db, binding.pin, placement);
           const auth = checkShard(fn, mutation.shard, op.shard, withDefaults(mutation.args, args), { identity });
           if (auth?.identity?.operator) throw new Error("Static range refused operator");
         },

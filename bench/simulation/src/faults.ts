@@ -107,6 +107,21 @@ export const FAULTS: Record<string, Fault> = {
     what: "forget an effect-free socket failure still stored in the ring",
     planted: [{ file: "runtime/src/range-history.ts", was: "if (entry[0] === identity", is: "if (entry.length === 4 && entry[0] === identity" }],
   },
+  "range-placement-stage": {
+    symptom: /routing: rebound staged placement/,
+    what: "acknowledge an existing owner under changed placement rules",
+    planted: [{ file: "runtime/src/range-owner.ts", was: "before && before.placement !== placement", is: "false" }],
+  },
+  "range-placement-peer": {
+    symptom: /routing: ignored peer placement/,
+    what: "let a Worker with different placement rules replay a retained answer",
+    planted: [{ file: "runtime/src/range-mutation.ts", was: "request.placement !== placement || ", is: "" }],
+  },
+  "range-placement-disk": {
+    symptom: /routing: ignored durable placement/,
+    what: "let two matching peers ignore the placement frozen at stage",
+    planted: [{ file: "runtime/src/range-owner.ts", was: "local.placement !== placement", is: "false" }],
+  },
   "range-child-query": {
     symptom: /routing: ignored child proof on query/,
     what: "serve a child despite missing forwarding evidence",
@@ -165,7 +180,7 @@ export const FAULTS: Record<string, Fault> = {
   "range-mutation-copy": {
     symptom: /routing: replayed replacement copy/,
     what: "consult retained outcomes without checking the local publication",
-    planted: [{ file: "runtime/src/range-mutation.ts", was: "checkPublishedOwner(db, binding.pin);", is: "" }],
+    planted: [{ file: "runtime/src/range-owner.ts", was: " || local.copy !== pin.copy", is: " || (placement === null && local.copy !== pin.copy)" }],
   },
   "range-mutation-claims": {
     symptom: /routing: accepted different mutation claims/,
