@@ -613,8 +613,11 @@ async function rpcCalls(pin: CreationJournal) {
   const byArg = (tenant?: unknown) => ({ ...implicit, fn: "notes:byTenant", args: JSON.stringify({ id: next, tenant }) });
   const inferred = deploy(pin, "worker").worker(connect);
   const before = [loads, calls, checks.length];
-  for (const key of [undefined, null, ["first"], { key: "first" }])
-    await expect(inferred.query(byArg(key), current)).rejects.toThrow("Missing range query shard");
+  for (const args of ["null", "42", '"first"', "false", "[]", '{"$bytes":"AQ=="}'])
+    await expect(inferred.query({ ...byArg(), args }, current), args).rejects.toMatchObject({ code: "bad_request" });
+  for (const key of [null, ["first"], { key: "first" }])
+    await expect(inferred.query(byArg(key), current)).rejects.toMatchObject({ code: "bad_shard" });
+  await expect(inferred.query(byArg(), current)).rejects.toThrow("Missing range query shard");
   await expect(inferred.query(byArg("other"), current)).rejects.toThrow("Wrong published range scope");
   await expect(inferred.query({ ...byArg("other"), shard }, current)).rejects.toThrow("runs in the shard");
   await expect(inferred.query(implicit, "good:reader")).rejects.toThrow("Missing range query shard");

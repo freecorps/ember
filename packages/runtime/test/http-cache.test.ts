@@ -137,6 +137,8 @@ describe("GET /api/query/<fn> (cache)", () => {
     await send("global:main", "g", "in main");
     expect(await get("cached:list", { channel: "g" })).toMatchObject({ body: { value: ["in main"] } });
     expect((await get("cached:list", { channel: "g" }, { shard: "bad" })).status).toBe(400);
+    // A malformed argument bag fails before the Worker tries to read its routing field.
+    expect(await get("cached:room", undefined, { raw: "null" })).toMatchObject({ status: 400, body: { error: { code: "bad_request" } } });
     // A routing argument that is not a string or number: 400, never coerced (an object without toString threw before).
     expect(await get("cached:room", undefined, { raw: '{"room":{"toString":1}}' })).toMatchObject({ status: 400, body: { error: { code: "bad_shard" } } });
     expect(await get("cached:room", { room: ["r1"] })).toMatchObject({ status: 400, body: { error: { code: "bad_shard" } } });

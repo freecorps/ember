@@ -1,7 +1,7 @@
 // Private, signed-in first-owner or fixed interval transport. Each peer gets its own installed
 // publication set and admission hook. Never accept either from an RPC argument.
-import { checkShard, claimShardOf, sha256Hex, type CreationJournal, type Identity, type RangeMap, type RangeRoute } from "@freecorps/ember-server";
-import { withDefaults } from "@freecorps/ember-values";
+import { checkShard, claimShardOf, EmberError, sha256Hex, type CreationJournal, type Identity, type RangeMap, type RangeRoute } from "@freecorps/ember-server";
+import { isPlainObject, withDefaults } from "@freecorps/ember-values";
 import { shardFromArg } from "./shard-name.ts";
 import { FixedRanges } from "./range-fixed.ts";
 import { parse } from "./wire.ts";
@@ -105,9 +105,12 @@ function transport(plan: ReturnType<typeof rangeMutationPlan>, publications: Ran
     if (shard === undefined) {
       let routed: string | null | undefined;
       if (access.shard?.fromArg === undefined) routed = claimShardOf(access.shard, identity);
-      else if (supplied && typeof supplied === "object" && !Array.isArray(supplied))
-        routed = shardFromArg(access.shard, supplied as Record<string, unknown>);
-      if (!routed) throw new Error("Missing range query shard");
+      else {
+        if (!isPlainObject(supplied)) throw new EmberError("bad_request", "args must be an object");
+        routed = shardFromArg(access.shard, supplied);
+        if (routed === null) throw new EmberError("bad_shard", `Invalid shard argument ${access.shard.fromArg}`);
+      }
+      if (routed === undefined) throw new Error("Missing range query shard");
       publications.get(routed, input.generation);
       shard = routed;
     }
